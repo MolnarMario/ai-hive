@@ -322,8 +322,11 @@ def test_restore_missing_folders():
           all(a.folder_missing() for a in ws.agents),
           [a.start_hold() for a in ws.agents])
     held = by["Custom"].start_hold()
-    check("missing folder: the hold names the folder and what to do",
-          str(custom) in held and "press a key" in held, held)
+    check("missing folder: the hold names the folder and what to do (a "
+          "line-mode card retries with Restart)",
+          str(custom) in held and "press Restart" in held, held)
+    check("missing folder: ...a terminal card with a key",
+          "press a key" in by["Coder"].start_hold(), by["Coder"].start_hold())
     shown = "".join(t for _s, t in by["Follows"].log)
     check("missing folder: the hold is shown on the card",
           f"folder not found: {proj}" in shown, shown[-300:])
@@ -393,6 +396,28 @@ def test_restore_missing_folders():
           e.project_path == home and e.agents[0].spec.cwd == home
           and not e.agents[0].start_hold(),
           (e.project_path, e.agents[0].spec.cwd))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # the workspace folder is away but a Claude agent's own folder is not:
+    # it starts, and it gets the board once the workspace is back
+    away = tmp / "away"
+    mine = tmp / "mine"
+    mine.mkdir()
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "a", "name": "Away", "project_path": str(away), "terminals": [
+            {"kind": "claude", "name": "Mine", "provider": "claude",
+             "pty": True, "cwd": str(mine), "running": True}]}]})
+    own = mgr.workspaces[0].agents[0]
+    own.worker.start = lambda: None
+    check("missing folder: an agent whose own folder is there is not held, "
+          "and has no board yet", not own.start_hold()
+          and not own.spec.extra_dirs and not away.exists())
+    away.mkdir()
+    own.start()
+    check("missing folder: ...its next start gives it the board",
+          own.spec.extra_dirs == [str(away / ".aihive")], own.spec.extra_dirs)
     for w in list(mgr.workspaces):
         mgr.remove_workspace(w.id)
     app.processEvents()

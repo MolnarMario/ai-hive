@@ -794,6 +794,15 @@ def test_lanes_persistence():
     check("persist: releasing runs the start that was asked for",
           started == [a3.spec.cwd])
 
+    # a laned record with no cwd defaults to its lane, never the checkout
+    nocwd = json.loads(json.dumps(data))
+    nocwd["workspaces"][0]["terminals"][-1]["cwd"] = ""
+    fifth = WorkspaceManager()
+    fifth.load_session_dict(nocwd)
+    a5 = fifth.workspaces[0].agents[-1]
+    check("persist: a laned agent with no cwd defaults to its lane root",
+          lanes_same(a5.spec.cwd, str(lane_root)), a5.spec.cwd)
+
     old = json.loads(json.dumps(data))
     old["version"] = 4
     fourth = WorkspaceManager()
@@ -805,7 +814,7 @@ def test_lanes_persistence():
           a4.spec.lane == {} and fourth.take_lane_repairs() == []
           and lanes_same(a4.spec.cwd, str(lane_root)) and a4.folder_missing(),
           (a4.spec.lane, a4.spec.cwd))
-    for m in (mgr, again, third, fourth):
+    for m in (mgr, again, third, fourth, fifth):
         for w in list(m.workspaces):
             m.remove_workspace(w.id)
     app.processEvents()

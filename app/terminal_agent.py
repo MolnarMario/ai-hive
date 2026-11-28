@@ -605,11 +605,10 @@ class TerminalAgent(QObject):
     # started it again (False). The save reads is_asleep() through the
     # status change that comes with it, so this one is view only.
     asleep_changed = Signal(bool)
-    # a start held for a missing folder found it again and goes ahead
-    # (hold_for_missing_folder). Emitted just before that start, so the
-    # manager can give the agent the workspace board it could not have while
-    # the folder was away
-    folder_found = Signal()
+    # a start or restart got past every hold and is about to build the
+    # child's command line: the manager gives the agent the workspace board
+    # it could not have while the workspace folder was away
+    starting = Signal()
 
     def __init__(self, spec: AgentSpec, parent: QObject | None = None):
         super().__init__(parent)
@@ -943,8 +942,11 @@ class TerminalAgent(QObject):
         self._folder_checked = ("", 0.0)
 
     def _folder_reason(self) -> str:
+        # a line-mode card types into its input box, and a key there never
+        # starts the agent: its retry is the card's Restart
+        retry = "press a key" if self.is_pty else "press Restart"
         return (f"[folder not found: {self.spec.cwd}. Reconnect the drive or "
-                f"put the folder back, then press a key to try again]")
+                f"put the folder back, then {retry} to try again]")
 
     def restore_held(self) -> bool:
         """Held since the session restore, never started since."""
@@ -1033,7 +1035,6 @@ class TerminalAgent(QObject):
             self._hold_folder = False
             self._start_deferred = False
             self.notice(f"[folder found: {cwd}]")
-            self.folder_found.emit()
             return False
         self._start_hold = self._folder_reason()
         self.notice(self._start_hold)
@@ -1043,6 +1044,7 @@ class TerminalAgent(QObject):
         if self._held():
             return
         self._held_since_restore = False
+        self.starting.emit()
         self._wake()
         # The one place every start passes through (autostart, a wake, Resume
         # all, the limit recovery, a released hold, the fresh fallback), so
@@ -1315,6 +1317,7 @@ class TerminalAgent(QObject):
         if self._held():
             return
         self._held_since_restore = False
+        self.starting.emit()
         self._wake()
         self._set_prompt_ready(False)
         self._ready_tail = ""

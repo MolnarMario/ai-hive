@@ -439,6 +439,10 @@ def test_board_never_creates_the_project_folder():
         check(f"board-missing: a {what} write raises OSError and creates "
               f"nothing", raised and not gone.exists())
     gone.mkdir()
+    Path(board.dir).write_text("not a folder")
+    check("board-missing: a file where .aihive goes fails ensure()",
+          board.ensure() is False)
+    os.remove(board.dir)
     check("board-missing: once the folder is back ensure() makes .aihive",
           board.ensure() and os.path.isfile(board.path))
     session_hook.append_notice(os.path.join(board.dir, "notices", "u.jsonl"),

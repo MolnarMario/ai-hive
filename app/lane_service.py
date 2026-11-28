@@ -414,9 +414,7 @@ class LaneService(QObject):
         ws_by_id = {ws.id: ws for ws in self._workspaces_of(snap)}
         for s in snap.lanes:
             ws = ws_by_id.get(s.ws_id)
-            # a missing workspace folder: the notices wait for it (they stay
-            # unnoticed) rather than append_notice recreate it empty
-            if ws is None or not ws.board.ensure():
+            if ws is None:
                 continue
             if first:
                 known = session_hook.read_seen(seen_path(ws, s.uid))["keys"]
@@ -424,10 +422,13 @@ class LaneService(QObject):
             for o in snap.overlaps.get(s.uid, []):
                 if (s.uid, o.key) in self._noticed:
                     continue
-                self._noticed.add((s.uid, o.key))
+                # noticed only once written: a write that fails (append_notice
+                # never recreates a missing workspace folder) goes again on
+                # the next poll
                 try:
                     session_hook.append_notice(notices_path(ws, s.uid), o.key,
                                                lanes.describe_overlap(o))
+                    self._noticed.add((s.uid, o.key))
                 except OSError:
                     pass
 

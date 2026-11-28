@@ -334,7 +334,8 @@ class WorkspaceBoard:
             try:
                 os.mkdir(self.dir)
             except FileExistsError:
-                pass
+                if not os.path.isdir(self.dir):     # a file in its place
+                    return False
             if not os.path.isfile(self.path):
                 self._write(self._scaffold())
             return True

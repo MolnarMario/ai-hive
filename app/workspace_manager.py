@@ -136,6 +136,9 @@ class WorkspaceManager(QObject):
         # many) never depends on it.
         self.audit = None
         self._audit_backlog: list[str] = []     # lines from before `audit`
+        # agents whose board setup was skipped because the workspace folder
+        # was missing (_apply_coordination): retried when they start
+        self._coordination_pending: set[str] = set()
         # optional (set by MainWindow): the folder render dumps go under
         # (app/render_dump.py). "" writes none, so a bare manager never does.
         self.render_dump_dir = ""
@@ -585,6 +588,8 @@ class WorkspaceManager(QObject):
         # nothing mutates it any more, so there is no signal to listen to.
         wid = ws.id
         agent.status_changed.connect(lambda *_: self._touch(wid))
+        agent.starting.connect(
+            lambda a=agent: self._coordinate_before_start(wid, a))
         agent.task_changed.connect(lambda *_: self._touch(wid))
         agent.assignment_changed.connect(lambda *_: self._touch(wid))
         agent.name_changed.connect(lambda *_: self._touch(wid))
@@ -1044,7 +1049,9 @@ class WorkspaceManager(QObject):
         # project folder missing or read-only: ensure() never creates it, or
         # a renamed or unmounted folder would come back empty and pass for it
         if not ws.board.ensure():
+            self._coordination_pending.add(agent.id)    # retried at start
             return
+        self._coordination_pending.discard(agent.id)
         agent.spec.extra_dirs = [ws.board.dir]
         if agent.spec.provider == "claude":
             # every Claude agent gets the peer-etiquette prompt: read the board
@@ -1058,11 +1065,15 @@ class WorkspaceManager(QObject):
                 integrator=bool(ws.integrator_uid
                                 and ws.integrator_uid == agent.spec.uid))
 
-    def _folder_found(self, ws: Workspace, agent: TerminalAgent) -> None:
-        """A restored agent's missing folder is back and it is starting:
-        give it the board `_apply_coordination` skipped while the folder
-        was away (ws.board.ensure() fails on a missing project folder)."""
-        if agent in ws.agents:
+    def _coordinate_before_start(self, ws_id: str,
+                                 agent: TerminalAgent) -> None:
+        """An agent is starting: give it the board `_apply_coordination`
+        skipped while the workspace folder was away (ws.board.ensure() fails
+        on a missing project folder). Its own folder may never have been."""
+        if agent.id not in self._coordination_pending:
+            return
+        ws = self.workspace(ws_id)
+        if ws is not None and agent in ws.agents:
             self._apply_coordination(ws, agent)
 
     def _recompute(self, ws_id: str) -> None:
@@ -1301,7 +1312,9 @@ class WorkspaceManager(QObject):
                 if not with_lanes:
                     spec.lane = {}
                 if not spec.cwd:
-                    spec.cwd = ws.project_path
+                    # a laned agent's default is its lane, never the
+                    # workspace checkout
+                    spec.cwd = spec.lane.get("root") or ws.project_path
                 # No folder is ever swapped for another one. A laned agent's
                 # conversation and work belong to its lane: a missing lane,
                 # or a folder at the lane path that is not a checkout of the
@@ -1319,8 +1332,6 @@ class WorkspaceManager(QObject):
                 agent = TerminalAgent(spec, parent=self)
                 if hold == "folder":
                     agent.hold_for_missing_folder()
-                    agent.folder_found.connect(
-                        lambda w=ws, a=agent: self._folder_found(w, a))
                 elif hold:
                     agent.hold_at_restore(
                         "[restoring this agent's lane folder...]"
