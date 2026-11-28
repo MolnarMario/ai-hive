@@ -179,20 +179,31 @@ def find_repo_root(path: str) -> str:
     in a main checkout, a file in a worktree or submodule), WITHOUT running
     git. The New Agent dialog and the workspace header ask this to decide
     whether to offer a lane, and with no lane anywhere AI Hive must start no
-    git process at all."""
+    git process at all. Like git, the walk never goes up into a folder named
+    in GIT_CEILING_DIRECTORIES: a folder git calls no repository is none
+    here either."""
     try:
         cur = os.path.abspath(path)
     except (TypeError, ValueError):
         return ""
     if not os.path.isdir(cur):
         return ""
+    ceilings = _ceiling_dirs()
     while True:
         if os.path.exists(os.path.join(cur, ".git")):
             return cur
         parent = os.path.dirname(cur)
-        if parent == cur:
+        if parent == cur or os.path.normcase(parent) in ceilings:
             return ""
         cur = parent
+
+
+def _ceiling_dirs() -> set:
+    """GIT_CEILING_DIRECTORIES as normalized absolute paths (git ignores the
+    relative entries, and so does this)."""
+    raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
+    return {os.path.normcase(os.path.abspath(p))
+            for p in raw.split(os.pathsep) if p and os.path.isabs(p)}
 
 
 repo_root = find_repo_root

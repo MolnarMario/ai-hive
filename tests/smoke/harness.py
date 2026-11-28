@@ -7,6 +7,7 @@ imported before anything from `app` or PySide6, and test modules keep their
 app imports inside the test functions.
 """
 
+import contextlib
 import os
 import shutil
 import stat
@@ -76,6 +77,27 @@ tempfile.tempdir = _SANDBOX_PROFILE["TEMP"]
 # depended on whatever conversation was running at the time.
 SCRATCH_CWD = str(SANDBOX_HOME / "project")
 Path(SCRATCH_CWD).mkdir()
+
+
+class outside_git(contextlib.ContextDecorator):
+    """For a test (as a decorator) or a block that needs a folder outside
+    any git repository: makes SANDBOX_HOME's parent a
+    GIT_CEILING_DIRECTORIES entry, so neither git nor lanes.find_repo_root
+    walks up out of the sandbox, even from the sandbox home (~) itself.
+    Without it a temp root inside a checkout made every "plain" fixture
+    folder part of that checkout. Repos a fixture builds under the sandbox
+    are still found: a ceiling only stops the walk going up INTO it. Scoped
+    to the tests that need it, never suite-wide, and restored after."""
+
+    def __enter__(self):
+        self._old = os.environ.get("GIT_CEILING_DIRECTORIES")
+        os.environ["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(
+            [str(SANDBOX_HOME.parent)] + ([self._old] if self._old else []))
+        return self
+
+    def __exit__(self, *exc):
+        _set_env({"GIT_CEILING_DIRECTORIES": self._old})
+        return False
 
 
 class real_profile:

@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-from .harness import check, resume_list_loaded
+from .harness import check, outside_git, resume_list_loaded
 
 _NO_WINDOW = 0x08000000
 
@@ -253,6 +253,7 @@ def test_agent_lanes_switch():
     app.processEvents()
 
 
+@outside_git()
 def test_new_workspace_lanes_box():
     """New Workspace's Lanes box starts the workspace with its Lanes toggle
     on, so its first Claude agent opens with Own lane ticked and can be made
@@ -445,6 +446,7 @@ def test_new_workspace_lanes_box():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@outside_git()
 def test_lanes_core():
     """app/lanes.py on real temp repos: identity, creation, collisions,
     junctions, status, safe removal, repair at the same path."""
@@ -462,6 +464,23 @@ def test_lanes_core():
     plain.mkdir()
     check("lanes: a folder outside any repo has no root",
           lanes.find_repo_root(str(plain)) == "")
+    old_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+    os.environ["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(
+        ["relative", str(work)] + ([old_ceiling] if old_ceiling else []))
+    try:
+        git_says = subprocess.run(
+            ["git", "-C", str(work / "sub"), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True).returncode
+        check("lanes: like git, the walk stops below a ceiling directory",
+              lanes.find_repo_root(str(work / "sub")) == "" and git_says != 0,
+              git_says)
+        check("lanes: ...and a ceiling still finds the repo it holds",
+              lanes.same_path(lanes.find_repo_root(str(work)), str(work)))
+    finally:
+        if old_ceiling is None:
+            os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+        else:
+            os.environ["GIT_CEILING_DIRECTORIES"] = old_ceiling
     check("lanes: the base is what origin/HEAD names",
           lanes.default_base(str(work)) == "main")
     check("lanes: a lane starts from origin/<base> when the remote has it",
@@ -2356,6 +2375,7 @@ def _service_rig(tmp: Path, names=("Agent A", "Agent B")):
     return work, mgr, ws, ops, svc, agents
 
 
+@outside_git()
 def test_lane_stop_nudge():
     """A laned agent that ends a turn with
     uncommitted lane changes is kept going once (the Stop hook's
@@ -3427,6 +3447,7 @@ def test_lane_scopes_model():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+@outside_git()
 def test_lane_scopes_window():
     """Lane scopes through the real window, stubbed workers: the header
     toggle (hidden outside git, persisted, forced on and locked by the
