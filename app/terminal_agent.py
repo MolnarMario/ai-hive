@@ -3873,8 +3873,6 @@ class TerminalAgent(QObject):
             # a child is on its way by whatever path, so the launch queue
             # owes this agent nothing more (restart() never calls start())
             self._set_start_queued(False)
-            self._run_started_at = time.time()
-            self._stamp_gemini_launch()
             if self._fresh_screen:
                 # Restart's new child. _on_pty_output dropped the old one's
                 # last frames while it died, so the buffer is still the
@@ -3884,6 +3882,9 @@ class TerminalAgent(QObject):
                 # cursor was.
                 self._fresh_screen = False
                 self.screen_reset.emit()
+            # this child's run window (Gemini live sync, run end)
+            self._run_started_at = time.time()
+            self._stamp_gemini_launch()
             self._set_status(AgentStatus.STARTING)
         elif state is WorkerState.RUNNING:
             # a child really runs: from here it may have opened or rewritten
