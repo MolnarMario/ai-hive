@@ -894,6 +894,7 @@ class TerminalAgent(QObject):
         self.worker.finished.connect(self._on_finished)
         self.worker.failed.connect(self._on_failed)
         self.worker.job_assign_failed.connect(self._on_job_assign_failed)
+        self.worker.state_changed.connect(self._reset_job_degraded)
 
     # ------------------------------------------------------------ control ---
 
@@ -2598,6 +2599,11 @@ class TerminalAgent(QObject):
             self._job_degraded = degraded
             self.job_degraded_changed.emit(degraded)
 
+    def _reset_job_degraded(self, state: WorkerState) -> None:
+        """A new child gets a new job, and its own assign decides afresh."""
+        if state is WorkerState.STARTING:
+            self._set_job_degraded(False)
+
     def is_waiting(self) -> bool:
         """True when the agent needs the user: it has settled on a numbered
         prompt, an interactive AskUserQuestion/ExitPlanMode prompt is open,
@@ -3801,8 +3807,6 @@ class TerminalAgent(QObject):
             # a child is on its way by whatever path, so the launch queue
             # owes this agent nothing more (restart() never calls start())
             self._set_start_queued(False)
-            # a new child gets a new job: its assign decides afresh
-            self._set_job_degraded(False)
             if self._fresh_screen:
                 # Restart's new child. _on_pty_output dropped the old one's
                 # last frames while it died, so the buffer is still the
