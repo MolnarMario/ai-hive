@@ -24,6 +24,13 @@ import subprocess
 
 from . import lanes
 
+# Every review an agent runs, lane or integrator, whatever a project's
+# checklist names. Must equal session_hook.LANE_REVIEW_FLAGS (a smoke check
+# holds them together), which pre-approves exactly this text; session_hook
+# runs as a standalone hook script, so it keeps its own copy.
+REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
+                " -c model_reasoning_effort=high -c sandbox_mode=read-only")
+
 BOARD_DIRNAME = ".aihive"
 BOARD_FILENAME = "board.md"
 ARCHIVE_FILENAME = "board-archive.md"
@@ -77,7 +84,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     user's working copy, which a pull could change under their editor or
     dev server, so without the doc the integrator leaves it alone. Doc or
     no doc, it merges only its own pull request, only after a clean
-    GPT-6-Luna review and passing tests on the head it merges (or the
+    GPT-6.2-Sol review at high effort and passing tests on the head it
+    merges (or the
     commit a checklist counts as tested, as AI Hive's does for a README-only
     count commit), and only by `--match-head-commit` with a merge commit.
     A lane conflict (the red lane chip) is the integrator's to resolve,
@@ -129,17 +137,21 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"pull request and tell the user. If {base} has a checklist "
             f"for shipping lanes at docs/agents/integration.md, read it "
             f"from {base} and follow it: it says how this project tests, "
-            f"versions and finishes a release. Without it, run the "
-            f"project's tests, open the pull request, have GPT-6-Luna "
+            f"versions and finishes a release, but not the reviewer: "
+            f"whatever model it names, every review is GPT-6.2-Sol at high "
+            f"effort, run as a command of its own: `codex review --base "
+            f"origin/{base} {REVIEW_FLAGS}`. Without it, run the "
+            f"project's tests, open the pull request, have GPT-6.2-Sol "
             f"review it at high effort, fix every valid finding and review "
-            f"again until Luna finds nothing, then merge it yourself. Bump "
+            f"again until Sol finds nothing, then merge it yourself. Bump "
             f"a version or edit a CHANGELOG only when that doc asks for "
             f"it, and update the main checkout at {lane.get('repo', '')} "
             f"only when it says to (fast-forward only, never when it has "
             f"uncommitted changes). Otherwise leave it alone and tell the "
             f"user {base} moved, so they pull when they are ready. Whatever "
             f"the doc says, merge only your own pull request, only after a "
-            f"clean GPT-6-Luna review and passing tests on the head you "
+            f"clean GPT-6.2-Sol review at high effort and passing tests on "
+            f"the head you "
             f"merge or the commit your checklist counts as tested for it, "
             f"and only with a merge commit through "
             f"`gh pr merge --merge --match-head-commit <that head>`. If "
@@ -157,7 +169,7 @@ def system_prompt_text(workspace_name: str, agent_name: str,
         # closes. The "Task done" line marks a lane ready to ship (the
         # chip's check mark); session_hook.lane_stop_decision backs the
         # rule for an agent that forgets. Before the flag the lane merges
-        # the newest base and gets its own GPT-6-Luna review, so the agent
+        # the newest base and gets its own GPT-6.2-Sol review, so the agent
         # that wrote the lane fits it to what shipped and fixes its own
         # findings: on the integrator's PR each fix costs a full suite run
         # and a new review, and holds up every other lane in the batch. The
@@ -190,10 +202,9 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"below. Resolve a conflict by keeping what "
             f"both sides meant, never one side whole, and if they can't both "
             f"hold, stop and tell the user. Never rebase. Run the tests that "
-            f"cover what you changed. Then have GPT-6-Luna review everything "
+            f"cover what you changed. Then have GPT-6.2-Sol review everything "
             f"your lane adds, at high effort: `codex review --base "
-            f"origin/{base} -c model=gpt-6-luna -c "
-            f"model_reasoning_effort=high -c sandbox_mode=read-only`. Run "
+            f"origin/{base} {REVIEW_FLAGS}`. Run "
             f"that review as written (with plain {base} in a repo with no "
             f"origin), as a command of its own, "
             f"never chained after a commit or a test run with &&, ;, || or "
@@ -204,13 +215,15 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"{review_approval}"
             f"Commit "
             f"a fix for every finding that holds up and review again, until "
-            f"Luna finds nothing you accept as a real problem. Only then "
+            f"Sol finds nothing you accept as a real problem. Only then "
             f"make a commit whose message ends with a line of just "
             f"\"{lanes.DONE_MARK}\" (`git commit --allow-empty` when nothing "
             f"is left to commit). That line marks your work ready to ship, "
             f"so never put it on unfinished or unreviewed work. If {base} "
             f"has docs/agents/integration.md, read its section for lane "
-            f"agents first, as it can change these commands. If Codex is "
+            f"agents first, as it can change these commands, but not the "
+            f"reviewer: whatever model it names, review with GPT-6.2-Sol "
+            f"and the flags above. If Codex is "
             f"missing or keeps failing, leave the line off and tell the user "
             f"the work is not reviewed. The lane is private: "
             f"nothing in it reaches {base} until the user has the integrator "
