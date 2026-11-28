@@ -79,7 +79,27 @@ listed below, and `clone_default_branch` with its dialog caller in
   `symbolic-ref --short HEAD` and `rev-parse HEAD`. If the branch or the
   commit changed, return SKIPPED with a sentence like "The folder switched
   to '<new>' while syncing. Sync again."
+- After the merge, verify `symbolic-ref --short HEAD` is still `branch`
+  and `HEAD` is `target`. If not, report exactly which branch moved and
+  where it is now, instead of "Pulled N commits into '<branch>'". Never
+  undo it automatically.
 - Do the same revalidation for `link_upstream`'s checkout if it applies.
+
+What this does and doesn't close (GPT-6-Luna's review of this ticket):
+
+- `merge_lock` only serializes AI Hive's own git calls. A user's or
+  agent's `git checkout` doesn't take it.
+- The recheck shrinks the window from the seconds-long fetch to the
+  milliseconds between the recheck and git taking `index.lock`. Once the
+  merge holds `index.lock`, a concurrent checkout can't interleave.
+- The check after the merge makes the remaining case visible: it can no
+  longer be reported as a pull into the original branch.
+- Fully closing the race would need plumbing: `update-ref
+  refs/heads/<branch> <target> <head>` compare-and-swap plus `read-tree -m
+  -u`. That can leave a branch moved with its working tree not updated,
+  which is worse than the bug for a P2/P3 that loses no commits. Don't go
+  that way unless you find a git command that fast-forwards only a named
+  branch and its worktree in one step.
 
 ## C. #8: lane removal proceeds when the junction scan is incomplete (P2)
 
