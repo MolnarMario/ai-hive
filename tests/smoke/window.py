@@ -3496,6 +3496,11 @@ def test_session_load_recovery():
           "so its first save cannot rotate the good copy away",
           raised is None and got.get("workspaces") == [{"name": "Prev"}]
           and "LOAD-FAIL workspaces is NoneType" in log_of(sp), got)
+    sp.write_text('{"version": 6, "workspaces": [null, 3]}', encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: ...and so is a list with no usable workspace in it",
+          raised is None and got.get("workspaces") == [{"name": "Prev"}]
+          and "workspaces has no usable entry" in log_of(sp), got)
     sp.write_text('{"version": "%s"}' % ("9" * 5000), encoding="utf-8")
     got, raised = load(SessionStore(path=sp))
     check("load-recover: a quoted version past Python's digit limit is a "

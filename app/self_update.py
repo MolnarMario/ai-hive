@@ -399,8 +399,7 @@ def apply(runner, repo: str = REPO_DIR, python: str = "",
             hrc, hout = runner(_git(repo, "rev-parse", "HEAD"), GIT_TIMEOUT_S)
             if hrc == 0 and _first_line(hout) == old_head:
                 if still_pending:   # the earlier install is still owed
-                    write_pending_install(repo, str(pending.get("from", "")),
-                                          str(pending.get("to", "")))
+                    _write_marker(repo, pending)
                 else:
                     clear_pending_install(repo)
         return Applied(False, detail=merge_error(rc, out), log=[out])
@@ -520,11 +519,18 @@ def write_pending_install(repo: str, from_commit: str, to_commit: str,
     if not path:
         return False
     import datetime
-    import json
     body = {"from": from_commit, "to": to_commit,
             "time": datetime.datetime.now().isoformat(timespec="seconds")}
     if owed:
         body["owed"] = owed
+    return _write_marker(repo, body)
+
+
+def _write_marker(repo: str, body: dict) -> bool:
+    path = pending_install_path(repo)
+    if not path:
+        return False
+    import json
     try:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:

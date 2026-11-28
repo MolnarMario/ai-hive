@@ -127,9 +127,11 @@ class SessionStore:
             data["version"] = version
         # with no usable workspace list the file restores nothing, and its
         # first save would rotate the good previous generation away
-        if "workspaces" in data and not isinstance(data["workspaces"], list):
-            return None, (f"workspaces is "
-                          f"{type(data['workspaces']).__name__}, not a list")
+        wss = data.get("workspaces")
+        if "workspaces" in data and not isinstance(wss, list):
+            return None, f"workspaces is {type(wss).__name__}, not a list"
+        if wss and not any(isinstance(wd, dict) for wd in wss):
+            return None, "workspaces has no usable entry"
         return data, ""
 
     def load(self) -> dict:

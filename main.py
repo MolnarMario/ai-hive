@@ -61,15 +61,16 @@ def _write_startup_log(exc: BaseException, folder: str | None = None) -> str:
     import traceback
     text = "".join(traceback.format_exception(exc))
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    for where in (folder or _app_data_dir(), tempfile.gettempdir()):
-        path = os.path.join(where, "startup-error.log")
+    for where in (folder or _app_data_dir, tempfile.gettempdir):
         try:
+            where = where() if callable(where) else where
+            path = os.path.join(where, "startup-error.log")
             os.makedirs(where, exist_ok=True)
             big = os.path.isfile(path) and os.path.getsize(path) > 256 * 1024
             with open(path, "w" if big else "a", encoding="utf-8") as f:
                 f.write(f"{stamp} pid={os.getpid()}\n{text}\n")
             return path
-        except OSError:
+        except (OSError, ValueError):   # gettempdir raises when none is usable
             continue
     return ""
 
@@ -331,16 +332,17 @@ def _run_pip(argv: list, repo: str) -> int:
 
 
 def _ask_pending_install(message: str) -> str:
-    """"install", "skip" or "quit". Without a message box (tests, or not
-    Windows) it installs."""
+    """"install", "skip" or "quit". Without a message box to ask in (tests,
+    or not Windows) nothing is installed: the marker stays, and a failed
+    import names the pip command."""
     if sys.platform != "win32" or os.environ.get("AI_HIVE_NO_MSGBOX"):
-        return "install"
+        return "skip"
     try:
         import ctypes
         answer = ctypes.windll.user32.MessageBoxW(
             None, message, "AI Hive", 0x3 | 0x30)  # YESNOCANCEL, WARNING
     except Exception:
-        return "install"
+        return "skip"
     return {6: "install", 7: "skip"}.get(answer, "quit")
 
 
@@ -420,8 +422,7 @@ try:
     from PySide6.QtGui import QFontDatabase, QGuiApplication
     from PySide6.QtWidgets import QApplication
 except Exception as e:
-    if not (isinstance(e, ModuleNotFoundError)
-            and (e.name or "").split(".")[0] == "PySide6"):
+    if not (isinstance(e, ModuleNotFoundError) and e.name == "PySide6"):
         # PySide6 is there but broken (a DLL that will not load, a
         # half-finished upgrade): name the error and keep the traceback
         if __name__ != "__main__":

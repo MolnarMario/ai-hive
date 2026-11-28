@@ -313,6 +313,14 @@ def test_self_update():
     check("pending-install: ...an update cut off before its merge still "
           "names the commit the earlier install is owed for",
           marker_of(d).get("owed") == "abc123", marker_of(d))
+    self_update.write_pending_install(str(d), "old000", "fff999",
+                                      owed="abc123")
+    g = FakeGit(str(d), merge_rc=1)
+    self_update.apply(g, g.repo, python="py.exe")
+    check("pending-install: ...a refused merge puts back the whole earlier "
+          "marker, its owed commit too",
+          marker_of(d).get("owed") == "abc123"
+          and marker_of(d).get("to") == "fff999", marker_of(d))
     self_update.write_pending_install(str(d), "old000", "abc123")
     g = FakeGit(str(d), merge_rc=1)
     r = self_update.apply(g, g.repo, python="py.exe")
@@ -2586,6 +2594,16 @@ def test_startup_guard():
             os.environ.pop("AI_HIVE_NO_MSGBOX", None)
         else:
             os.environ["AI_HIVE_NO_MSGBOX"] = old
+    os.environ["AI_HIVE_NO_MSGBOX"] = "1"
+    try:
+        unasked = main_mod._ask_pending_install("install?")
+    finally:
+        if old is None:
+            os.environ.pop("AI_HIVE_NO_MSGBOX", None)
+        else:
+            os.environ["AI_HIVE_NO_MSGBOX"] = old
+    check("startup-guard: with no prompt to ask in, a pending install is "
+          "never run unasked", unasked == "skip", unasked)
     log = tmp / "startup-error.log"
     body = log.read_text(encoding="utf-8") if log.is_file() else ""
     check("startup-guard: a failure exits 1 with the message and writes the "
