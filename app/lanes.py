@@ -199,11 +199,24 @@ def find_repo_root(path: str) -> str:
 
 
 def _ceiling_dirs() -> set:
-    """GIT_CEILING_DIRECTORIES as normalized absolute paths (git ignores the
-    relative entries, and so does this)."""
+    """GIT_CEILING_DIRECTORIES read the way git reads it: relative entries
+    are ignored, and entries are resolved through junctions and symlinks
+    unless they follow an empty entry, which tells git not to. The walk's
+    own path is compared as given, as git compares its cwd."""
     raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
-    return {os.path.normcase(os.path.abspath(p))
-            for p in raw.split(os.pathsep) if p and os.path.isabs(p)}
+    out, resolve = set(), True
+    for p in raw.split(os.pathsep):
+        if not p:
+            resolve = False
+            continue
+        if not os.path.isabs(p):
+            continue
+        try:
+            p = os.path.realpath(p) if resolve else os.path.abspath(p)
+        except (OSError, ValueError):
+            continue
+        out.add(os.path.normcase(p))
+    return out
 
 
 repo_root = find_repo_root

@@ -3871,7 +3871,8 @@ class TerminalAgent(QObject):
         self._emit(STREAM_SYSTEM, f"[{msg}]\n")
         self._set_status(AgentStatus.FAILED)
 
-    def _on_job_assign_failed(self, pid: int, error: int) -> None:
+    def _on_job_assign_failed(self, pid: int, error: int,
+                              exited: bool = False) -> None:
         """The child started outside its Job Object (WinJob.assign failed).
         It keeps running, but the gear can't count its background processes
         and an AI Hive crash leaves its tree alive. Rare on Windows 8+, so
@@ -3882,9 +3883,10 @@ class TerminalAgent(QObject):
         if self.audit is not None:
             try:
                 self.audit(f"JOB-ASSIGN-FAIL agent={self.spec.name!r} "
-                           f"pid={pid} error={error}")
+                           f"pid={pid} error={error} exited={int(exited)}")
             except Exception:
                 pass
         self.notice("[could not put this agent in a Windows job object: "
-                    "if AI Hive crashes, the processes it started keep "
-                    "running, and background processes are not counted]")
+                    "processes it started may keep running after it stops "
+                    "or if AI Hive crashes, and background processes are "
+                    "not counted]")

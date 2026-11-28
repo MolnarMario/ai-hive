@@ -131,8 +131,8 @@ def test_winjob_assign_failure_is_reported():
     degraded start is kept), but the failure is audited as JOB-ASSIGN-FAIL
     with the pid and GetLastError, and the card says crash cleanup is off:
     a system line in a line-mode card, a header mark in a pty one. Both
-    worker types. A child that already exited is not reported: it has no
-    tree left to clean up. Windows-only."""
+    worker types. A child that already exited is reported too (it may have
+    left descendants outside the job), marked exited=1. Windows-only."""
     if sys.platform != "win32":
         skip('winjob assign fail', 'non-Windows: job objects are Windows-only')
         return
@@ -155,8 +155,8 @@ def test_winjob_assign_failure_is_reported():
             loop.exec()
         return pred()
 
-    # the real primitive first: a child that already ended fails the assign
-    # but is no news
+    # the real primitive first: a child that already ended fails the assign,
+    # says it exited, and is still reported
     p = subprocess.Popen([sys.executable, "-c", "pass"],
                          creationflags=CREATE_NO_WINDOW)
     p.wait(timeout=10)
@@ -164,8 +164,8 @@ def test_winjob_assign_failure_is_reported():
     try:
         check("job assign fail: an exited child can't join the job",
               not job.assign(p.pid))
-        check("job assign fail: ...and is not worth a report",
-              job.child_exited and not job_assign_failed_matters(job),
+        check("job assign fail: ...says it exited, and is still reported",
+              job.child_exited and job_assign_failed_matters(job),
               (job.child_exited, job.last_error))
     finally:
         job.close()
@@ -202,6 +202,7 @@ def test_winjob_assign_failure_is_reported():
                       wait_until(lambda: any(
                           ln.startswith("JOB-ASSIGN-FAIL")
                           and f"pid={pid}" in ln and "error=5" in ln
+                          and "exited=0" in ln
                           and spec.name in ln for ln in lines), 5000), lines)
                 check(f"job assign fail: {label} logs a card notice",
                       any("job object" in text for _s, text in agent.log),

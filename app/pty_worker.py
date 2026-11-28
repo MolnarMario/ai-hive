@@ -152,7 +152,7 @@ class PtyWorker(QObject):
     finished = Signal(int, bool)     # exit code, crashed
     failed = Signal(str)
     state_changed = Signal(object)   # WorkerState
-    job_assign_failed = Signal(int, int)  # pid, GetLastError
+    job_assign_failed = Signal(int, int, bool)  # pid, GetLastError, exited
 
     def __init__(self, spec: AgentSpec, parent: QObject | None = None):
         super().__init__(parent)
@@ -214,7 +214,8 @@ class PtyWorker(QObject):
         if (not self._job.assign(self._proc.pid)
                 and job_assign_failed_matters(self._job)):
             self.job_assign_failed.emit(int(self._proc.pid or 0),
-                                        int(self._job.last_error))
+                                        int(self._job.last_error),
+                                        bool(self._job.child_exited))
         self._reader = _PtyReader(self._proc)
         self._reader.chunk.connect(self._on_chunk)
         self._reader.eof.connect(self._on_eof)

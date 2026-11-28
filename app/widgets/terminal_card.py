@@ -1615,10 +1615,11 @@ class TerminalCard(QFrame):
         self.job_mark.setVisible(bool(degraded))
         if degraded:
             self.job_mark.setToolTip(
-                "Windows would not put this agent in a job object. If AI "
-                "Hive crashes, the processes it started keep running, and "
-                "background processes are not counted. Stop still ends "
-                "them. Restart the agent to try again")
+                "Windows would not put this agent in a job object. "
+                "Processes it started may keep running after it stops or "
+                "if AI Hive crashes, and background processes are not "
+                "counted, so check for leftovers by hand. Restart the "
+                "agent to try again")
 
     def _show_bg_shell_menu(self) -> None:
         """List each process behind the gear badge so the user can kill one

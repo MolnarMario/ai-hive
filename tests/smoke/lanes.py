@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -476,6 +477,33 @@ def test_lanes_core():
               git_says)
         check("lanes: ...and a ceiling still finds the repo it holds",
               lanes.same_path(lanes.find_repo_root(str(work)), str(work)))
+        if sys.platform == "win32":
+            import _winapi
+            link = tmp / "work-link"
+            _winapi.CreateJunction(str(work), str(link))
+            try:
+                # git resolves a ceiling named through a junction
+                os.environ["GIT_CEILING_DIRECTORIES"] = str(link)
+                git_says = subprocess.run(
+                    ["git", "-C", str(work / "sub"), "rev-parse",
+                     "--show-toplevel"],
+                    capture_output=True, text=True).returncode
+                check("lanes: a ceiling named through a junction stops the "
+                      "walk at its target, as it stops git",
+                      lanes.find_repo_root(str(work / "sub")) == ""
+                      and git_says != 0, git_says)
+                # ...unless an empty entry before it says not to resolve
+                os.environ["GIT_CEILING_DIRECTORIES"] = os.pathsep + str(link)
+                git_says = subprocess.run(
+                    ["git", "-C", str(work / "sub"), "rev-parse",
+                     "--show-toplevel"],
+                    capture_output=True, text=True).returncode
+                check("lanes: ...and an empty entry before it keeps it "
+                      "unresolved, as git does",
+                      lanes.same_path(lanes.find_repo_root(str(work / "sub")),
+                                      str(work)) and git_says == 0, git_says)
+            finally:
+                os.rmdir(link)   # the junction only, never its target
     finally:
         if old_ceiling is None:
             os.environ.pop("GIT_CEILING_DIRECTORIES", None)

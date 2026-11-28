@@ -26,8 +26,9 @@ so the bridge doesn't try to tell a real agent from an impostor. What it
 does guard is the GUI thread it runs on: every line is held to
 _MAX_REQUEST_BYTES BEFORE it is decoded (an oversized one aborts the
 connection unread), and a request that isn't an object with a string "op",
-an object "args" and a string "ws" gets a `bad_args` reply instead of
-reaching the executor.
+an object "args" and a string "ws" (null counts as wrong, never as "use
+the active workspace") gets a `bad_args` reply instead of reaching the
+executor.
 
 Everything is additive and guarded: if QtNetwork/listen fails the bridge just
 disables itself and the base app is unaffected.
@@ -248,20 +249,18 @@ class _RpcError(Exception):
 def _request_parts(req) -> tuple[str, dict, str]:
     """(op, args, ws) of a decoded request, or `bad_args` when its shape is
     wrong: valid JSON that isn't an object, a non-string op or ws, or args
-    that are present but not an object."""
+    that are present but not an object. Only an ABSENT ws or args takes the
+    default: an explicit null is malformed, and a null ws must never fall
+    back to the active workspace's board (mcp_server always sends both)."""
     if not isinstance(req, dict):
         raise _RpcError("bad_args", "a request must be a JSON object")
     op = req.get("op", "")
-    args = req.get("args")
-    ws = req.get("ws")
+    args = req.get("args", {})
+    ws = req.get("ws", "")
     if not isinstance(op, str):
         raise _RpcError("bad_args", "op must be a string")
-    if args is None:
-        args = {}
-    elif not isinstance(args, dict):
+    if not isinstance(args, dict):
         raise _RpcError("bad_args", "args must be an object")
-    if ws is None:
-        ws = ""
-    elif not isinstance(ws, str):
+    if not isinstance(ws, str):
         raise _RpcError("bad_args", "ws must be a string")
     return op, args, ws

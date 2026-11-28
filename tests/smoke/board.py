@@ -296,7 +296,12 @@ def test_board_pipe_rejects_bad_frames():
                       (b'{"id": 10, "op": "log_activity", "ws": ["a"], '
                        b'"args": {"message": "m"}}', "a non-string ws"),
                       (b'{"id": 11, "op": "log_activity", '
-                       b'"args": {"message": 5}}', "a non-string message")):
+                       b'"args": {"message": 5}}', "a non-string message"),
+                      (b'{"id": 12, "op": "log_activity", "ws": null, '
+                       b'"args": {"message": "m"}}',
+                       "a null ws (never the active board)"),
+                      (b'{"id": 13, "op": "log_activity", "args": null}',
+                       "null args")):
         sock = feed(raw + b"\n")
         rs = sock.replies()
         check(f"board pipe: {what} gets a bad_args reply",
