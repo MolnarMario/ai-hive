@@ -11,7 +11,6 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 import threading
 import time
 from urllib.parse import urlparse
@@ -2934,21 +2933,6 @@ class ScheduleMessageDialog(QDialog):
 AUTO_REFRESH_HOLD_S = 300.0
 
 
-def _remove_own_tree(path: str) -> None:
-    """Delete a folder this code made, read-only files too (git writes its
-    pack files read-only, and plain rmtree stops at them on Windows)."""
-    def retry(func, target, _exc):
-        try:
-            os.chmod(target, 0o700)
-            func(target)
-        except OSError:
-            pass
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=retry)
-    else:
-        shutil.rmtree(path, onerror=retry)
-
-
 def _folder_id(path: str):
     """(device, file id) of a folder, None when it can't be read: tells the
     folder this code made from one put at the same path later."""
@@ -2973,8 +2957,11 @@ def clone_default_branch(remote: str, destination: str) -> str:
     folder. Cleaning up a failure deleted the destination before, so a
     folder another process made there after the dialog's check (git then
     refuses it as not empty) lost its files. Now a destination that
-    appeared is reported and left alone, and only the folder this call made
-    is deleted: checked by its identity, not just its path. Git clones
+    appeared is reported and left alone, and a failure only removes the
+    folder this call made (checked by its identity, not just its path) and
+    only while it is empty: git clears what it wrote itself, so anything
+    left was put there by someone else and stays, and the error says
+    where. Git clones
     straight to the real path, so config keyed to it (`includeIf
     "gitdir:..."`: a URL rewrite, a credential helper, an LFS filter) and
     the clone's hooks work as they always did. A staging folder renamed
@@ -3001,11 +2988,15 @@ def clone_default_branch(remote: str, destination: str) -> str:
     except (OSError, subprocess.SubprocessError) as exc:
         error = str(exc)
     if error and os.path.lexists(destination):
-        if made is not None and _folder_id(destination) == made:
-            _remove_own_tree(destination)
-        else:
+        if made is None or _folder_id(destination) != made:
             error += (f"\nThe folder at {destination} is not the one made "
                       f"for the clone, so it was left alone.")
+        else:
+            try:
+                os.rmdir(destination)       # only while empty
+            except OSError:
+                error += (f"\nFiles that git did not write were found in "
+                          f"{destination}, so the folder was left as it is.")
     return error
 
 

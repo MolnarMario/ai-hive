@@ -361,6 +361,11 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
                                     "fetch.")
     head, target = shas
     res.old_head = res.new_head = head
+    # the fetch took a while: a switch meanwhile must not get an answer
+    # about the branch it left ("up to date") either
+    moved = _moved_text(runner, top, branch, head)
+    if moved:
+        return done(Outcome.SKIPPED, moved)
     rc, out = runner(_git(top, "rev-list", "--left-right", "--count",
                           f"{head}...{target}"), GIT_TIMEOUT_S)
     parts = out.split() if rc == 0 else []
@@ -399,15 +404,9 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
         # the merge moves whatever is checked out NOW: make sure that is
         # still the branch and commit read above (see A BRANCH SWITCHED
         # MID-SYNC)
-        now_branch, now_head = _checked_out(runner, top)
-        if now_branch != branch:
-            where = (f"switched to '{now_branch}'" if now_branch
-                     else f"left '{branch}'")
-            return done(Outcome.SKIPPED, f"The folder {where} while syncing. "
-                                         "Sync again.")
-        if now_head != head:
-            return done(Outcome.SKIPPED, f"'{branch}' moved while syncing. "
-                                         "Sync again.")
+        moved = _moved_text(runner, top, branch, head)
+        if moved:
+            return done(Outcome.SKIPPED, moved)
         # --no-overwrite-ignore: by default git silently replaces an ignored
         # file (a global .vscode/ ignore, say) that the new commits track
         rc, out = runner(_git(top, "merge", "--ff-only", "--quiet",
@@ -461,6 +460,19 @@ def _branch_now(runner, top: str) -> str:
                      GIT_TIMEOUT_S)
     ref = _first_line(out) if rc == 0 else ""
     return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ""
+
+
+def _moved_text(runner, top: str, branch: str, head: str) -> str:
+    """Why the sync must stop when the folder is no longer on `branch` at
+    `head`, else ""."""
+    now_branch, now_head = _checked_out(runner, top)
+    if now_branch != branch:
+        where = (f"switched to '{now_branch}'" if now_branch
+                 else f"left '{branch}'")
+        return f"The folder {where} while syncing. Sync again."
+    if now_head != head:
+        return f"'{branch}' moved while syncing. Sync again."
+    return ""
 
 
 def _checked_out(runner, top: str) -> tuple:

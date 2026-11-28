@@ -2471,6 +2471,23 @@ def test_workspace_clone_default_branch():
               "appeared" in err and os.listdir(dest) == ["theirs.txt"]
               and ran == [], (err, ran))
 
+        def writing(dest):
+            def run(args, **kw):
+                Path(dest, "theirs.txt").write_text("theirs")
+                return real_run(args, **kw)
+            return run
+
+        dest = os.path.join(tmp, "written-into")
+        mw.subprocess.run = writing(dest)
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a file another process wrote into the folder before "
+              "git started is kept, and the error says where",
+              bool(err) and dest in err and "left as it is" in err
+              and Path(dest, "theirs.txt").read_text() == "theirs", err)
+
         def swapping(dest, aside):
             def run(args, **kw):
                 os.rename(dest, aside)      # someone moves ours away

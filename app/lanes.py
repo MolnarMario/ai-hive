@@ -487,9 +487,10 @@ def overwrite_refusal(text: str) -> dict:
     kind = ""
     for line in (text or "").splitlines():
         if line[:1] == "\t":
-            # a path first: a file may be NAMED like a header
-            if kind and line.strip():
-                found[kind].append(line.strip())
+            # a path first: a file may be NAMED like a header. Only git's
+            # indent goes: spaces at a name's ends are part of the name
+            if kind and line[1:].strip():
+                found[kind].append(line[1:])
         elif any(h in line for h in _REFUSAL_HEADERS):
             kind = "local" if "local changes" in line else "untracked"
             found.setdefault(kind, [])
@@ -499,9 +500,11 @@ def overwrite_refusal(text: str) -> dict:
 
 
 def refusal_examples(paths: list) -> str:
-    """"a and b" or "a and b and others" for a user's sentence."""
+    """"a and b" or "a and b and others" for a user's sentence. A name with
+    spaces at an end is quoted, so it reads as the file it is."""
+    shown = [f'"{p}"' if p != p.strip() else p for p in paths[:2]]
     more = " and others" if len(paths) > 2 else ""
-    return f"{' and '.join(paths[:2])}{more}"
+    return f"{' and '.join(shown)}{more}"
 
 
 def _git_or_fail(args: list, cwd: str, timeout: float = WRITE_TIMEOUT) -> str:

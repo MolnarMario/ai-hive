@@ -3459,6 +3459,11 @@ def test_workspace_sync_keeps_ignored_files_and_branch():
     check("ws-ignored: a file NAMED like git's header is still a path",
           "(for example local changes would be overwritten.txt)" in text
           and "Move them aside" in text, text)
+    spaced = ("error: The following untracked working tree files would be "
+              "overwritten by merge:\n\t settings.json\nAborting")
+    text = workspace_sync._overwrite_text(spaced, "GitHub has 1 commit")
+    check("ws-ignored: a name with a leading space keeps it, quoted",
+          '(for example " settings.json")' in text, text)
 
     # a tag named like the branch: `symbolic-ref --short` says heads/main
     tagged = tmp / "tagged.git"
@@ -3500,7 +3505,17 @@ def test_workspace_sync_keeps_ignored_files_and_branch():
           head(here, "refs/heads/main") == start
           and head(here, "refs/heads/side") == start)
 
+    # main up to date, the switch goes to a branch that is behind: the
+    # answer must not be main's "up to date"
     _sync_git(here, "checkout", "-q", "main")
+    _sync_git(here, "merge", "-q", "--ff-only", "origin/main")
+    r = one(here, switching("fetch"))
+    check("ws-switch: a switch during the fetch is never answered with the "
+          "left branch's up to date",
+          r.outcome is Outcome.SKIPPED and "switched to 'side'" in r.detail,
+          vars(r))
+    _sync_git(here, "checkout", "-q", "main")
+    _sync_git(here, "reset", "-q", "--hard", start)
     r = one(here, switching("merge"))
     check("ws-switch: a switch the check could not stop is never reported "
           "as a pull into the branch read: it says that one did not move "
