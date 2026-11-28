@@ -181,8 +181,10 @@ def find_repo_root(path: str) -> str:
     whether to offer a lane, and with no lane anywhere AI Hive must start no
     git process at all. Like git, the walk never goes up into a folder named
     in GIT_CEILING_DIRECTORIES: a folder git calls no repository is none
-    here either. With ceilings set, the walk starts from the resolved path,
-    as Git for Windows resolves its cwd through junctions."""
+    here either. The walk itself follows `path` as given, so the root comes
+    back in the caller's form (lane cwd mapping compares the two); only the
+    ceiling test resolves each parent, as Git for Windows resolves its cwd
+    through junctions."""
     try:
         cur = os.path.abspath(path)
     except (TypeError, ValueError):
@@ -191,19 +193,27 @@ def find_repo_root(path: str) -> str:
         return ""
     resolved, literal = set(), set()
     if os.environ.get("GIT_CEILING_DIRECTORIES"):
-        try:
-            cur = os.path.realpath(cur)
-        except (OSError, ValueError):
-            pass
-        resolved, literal = _ceiling_dirs(os.path.splitdrive(cur)[0])
+        resolved, literal = _ceiling_dirs(
+            os.path.splitdrive(_real(cur))[0])
     while True:
         if os.path.exists(os.path.join(cur, ".git")):
             return cur
         parent = os.path.dirname(cur)
-        if (parent == cur or os.path.normcase(parent) in resolved
-                or parent.replace("\\", "/") in literal):
+        if parent == cur:
             return ""
+        if resolved or literal:
+            real = _real(parent)
+            if (os.path.normcase(real) in resolved
+                    or real.replace("\\", "/") in literal):
+                return ""
         cur = parent
+
+
+def _real(path: str) -> str:
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return path
 
 
 def _ceiling_dirs(drive: str) -> tuple:
@@ -212,7 +222,8 @@ def _ceiling_dirs(drive: str) -> tuple:
     junctions and symlinks, and one that starts with a single slash names
     a folder on `drive`, the drive being searched. Entries after an empty
     entry are compared verbatim with the walk's path in git's forward-slash
-    form, as git compares them. Relative entries are ignored."""
+    form, as git compares them, give or take one trailing forward slash.
+    Relative entries are ignored."""
     raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
     resolved, literal, resolve = set(), set(), True
     for p in raw.split(os.pathsep):
@@ -221,6 +232,8 @@ def _ceiling_dirs(drive: str) -> tuple:
             continue
         if not resolve:
             literal.add(p)
+            if p.endswith("/"):
+                literal.add(p[:-1])
             continue
         if p[:1] in ("\\", "/") and p[1:2] not in ("\\", "/"):
             p = drive + p

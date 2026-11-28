@@ -477,7 +477,9 @@ def test_lanes_core():
              ("an entry after an empty one is compared in git's own "
               "forward-slash form", os.pathsep + real_work.replace("\\", "/"),
               sub, False),
-             ("...and only in that form", os.pathsep + real_work, sub, True)]
+             ("...and only in that form", os.pathsep + real_work, sub, True),
+             ("...give or take one trailing forward slash",
+              os.pathsep + real_work.replace("\\", "/") + "/", sub, False)]
     if sys.platform == "win32":
         import _winapi
         link = tmp / "work-link"
@@ -502,6 +504,15 @@ def test_lanes_core():
                   bool(ours) == found == git_found
                   and (not found or lanes.same_path(ours, str(work))),
                   (ceiling, start, ours, git_found))
+        if sys.platform == "win32":
+            # a ceiling elsewhere leaves the walk as it always was: the
+            # root comes back in the caller's (junction) form, which the
+            # lane cwd mapping compares with the workspace folder
+            os.environ["GIT_CEILING_DIRECTORIES"] = str(plain)
+            ours = lanes.find_repo_root(str(link / "sub"))
+            check("lanes ceiling: a root found through a junction keeps the "
+                  "junction's form",
+                  os.path.normcase(ours) == os.path.normcase(str(link)), ours)
     finally:
         if sys.platform == "win32":
             os.rmdir(link)   # the junction only, never its target
