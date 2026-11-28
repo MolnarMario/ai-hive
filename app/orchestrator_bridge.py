@@ -19,6 +19,16 @@ executor confines the note to that workspace's board; "" (legacy config) falls
 back to the active workspace. This is a private RPC, distinct from the MCP
 JSON-RPC the server speaks to the CLI on its own stdio.
 
+Trust model: the pipe is a same-user local channel, and "ws" is routing for
+trusted clients, not an authorization boundary. Any process that can open
+the pipe runs as the user and could just as well write board.md directly,
+so the bridge doesn't try to tell a real agent from an impostor. What it
+does guard is the GUI thread it runs on: every line is held to
+_MAX_REQUEST_BYTES BEFORE it is decoded (an oversized one aborts the
+connection unread), and a request that isn't an object with a string "op",
+an object "args" and a string "ws" gets a `bad_args` reply instead of
+reaching the executor.
+
 Everything is additive and guarded: if QtNetwork/listen fails the bridge just
 disables itself and the base app is unaffected.
 
@@ -155,28 +165,40 @@ class OrchestratorBridge(QObject):
         buf += bytes(sock.readAll().data())
         while b"\n" in buf:
             line, _, rest = buf.partition(b"\n")
+            if len(line) > _MAX_REQUEST_BYTES:
+                # a complete line is held to the same cap as a fragment, and
+                # json.loads never sees it: decoding it would stall the GUI
+                self._drop(sock)
+                return
             buf = bytearray(rest)
             self._buffers[sock] = buf
             self._handle_line(sock, bytes(line))
+            if self._buffers.get(sock) is not buf:
+                return  # the socket went away while the line was handled
         # A request is tiny (a JSON line). A client that streams bytes without a
         # newline must not grow this buffer without bound inside the GUI — drop
         # it once the pending fragment is implausibly large.
         if len(buf) > _MAX_REQUEST_BYTES:
-            self._buffers.pop(sock, None)
-            try:
-                sock.abort()
-            except Exception:
-                pass
+            self._drop(sock)
+
+    def _drop(self, sock) -> None:
+        """Forget a connection that sent more than _MAX_REQUEST_BYTES in one
+        request, unread, and abort it."""
+        self._buffers.pop(sock, None)
+        try:
+            sock.abort()
+        except Exception:
+            pass
 
     def _handle_line(self, sock, line: bytes) -> None:
         try:
             req = json.loads(line.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return
-        rid = req.get("id")
+        rid = req.get("id") if isinstance(req, dict) else None
         try:
-            result = self._dispatch(req.get("op", ""), req.get("args") or {},
-                                    ws=req.get("ws") or "")
+            op, args, ws = _request_parts(req)
+            result = self._dispatch(op, args, ws=ws)
             resp = {"id": rid, "ok": True, "result": result}
         except _RpcError as e:
             resp = {"id": rid, "ok": False,
@@ -208,7 +230,10 @@ class OrchestratorBridge(QObject):
             if wobj is None or wobj.board is None:
                 raise _RpcError("bad_args", "no board for this workspace")
             name = args.get("agent") or args.get("name") or "agent"
-            ok = wobj.board.append_activity(name, args.get("message", ""))
+            message = args.get("message", "")
+            if not isinstance(name, str) or not isinstance(message, str):
+                raise _RpcError("bad_args", "agent and message must be strings")
+            ok = wobj.board.append_activity(name, message)
             return {"logged": bool(ok), "workspace_id": ws_id}
 
         raise _RpcError("bad_args", f"unknown op {op!r}")
@@ -218,3 +243,25 @@ class _RpcError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+def _request_parts(req) -> tuple[str, dict, str]:
+    """(op, args, ws) of a decoded request, or `bad_args` when its shape is
+    wrong: valid JSON that isn't an object, a non-string op or ws, or args
+    that are present but not an object."""
+    if not isinstance(req, dict):
+        raise _RpcError("bad_args", "a request must be a JSON object")
+    op = req.get("op", "")
+    args = req.get("args")
+    ws = req.get("ws")
+    if not isinstance(op, str):
+        raise _RpcError("bad_args", "op must be a string")
+    if args is None:
+        args = {}
+    elif not isinstance(args, dict):
+        raise _RpcError("bad_args", "args must be an object")
+    if ws is None:
+        ws = ""
+    elif not isinstance(ws, str):
+        raise _RpcError("bad_args", "ws must be a string")
+    return op, args, ws

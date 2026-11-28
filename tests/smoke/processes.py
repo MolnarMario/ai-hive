@@ -126,6 +126,116 @@ def test_winjob_process_ids_and_kill():
         job.close()
 
 
+def test_winjob_assign_failure_is_reported():
+    """A child that Windows won't put in its Job Object still runs (the
+    degraded start is kept), but the failure is audited as JOB-ASSIGN-FAIL
+    with the pid and GetLastError, and the card says crash cleanup is off:
+    a system line in a line-mode card, a header mark in a pty one. Both
+    worker types. A child that already exited is not reported: it has no
+    tree left to clean up. Windows-only."""
+    if sys.platform != "win32":
+        skip('winjob assign fail', 'non-Windows: job objects are Windows-only')
+        return
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+    from app import process_worker
+    from app.process_worker import (CREATE_NO_WINDOW, AgentKind, AgentSpec,
+                                    WinJob, job_assign_failed_matters)
+    from app.pty_worker import HAS_CONPTY
+    from app.terminal_agent import TerminalAgent
+    from app.widgets.terminal_card import TerminalCard
+
+    app = QApplication.instance() or QApplication([])
+
+    def wait_until(pred, timeout_ms=15000):
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline and not pred():
+            loop = QEventLoop()
+            QTimer.singleShot(50, loop.quit)
+            loop.exec()
+        return pred()
+
+    # the real primitive first: a child that already ended fails the assign
+    # but is no news
+    p = subprocess.Popen([sys.executable, "-c", "pass"],
+                         creationflags=CREATE_NO_WINDOW)
+    p.wait(timeout=10)
+    job = WinJob()
+    try:
+        check("job assign fail: an exited child can't join the job",
+              not job.assign(p.pid))
+        check("job assign fail: ...and is not worth a report",
+              job.child_exited and not job_assign_failed_matters(job),
+              (job.child_exited, job.last_error))
+    finally:
+        job.close()
+
+    real_assign = WinJob.assign
+
+    def failing_assign(self, pid):
+        self.last_error = 5    # ERROR_ACCESS_DENIED
+        self.child_exited = False
+        return False
+
+    WinJob.assign = failing_assign
+    try:
+        for pty in (False, True):
+            label = "pty" if pty else "piped"
+            if pty and not HAS_CONPTY:
+                skip(f"job assign fail: {label}", "pywinpty not installed")
+                continue
+            spec = AgentSpec(kind=AgentKind.CUSTOM, name=f"JobFail{label}",
+                             program=sys.executable,
+                             args=["-c", "import time; time.sleep(30)"],
+                             cwd=SCRATCH_CWD, pty=pty)
+            agent = TerminalAgent(spec)
+            lines = []
+            agent.audit = lines.append
+            card = TerminalCard(agent)
+            card.show()
+            try:
+                agent.start()
+                check(f"job assign fail: the {label} agent still runs",
+                      wait_until(agent.is_running), agent.worker.state)
+                pid = agent.worker.pid()
+                check(f"job assign fail: {label} writes the audit line",
+                      wait_until(lambda: any(
+                          ln.startswith("JOB-ASSIGN-FAIL")
+                          and f"pid={pid}" in ln and "error=5" in ln
+                          and spec.name in ln for ln in lines), 5000), lines)
+                check(f"job assign fail: {label} logs a card notice",
+                      any("job object" in text for _s, text in agent.log),
+                      list(agent.log)[-3:])
+                check(f"job assign fail: {label} card shows the warning mark",
+                      agent.is_job_degraded() and card.job_mark.isVisible()
+                      and "crashes" in card.job_mark.toolTip())
+                # Stop still ends it: the taskkill fallback, never terminate()
+                agent.worker.kill()
+                check(f"job assign fail: {label} kill still ends the child",
+                      wait_until(lambda: not agent.is_running(), 10000))
+                WinJob.assign = real_assign
+                agent.start()
+                check(f"job assign fail: a {label} restart that joins its "
+                      "job clears the mark",
+                      wait_until(agent.is_running)
+                      and wait_until(lambda: not card.job_mark.isVisible(),
+                                     5000)
+                      and not agent.is_job_degraded())
+                WinJob.assign = failing_assign
+            finally:
+                WinJob.assign = failing_assign
+                agent.dispose()
+                wait_until(lambda: not agent.is_running(), 5000)
+                card.detach()
+                card.deleteLater()
+                agent.deleteLater()
+    finally:
+        WinJob.assign = real_assign
+    app.processEvents()
+    check("job assign fail: the patch is undone",
+          process_worker.WinJob.assign is real_assign)
+
+
 def test_bg_shell_workspace_stats():
     """poll_bg_shell()/workspace_stats()'s bg_shell count must: debounce a
     transient process blip (git/rg-style, never flags), never flag a BUSY
@@ -694,6 +804,25 @@ def test_bg_shell_extra_pids_and_kill_pid():
         process_worker_mod.process_image_path = orig_image
         agent.worker.pid = orig_pid
         agent.worker.kill_pid = orig_kill_pid
+
+
+def test_sandbox_drops_codex_home():
+    """The suite runs without the caller's CODEX_HOME. Set by whoever runs
+    the suite (a Codex card does), it pointed the app's Codex paths away
+    from the sandbox's ~/.codex that the fixtures write, and 8 checks
+    failed. real_profile() still hands it back for the e2e test."""
+    from . import harness
+    from app.transcripts import codex_home
+
+    check("sandbox: CODEX_HOME is one of the profile variables that "
+          "real_profile restores", "CODEX_HOME" in harness._PROFILE_VARS)
+    check("sandbox: the sandbox profile clears CODEX_HOME",
+          "CODEX_HOME" in harness._SANDBOX_PROFILE
+          and harness._SANDBOX_PROFILE["CODEX_HOME"] is None)
+    check("sandbox: Codex's folder resolves inside the sandbox home",
+          "CODEX_HOME" not in os.environ
+          and os.path.normcase(codex_home()) == os.path.normcase(
+              str(harness.SANDBOX_HOME / ".codex")), codex_home())
 
 
 def test_cli_tooling_classifier():

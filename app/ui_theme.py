@@ -862,6 +862,8 @@ TerminalCard[focused="true"] {{ border: 1px solid {p.ACCENT_ORANGE}; }}
 }}
 /* live "last reply finished at" stamp, same treatment as #CardTokens */
 #CardLimitMark {{ color: {p.ACCENT_GOLD}; font-size: 13px; }}
+/* the child runs outside its Job Object: a warning, orange like the gear */
+#CardJobMark {{ color: {p.ACCENT_ORANGE}; font-size: 13px; font-weight: 800; }}
 /* clickable (opens a menu of what to kill) -- transparent by default, like
    #CardSchedule, so it doesn't inherit the platform's default button chrome.
    Pinned to the glyph's width: QToolButton pads text with two spaces on top

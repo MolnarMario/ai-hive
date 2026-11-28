@@ -36,9 +36,13 @@ SHOTS.mkdir(parents=True, exist_ok=True)
 # test that forgets to redirect one of them used to write fixture transcripts
 # into the user's real ~/.claude and could reach their real session file.
 # Only test_lifecycle_e2e needs the real profile (a logged-in claude), and it
-# borrows it through real_profile().
+# borrows it through real_profile(). The provider homes that override a
+# profile path go too: CODEX_HOME (process_worker, transcripts, codex_usage)
+# set by the caller, as in a suite run from a Codex card, pointed the app
+# away from the sandbox's ~/.codex that the fixtures write. CLAUDE_CONFIG_DIR
+# likewise. No other provider home variable is read by the app.
 _PROFILE_VARS = ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA",
-                 "CLAUDE_CONFIG_DIR", "TEMP", "TMP")
+                 "CLAUDE_CONFIG_DIR", "CODEX_HOME", "TEMP", "TMP")
 _REAL_PROFILE = {k: os.environ.get(k) for k in _PROFILE_VARS}
 REAL_TMP = Path(tempfile.gettempdir()).resolve()
 SANDBOX_HOME = Path(tempfile.mkdtemp(prefix="ai-hive-home-"))
@@ -56,7 +60,7 @@ _SANDBOX_PROFILE = {
     "USERPROFILE": str(SANDBOX_HOME), "HOME": str(SANDBOX_HOME),
     "APPDATA": str(SANDBOX_HOME / "AppData" / "Roaming"),
     "LOCALAPPDATA": str(SANDBOX_HOME / "AppData" / "Local"),
-    "CLAUDE_CONFIG_DIR": None,
+    "CLAUDE_CONFIG_DIR": None, "CODEX_HOME": None,
     "TEMP": str(SANDBOX_HOME / "tmp"), "TMP": str(SANDBOX_HOME / "tmp"),
 }
 for _d in ("APPDATA", "LOCALAPPDATA", "TEMP"):
