@@ -4208,6 +4208,11 @@ def test_scheduled_send_delivery_rules():
             win._card_for_agent(agent.id).terminal.feed(screen)
         return agent
 
+    # a second workspace, kept off screen: it holds the agents past the
+    # first one's cap, and shows that a hidden workspace delivers
+    other = mgr.create_workspace("Hidden one", SCRATCH_CWD)
+    win.stack.setCurrentWidget(win._pages[ws.id])
+
     # --- #11: expiry comes first, even into a ready agent -----------------
     woke = []
     real_wake = win._wake_agent
@@ -4301,9 +4306,69 @@ def test_scheduled_send_delivery_rules():
           typed == ["just inside the window"]
           and "\r" not in sl.worker.writes and ms.state == ss.MISSED,
           (typed, sl.worker.writes, ms.state))
+    check("sched rules: ...says its text is left in the box",
+          any("left in the input box" in n for n in sl.notes), sl.notes)
+    # that text is still in the box: one more send would join it
+    win._card_for_agent(sl.id).terminal.feed(box)   # even if it looks empty
+    nxt = sl.schedule_message("next one", _time.time() - 1)
+    win._tick_schedules()
+    check("sched rules: ...and nothing more is typed in after it",
+          sl.typed_text_left() and sl.worker.writes == typed
+          and sl.nudge("auto-continue") is False and nxt.is_pending(),
+          sl.worker.writes)
+    sl.write("\x15")                        # the user takes the box back
+    win._tick_schedules()
+    check("sched rules: ...until the user touches the terminal",
+          not sl.typed_text_left() and sl.worker.writes[-1] == "next one",
+          sl.worker.writes)
+    sl.restart()
+
+    # --- an open list follows an entry into and out of flight ------------
+    lf = seated("Listed", workspace=other)
+    ml = lf.schedule_message("watched", now - 1)
+    ldlg = ScheduleMessageDialog(lf, parent=win)
+    dirty = []
+    mgr.dirty.connect(lambda: dirty.append(1))
+    from PySide6.QtWidgets import QLabel as _QL0
+
+    def row_text():
+        pump(0)
+        return [lb.text() for lb in ldlg.findChildren(_QL0)
+                if "watched" in lb.text() and lb.isVisibleTo(ldlg)]
+
+    win._tick_schedules()
+    into = row_text()
+    lf.restart()
+    out = row_text()
+    check("sched rules: an open list shows 'sending', then the countdown "
+          "again when a restart drops the Enter",
+          any(t.startswith("sending") for t in into)
+          and out and not any(t.startswith("sending") for t in out),
+          (into, out))
+    check("sched rules: ...without marking the session dirty", dirty == [],
+          len(dirty))
+    ldlg.done(0)
+    ldlg.deleteLater()
+    del ml
+
+    # --- the Enter's timers die with the agent ----------------------------
+    import shiboken6
+    from app.terminal_agent import TerminalAgent
+    gone = TerminalAgent(build_spec(AgentKind.POWERSHELL, "Gone",
+                                    cwd=SCRATCH_CWD, pty=True))
+    gone.worker = type("W", (), {
+        "is_running": lambda s: True, "write": lambda s, d: True,
+        "start": lambda s: None, "dispose": lambda s: None})()
+    gone._prompt_ready = True
+    heard = []
+    gone.nudge("bye", heard.append)
+    shiboken6.delete(gone)
+    pump(floor)
+    check("sched rules: a deleted agent's pending Enter never fires",
+          heard == [], heard)
 
     # --- an entry in flight can't be edited or cancelled -----------------
-    ef = seated("In flight")
+    ef = seated("In flight", workspace=other)
     mf = ef.schedule_message("on its way", now - 1)
     win._tick_schedules()
     check("sched rules: an entry in flight refuses cancel and edit",
@@ -4354,8 +4419,6 @@ def test_scheduled_send_delivery_rules():
           and mc.attempts == 1, cardless.worker.writes)
 
     # a workspace that is not on screen still has its cards, so it delivers
-    other = mgr.create_workspace("Hidden one", SCRATCH_CWD)
-    win.stack.setCurrentWidget(win._pages[ws.id])
     hid = seated("Hidden", workspace=other)
     mh = hid.schedule_message("to a hidden workspace", now - 1)
     win._tick_schedules()

@@ -2697,15 +2697,9 @@ class AddTerminalDialog(QDialog):
 def _sent_now(agent, mid: str, ok: bool) -> None:
     """Send now's outcome. A module function, not a dialog method: the
     dialog may be closed before the Enter goes."""
-    msg = agent.find_scheduled(mid)
-    if msg is None:
-        return
-    msg.in_flight = False
+    agent.set_scheduled_in_flight(mid, False)
     if ok:
         agent.mark_scheduled_sent(mid)
-    else:
-        # kept as it was; the signal takes an open list off "sending"
-        agent.scheduled_changed.emit()
 
 
 class ScheduleMessageDialog(QDialog):
@@ -2798,14 +2792,17 @@ class ScheduleMessageDialog(QDialog):
         # the list follows the queue while open: a Send now is done only
         # when its Enter goes in, after the click (_sent_now)
         agent.scheduled_changed.connect(self.refresh_pending)
+        agent.scheduled_flight_changed.connect(self.refresh_pending)
 
     def done(self, r: int) -> None:
         # the dialog outlives exec() (parented to the window), so a live
         # connection would rebuild a hidden list on every queue change
-        try:
-            self.agent.scheduled_changed.disconnect(self.refresh_pending)
-        except (RuntimeError, TypeError):
-            pass
+        for signal in (self.agent.scheduled_changed,
+                       self.agent.scheduled_flight_changed):
+            try:
+                signal.disconnect(self.refresh_pending)
+            except (RuntimeError, TypeError):
+                pass
         super().done(r)
 
     # ------------------------------------------------------------ helpers ---
@@ -2949,7 +2946,7 @@ class ScheduleMessageDialog(QDialog):
         agent, mid = self.agent, msg.id
         if not msg.in_flight and agent.nudge(
                 msg.text, lambda ok: _sent_now(agent, mid, ok)):
-            msg.in_flight = True
+            agent.set_scheduled_in_flight(mid, True)
         self.refresh_pending()
 
     # -------------------------------------------------------------- result ---
@@ -5399,7 +5396,7 @@ class MainWindow(QMainWindow):
         if not self._schedule_hold(agent) and agent.nudge(
                 msg.text, lambda ok: self._scheduled_done(agent, mid, ok),
                 deadline=msg.due_ts + SCHEDULE_GIVE_UP_S):
-            msg.in_flight = True
+            agent.set_scheduled_in_flight(mid, True)
             return
         if (agent.is_asleep() and not self._schedule_woke
                 and self._wake_agent(agent)):
@@ -5425,6 +5422,8 @@ class MainWindow(QMainWindow):
             return "its prompt never became ready"
         if agent.submit_in_flight():
             return "another message was still going in"
+        if agent.typed_text_left():
+            return "an earlier message's text is still in its input box"
         if agent.spec.provider == "claude":
             card = self._card_for_agent(agent.id)
             if card is None or not card.prompt_box_free():
@@ -5441,7 +5440,7 @@ class MainWindow(QMainWindow):
         msg = agent.find_scheduled(mid)
         if msg is None:
             return      # cancelled while it went in
-        msg.in_flight = False
+        agent.set_scheduled_in_flight(mid, False)
         late = time.time() - msg.due_ts
         if ok:
             agent.mark_scheduled_sent(mid)
@@ -5456,8 +5455,11 @@ class MainWindow(QMainWindow):
             self._schedule_audit(f"DROPPED agent={agent.spec.name} "
                                  f"(Enter not written, retrying)")
             return
-        self._miss_scheduled(agent, msg,
-                             "it was interrupted before it was submitted")
+        self._miss_scheduled(
+            agent, msg,
+            "its Enter came after the give-up (the computer slept?), so its "
+            "text is left in the input box" if agent.typed_text_left()
+            else "it was interrupted before it was submitted")
 
     def _miss_scheduled(self, agent, msg, why: str) -> None:
         if agent.mark_scheduled_missed(msg.id):

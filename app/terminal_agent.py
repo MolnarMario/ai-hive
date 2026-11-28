@@ -577,6 +577,10 @@ class TerminalAgent(QObject):
     # countdown tick: this list IS persisted, so the manager wires this to a
     # save, and a per-second tick on that would rewrite session.json all day.
     scheduled_changed = Signal()
+    # a queued message went into or out of flight (ScheduledMessage.in_flight).
+    # Transient, so it never reaches the manager's save: only an open list
+    # listens.
+    scheduled_flight_changed = Signal()
     # a prompt milestone was added or the set was cleared. TRANSIENT like
     # activity_changed: milestones are never persisted (the transcript is the
     # durable record of a conversation, and a stored marker list would go stale
@@ -739,6 +743,10 @@ class TerminalAgent(QObject):
         # of the box (TerminalCard.empty_input_then) stops when one comes in,
         # or its next round would Backspace that text
         self._typed_tasks = 0
+        # a deadline dropped an Enter (_submit_pending), so text AI Hive typed
+        # is still in the box. No nudge until the user touches the terminal
+        # or it restarts: one more would join that text and submit both.
+        self._typed_left = False
         # "a line has been submitted to this child since it launched", and the
         # mark that turn owns. See _note_submit / _on_idle_timeout: a settle is
         # only a REPLY when something was asked, and nothing else may stamp a
@@ -1323,6 +1331,7 @@ class TerminalAgent(QObject):
         self._last_input_ts = time.time()
         if data not in FOCUS_REPORTS:
             self._last_key_ts = self._last_input_ts
+            self._typed_left = False   # the box is theirs again
         submit = submits_a_line(data)
         if submit:
             self._note_submit()
@@ -2303,7 +2312,7 @@ class TerminalAgent(QObject):
             return False
         if not (self._prompt_ready and self.worker.is_running()):
             return False
-        if self._pending_submits:
+        if self._pending_submits or self._typed_left:
             return False
         return self._write_task_to_pty(text, on_done, deadline)
 
@@ -2311,6 +2320,10 @@ class TerminalAgent(QObject):
         """A typed task or nudge is still waiting for its Enter. Typing
         another now would join it into one prompt."""
         return bool(self._pending_submits)
+
+    def typed_text_left(self) -> bool:
+        """A dropped Enter left typed text in the box (`_typed_left`)."""
+        return self._typed_left
 
     # ------------------------------------------------- deferred messages ---
     # A scheduled message is a submit the user deferred: they typed it now and
@@ -2404,6 +2417,15 @@ class TerminalAgent(QObject):
         self.scheduled_changed.emit()
         return True
 
+    def set_scheduled_in_flight(self, mid: str, flag: bool) -> None:
+        """Mark a message typed and waiting for its Enter, or not any more.
+        Emits `scheduled_flight_changed`, never `scheduled_changed`: nothing
+        persisted changes."""
+        msg = self.find_scheduled(mid)
+        if msg is not None and msg.in_flight != bool(flag):
+            msg.in_flight = bool(flag)
+            self.scheduled_flight_changed.emit()
+
     def note_scheduled_attempt(self, mid: str) -> None:
         """Record a delivery attempt that the agent refused (its TUI is not
         ready yet). Deliberately does NOT emit: this happens on the tick, and
@@ -2479,9 +2501,12 @@ class TerminalAgent(QObject):
                                  wait_echo=claude, on_done=on_done,
                                  deadline=deadline)
         self._pending_submits.append(pending)
-        QTimer.singleShot(TASK_SUBMIT_MS, lambda: self._submit_floor(pending))
+        # bound to self: a card closed meanwhile deletes the agent, and its
+        # timers go with it
+        QTimer.singleShot(TASK_SUBMIT_MS, self,
+                          lambda: self._submit_floor(pending))
         if claude:
-            QTimer.singleShot(TASK_ECHO_TIMEOUT_MS,
+            QTimer.singleShot(TASK_ECHO_TIMEOUT_MS, self,
                               lambda: self._submit_pending(pending))
         return True
 
@@ -2509,6 +2534,7 @@ class TerminalAgent(QObject):
             return
         self._pending_submits.remove(pending)
         if pending.deadline and time.time() >= pending.deadline:
+            self._typed_left = True
             self._finish_submit(pending, False)
             return
         self._finish_submit(pending, self._submit_typed(pending.gen))
@@ -2517,6 +2543,7 @@ class TerminalAgent(QObject):
         """A (re)start: no queued Enter may reach the fresh child, and each
         one's sender hears it was dropped."""
         dropped, self._pending_submits = self._pending_submits, []
+        self._typed_left = False      # a fresh child has an empty box
         for pending in dropped:
             self._finish_submit(pending, False)
 
