@@ -125,6 +125,14 @@ def normalize_session(data: dict, audit=None) -> dict:
                 if len(good) != len(tds):
                     note(f"LOAD-SKIP workspace #{i}: {len(tds) - len(good)} "
                          "terminal entries are not objects")
+                for td in good:
+                    # restore_scheduled iterates it while the window builds
+                    if "scheduled" in td and not isinstance(
+                            td["scheduled"], (list, type(None))):
+                        note(f"LOAD-SKIP workspace #{i} agent "
+                             f"{td.get('name')!r} scheduled is "
+                             f"{type(td['scheduled']).__name__}, not a list")
+                        del td["scheduled"]
                 wd["terminals"] = good
             kept.append(wd)
         data["workspaces"] = kept
@@ -207,9 +215,12 @@ class SessionStore:
     def _patch_agent_lists(self, primary: dict) -> dict:
         """`primary` with each unusable agent list taken from the previous
         copy's workspace of the same id (empty when there is none). The
-        file itself is archived and the previous copy kept aside first."""
+        original is copied to .bak and the previous copy kept aside first,
+        then the repaired session replaces session.json (never rotating
+        session.json.1), so a launch that stops before its first save does
+        not roll the healthy workspaces back to the previous copy."""
         bad = self._bad_agent_lists(primary)
-        bak = self._archive(self.path, self.path.name + ".bak")
+        bak = self._archive(self.path, self.path.name + ".bak", move=False)
         prev = self.path.with_suffix(".json.1")
         kept = self._keep_aside(prev)
         older, _ = self._usable(prev)
@@ -231,13 +242,28 @@ class SessionStore:
         where = [f"the original file as {bak.name}"] if bak else []
         if kept:
             where.append(f"the previous copy as {kept.name}")
+        normalize_session(primary, self._audit)
+        if bak:
+            self._replace_quietly(primary)
         self.load_notice = (
             "AI Hive could not read the agents of "
             + ", ".join(names) + f" in its saved session ({self.path.name}),"
             f" so it restored them from the previous copy ({prev.name}) "
             "where it could. Everything else loaded as saved."
             + self._kept_text(where))
-        return normalize_session(primary, self._audit)
+        return primary
+
+    def _replace_quietly(self, data: dict) -> None:
+        """Write `data` over session.json atomically WITHOUT the rolling
+        copy save() makes: session.json.1 stays the previous generation."""
+        tmp = self.path.with_suffix(".json.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.replace(tmp, self.path)
+            self._audit("LOAD-REPAIR wrote the repaired session")
+        except (OSError, TypeError, ValueError) as e:
+            self._audit(f"LOAD-REPAIR-FAIL {type(e).__name__}: {e}")
 
     def load(self) -> dict:
         """The saved session, or {}. Never raises (module docstring)."""
@@ -337,15 +363,17 @@ class SessionStore:
             path = self.path.with_name(f"{name}-{stamp}-{n}")
         return path
 
-    def _archive(self, src: Path, name: str) -> "Path | None":
+    def _archive(self, src: Path, name: str,
+                 move: bool = True) -> "Path | None":
         """Move `src` out of the way to an unused name (copy when the move
-        is refused). None when neither worked."""
+        is refused, or with move=False). None when neither worked."""
         dest = self._unused(name)
-        try:
-            src.replace(dest)
-            return dest
-        except OSError:
-            pass
+        if move:
+            try:
+                src.replace(dest)
+                return dest
+            except OSError:
+                pass
         try:
             shutil.copy2(src, dest)
             return dest

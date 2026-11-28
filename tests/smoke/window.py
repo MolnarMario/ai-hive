@@ -3443,6 +3443,12 @@ def test_session_load_recovery():
           and "layout" not in got["workspaces"][1]
           and "LOAD-SKIP" in log_of(sp) and sp.is_file()
           and not store.load_notice, (got, log_of(sp)))
+    sched = normalize_session({"workspaces": [{"terminals": [
+        {"name": "A", "scheduled": 1}, {"name": "B", "scheduled": []}]}]})
+    check("load-recover: an agent's scheduled queue that is not a list is "
+          "dropped, the agent kept",
+          sched["workspaces"][0]["terminals"]
+          == [{"name": "A"}, {"name": "B", "scheduled": []}], sched)
     check("load-recover: a wrong-typed workspaces list becomes empty",
           normalize_session({"workspaces": {"a": 1}})["workspaces"] == [])
     try:
@@ -3524,7 +3530,16 @@ def test_session_load_recovery():
               and wss[1]["terminals"] == [{"name": "New agent"}]
               and "agents of W" in bad_store.load_notice
               and "terminals unusable -> 1 from session.json.1"
-              in log_of(sp) and not sp.exists(), (got, log_of(sp)[-300:]))
+              in log_of(sp), (got, log_of(sp)[-300:]))
+        on_disk = _json.loads(sp.read_text(encoding="utf-8"))
+        check(f"load-recover: ...and that repair is written over "
+              f"session.json, the original kept as .bak ({bad_tds})",
+              on_disk.get("workspaces") == wss
+              and _json.loads(sp.with_suffix(".json.1").read_text(
+                  encoding="utf-8")) == _json.loads(prev_body)
+              and any(bad_tds in b.read_text(encoding="utf-8")
+                      for b in sp.parent.glob("session.json.bak*"))
+              and "LOAD-REPAIR" in log_of(sp), on_disk)
     sp.with_suffix(".json.1").write_text(
         '{"version": 6, "workspaces": [{"name": "Prev"}]}', encoding="utf-8")
     sp.write_text('{"version": "%s"}' % ("9" * 5000), encoding="utf-8")
