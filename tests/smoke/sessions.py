@@ -401,6 +401,71 @@ def test_restore_missing_folders():
           "folder", ("Idle", str(proj2)) in started, started)
     win.close(); pump(150)
 
+    # a sleeping agent: one held for a lane repair keeps its sleep at
+    # launch (the repair's release then starts nothing), and one held for
+    # its folder is awake to show why but saves as asleep
+    lane_root = tmp / "lanes" / "a-1"
+    store2 = SessionStore(path=tmp / "s2.json")
+    store2.save({"version": 7, "active": "z", "workspaces": [{
+        "id": "z", "name": "Sleepy", "project_path": str(tmp),
+        "layout": "auto", "terminals": [
+            {"kind": "claude", "name": "LaneSleeper", "provider": "claude", "session_id": "11111111-1111-4111-8111-111111111111",
+             "pty": True, "cwd": str(lane_root), "running": True,
+             "asleep": True, "lane": {"root": str(lane_root),
+                                      "branch": "hive/a-1", "base": "main",
+                                      "repo": str(tmp / "norepo")}},
+            {"kind": "claude", "name": "FolderSleeper", "provider": "claude", "session_id": "22222222-2222-4222-8222-222222222222",
+             "pty": True, "cwd": str(tmp / "away2"), "running": True,
+             "asleep": True}]}]})
+    win = create_main_window(store2)
+    win.show(); pump(120)
+    win._sleep_idle = win._sleep_at_startup = True
+    zs = {a.spec.name: a for a in win.manager.workspaces[0].agents}
+    for a in zs.values():
+        a.worker.start = lambda: None
+    win.autostart_active_workspace()
+    pump(100)
+    check("missing folder: an agent held for its lane repair keeps its sleep",
+          zs["LaneSleeper"].is_asleep(), zs["LaneSleeper"].start_hold())
+    check("missing folder: one held for its folder is awake to show why",
+          not zs["FolderSleeper"].is_asleep()
+          and zs["FolderSleeper"].folder_missing())
+    win._save_now()
+    z = {t["name"]: t for t in _json.loads(
+        (tmp / "s2.json").read_text(encoding="utf-8"))["workspaces"][0][
+            "terminals"]}
+    check("missing folder: ...and still saves as asleep and running",
+          z["FolderSleeper"]["asleep"] is True
+          and z["FolderSleeper"]["running"] is True, z["FolderSleeper"])
+    win.close(); pump(150)
+
+    # one look at a missing workspace folder per workspace, not per agent
+    import app.workspace_manager as wm_mod
+    gone_ws = tmp / "offline-share"
+    looks = []
+    real_isdir = os.path.isdir
+
+    def counting_isdir(p):
+        if (os.path.normcase(os.path.normpath(str(p)))
+                == os.path.normcase(str(gone_ws))):
+            looks.append(p)
+        return real_isdir(p)
+    wm_mod.os.path.isdir = counting_isdir
+    try:
+        mgr = WorkspaceManager()
+        mgr.load_session_dict({"version": 7, "workspaces": [{
+            "id": "o", "name": "Offline", "project_path": str(gone_ws),
+            "terminals": [{"kind": "claude", "name": f"C{i}",
+                           "provider": "claude", "pty": True,
+                           "cwd": str(gone_ws), "running": True}
+                          for i in range(4)]}]})
+    finally:
+        wm_mod.os.path.isdir = real_isdir
+    check("missing folder: four agents in an offline workspace cost a few "
+          "looks, not one or more each", len(looks) <= 2, len(looks))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
     # a record whose path was never set keeps today's default
     mgr = WorkspaceManager()
     mgr.load_session_dict({"version": 7, "workspaces": [{

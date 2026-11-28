@@ -9491,9 +9491,11 @@ class MainWindow(QMainWindow):
             page = self._pages.get(ws.id)
             for agent in ws.agents:
                 if agent.autostart_on_restore and not agent.is_running():
-                    # a held agent (its folder missing) shows why on its
-                    # stopped banner, never under a sleep screen
-                    if (not agent.start_hold()
+                    # an agent held for its missing folder shows why on its
+                    # stopped banner, never under a sleep screen. One held
+                    # for a lane repair keeps its sleep: the repair's release
+                    # then has no start to run
+                    if (not agent.folder_missing()
                             and self._keeps_asleep_at_launch(agent, now)):
                         # Options > Free up RAM: idle long enough at close
                         # to stay asleep. Its card keeps last session's

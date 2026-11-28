@@ -1039,7 +1039,8 @@ class WorkspaceManager(QObject):
             return False
         return True
 
-    def _apply_coordination(self, ws: Workspace, agent: TerminalAgent) -> None:
+    def _apply_coordination(self, ws: Workspace, agent: TerminalAgent,
+                            folder_ok: bool = True) -> None:
         """Give AI agents access to the shared workspace board (peer
         awareness) via --add-dir; Claude additionally gets the board etiquette
         appended to its system prompt (agy has no system-prompt flag — Gemini
@@ -1048,7 +1049,9 @@ class WorkspaceManager(QObject):
             return
         # project folder missing or read-only: ensure() never creates it, or
         # a renamed or unmounted folder would come back empty and pass for it
-        if not ws.board.ensure():
+        # `folder_ok` False: the restore already found the folder missing,
+        # and asking again per agent costs a timeout each on a dead share
+        if not folder_ok or not ws.board.ensure():
             self._coordination_pending.add(agent.id)    # retried at start
             return
         self._coordination_pending.discard(agent.id)
@@ -1119,7 +1122,10 @@ class WorkspaceManager(QObject):
                 # (_wire_agent), and the minute rounding keeps a working
                 # agent from rewriting the file on every heartbeat.
                 "last_active": a.last_active_at() // 60 * 60,
-                "asleep": a.is_asleep(),
+                # a restore hold wakes the card to show why it is held, but
+                # an agent that was asleep stays asleep for the next launch
+                "asleep": a.is_asleep() or (a.restore_held()
+                                            and a.restored_asleep),
                 "task": a.current_task,
                 "assignment": a.assignment.value,
                 # messages the user deferred (app/scheduled_send). Only the
@@ -1294,6 +1300,14 @@ class WorkspaceManager(QObject):
             path = wd.get("project_path", "")
             if not isinstance(path, str) or not path:
                 path = os.path.expanduser("~")
+            # ONE look per workspace: on an offline network share each look
+            # can take seconds, and the window is not up yet. Agents in the
+            # workspace folder and their board setup reuse it.
+            here = os.path.isdir(path)
+
+            def present(folder, path=path, here=here):
+                return (here if lanes.same_path(folder, path)
+                        else os.path.isdir(folder))
             ws = Workspace(id=wd.get("id") or uuid.uuid4().hex,
                            name=wd.get("name", "Workspace"),
                            project_path=path,
@@ -1323,11 +1337,11 @@ class WorkspaceManager(QObject):
                 # folder holds the start until it is back. The check reads
                 # files only (no git on the GUI thread).
                 hold = ""
-                if spec.lane and not os.path.isdir(spec.cwd):
+                if spec.lane and not present(spec.cwd):
                     hold = "lane-missing"
                 elif spec.lane and not lanes.lane_folder_matches(spec.lane):
                     hold = "lane-foreign"
-                elif not spec.lane and not os.path.isdir(spec.cwd):
+                elif not spec.lane and not present(spec.cwd):
                     hold = "folder"
                 agent = TerminalAgent(spec, parent=self)
                 if hold == "folder":
@@ -1374,7 +1388,7 @@ class WorkspaceManager(QObject):
                         spec.resume = True
                 ws.agents.append(agent)
                 self._wire_agent(ws, agent)
-                self._apply_coordination(ws, agent)
+                self._apply_coordination(ws, agent, folder_ok=here)
                 self.terminalAdded.emit(ws.id, agent)
             if with_integrator:
                 self._restore_integrator(ws, wd)
