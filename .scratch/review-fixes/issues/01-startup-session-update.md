@@ -111,11 +111,20 @@ exits with no window and no message.
   `.git/aihive-update-pending.json`). It is never tracked and stays tied
   to this checkout, the same idea as the lane include manifest
   (`lanes.INCLUDE_MANIFEST`). Your call, if you have a better place.
+- If the merge is refused or fails, clear the marker right away. The
+  checkout is still on the old commit, and there's nothing to recover
+  (GPT-6-Luna's review of this ticket).
 - At startup, before importing `app` modules (stdlib only at that point),
-  `main.py` checks for the marker. If it is there, offer recovery: run the
-  pip command (with a simple progress message), or show the command
-  through `_fatal`-style UI and let the user choose. After a successful
-  pip run, clear the marker and continue.
+  `main.py` checks for the marker. Act on it only if the checkout's HEAD
+  really is the marker's to-commit: read `.git/HEAD` and resolve its ref
+  from the loose ref file or `packed-refs`. If HEAD differs, or can't be
+  resolved without git, discard the marker with an audit line and start
+  normally. That also covers a crash between the merge and clearing the
+  marker after a failed merge.
+- When the marker is valid, offer recovery: run the pip command (with a
+  simple progress message), or show the command through `_fatal`-style UI
+  and let the user choose. After a successful pip run, clear the marker
+  and continue.
 - Keep the in-place update and the user-chosen restart. Both are
   documented design.
 - Installing packages BEFORE the merge was discussed and not agreed: pip
@@ -167,7 +176,10 @@ merge.
   it takes the single-instance mutex and starts the real app.
 - `tests/smoke/updates.py` (`test_self_update`): a scratch repo where pip
   is stubbed to fail. Check that the marker exists after `apply` and is
-  cleared by a later successful pip. Also move `origin/main` between
+  cleared by a later successful pip. Also check:
+  - a refused merge leaves no marker;
+  - a marker whose to-commit isn't HEAD is discarded at startup without
+    running pip. Also move `origin/main` between
   `check` and the dialog's apply, and check that HEAD equals the checked
   commit. Add an ignored-file collision on the self-update merge.
 - Use temp `SessionStore` paths only. A test that touches the real
