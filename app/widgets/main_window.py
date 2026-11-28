@@ -2694,12 +2694,22 @@ class AddTerminalDialog(QDialog):
         return specs
 
 
+# what unblocks an agent whose dropped Enter left typed text in its box
+# (TerminalAgent.typed_text_left): nudge refuses until a line is submitted
+LEFT_TEXT_HELP = ("Press Enter in its card to send that text, or clear it "
+                  "and press Enter.")
+
+
 def _sent_now(agent, mid: str, ok: bool) -> None:
     """Send now's outcome. A module function, not a dialog method: the
     dialog may be closed before the Enter goes."""
     agent.set_scheduled_in_flight(mid, False)
     if ok:
         agent.mark_scheduled_sent(mid)
+    elif agent.typed_text_left():
+        agent.notice(f"[scheduled message NOT sent: its Enter could not go "
+                     f"in, so its text is left in the input box. "
+                     f"{LEFT_TEXT_HELP}]")
 
 
 class ScheduleMessageDialog(QDialog):
@@ -2947,6 +2957,12 @@ class ScheduleMessageDialog(QDialog):
         if not msg.in_flight and agent.nudge(
                 msg.text, lambda ok: _sent_now(agent, mid, ok)):
             agent.set_scheduled_in_flight(mid, True)
+        elif agent.typed_text_left():
+            QMessageBox.information(
+                self, "Not sent",
+                f"An earlier message's text is still in "
+                f"{agent.spec.name}'s input box, and nothing more is typed "
+                f"in after it. {LEFT_TEXT_HELP}")
         self.refresh_pending()
 
     # -------------------------------------------------------------- result ---
@@ -5458,8 +5474,9 @@ class MainWindow(QMainWindow):
         if agent.typed_text_left():
             self._miss_scheduled(
                 agent, msg,
-                "its Enter could not go in (the computer slept, or the write "
-                "failed), so its text is left in the input box")
+                f"its Enter could not go in (the computer slept, or the write "
+                f"failed), so its text is left in the input box. "
+                f"{LEFT_TEXT_HELP}")
             return
         if late < SCHEDULE_GIVE_UP_S:
             self._schedule_audit(f"DROPPED agent={agent.spec.name} "
@@ -6628,13 +6645,17 @@ class MainWindow(QMainWindow):
             why = ""
         elif not agent.is_running():
             why = "The integrator is stopped. Restart it first."
+        elif agent.submit_in_flight():
+            # clearing the box now would Backspace over that text before
+            # its Enter, and the Enter would then report it sent
+            why = ("A message is going into the integrator right now. Ship "
+                   "again in a moment.")
         elif agent.typed_text_left():
             # nudge refuses until the user submits a line, and clearing the
             # box first would erase text the user has not seen go anywhere
-            why = ("A scheduled message that could not be submitted left "
-                   "its text in the integrator's input box. Send it with "
-                   "Enter in its card, or clear it and press Enter, then "
-                   "ship again.")
+            why = (f"A scheduled message that could not be submitted left "
+                   f"its text in the integrator's input box. "
+                   f"{LEFT_TEXT_HELP} Then ship again.")
         elif agent.is_busy() or agent.is_waiting():
             why = "Wait until the integrator has finished its turn."
         elif not agent.prompt_ready():

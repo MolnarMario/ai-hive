@@ -4295,18 +4295,43 @@ def test_scheduled_send_delivery_rules():
           mx.is_pending() and not mx.in_flight
           and not ex.typed_text_left(), (mx.state, ex.notes))
 
-    # the user presses Enter on the typed text first: that is the submit
+    # the user presses Enter on the drawn text first: that is the submit
     ue = seated("User Enter", workspace=other)
     mu = ue.schedule_message("user beats the timer", now - 1)
     win._tick_schedules()
-    ue.write("\r")
     ue._on_pty_output("", "user beats the timer")
+    ue.write("\r")                          # before the 350 ms floor
+    check("sched rules: a user Enter on the drawn text sends it",
+          ue.find_scheduled(mu.id) is None and not ue.submit_in_flight(),
+          ue.worker.writes)
     pump(floor)
-    check("sched rules: a user Enter on the typed text sends it, and no "
-          "second Enter follows",
-          ue.worker.writes == ["user beats the timer", "\r"]
-          and ue.find_scheduled(mu.id) is None
-          and not ue.submit_in_flight(), ue.worker.writes)
+    check("sched rules: ...and no second Enter follows into the next prompt",
+          ue.worker.writes == ["user beats the timer", "\r"],
+          ue.worker.writes)
+    # ...but before Claude drew it, that CR may be read as part of the paste
+    mu2 = ue.schedule_message("not drawn yet", now - 1)
+    win._card_for_agent(ue.id).terminal.feed(box)
+    win._tick_schedules()
+    ue.write("\r")
+    check("sched rules: a user Enter before Claude drew the text leaves "
+          "AI Hive's own Enter armed", ue.submit_in_flight()
+          and ue.find_scheduled(mu2.id) is mu2, ue.worker.writes)
+    ue._on_pty_output("", "not drawn yet")
+    pump(floor)
+    check("sched rules: ...which then goes and makes it sent",
+          ue.worker.writes[-2:] == ["\r", "\r"]
+          and ue.find_scheduled(mu2.id) is None, ue.worker.writes)
+
+    # Ship must not clear a box whose text is still waiting for its Enter
+    ue.nudge("in flight for ship")
+    real_finished = win._finished_lanes
+    win._finished_lanes = lambda _ws, agent: [(agent, None)]
+    _done, ship_busy = win._ship_state(other, ue)
+    win._finished_lanes = real_finished
+    check("sched rules: Ship refuses while a message is going in",
+          "going into the integrator" in ship_busy, ship_busy)
+    ue._on_pty_output("", "in flight for ship")
+    pump(floor)
 
     rs2 = seated("Restarted late")
     mr2 = rs2.schedule_message("late and caught", now - 1)
@@ -4379,6 +4404,40 @@ def test_scheduled_send_delivery_rules():
     win._finished_lanes = real_finished
     check("sched rules: ...and Ship says so before it clears any box",
           "left its text" in ship_why, ship_why)
+    # Send now into that agent explains instead of doing nothing
+    from app.widgets import main_window as _mw
+    told = []
+    real_info = _mw.QMessageBox.information
+    _mw.QMessageBox.information = staticmethod(
+        lambda *a, **k: told.append(a[2]))
+    try:
+        stuck = ew.schedule_message("stuck behind it", now - 1)
+        ew.mark_scheduled_missed(stuck.id)
+        sdlg = ScheduleMessageDialog(ew, parent=win)
+        sdlg._send_now(stuck)
+        sdlg.done(0)
+        sdlg.deleteLater()
+    finally:
+        _mw.QMessageBox.information = real_info
+    check("sched rules: ...Send now there says how to unblock it",
+          told and "Press Enter in its card" in told[0]
+          and ew.worker.writes.count("stuck behind it") == 0, told)
+    ew.cancel_scheduled(stuck.id)
+    sf = seated("Send now fails", kind=AgentKind.POWERSHELL, workspace=other,
+                screen=None)
+    sf.worker.write = lambda data: (sf.worker.writes.append(data),
+                                    data != "\r")[1]
+    fm = sf.schedule_message("Get-Item", now - 1)
+    sf.mark_scheduled_missed(fm.id)
+    fdlg2 = ScheduleMessageDialog(sf, parent=win)
+    fdlg2._send_now(fm)
+    fdlg2.done(0)
+    fdlg2.deleteLater()
+    pump(floor)
+    check("sched rules: a Send now whose Enter fails says its text is left "
+          "and how to unblock it", fm.state == ss.MISSED
+          and any("Press Enter in its card" in n for n in sf.notes),
+          sf.notes)
     ew.worker.write = lambda data: (ew.worker.writes.append(data), True)[1]
     ew.write("\r")
     win._tick_schedules()

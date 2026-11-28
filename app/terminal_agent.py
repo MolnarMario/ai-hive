@@ -1340,13 +1340,15 @@ class TerminalAgent(QObject):
         ok = self.worker.write(data)
         if submit and ok:
             self._typed_left = False   # the user sent what was in the box
-            if self._pending_submits:
-                # ...including text AI Hive typed and had not submitted yet:
-                # that Enter was the submit, so none follows it into the
-                # next prompt, and its sender hears it went in
-                done, self._pending_submits = self._pending_submits, []
-                for pending in done:
-                    self._finish_submit(pending, True)
+            # ...including text AI Hive typed and had not submitted yet:
+            # that Enter was the submit, so none follows it into the next
+            # prompt, and its sender hears it went in. Not for Claude text
+            # it has not drawn yet: Claude may read this CR as part of the
+            # paste (TASK_SUBMIT_MS), so AI Hive's own Enter still goes.
+            for pending in [p for p in self._pending_submits
+                            if p.echoed or not p.wait_echo]:
+                self._pending_submits.remove(pending)
+                self._finish_submit(pending, True)
         if submit and not ok:
             # nothing reached a child, so no reply will come to settle it
             self._close_awaited_turn()
