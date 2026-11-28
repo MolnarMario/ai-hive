@@ -1221,7 +1221,10 @@ class TerminalCard(QFrame):
             # terminals, which is the thing this was supposed to prevent.
             self.overlay = QLabel(self.terminal)
             self.overlay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            # a start hold's reason names a folder: it wraps, never clips
+            self.overlay.setWordWrap(True)
             self._overlay_compact = False
+            self._overlay_held = False
             self.overlay.hide()
             # ...and a LAUNCHING terminal shows a quiet loader rather than the
             # child's half-drawn boot frame, which at app launch is drawn at
@@ -2170,6 +2173,8 @@ class TerminalCard(QFrame):
         # a held start says why it is held (a missing folder, a lane that
         # could not be restored): notices never reach a terminal card
         held = self.agent.start_hold().strip().strip("[]")
+        self._overlay_held = bool(held)
+        self.overlay.setToolTip(held)
         if compact:
             self.overlay.setText(f"not running · {held}" if held else
                                  "not running · press any key to resume")
@@ -3006,13 +3011,20 @@ class TerminalCard(QFrame):
         self.scroll_bar.setGeometry(max(0, self.terminal.width() - sb_w), 0,
                                     sb_w, self.terminal.height())
         self.find_bar.place()
+        held = getattr(self, "_overlay_held", False)
         if self._overlay_compact:  # a full-width strip along the bottom edge,
             h = 24                 # so the conversation above stays readable
+            if held:               # ...as tall as a hold's reason needs
+                h = max(h, self.overlay.heightForWidth(self.terminal.width()))
+            h = min(h, self.terminal.height())
             self.overlay.setGeometry(0, max(0, self.terminal.height() - h),
                                      self.terminal.width(), h)
             return
-        w = min(320, max(220, self.terminal.width() - 40))
+        w = min(480 if held else 320, max(220, self.terminal.width() - 40))
         h = 64
+        if held:
+            h = min(max(h, self.overlay.heightForWidth(w) + 8),
+                    max(64, self.terminal.height() - 16))
         self.overlay.setGeometry((self.terminal.width() - w) // 2,
                                  (self.terminal.height() - h) // 2, w, h)
 

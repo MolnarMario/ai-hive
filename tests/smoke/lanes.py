@@ -845,6 +845,18 @@ def test_lane_foreign_repo_at_lane_path():
     check("foreign lane: a real lane passes the identity check",
           lanes._is_worktree(str(lane_root), str(proj))
           and lanes.lane_folder_matches(lane))
+    real_probe = lanes._is_worktree
+    lanes._is_worktree = lambda root, repo: False   # git timed out, say
+    try:
+        try:
+            lanes.lane_status(lane)
+            perr = None
+        except lanes.LaneError as exc:
+            perr = exc
+    finally:
+        lanes._is_worktree = real_probe
+    check("foreign lane: a lane git could not read is unknown, never "
+          "missing", perr is not None and perr.code == "git", perr)
     link = tmp / "via-junction"
     subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(proj)],
                    capture_output=True, creationflags=_NO_WINDOW)

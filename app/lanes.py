@@ -711,13 +711,18 @@ def lane_status(lane: dict) -> LaneStatus:
     root, branch, repo = lane["root"], lane["branch"], lane["repo"]
     base = lane.get("base") or default_base(repo)
     base_ref = start_ref(repo, base)
-    if not _is_worktree(root, repo) and _foreign_checkout(root, repo):
+    present = _is_worktree(root, repo)      # once: both decisions read it
+    if not present and _foreign_checkout(root, repo):
         # another repository at the lane path: the lane may only have moved
         # (`git worktree move`), so it is not "missing" and nothing may
         # retire it, or the branch it has checked out would be deleted
         raise LaneError("exists", f"the folder at {root} belongs to another "
                                   f"repository")
-    if not _is_worktree(root, repo):
+    if not present and lane_folder_matches(lane):
+        # this lane's own checkout by its files, but git could not read it
+        # (a timeout, a lock, a move in progress): unknown, never "missing"
+        raise LaneError("git", f"could not read the lane at {root}")
+    if not present:
         r = git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
                 repo)
         head = r.out if r.ok else ""

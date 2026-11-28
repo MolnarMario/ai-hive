@@ -9491,7 +9491,10 @@ class MainWindow(QMainWindow):
             page = self._pages.get(ws.id)
             for agent in ws.agents:
                 if agent.autostart_on_restore and not agent.is_running():
-                    if self._keeps_asleep_at_launch(agent, now):
+                    # a held agent (its folder missing) shows why on its
+                    # stopped banner, never under a sleep screen
+                    if (not agent.start_hold()
+                            and self._keeps_asleep_at_launch(agent, now)):
                         # Options > Free up RAM: idle long enough at close
                         # to stay asleep. Its card keeps last session's
                         # screen under the sleep screen, and a click

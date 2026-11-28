@@ -1052,6 +1052,8 @@ class TerminalAgent(QObject):
 
     def start(self) -> None:
         if self._held():
+            # a sleep screen would cover the banner that says why
+            self._wake()
             return
         self._held_since_restore = False
         self.starting.emit()

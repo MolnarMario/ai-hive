@@ -332,6 +332,13 @@ def test_restore_missing_folders():
     check("missing folder: a terminal card's stopped banner names the folder "
           "(notices never reach it)", f"folder not found: {proj}" in banner,
           banner)
+    check("missing folder: ...wrapped, with the whole reason as its tooltip",
+          card is not None and card.overlay.wordWrap()
+          and f"folder not found: {proj}" in card.overlay.toolTip())
+    by["Coder"].mark_asleep()
+    by["Coder"].start()
+    check("missing folder: a held start never stays under a sleep screen",
+          not by["Coder"].is_asleep() and started == [])
     shown = "".join(t for _s, t in by["Follows"].log)
     check("missing folder: the hold is shown on the card",
           f"folder not found: {proj}" in shown, shown[-300:])
