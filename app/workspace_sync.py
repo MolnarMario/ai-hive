@@ -321,13 +321,12 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
         return done(Outcome.SKIPPED,
                     "AI Hive is updating itself right now. Sync again once "
                     "it is done.")
-    rc, out = runner(_git(top, "symbolic-ref", "--quiet", "--short", "HEAD"),
-                     GIT_TIMEOUT_S)
-    if rc != 0:
+    branch = _branch_now(runner, top)
+    if not branch:
         return done(Outcome.SKIPPED,
                     "Not on a branch (detached HEAD), so there is nothing "
                     "to move forward.")
-    res.branch = branch = _first_line(out)
+    res.branch = branch
     rc, out = runner(_git(top, "config", "--get", f"branch.{branch}.remote"),
                      GIT_TIMEOUT_S)
     remote = _first_line(out) if rc == 0 else ""
@@ -438,22 +437,36 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
             return done(Outcome.UPDATED,
                         f"Pulled {commits_text(behind)} into '{branch}'. The "
                         f"folder is now on {now}.")
+        if res.new_head == head:
+            return done(Outcome.FAILED,
+                        f"The folder's checkout changed during the sync, so "
+                        f"which branch git moved is not certain. '{branch}' "
+                        f"did not move; the folder is now on {now}. Check it "
+                        f"before you push.")
         return done(Outcome.FAILED,
-                    f"The folder's checkout changed during the sync, so "
-                    f"which branch git moved is not certain. '{branch}' did "
-                    f"not move; the folder is now on {now}. Check it before "
-                    f"you push.")
+                    f"'{branch}' changed during the sync and is now at "
+                    f"{res.new_head[:7] or 'an unreadable commit'}, neither "
+                    f"where it was nor what GitHub has. The folder is on "
+                    f"{now}. Check it before you push.")
     res.new_head, res.pulled = target, behind
     return done(Outcome.UPDATED, f"Pulled {commits_text(behind)} into "
                                  f"'{branch}'.")
 
 
+def _branch_now(runner, top: str) -> str:
+    """The checked-out branch's name, "" on a detached HEAD. Read as the
+    full ref and cut: `symbolic-ref --short` says "heads/main" when a tag is
+    also named main, which no branch comparison or `refs/heads/` matches."""
+    rc, out = runner(_git(top, "symbolic-ref", "--quiet", "HEAD"),
+                     GIT_TIMEOUT_S)
+    ref = _first_line(out) if rc == 0 else ""
+    return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ""
+
+
 def _checked_out(runner, top: str) -> tuple:
     """(branch, commit) checked out right now, "" for each it can't read
     (a detached HEAD has no branch, an unborn branch no commit)."""
-    rc, out = runner(_git(top, "symbolic-ref", "--quiet", "--short", "HEAD"),
-                     GIT_TIMEOUT_S)
-    branch = _first_line(out) if rc == 0 else ""
+    branch = _branch_now(runner, top)
     rc, out = runner(_git(top, "rev-parse", "--verify", "--quiet",
                           "HEAD^{commit}"), GIT_TIMEOUT_S)
     return branch, _first_line(out) if rc == 0 else ""
@@ -521,11 +534,10 @@ def link_upstream(runner, top: str, updating=None, merge_lock=None):
         res.outcome, res.detail = outcome, detail
         return res
 
-    rc, out = runner(_git(top, "symbolic-ref", "--quiet", "--short", "HEAD"),
-                     GIT_TIMEOUT_S)
-    if rc != 0:
+    branch = _branch_now(runner, top)
+    if not branch:
         return None                 # detached: sync_folder says so
-    res.branch = branch = _first_line(out)
+    res.branch = branch
     rc, out = runner(_git(top, "config", "--get", f"branch.{branch}.remote"),
                      GIT_TIMEOUT_S)
     if rc == 0 and _first_line(out):

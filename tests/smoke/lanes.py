@@ -2998,10 +2998,12 @@ def test_lane_include_deletions():
 
 def test_lane_refresh_keeps_local_files():
     """Review fix #2: a lane refresh fast-forwarded over the lane's own
-    ignored files. It ignored changed `.worktreeinclude` copies (removal
-    refuses on them), and git's default merge silently replaces an ignored
-    file the base starts tracking. Both now refuse with "local", which the
-    auto-refresh takes quietly."""
+    ignored files. Git's default merge silently replaces an ignored file
+    the base starts tracking, and a changed `.worktreeinclude` copy (which
+    removal refuses on) was not looked at. Both now refuse with "local",
+    which the auto-refresh takes quietly. A changed copy the incoming
+    commits leave alone does not hold the lane: it differs as soon as the
+    main checkout's source changes, untouched in the lane."""
     from app import lanes
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-refresh-local-"))
@@ -3015,6 +3017,8 @@ def test_lane_refresh_keeps_local_files():
     (work / ".env").write_text("SECRET=1\n")
     lane = _lane_for(work, "Fresh", "f4e54f" + "0" * 26)
     root = Path(lane["root"])
+    other = tmp / "other-force"
+    _git(tmp, "clone", "-q", str(tmp / "proj-origin.git"), str(other))
 
     def refused(ln):
         try:
@@ -3023,33 +3027,28 @@ def test_lane_refresh_keeps_local_files():
         except lanes.LaneError as exc:
             return exc
 
+    def force_push(path, text, msg):
+        _git(other, "pull", "-q", "--ff-only")
+        (other / path).parent.mkdir(parents=True, exist_ok=True)
+        (other / path).write_text(text)
+        _git(other, "add", "-f", path)
+        _git(other, "commit", "-q", "-m", msg)
+        _git(other, "push", "-q", "origin", "main")
+        lanes.fetch_base(str(work), "main")
+
     _push_to_base(tmp, work, "a.txt", "main moved\n")
     lanes.fetch_base(str(work), "main")
-    start = _git(root, "rev-parse", "HEAD")
     (root / ".env").write_text("SECRET=mine\n")
-    err = refused(lane)
-    check("lanes-refresh-local: a changed .worktreeinclude copy refuses the "
-          "refresh, naming it",
-          err is not None and err.code == "local" and ".env" in str(err)
-          and _git(root, "rev-parse", "HEAD") == start
-          and (root / ".env").read_text() == "SECRET=mine\n",
-          (err.code if err else None, str(err)))
-    (root / ".env").write_text("SECRET=1\n")
-    check("lanes-refresh-local: ...and once it matches again the lane moves",
+    check("lanes-refresh-local: a changed .worktreeinclude copy the base "
+          "leaves alone does not hold the lane, and is kept",
           refused(lane) is None and _git(root, "rev-parse", "HEAD")
-          == _git(work, "rev-parse", "origin/main"))
+          == _git(work, "rev-parse", "origin/main")
+          and (root / ".env").read_text() == "SECRET=mine\n")
 
     # the base starts tracking a file the lane holds, ignored (build/)
     (root / "build").mkdir()
     (root / "build" / "out.txt").write_text("lane's own build\n")
-    other = tmp / "other-force"
-    _git(tmp, "clone", "-q", str(tmp / "proj-origin.git"), str(other))
-    (other / "build").mkdir()
-    (other / "build" / "out.txt").write_text("committed build\n")
-    _git(other, "add", "-f", "build/out.txt")
-    _git(other, "commit", "-q", "-m", "track a build file")
-    _git(other, "push", "-q", "origin", "main")
-    lanes.fetch_base(str(work), "main")
+    force_push("build/out.txt", "committed build\n", "track a build file")
     start = _git(root, "rev-parse", "HEAD")
     err = refused(lane)
     check("lanes-refresh-local: a base commit tracking a file the lane "
@@ -3059,6 +3058,19 @@ def test_lane_refresh_keeps_local_files():
           and _git(root, "rev-parse", "HEAD") == start
           and (root / "build" / "out.txt").read_text()
           == "lane's own build\n", (err.code if err else None, str(err)))
+    os.remove(root / "build" / "out.txt")
+
+    # the base changes the very .worktreeinclude file the lane changed
+    force_push(".env", "SECRET=committed\n", "track .env")
+    start = _git(root, "rev-parse", "HEAD")
+    err = refused(lane)
+    check("lanes-refresh-local: a changed .worktreeinclude copy the base "
+          "changes refuses the refresh, naming it",
+          err is not None and err.code == "local" and ".env" in str(err)
+          and "local files changed" in str(err)
+          and _git(root, "rev-parse", "HEAD") == start
+          and (root / ".env").read_text() == "SECRET=mine\n",
+          (err.code if err else None, str(err)))
     shutil.rmtree(tmp, ignore_errors=True)
 
 

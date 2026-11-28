@@ -3452,6 +3452,27 @@ def test_workspace_sync_keeps_ignored_files_and_branch():
     text = workspace_sync._overwrite_text(gone, "GitHub has 1 commit")
     check("ws-ignored: a directory that would lose untracked files is named",
           "(for example cache)" in text and "Move them aside" in text, text)
+    odd = ("error: The following untracked working tree files would be "
+           "overwritten by merge:\n\tlocal changes would be overwritten.txt\n"
+           "Please move or remove them before you merge.\nAborting")
+    text = workspace_sync._overwrite_text(odd, "GitHub has 1 commit")
+    check("ws-ignored: a file NAMED like git's header is still a path",
+          "(for example local changes would be overwritten.txt)" in text
+          and "Move them aside" in text, text)
+
+    # a tag named like the branch: `symbolic-ref --short` says heads/main
+    tagged = tmp / "tagged.git"
+    _sync_git(tmp, "clone", "-q", "--bare", str(origin), str(tagged))
+    _sync_git(tagged, "tag", "main", "HEAD")
+    fresh2 = tmp / "fresh2"
+    fresh2.mkdir()
+    _sync_git(fresh2, "init", "-q", "-b", "main")
+    _sync_git(fresh2, "remote", "add", "origin", str(tagged))
+    r = one(fresh2, link=True)
+    check("ws-ignored: a remote with a tag named like its branch still "
+          "connects as a plain checkout of that branch",
+          r.outcome is Outcome.UPDATED and "Brought down 'main'" in r.detail,
+          vars(r))
 
     # --- a branch switch during the sync ------------------------------------
     _sync_git(here, "reset", "-q", "--hard", "HEAD~1")
@@ -3490,6 +3511,20 @@ def test_workspace_sync_keeps_ignored_files_and_branch():
           and head(here, "refs/heads/side") == head(here, "origin/main"),
           vars(r))
     _sync_git(here, "checkout", "-q", "main")
+
+    def committing(argv, timeout=None):
+        rc, out = run(argv, timeout)
+        if "merge" in argv and rc == 0:     # a post-merge hook, say
+            _sync_git(here, "commit", "-q", "--allow-empty", "-m", "hook")
+        return rc, out
+    _sync_git(here, "branch", "-q", "-f", "side", "main")
+    r = one(here, committing)
+    check("ws-switch: a commit landing on the branch right after the merge "
+          "is reported as where the branch is, not as 'did not move'",
+          r.outcome is Outcome.FAILED and "'main' changed" in r.detail
+          and "did not move" not in r.detail
+          and head(here)[:7] in r.detail, vars(r))
+    _sync_git(here, "reset", "-q", "--hard", start)
     r = one(here)
     check("ws-switch: back on its branch, the sync pulls as usual",
           r.outcome is Outcome.UPDATED
@@ -3560,8 +3595,8 @@ def test_workspace_sync_results_dialog():
     # the wording of its reason
     def fake(args, _timeout):
         sub = args[3]       # git -C <folder> <subcommand>
-        if sub == "symbolic-ref":
-            return 0, "main\n"
+        if sub == "symbolic-ref":     # sync_folder reads the full ref
+            return 0, "refs/heads/main\n"
         if sub == "config":
             return 0, "origin\n"
         if sub == "rev-parse" and "--abbrev-ref" in args:

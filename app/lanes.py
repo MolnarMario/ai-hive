@@ -486,11 +486,13 @@ def overwrite_refusal(text: str) -> dict:
     found: dict = {}
     kind = ""
     for line in (text or "").splitlines():
-        if any(h in line for h in _REFUSAL_HEADERS):
+        if line[:1] == "\t":
+            # a path first: a file may be NAMED like a header
+            if kind and line.strip():
+                found[kind].append(line.strip())
+        elif any(h in line for h in _REFUSAL_HEADERS):
             kind = "local" if "local changes" in line else "untracked"
             found.setdefault(kind, [])
-        elif kind and line[:1] == "\t" and line.strip():
-            found[kind].append(line.strip())
         else:
             kind = ""
     return found
@@ -1738,6 +1740,26 @@ def fetch_base(repo: str, base: str) -> bool:
                FETCH_TIMEOUT).ok
 
 
+def _local_in_the_way(root: str, st: LaneStatus) -> list:
+    """The lane's changed `.worktreeinclude` files (`st.local`) that the
+    commits a refresh brings in touch: the same path, a folder above it or
+    a path inside it. A copy differs too when only the main checkout's
+    source changed, so one the base leaves alone must not hold the lane.
+    Fails closed: an unchecked listing, or a diff git can't give, returns
+    every entry."""
+    if not st.local:
+        return []
+    names = [p[:-len(" (deleted)")] if p.endswith(" (deleted)") else p
+             for p in st.local]
+    r = git(["diff", "--name-only", "-z", "HEAD", st.base_ref], root)
+    if LOCAL_UNCHECKED in st.local or not r.ok:
+        return [n for n in names if n != LOCAL_UNCHECKED] or [LOCAL_UNCHECKED]
+    incoming = [p for p in _z_list(r.out) if p]
+    return [n for n in names
+            if any(p == n or p.startswith(n.rstrip("/") + "/")
+                   or n.startswith(p + "/") for p in incoming)]
+
+
 def refresh_lane(lane: dict) -> str:
     """Fast-forward a lane that holds nothing of its own to its base, so the
     agent starts its next task from the current base. Refuses a dirty lane
@@ -1749,16 +1771,19 @@ def refresh_lane(lane: dict) -> str:
         raise LaneError("missing", f"the lane folder {lane['root']} is gone")
     if st.dirty:
         raise LaneError("dirty", st.describe())
-    if st.local:
-        # the lane's own copies of .worktreeinclude files (.env, local
-        # config) changed: ignored files a fast-forward could replace
-        raise LaneError("local", st.describe())
     if st.ahead or not st.merged:
         raise LaneError("unmerged", "the lane has commits of its own")
     if not st.base_ref:
         raise LaneError("base", "the lane has no base branch to follow")
     if not st.behind:
         return ""
+    held = _local_in_the_way(lane["root"], st)
+    if held:
+        # the lane's own copies of .worktreeinclude files (.env, local
+        # config) differ from the main checkout's and the base changes them
+        raise LaneError("local", f"local files changed: "
+                                 f"{refusal_examples(held)}, and "
+                                 f"{st.base_ref} changes them")
     # --no-overwrite-ignore: git's default replaces an ignored file the base
     # starts tracking without a word
     r = git(["merge", "--ff-only", "--quiet", "--no-overwrite-ignore",
