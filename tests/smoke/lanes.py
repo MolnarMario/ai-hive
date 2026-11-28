@@ -2778,6 +2778,11 @@ def test_integrator_prompt_project_neutral():
           "you merge or the commit your checklist counts as tested" in prompt
           and "--match-head-commit" in prompt
           and "If dev moved since you tested" in prompt, prompt)
+    check("integ-neutral: the integrator reviews with GPT-6.2-Sol at high "
+          "effort through the pre-approved flags, whatever a checklist names",
+          "codex review --base origin/dev " + coordination.REVIEW_FLAGS
+          in prompt and "review_model=gpt-6.2-sol" in prompt
+          and "whatever model it names" in prompt, prompt)
     check("integ-neutral: the main checkout rule allows only the "
           "checklist's fast-forward", "never edit files in the main "
           "checkout beyond the fast-forward a checklist asks for" in prompt,
@@ -4919,7 +4924,7 @@ def test_task_done_waits_for_the_user():
     not, and puts no notice on the flagged card: the user decides when
     there is enough to ship."""
     from PySide6.QtWidgets import QApplication
-    from app import lanes, session_hook
+    from app import coordination, lanes, session_hook
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from main import create_main_window
@@ -4963,6 +4968,7 @@ def test_task_done_waits_for_the_user():
               and "model_reasoning_effort=high" in prompt
               and "sandbox_mode=read-only" in prompt
               # the lane settings pre-approve exactly this wording
+              and coordination.REVIEW_FLAGS == session_hook.LANE_REVIEW_FLAGS
               and "codex review --base origin/main "
               + session_hook.LANE_REVIEW_FLAGS in prompt
               and "review again" in prompt

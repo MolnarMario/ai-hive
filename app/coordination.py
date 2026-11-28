@@ -24,6 +24,13 @@ import subprocess
 
 from . import lanes
 
+# Every review an agent runs, lane or integrator, whatever a project's
+# checklist names. Must equal session_hook.LANE_REVIEW_FLAGS (a smoke check
+# holds them together), which pre-approves exactly this text; session_hook
+# runs as a standalone hook script, so it keeps its own copy.
+REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
+                " -c model_reasoning_effort=high -c sandbox_mode=read-only")
+
 BOARD_DIRNAME = ".aihive"
 BOARD_FILENAME = "board.md"
 ARCHIVE_FILENAME = "board-archive.md"
@@ -130,7 +137,10 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"pull request and tell the user. If {base} has a checklist "
             f"for shipping lanes at docs/agents/integration.md, read it "
             f"from {base} and follow it: it says how this project tests, "
-            f"versions and finishes a release. Without it, run the "
+            f"versions and finishes a release, but not the reviewer: "
+            f"whatever model it names, every review is GPT-6.2-Sol at high "
+            f"effort, run as a command of its own: `codex review --base "
+            f"origin/{base} {REVIEW_FLAGS}`. Without it, run the "
             f"project's tests, open the pull request, have GPT-6.2-Sol "
             f"review it at high effort, fix every valid finding and review "
             f"again until Sol finds nothing, then merge it yourself. Bump "
@@ -194,9 +204,7 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"hold, stop and tell the user. Never rebase. Run the tests that "
             f"cover what you changed. Then have GPT-6.2-Sol review everything "
             f"your lane adds, at high effort: `codex review --base "
-            f"origin/{base} -c model=gpt-6.2-sol -c "
-            f"review_model=gpt-6.2-sol -c "
-            f"model_reasoning_effort=high -c sandbox_mode=read-only`. Run "
+            f"origin/{base} {REVIEW_FLAGS}`. Run "
             f"that review as written (with plain {base} in a repo with no "
             f"origin), as a command of its own, "
             f"never chained after a commit or a test run with &&, ;, || or "
@@ -213,7 +221,9 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"is left to commit). That line marks your work ready to ship, "
             f"so never put it on unfinished or unreviewed work. If {base} "
             f"has docs/agents/integration.md, read its section for lane "
-            f"agents first, as it can change these commands. If Codex is "
+            f"agents first, as it can change these commands, but not the "
+            f"reviewer: whatever model it names, review with GPT-6.2-Sol "
+            f"and the flags above. If Codex is "
             f"missing or keeps failing, leave the line off and tell the user "
             f"the work is not reviewed. The lane is private: "
             f"nothing in it reaches {base} until the user has the integrator "
