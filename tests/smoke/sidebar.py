@@ -2484,6 +2484,64 @@ def test_workspace_clone_default_branch():
               "and leaves that folder as it was",
               "appeared" in err and os.listdir(dest) == ["theirs.txt"]
               and not staging_left(), (err, staging_left()))
+        # the checkout runs at the destination, after the rename: a failure
+        # there is moved back to a staging name and deleted
+        def failing_checkout(args, **kw):
+            if "checkout" in args:
+                return subprocess.CompletedProcess(
+                    args, 1, "", "error: simulated checkout failure")
+            return real_run(args, **kw)
+        dest = os.path.join(tmp, "checkout-fails")
+        mw.subprocess.run = failing_checkout
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a checkout that fails after the rename leaves neither "
+              "the destination nor a staging folder",
+              "simulated checkout failure" in err
+              and not os.path.exists(dest) and not staging_left(),
+              (err, staging_left()))
+
+        # git config keyed to the destination's path applies to its files,
+        # as it did when git cloned straight there
+        fwork = os.path.join(tmp, "filter-work")
+        git("init", "-q", fwork)
+        Path(fwork, ".gitattributes").write_text("*.txt filter=mark\n")
+        Path(fwork, "a.txt").write_text("hello\n")
+        git("add", ".", cwd=fwork)
+        git("commit", "-q", "-m", "filtered", cwd=fwork)
+        fbare = os.path.join(tmp, "filter.git")
+        git("clone", "-q", "--bare", fwork, fbare)
+        dest = os.path.join(tmp, "filtered-clone")
+        inc, glob = Path(tmp, "inc.cfg"), Path(tmp, "global.cfg")
+        inc.write_text('[filter "mark"]\n\tsmudge = git hash-object --stdin\n')
+        fwd = os.path.realpath(dest).replace("\\", "/")
+        glob.write_text(f'[includeIf "gitdir/i:{fwd}/"]\n'
+                        f'\tpath = {str(inc).replace(chr(92), "/")}\n')
+        old_global = os.environ.get("GIT_CONFIG_GLOBAL")
+        os.environ["GIT_CONFIG_GLOBAL"] = str(glob)
+        try:
+            err = clone_default_branch(fbare, dest)
+        finally:
+            if old_global is None:
+                os.environ.pop("GIT_CONFIG_GLOBAL", None)
+            else:
+                os.environ["GIT_CONFIG_GLOBAL"] = old_global
+        text = Path(dest, "a.txt").read_text().strip() if not err else err
+        check("clone: an includeIf rule for the destination's gitdir applies "
+              "to the checked-out files (its smudge filter ran)",
+              err == "" and len(text) == 40
+              and all(c in "0123456789abcdef" for c in text), text)
+
+        empty = os.path.join(tmp, "empty.git")
+        git("init", "-q", "--bare", empty)
+        dest = os.path.join(tmp, "empty-clone")
+        err = clone_default_branch(empty, dest)
+        check("clone: an empty repository still clones (nothing to check "
+              "out)", err == "" and os.path.isdir(os.path.join(dest, ".git"))
+              and not staging_left(), err)
+
         names = {n: os.path.basename(mw._make_staging(tmp, n))
                  for n in ("repo", "my-project-name", "x" * 240)}
         check("clone: a staging name is never longer than the destination's "

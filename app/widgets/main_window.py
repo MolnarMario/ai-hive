@@ -2998,8 +2998,15 @@ def clone_default_branch(remote: str, destination: str) -> str:
     destination, then is renamed into place. Cleaning up a failure deleted
     the DESTINATION before, so a folder another process made there after
     the dialog's check (git then refuses it as not empty) lost its files.
-    Only the staging folder is ever deleted now, and the rename fails, on
-    Windows, rather than replace a destination that appeared meanwhile.
+    Only a folder this call made is ever deleted now, and the rename fails,
+    on Windows, rather than replace a destination that appeared meanwhile.
+
+    The staging clone is `--no-checkout`: the files are checked out once
+    the folder is at the destination, so git config keyed to that path
+    (`includeIf "gitdir:..."`, an LFS filter set up for it) applies to
+    them, as it did when git cloned straight there. A checkout that fails
+    is renamed back to a staging name before it is deleted; if that rename
+    fails, the folder stays and the error says where.
     """
     destination = os.path.abspath(destination)
     parent, name = os.path.split(destination)
@@ -3007,22 +3014,56 @@ def clone_default_branch(remote: str, destination: str) -> str:
         staging = _make_staging(parent, name)
     except OSError as exc:
         return f"Could not create a folder for the clone in {parent}: {exc}"
-    error = ""
-    try:
-        result = subprocess.run(
-            ["git", "clone", "--single-branch", remote, staging],
-            capture_output=True, text=True, timeout=900,
-            creationflags=0x08000000)
-        if result.returncode:
-            error = (result.stderr or result.stdout or
-                     "Git could not clone the repository.").strip()
-    except (OSError, subprocess.SubprocessError) as exc:
-        error = str(exc)
+    error = _run_clone_git(["clone", "--single-branch", "--no-checkout",
+                            remote, staging])
     if not error:
         error = _publish_clone(staging, destination)
     if error:
         _remove_own_tree(staging)
+        return error
+    if not _run_clone_git(["-C", destination, "rev-parse", "--verify",
+                           "--quiet", "HEAD"]):
+        # an empty repository has no HEAD commit and nothing to check out
+        error = _run_clone_git(["-C", destination, "checkout", "--quiet",
+                                "-f", "HEAD"])
+    if error:
+        back = _unpublish_clone(destination, parent, name)
+        if not back:
+            return (f"{error}\nThe clone could not be cleared away and was "
+                    f"left at {destination}.")
+        _remove_own_tree(back)
     return error
+
+
+def _run_clone_git(args: list) -> str:
+    """Run git for a clone: its error text, "" on success."""
+    try:
+        result = subprocess.run(
+            ["git", *args], capture_output=True, text=True, timeout=900,
+            creationflags=0x08000000)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc)
+    if result.returncode:
+        return (result.stderr or result.stdout or
+                "Git could not clone the repository.").strip()
+    return ""
+
+
+def _unpublish_clone(destination: str, parent: str, name: str) -> str:
+    """Rename a clone this call published back to a fresh staging name, so
+    cleaning it up deletes a folder no one else can have taken: the new
+    path, or "" when the rename kept failing."""
+    for attempt in range(CLONE_PUBLISH_TRIES):
+        back = os.path.join(parent, _staging_name(name))
+        try:
+            os.rename(destination, back)
+            return back
+        except FileExistsError:
+            continue
+        except OSError:
+            if attempt + 1 < CLONE_PUBLISH_TRIES:
+                time.sleep(CLONE_PUBLISH_WAIT_S)
+    return ""
 
 
 def _publish_clone(staging: str, destination: str) -> str:

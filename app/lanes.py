@@ -1746,9 +1746,19 @@ def _local_in_the_way(root: str, st: LaneStatus) -> list:
     a path inside it. A copy differs too when only the main checkout's
     source changed, so one the base leaves alone must not hold the lane. A
     copy deleted from the lane has nothing to lose, and moving one aside is
-    how the user clears this. Fails closed: an unchecked listing, or a diff
-    git can't give, returns every entry."""
+    how the user clears this, and a path the lane tracks is left to git.
+    Fails closed: an unchecked listing, or a diff git can't give, returns
+    every untracked entry."""
     names = [p for p in st.local if not p.endswith(" (deleted)")]
+    real = [n for n in names if n != LOCAL_UNCHECKED]
+    if real:
+        # a path the lane TRACKS (the base started tracking a former
+        # include file) is git's own business: its fast-forward refuses a
+        # tracked edit by itself, and a clean one must not be held
+        t = git(["ls-files", "-z", "--", *real], root)
+        if t.ok:
+            tracked = {p.rstrip("/") for p in _z_list(t.out) if p}
+            names = [n for n in names if n.rstrip("/") not in tracked]
     if not names:
         return []
     r = git(["diff", "--name-only", "-z", "HEAD", st.base_ref], root)

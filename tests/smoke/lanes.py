@@ -3076,6 +3076,12 @@ def test_lane_refresh_keeps_local_files():
           "with the main checkout's copy still there",
           refused(lane) is None and (root / ".env").read_text()
           == "SECRET=committed\n" and (work / ".env").exists())
+    force_push(".env", "SECRET=v2\n", "edit the tracked .env")
+    err = refused(lane)
+    check("lanes-refresh-local: once the lane tracks the former include "
+          "file, a clean copy follows the base's next edit",
+          err is None and (root / ".env").read_text() == "SECRET=v2\n",
+          (err.code if err else None, str(err)))
     shutil.rmtree(tmp, ignore_errors=True)
 
 
