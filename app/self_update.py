@@ -397,7 +397,13 @@ def apply(runner, repo: str = REPO_DIR, python: str = "",
         # stayed put: a merge that timed out may still have moved it
         if marked:
             hrc, hout = runner(_git(repo, "rev-parse", "HEAD"), GIT_TIMEOUT_S)
-            if hrc == 0 and _first_line(hout) == old_head:
+            # a fast-forward that wrote the files but not the ref (a stale
+            # main.lock) leaves new requirements on disk under the old HEAD
+            drc, _ = runner(_git(repo, "diff", "--quiet", old_head, "--",
+                                 "requirements.txt"), GIT_TIMEOUT_S)
+            if hrc == 0 and _first_line(hout) == old_head and drc != 0:
+                write_pending_install(repo, old_head, target, owed=old_head)
+            elif hrc == 0 and _first_line(hout) == old_head:
                 if still_pending:   # the earlier install is still owed
                     _write_marker(repo, pending)
                 else:

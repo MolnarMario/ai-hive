@@ -19,6 +19,12 @@ copies the new, nearly empty session over it. So a failed load first
 copies `session.json.1` aside to `session.json.1.keep` (a timestamped name
 when that one exists), which nothing rotates or deletes.
 
+A workspace whose agent list restores nothing (not a list, or entries but
+none usable) does not throw the rest away: the file is archived, that
+workspace takes its agents from the previous copy's workspace of the same
+id, and everything else loads as saved. With no usable previous copy, a
+readable file in the wrong shape restores the parts it can (LOAD-SALVAGE).
+
 Whatever is returned is normalized first (`normalize_session`): `ui` is an
 object, `workspaces` a list of objects, each `terminals` a list of objects.
 An entry that is not is dropped with a `LOAD-SKIP` line, so a hand-edited
@@ -181,17 +187,57 @@ class SessionStore:
             return f"workspaces is {type(wss).__name__}, not a list"
         if wss and not any(isinstance(wd, dict) for wd in wss):
             return "workspaces has no usable entry"
-        # ...and the same for a workspace's agents
-        for i, wd in enumerate(wss or []):
+        return ""
+
+    @staticmethod
+    def _bad_agent_lists(data: dict) -> list:
+        """The workspaces whose agent list restores nothing: not a list, or
+        entries but none usable. Their agents may still be in the previous
+        copy, and their first save would rotate it away."""
+        bad = []
+        for wd in data.get("workspaces") or []:
             if not isinstance(wd, dict) or "terminals" not in wd:
                 continue
             tds = wd["terminals"]
-            if not isinstance(tds, list):
-                return (f"workspace #{i} terminals is "
-                        f"{type(tds).__name__}, not a list")
-            if tds and not any(isinstance(td, dict) for td in tds):
-                return f"workspace #{i} terminals has no usable entry"
-        return ""
+            if not isinstance(tds, list) or (
+                    tds and not any(isinstance(td, dict) for td in tds)):
+                bad.append(wd)
+        return bad
+
+    def _patch_agent_lists(self, primary: dict) -> dict:
+        """`primary` with each unusable agent list taken from the previous
+        copy's workspace of the same id (empty when there is none). The
+        file itself is archived and the previous copy kept aside first."""
+        bad = self._bad_agent_lists(primary)
+        bak = self._archive(self.path, self.path.name + ".bak")
+        prev = self.path.with_suffix(".json.1")
+        kept = self._keep_aside(prev)
+        older, _ = self._usable(prev)
+        by_id = {}
+        for wd in (older or {}).get("workspaces") or []:
+            if isinstance(wd, dict) and isinstance(wd.get("id"), str):
+                by_id[wd["id"]] = wd
+        names = []
+        for wd in bad:
+            source = by_id.get(wd.get("id")) if isinstance(
+                wd.get("id"), str) else None
+            tds = source.get("terminals") if source else None
+            wd["terminals"] = tds if isinstance(tds, list) else []
+            names.append(str(wd.get("name") or "a workspace"))
+            self._audit(f"LOAD-FAIL workspace {wd.get('id')!r} terminals "
+                        f"unusable -> "
+                        + (f"{len(wd['terminals'])} from {prev.name}"
+                           if source else "none"))
+        where = [f"the original file as {bak.name}"] if bak else []
+        if kept:
+            where.append(f"the previous copy as {kept.name}")
+        self.load_notice = (
+            "AI Hive could not read the agents of "
+            + ", ".join(names) + f" in its saved session ({self.path.name}),"
+            f" so it restored them from the previous copy ({prev.name}) "
+            "where it could. Everything else loaded as saved."
+            + self._kept_text(where))
+        return normalize_session(primary, self._audit)
 
     def load(self) -> dict:
         """The saved session, or {}. Never raises (module docstring)."""
@@ -214,6 +260,8 @@ class SessionStore:
     def _load(self) -> dict:
         primary, why = self._read(self.path)
         if not why and primary is not None:
+            if self._bad_agent_lists(primary):
+                return self._patch_agent_lists(primary)
             return normalize_session(primary, self._audit)
         prev = self.path.with_suffix(".json.1")
         bak = None

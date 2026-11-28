@@ -88,6 +88,7 @@ def test_self_update():
             self.remote_log, self.merge_rc = remote_log, merge_rc
             self.deps_changed, self.pip_rc = deps_changed, pip_rc
             self.delay = delay
+            self.disk_rc = 0
             self.calls = []
 
         def __call__(self, argv, timeout=0):
@@ -121,6 +122,8 @@ def test_self_update():
                     return (0, "")
                 return (self.merge_rc, "error: Your local changes would be "
                                        "overwritten by merge")
+            if cmd[0] == "diff" and len(cmd) == 5:   # the files on disk
+                return (self.disk_rc, "")
             if cmd[0] == "diff":
                 return (1 if self.deps_changed else 0, "")
             return (0, "")
@@ -276,6 +279,13 @@ def test_self_update():
     check("pending-install: a refused merge leaves no marker",
           not r.ok and marker_of(d) == {}
           and not any(c[0] == "py.exe" for c in g.calls), marker_of(d))
+    d = marked_repo()
+    g = FakeGit(str(d), deps_changed=True, merge_rc=1)
+    g.disk_rc = 1
+    r = self_update.apply(g, g.repo, python="py.exe")
+    check("pending-install: a failed merge that still wrote the new "
+          "requirements to disk keeps the marker, owed for the old HEAD",
+          not r.ok and marker_of(d).get("owed") == "abc123", marker_of(d))
     d = marked_repo()
     g = FakeGit(str(d))
     r = self_update.apply(g, g.repo, python="py.exe")

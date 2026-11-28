@@ -436,7 +436,9 @@ except Exception as e:
         "in this folder, or run:\n"
         "    .venv\\Scripts\\python.exe main.py\n\n"
         "To (re)install dependencies:\n"
-        "    .venv\\Scripts\\python.exe -m pip install -r requirements.txt")
+        "    .venv\\Scripts\\python.exe -m pip install -r requirements.txt"
+        + (f"\n\nThe full error is in:\n{_log}"
+           if (_log := _write_startup_log(e)) else ""))
 
 
 # The launch runs no git: AI Hive updates itself in the background once the

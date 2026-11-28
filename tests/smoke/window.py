@@ -3505,15 +3505,28 @@ def test_session_load_recovery():
     check("load-recover: ...and so is a list with no usable workspace in it",
           raised is None and got.get("workspaces") == [{"name": "Prev"}]
           and "workspaces has no usable entry" in log_of(sp), got)
-    for bad_tds, why_tds in (("null", "terminals is NoneType"),
-                             ("[null, 1]", "terminals has no usable entry")):
-        sp.write_text('{"version": 6, "workspaces": [{"name": "W", '
-                      '"terminals": %s}]}' % bad_tds, encoding="utf-8")
-        got, raised = load(SessionStore(path=sp))
-        check(f"load-recover: a workspace whose agent list is {bad_tds} is "
-              "a failed load, so the previous copy's agents survive",
-              raised is None and got.get("workspaces") == [{"name": "Prev"}]
-              and why_tds in log_of(sp), (got, log_of(sp)))
+    prev_body = ('{"version": 6, "workspaces": [{"id": "a", "name": "W", '
+                 '"terminals": [{"name": "Old agent"}]}, {"name": "Prev"}]}')
+    for bad_tds in ("null", "[null, 1]"):
+        sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
+        sp.write_text('{"version": 6, "workspaces": [{"id": "a", "name": "W",'
+                      ' "terminals": %s}, {"id": "b", "name": "New", '
+                      '"terminals": [{"name": "New agent"}]}]}' % bad_tds,
+                      encoding="utf-8")
+        bad_store = SessionStore(path=sp)
+        got, raised = load(bad_store)
+        wss = got.get("workspaces") or []
+        check(f"load-recover: a workspace whose agent list is {bad_tds} gets "
+              "its agents back from the previous copy, and everything else "
+              "loads as saved",
+              raised is None and [w.get("name") for w in wss] == ["W", "New"]
+              and wss[0]["terminals"] == [{"name": "Old agent"}]
+              and wss[1]["terminals"] == [{"name": "New agent"}]
+              and "agents of W" in bad_store.load_notice
+              and "terminals unusable -> 1 from session.json.1"
+              in log_of(sp) and not sp.exists(), (got, log_of(sp)[-300:]))
+    sp.with_suffix(".json.1").write_text(
+        '{"version": 6, "workspaces": [{"name": "Prev"}]}', encoding="utf-8")
     sp.write_text('{"version": "%s"}' % ("9" * 5000), encoding="utf-8")
     got, raised = load(SessionStore(path=sp))
     check("load-recover: a quoted version past Python's digit limit is a "
@@ -3554,12 +3567,23 @@ def test_session_load_recovery():
         {"name": "Bad", "terminals": ""}]}), encoding="utf-8")
     sal_store = SessionStore(path=salvage)
     got, raised = load(sal_store)
-    check("load-recover: with no earlier copy, the readable workspaces of a "
-          "wrong-shaped file are restored and the file is archived",
+    check("load-recover: with no earlier copy, a bad agent list is emptied "
+          "and the rest restored, the file archived",
           raised is None and got.get("version") == 6
           and [w["name"] for w in got.get("workspaces", [])] == ["Good", "Bad"]
           and got["workspaces"][1]["terminals"] == []
           and (salvage.parent / "session.json.bak").is_file()
+          and "agents of Bad" in sal_store.load_notice
+          and "terminals unusable -> none" in log_of(salvage),
+          (got, sal_store.load_notice))
+    salvage.write_text(_json.dumps({"version": 6, "ui": {"tooltips": False},
+                                    "workspaces": "x"}), encoding="utf-8")
+    sal_store = SessionStore(path=salvage)
+    got, raised = load(sal_store)
+    check("load-recover: ...and a wrong-shaped file with no earlier copy "
+          "keeps the settings it can read",
+          raised is None and got.get("ui") == {"tooltips": False}
+          and got.get("workspaces") == []
           and "parts it could read" in sal_store.load_notice
           and "LOAD-SALVAGE" in log_of(salvage), (got, sal_store.load_notice))
 
