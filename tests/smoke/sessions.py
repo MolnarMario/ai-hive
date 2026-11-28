@@ -3431,6 +3431,9 @@ def test_grok_one_resume_per_folder():
           "its child launched in",
           agents["G2"] in mgr.folder_mates(agents["G1"]),
           [m.spec.name for m in mgr.folder_mates(agents["G1"])])
+    check("grok-folder: ...and does not claim the folder it moved to",
+          agents["G2"] not in mgr.folder_mates(pair[1]),
+          [m.spec.name for m in mgr.folder_mates(pair[1])])
     agents["G2"].spec.cwd = SCRATCH_CWD
     check("grok-folder: cards whose --cwd names one folder are folder-mates",
           a2 in mgr.folder_mates(a1) and pair[0] in mgr.folder_mates(a1)
@@ -3629,6 +3632,18 @@ def test_gemini_pin_attribution():
         check("gemini-attr: ...the switched-to chat counts once its file is "
               "written", cs.spec.session_id == c_b, cs.spec.session_id)
         cs.worker._set_state(WorkerState.DEAD)
+
+        # Stop pressed, child not gone yet: it is still writing, so a switch
+        # in those seconds is still picked up
+        st_new = "cccccccc-0000-4000-8000-000000000007"
+        st, st_dir = ended_card("stopping", minted)
+        st.worker._set_state(WorkerState.STOPPING)
+        _gemini_fixture(store, {st_new: (_time.time() - 0.5, [str(st_dir)])},
+                        {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a card whose Stop is still pending is reconciled",
+              st.spec.session_id == st_new, st.spec.session_id)
+        st.worker._set_state(WorkerState.DEAD)
 
         # Restart: the old child's last writes, just before the new child
         # starts, are not the new run's

@@ -742,6 +742,7 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
     providers.forget_claude()
     _emit(on_event, "output", text or "")
 
+    probed = providers.native_claude_fingerprint(launcher)
     vrc, vtext = runner([launcher, "--version"], cli_update.CHECK_TIMEOUT_S)
     after = cli_update.parse_version(vtext) if vrc == 0 else ""
     # A refused build stays on disk (the native installer owns that file),
@@ -750,7 +751,8 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
     if not after:
         detail = _install_failure(rc, text, launcher)
         if (os.path.isfile(launcher)
-                and not providers.reject_native_claude(launcher)):
+                and not providers.reject_native_claude(launcher,
+                                                       probed=probed)):
             detail += _UNSAVED_REFUSAL
         return Result(False, "migrate", before=before, detail=detail)
     if before and cli_update.version_tuple(after) < \
@@ -758,12 +760,13 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
         detail = (f"the native install is {after}, older than the {before} "
                   f"you already had, so it was not adopted")
         if (os.path.isfile(launcher)
-                and not providers.reject_native_claude(launcher, after)):
+                and not providers.reject_native_claude(launcher, after,
+                                                       probed=probed)):
             detail += _UNSAVED_REFUSAL
         return Result(False, "migrate", before=before, after=after,
                       detail=detail)
     verified_note = ""
-    if not providers.clear_rejected_native_claude(launcher):
+    if not providers.clear_rejected_native_claude(launcher, probed=probed):
         verified_note = ("AI Hive could not remove its earlier refusal of "
                          "this build, so after a restart it may launch the "
                          "install you had")

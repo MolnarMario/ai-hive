@@ -1680,6 +1680,21 @@ def test_cli_native_migration():
                   and "—" not in _result_text(out), _result_text(out))
         providers.clear_rejected_native_claude()
 
+        # the native updater replaces the file while the probe runs: the
+        # refusal is the probed build's, never the replacement's
+        class _Swapped(_FakeInstall):
+            def __call__(self, argv, timeout=0):
+                if argv[-1] == "--version":
+                    Path(native_exe).write_text("native, swapped mid-probe",
+                                                encoding="utf-8")
+                return super().__call__(argv, timeout)
+        out = cli_install.migrate(_Swapped(lands={native_exe: "2.1.200"}),
+                                  launcher=native_exe, before="2.1.224")
+        check("cli-install: a file replaced during the probe is not refused "
+              "in the probed build's place",
+              not out.ok and cli_update._canonical(providers.resolve_claude())
+              == native_canon, (out, providers.resolve_claude()))
+
         out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),
                                   launcher=native_exe, before="2.1.224")
         providers.shutil.which = lambda name: winget_exe

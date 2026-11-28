@@ -93,14 +93,16 @@ def _cli_folder(spec, cwd: str | None = None) -> str:
 
 
 def _mate_folders(agent) -> set:
-    """Folder keys `agent` holds a conversation in: where its spec points
-    now and, once a child of it has started, where that child launched."""
-    keys = {_folder_key(_cli_folder(agent.spec))}
+    """Folder keys `agent` holds a conversation in. Once a child of it has
+    run this launch, that is the folder the child launched in, even if the
+    card's workspace moved since; otherwise where its spec points."""
     launched = getattr(agent, "_launch_cwd", "")
-    if launched and launched != agent.spec.cwd:
-        keys.add(_folder_key(_cli_folder(agent.spec, launched)))
-    keys.discard("")
-    return keys
+    if launched and (agent.is_running()
+                     or getattr(agent, "_started_this_run", False)):
+        key = _folder_key(_cli_folder(agent.spec, launched))
+    else:
+        key = _folder_key(_cli_folder(agent.spec))
+    return {key} if key else set()
 
 
 # How long after a Gemini card's child exits live sync keeps reconciling its
@@ -998,7 +1000,8 @@ class WorkspaceManager(QObject):
             if len(g_group) != 1:
                 continue  # multi-agent folder: correlation is unsafe
             a = g_group[0]
-            if a.is_running():
+            if a.is_running() or a.status is AgentStatus.STOPPING:
+                # a child asked to stop is still writing: no cutoff yet
                 until = 0.0
             elif (a._run_ended_at >= a._run_started_at > 0
                   and time.time() - a._run_ended_at <= GEMINI_FINAL_SYNC_S):

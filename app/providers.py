@@ -337,16 +337,28 @@ def _same_fingerprint(rec, fp: dict) -> bool:
             and rec.get("mtime_ns") == fp["mtime_ns"])
 
 
-def reject_native_claude(path: str, version: str = "") -> bool:
+def native_claude_fingerprint(path: str) -> dict | None:
+    """The file identity a refusal or verification is recorded against.
+    Taken BEFORE the version probe, so a file replaced meanwhile is not
+    judged by the build that was probed."""
+    return _file_fingerprint(path)
+
+
+def reject_native_claude(path: str, version: str = "",
+                         probed: dict | None = None) -> bool:
     """Record `path` as a native build a migration refused, so
     `resolve_claude` skips it until the file changes or a later migration
     verifies. This process skips it either way; False when the record for
-    later launches could not be written."""
+    later launches could not be written. With `probed` (the fingerprint
+    taken before the probe), a file replaced since is left alone: it is not
+    the build that was refused."""
     global _REJECTED_NATIVE, _VERIFIED_NATIVE
     record = _rejected_native_record_path()
     fp = _file_fingerprint(path)
     if fp is None:
         return False
+    if probed is not None and not _same_fingerprint(probed, fp):
+        return True
     fp["version"] = version or ""
     _REJECTED_NATIVE = dict(fp)
     _VERIFIED_NATIVE = None
@@ -363,13 +375,18 @@ def reject_native_claude(path: str, version: str = "") -> bool:
     return True
 
 
-def clear_rejected_native_claude(path: str = "") -> bool:
+def clear_rejected_native_claude(path: str = "",
+                                 probed: dict | None = None) -> bool:
     """A migration verified the native build at `path`: stop skipping it.
     This process stops either way; False when the saved refusal could not
-    be removed, so a later launch may still skip the file."""
+    be removed, so a later launch may still skip the file. With `probed`,
+    only the build that was probed counts as verified."""
     global _REJECTED_NATIVE, _VERIFIED_NATIVE
     _REJECTED_NATIVE = None
-    _VERIFIED_NATIVE = _file_fingerprint(path) if path else None
+    fp = _file_fingerprint(path) if path else None
+    if fp is not None and probed is not None and not _same_fingerprint(probed, fp):
+        fp = None
+    _VERIFIED_NATIVE = fp
     record = _rejected_native_record_path()
     if record:
         try:
