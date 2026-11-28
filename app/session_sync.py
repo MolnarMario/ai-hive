@@ -157,10 +157,20 @@ def gemini_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli")
 
 
+def _gemini_last_path() -> str:
+    return os.path.join(gemini_dir(), "cache", "last_conversations.json")
+
+
+def gemini_folder_last(cwd: str) -> str | None:
+    """The conversation Gemini's last_conversations.json records for `cwd`,
+    or None. Never raises."""
+    return _gemini_folder_last(os.path.normpath(cwd).lower()) if cwd else None
+
+
 def _gemini_folder_last(norm_cwd: str) -> str | None:
     """The conversation Gemini's last_conversations.json records for this
     folder (the normalized, lower-cased path), or None. Never raises."""
-    last_path = os.path.join(gemini_dir(), "cache", "last_conversations.json")
+    last_path = _gemini_last_path()
     try:
         with open(last_path, "r", encoding="utf-8") as fh:
             last_map = json.load(fh)
@@ -257,7 +267,8 @@ def best_gemini_recovery_id(cwd: str, exclude=()) -> str | None:
 
 
 def get_gemini_live_session(cwd: str, exclude=(), since: float = 0.0,
-                            until: float = 0.0) -> str | None:
+                            until: float = 0.0,
+                            launch_last: str | None = None) -> str | None:
     """Read the active Gemini session id for `cwd` from last_conversations.json
     or the newest conversation attributed to `cwd`, skipping any session_id
     in `exclude`. None when nothing is attributed to the folder: the caller
@@ -266,18 +277,31 @@ def get_gemini_live_session(cwd: str, exclude=(), since: float = 0.0,
     `since` (the card's launch) and `until` (when its run ended) keep only
     conversations written during that run. Without that, a brand-new chat
     whose metadata Gemini has not written yet drops out and an OLDER
-    attributed chat would win; a card closed in that window would save it."""
+    attributed chat would win; a card closed in that window would save it.
+    The slack is on the launch side only: nothing written after the child
+    exited came from it. A switch to an existing chat can leave its file
+    untouched, so the folder's cache entry also counts as written when the
+    cache changed during the run and names a different conversation than
+    at launch (`launch_last`)."""
     norm_cwd = os.path.normpath(cwd).lower() if cwd else ""
     if not norm_cwd:
         return None
     ex = set(exclude or ())
-    trans = {sid: mt for sid, mt in list_gemini_transcripts(cwd).items()
-             if sid not in ex
-             and (not since or mt >= since - _START_SLACK)
-             and (not until or mt <= until + _START_SLACK)}
+    attributed = {sid: mt for sid, mt in list_gemini_transcripts(cwd).items()
+                  if sid not in ex}
     last_sid = _gemini_folder_last(norm_cwd)
     if last_sid in ex:
         last_sid = None
+    if since and last_sid and last_sid != launch_last and last_sid in attributed:
+        try:
+            cache_mt = os.path.getmtime(_gemini_last_path())
+        except OSError:
+            cache_mt = 0.0
+        if cache_mt >= since - _START_SLACK and (not until or cache_mt <= until):
+            attributed[last_sid] = max(attributed[last_sid], cache_mt)
+    trans = {sid: mt for sid, mt in attributed.items()
+             if (not since or mt >= since - _START_SLACK)
+             and (not until or mt <= until)}
 
     if last_sid and last_sid in trans:
         last_mt = trans[last_sid]

@@ -1590,6 +1590,25 @@ def test_cli_native_migration():
                   cli_update._canonical(providers.resolve_claude())
                   == cli_update._canonical(str(other_dir / "claude.exe")),
                   providers.resolve_claude())
+            # .local\bin reached through a junction is the same refused file
+            alias = tmp / "alias-bin"
+            aliased = True
+            try:
+                import _winapi
+                _winapi.CreateJunction(str(Path(native_exe).parent),
+                                       str(alias))
+            except (ImportError, OSError):
+                aliased = False
+            os.environ["PATH"] = os.pathsep.join([str(alias), str(other_dir)])
+            providers.forget_claude()
+            check("cli-install: ...also when PATH reaches the refused file "
+                  "through a junction",
+                  (not aliased)
+                  or cli_update._canonical(providers.resolve_claude())
+                  == cli_update._canonical(str(other_dir / "claude.exe")),
+                  providers.resolve_claude())
+            if aliased:
+                os.rmdir(alias)          # the junction only, never its target
             os.environ["PATH"] = str(Path(native_exe).parent)
             providers.forget_claude()
             check("cli-install: ...and with no other install the refused "
@@ -1598,6 +1617,35 @@ def test_cli_native_migration():
                   == native_canon, providers.resolve_claude())
         finally:
             os.environ["PATH"] = real_path
+
+        # a refusal whose record can't be written still holds in this
+        # process, and the panel says a restart may not keep it
+        providers.clear_rejected_native_claude()
+        providers.shutil.which = lambda name: winget_exe
+        providers.forget_claude()
+        real_local = os.environ.get("LOCALAPPDATA")
+        blocker = tmp / "not-a-folder"
+        blocker.write_text("x", encoding="utf-8")
+        os.environ["LOCALAPPDATA"] = str(blocker)
+        try:
+            out = cli_install.migrate(
+                _FakeInstall(lands={native_exe: "2.1.200"}),
+                launcher=native_exe, before="2.1.224")
+            check("cli-install: an unsaved refusal still keeps the install "
+                  "you had, and says it was not saved",
+                  not out.ok and "could not save" in out.detail
+                  and providers.resolve_claude() == winget_exe,
+                  (out, providers.resolve_claude()))
+        finally:
+            if real_local is None:
+                os.environ.pop("LOCALAPPDATA", None)
+            else:
+                os.environ["LOCALAPPDATA"] = real_local
+        providers.clear_rejected_native_claude()
+        providers.shutil.which = lambda name: winget_exe
+        providers.forget_claude()
+        out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),
+                                  launcher=native_exe, before="2.1.224")
         providers.shutil.which = lambda name: winget_exe
         providers.forget_claude()
         Path(native_exe).write_text("native, updated by its own updater",

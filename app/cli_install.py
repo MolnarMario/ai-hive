@@ -748,15 +748,20 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
     # and resolve_claude picks the native launcher first. Recording it keeps
     # the install the user had selected until a native build verifies.
     if not after:
-        providers.reject_native_claude(launcher)
-        return Result(False, "migrate", before=before,
-                      detail=_install_failure(rc, text, launcher))
+        detail = _install_failure(rc, text, launcher)
+        if (os.path.isfile(launcher)
+                and not providers.reject_native_claude(launcher)):
+            detail += _UNSAVED_REFUSAL
+        return Result(False, "migrate", before=before, detail=detail)
     if before and cli_update.version_tuple(after) < \
             cli_update.version_tuple(before):
-        providers.reject_native_claude(launcher, after)
+        detail = (f"the native install is {after}, older than the {before} "
+                  f"you already had, so it was not adopted")
+        if (os.path.isfile(launcher)
+                and not providers.reject_native_claude(launcher, after)):
+            detail += _UNSAVED_REFUSAL
         return Result(False, "migrate", before=before, after=after,
-                      detail=f"the native install is {after}, older than the "
-                             f"{before} you already had, so it was not adopted")
+                      detail=detail)
     providers.clear_rejected_native_claude()
     path_added = False
     if path_updater is not None:
@@ -766,6 +771,12 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
             path_added = False
     return Result(True, "migrate", before=before, after=after,
                   path_added=path_added)
+
+
+# appended when the refusal could not be saved for later launches: this
+# session keeps the old install, but a restart could pick the native file
+_UNSAVED_REFUSAL = (" (AI Hive could not save this refusal, so after a "
+                    "restart it may launch the native build)")
 
 
 def _install_failure(rc: int, text, launcher: str) -> str:

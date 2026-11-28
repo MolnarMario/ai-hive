@@ -76,6 +76,11 @@ def _event_ts(rec: dict) -> float:
     return float(ts) if isinstance(ts, (int, float)) and ts > 0 else time.time()
 
 
+# How long after a Gemini card's child exits live sync keeps reconciling its
+# pin (only against conversations written before the exit).
+GEMINI_FINAL_SYNC_S = 60.0
+
+
 def _folder_key(cwd: str) -> str:
     """`cwd` compared as a Windows folder: case, separators and a trailing
     slash don't make it a different one. "" for no folder."""
@@ -966,17 +971,19 @@ class WorkspaceManager(QObject):
             a = g_group[0]
             if a.is_running():
                 until = 0.0
-            elif a._run_ended_at > a._run_end_synced:
-                # once more after the run ends, covering a conversation switch
-                # in the seconds between the last tick and Stop
+            elif (a._run_ended_at >= a._session_started > 0
+                  and time.time() - a._run_ended_at <= GEMINI_FINAL_SYNC_S):
+                # a while longer after the run ends, covering a conversation
+                # switch between the last tick and Stop and metadata Gemini
+                # writes late. The window still ends at the exit, so nothing
+                # written after it can win.
                 until = a._run_ended_at
-                a._run_end_synced = a._run_ended_at
             else:
                 continue
             exclude = self.sibling_session_ids(a)
             live_sid = session_sync.get_gemini_live_session(
                 a.spec.cwd, exclude=exclude, since=a._session_started,
-                until=until)
+                until=until, launch_last=a._gemini_launch_last)
             if live_sid and live_sid != a.spec.session_id:
                 changed.append((a.id, a.spec.session_id, live_sid))
                 a.spec.session_id = live_sid

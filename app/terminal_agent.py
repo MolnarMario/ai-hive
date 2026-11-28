@@ -680,7 +680,10 @@ class TerminalAgent(QObject):
         # start). A Gemini card's pin is reconciled once more after it, so a
         # conversation switch just before Stop is not lost.
         self._run_ended_at = 0.0
-        self._run_end_synced = 0.0
+        # the conversation Gemini's folder cache named when this run began,
+        # so live sync can tell a switch made during the run from a stale
+        # entry (session_sync.get_gemini_live_session)
+        self._gemini_launch_last = None
         self._disposing = False       # teardown in progress (suppress retry)
         # why this agent may not start yet: its lane (git worktree) is being
         # created or repaired, or could not be restored. "" = free to start.
@@ -1026,6 +1029,7 @@ class TerminalAgent(QObject):
             # new id once Codex has written the session metadata.
             self.spec.session_id = ""
         self._session_started = time.time()
+        self._stamp_gemini_launch()
         self._note_conversation(launch=True)
         self.worker.start()
         # resume + verify are one-shot restore aids: a manual restart later is
@@ -1096,6 +1100,12 @@ class TerminalAgent(QObject):
         self.spec.resume = False  # start() mints the new pin
         # the restored snapshot is the never-used TUI: the new one replaces it
         self.begin_fresh_screen()
+
+    def _stamp_gemini_launch(self) -> None:
+        if self.spec.provider == "gemini":
+            from . import session_sync
+            self._gemini_launch_last = session_sync.gemini_folder_last(
+                self.spec.cwd)
 
     def _mates(self) -> list:
         """Other agents of this provider in this folder, [] when unwired."""
@@ -1317,11 +1327,17 @@ class TerminalAgent(QObject):
         self._pending_submits.clear()
         self._cancel_reflow()
         self._reset_to_launch_defaults()
+        # a restart is a fresh session, so a restore's pending resume goes:
+        # left armed, a Grok card ran `--continue` into a folder-mate's chat
+        # and a Claude one `--resume` of the id minted below
+        self.spec.resume = False
+        self._verify_resume_target = False
         if self.spec.provider in ("claude", "gemini"):  # deliberate fresh session
             self.spec.session_id = str(uuid.uuid4())
         elif self.spec.provider == "openai":
             self.spec.session_id = ""  # Codex chooses its own new thread id
         self._session_started = time.time()
+        self._stamp_gemini_launch()
         self._note_conversation(launch=True)
         # a restart is a fresh conversation: the next reply worth stamping is
         # the next one somebody asks for (see _note_submit)

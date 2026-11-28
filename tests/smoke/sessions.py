@@ -3404,6 +3404,18 @@ def test_grok_one_resume_per_folder():
     pair[1].start()
     check("grok-folder: a folder-mate whose spawn failed leaves the resume "
           "to the next card", "--continue" in seen["Works"], seen)
+
+    # Restart is a fresh session: a restore's armed resume must not ride
+    # along into worker.restart(), which skips start()'s guard
+    pair[0].spec.resume, pair[0]._verify_resume_target = True, True
+    restarted = []
+    pair[0].worker.restart = (
+        lambda a=pair[0]: restarted.append(a.spec.effective_args()))
+    pair[0].restart()
+    check("grok-folder: Restart drops a pending resume, so it never runs "
+          "--continue into the folder-mate's chat",
+          restarted and "--continue" not in restarted[0]
+          and pair[0].spec.resume is False, restarted)
     shutil.rmtree(other, ignore_errors=True)
     shutil.rmtree(third, ignore_errors=True)
 
@@ -3525,9 +3537,74 @@ def test_gemini_pin_attribution():
                                 w_out: (now + 60, [str(win)])},
                         {str(win): w_out})
         mgr.sync_live_sessions()
-        check("gemini-attr: ...and only once: later outside activity leaves "
-              "the stopped card's pin alone", w.spec.session_id == w_switch,
+        check("gemini-attr: ...and later outside activity leaves the "
+              "stopped card's pin alone", w.spec.session_id == w_switch,
               w.spec.session_id)
+
+        def ended_card(name, pin, ran_for=30.0):
+            """A Gemini card in its own folder whose run just ended."""
+            d = tmp / name
+            d.mkdir()
+            c = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, name,
+                                                   cwd=str(d), pty=True),
+                                 autostart=False)
+            c.spec.session_id = pin
+            c._session_started = _time.time() - ran_for
+            c.worker._set_state(WorkerState.RUNNING)
+            return c, d
+
+        # metadata Gemini writes after the first post-exit pass still counts
+        l_new = "cccccccc-0000-4000-8000-000000000001"
+        late, late_dir = ended_card("late", minted)
+        _gemini_fixture(store, {l_new: (_time.time() - 2, None)}, {})
+        late.worker._set_state(WorkerState.DEAD)
+        mgr.sync_live_sessions()
+        _gemini_fixture(store, {l_new: (_time.time() - 2, [str(late_dir)])},
+                        {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: metadata that lands after the card exits is "
+              "still reconciled", late.spec.session_id == l_new,
+              late.spec.session_id)
+
+        # an outside Gemini writing just after the exit never wins
+        e_old = "cccccccc-0000-4000-8000-000000000002"
+        e_ext = "cccccccc-0000-4000-8000-000000000003"
+        ex_card, ex_dir = ended_card("exited", e_old)
+        _gemini_fixture(store, {e_old: (_time.time() - 20, [str(ex_dir)])}, {})
+        ex_card.worker._set_state(WorkerState.DEAD)
+        _gemini_fixture(store, {
+            e_old: (_time.time() - 20, [str(ex_dir)]),
+            e_ext: (ex_card._run_ended_at + 1.5, [str(ex_dir)])}, {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a conversation written just after the exit is "
+              "not the card's", ex_card.spec.session_id == e_old,
+              ex_card.spec.session_id)
+
+        # a switch to an existing chat moves the folder's cache entry, not
+        # necessarily the chat's file; a stale, unchanged entry stays out
+        c_a = "cccccccc-0000-4000-8000-000000000004"
+        c_b = "cccccccc-0000-4000-8000-000000000005"
+        cs_dir = tmp / "cache-switch"
+        cs_dir.mkdir()
+        old_files = {c_a: (now - 500, [str(cs_dir)]),
+                     c_b: (now - 400, [str(cs_dir)])}
+        _gemini_fixture(store, old_files, {str(cs_dir): c_a})
+        cs = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Cache",
+                                                cwd=str(cs_dir), pty=True),
+                              autostart=False)
+        cs.spec.session_id = minted
+        cs._session_started = _time.time() - 5
+        cs._stamp_gemini_launch()
+        cs.worker._set_state(WorkerState.RUNNING)
+        mgr.sync_live_sessions()
+        check("gemini-attr: the cache entry from before launch is no "
+              "evidence", cs.spec.session_id == minted, cs.spec.session_id)
+        _gemini_fixture(store, old_files, {str(cs_dir): c_b})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a cache switch made during the run is adopted "
+              "though the chat's file is old", cs.spec.session_id == c_b,
+              cs.spec.session_id)
+        cs.worker._set_state(WorkerState.DEAD)
 
         # missing-pin recovery: the pin is gone, only the bare one is left
         _gemini_fixture(store, {s_bare: (now, None)}, {})

@@ -298,8 +298,13 @@ def native_claude_path() -> str:
 
 
 def _same_file_path(a: str, b: str) -> bool:
-    return (os.path.normcase(os.path.abspath(a))
-            == os.path.normcase(os.path.abspath(b)))
+    """One file, however it is spelled or reached (a junction or symlink on
+    PATH leads to the same file)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return (os.path.normcase(os.path.abspath(a))
+                == os.path.normcase(os.path.abspath(b)))
 
 
 def _rejected_native_record_path() -> str:
@@ -319,15 +324,25 @@ def _file_fingerprint(path: str) -> dict | None:
             "size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
+# the refusal this process made, so it holds even when the record file
+# could not be written (that only costs the next launch)
+_REJECTED_NATIVE: dict | None = None
+
+
 def reject_native_claude(path: str, version: str = "") -> bool:
     """Record `path` as a native build a migration refused, so
     `resolve_claude` skips it until the file changes or a later migration
-    verifies. False when the record could not be written."""
+    verifies. This process skips it either way; False when the record for
+    later launches could not be written."""
+    global _REJECTED_NATIVE
     record = _rejected_native_record_path()
     fp = _file_fingerprint(path)
-    if not record or fp is None:
+    if fp is None:
         return False
     fp["version"] = version or ""
+    _REJECTED_NATIVE = dict(fp)
+    if not record:
+        return False
     tmp = record + ".tmp"
     try:
         os.makedirs(os.path.dirname(record), exist_ok=True)
@@ -341,6 +356,8 @@ def reject_native_claude(path: str, version: str = "") -> bool:
 
 def clear_rejected_native_claude() -> None:
     """A migration verified the native build: stop skipping it."""
+    global _REJECTED_NATIVE
+    _REJECTED_NATIVE = None
     record = _rejected_native_record_path()
     if record:
         try:
@@ -353,20 +370,21 @@ def native_claude_rejected(path: str) -> bool:
     """True when `path` is, byte for byte as far as size and mtime tell,
     the native build a migration refused. A file the native updater has
     replaced since is a new candidate."""
-    record = _rejected_native_record_path()
-    if not record:
-        return False
-    try:
-        with open(record, "r", encoding="utf-8") as fh:
-            rec = json.load(fh)
-    except (OSError, ValueError):
-        return False
-    if not isinstance(rec, dict):
-        return False
     fp = _file_fingerprint(path)
-    return (fp is not None and rec.get("path") == fp["path"]
-            and rec.get("size") == fp["size"]
-            and rec.get("mtime_ns") == fp["mtime_ns"])
+    if fp is None:
+        return False
+    records = [_REJECTED_NATIVE]
+    record = _rejected_native_record_path()
+    if record:
+        try:
+            with open(record, "r", encoding="utf-8") as fh:
+                records.append(json.load(fh))
+        except (OSError, ValueError):
+            pass
+    return any(isinstance(rec, dict) and rec.get("path") == fp["path"]
+               and rec.get("size") == fp["size"]
+               and rec.get("mtime_ns") == fp["mtime_ns"]
+               for rec in records)
 
 
 def _claude_on_path() -> str:
