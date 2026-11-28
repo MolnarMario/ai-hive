@@ -2773,7 +2773,8 @@ def test_integrator_prompt_project_neutral():
     check("integ-neutral: a clean review, passing tests on the merged head "
           "and --match-head-commit gate every merge, doc or no doc",
           "Whatever the doc says, merge only your own pull request, only "
-          "after a clean GPT-6.2-Sol review and passing tests on the head "
+          "after a clean GPT-6.2-Sol review at high effort and passing "
+          "tests on the head "
           "you merge or the commit your checklist counts as tested" in prompt
           and "--match-head-commit" in prompt
           and "If dev moved since you tested" in prompt, prompt)
@@ -4957,6 +4958,8 @@ def test_task_done_waits_for_the_user():
               and "never one side whole" in prompt
               and "Never rebase" in prompt
               and "model=gpt-6.2-sol" in prompt
+              # a config-pinned review_model would override model
+              and "review_model=gpt-6.2-sol" in prompt
               and "model_reasoning_effort=high" in prompt
               and "sandbox_mode=read-only" in prompt
               # the lane settings pre-approve exactly this wording

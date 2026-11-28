@@ -56,7 +56,7 @@ every other lane in the batch waits.
    Never rebase.
 3. Run the area tests (Testing policy above).
 4. Review everything the lane adds:
-   `codex review --base origin/main -c model=gpt-6.2-sol -c model_reasoning_effort=high -c sandbox_mode=read-only`.
+   `codex review --base origin/main -c model=gpt-6.2-sol -c review_model=gpt-6.2-sol -c model_reasoning_effort=high -c sandbox_mode=read-only`.
    Run it exactly as written, as a command of its own. AI Hive
    pre-approves only this exact text. Anything added to it goes to Claude
    Code's auto-mode check, which blocks it as "Unsanctioned
@@ -70,6 +70,10 @@ every other lane in the batch waits.
    pre-approves that path, so expect a permission prompt for the user to
    answer. A reply where Sol
    says it couldn't read the diff is not a clean review.
+   AI Hive older than 0.60.7 pre-approved the GPT-6-Luna command
+   instead, and an agent keeps the allow rule it launched with. If this
+   exact command is refused, never fall back to Luna or reword it: leave
+   the flag off and ask the user to update AI Hive and restart your card.
 5. Commit a fix for every finding that holds up, rerun the area tests and
    review again, until Sol has nothing left that you accept as a real
    problem. If main moved meanwhile, merge it in again first.
@@ -155,7 +159,7 @@ batch of green lanes in separate areas can be larger.
    kept from each side, `Tested-commit: <full sha the suite ran on>` and
    the suite's `RESULT` line.
 8. Get the review from GPT-6.2-Sol at high effort:
-   `codex review --base origin/main -c model=gpt-6.2-sol -c model_reasoning_effort=high -c sandbox_mode=read-only`.
+   `codex review --base origin/main -c model=gpt-6.2-sol -c review_model=gpt-6.2-sol -c model_reasoning_effort=high -c sandbox_mode=read-only`.
    Run it as a command of its own, as lane agents do (step 4 of "Lane
    agents"): chained after a push or the suite, it gets blocked.
    Fix every finding that holds up, rerun the suite, push, update the PR

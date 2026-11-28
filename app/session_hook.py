@@ -96,7 +96,11 @@ _EDIT_TOOL_SET = set(EDIT_TOOLS.split("|"))
 # setting, and some (sandbox_mode, an mcp_servers command) undo the read-only
 # sandbox, so a prefix rule pre-approved running anything at all. A lane on
 # another base, or a reworded command, gets the ordinary permission check.
-LANE_REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c model_reasoning_effort=high"
+# review_model too: Codex reviews with review_model when one is set (a
+# user or project config may pin another model), and only falls back to
+# model otherwise.
+LANE_REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
+                     " -c model_reasoning_effort=high"
                      " -c sandbox_mode=read-only")
 LANE_REVIEW_COMMANDS = tuple(
     f"codex review --base {base} {LANE_REVIEW_FLAGS}"

@@ -77,7 +77,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     user's working copy, which a pull could change under their editor or
     dev server, so without the doc the integrator leaves it alone. Doc or
     no doc, it merges only its own pull request, only after a clean
-    GPT-6.2-Sol review and passing tests on the head it merges (or the
+    GPT-6.2-Sol review at high effort and passing tests on the head it
+    merges (or the
     commit a checklist counts as tested, as AI Hive's does for a README-only
     count commit), and only by `--match-head-commit` with a merge commit.
     A lane conflict (the red lane chip) is the integrator's to resolve,
@@ -139,7 +140,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"uncommitted changes). Otherwise leave it alone and tell the "
             f"user {base} moved, so they pull when they are ready. Whatever "
             f"the doc says, merge only your own pull request, only after a "
-            f"clean GPT-6.2-Sol review and passing tests on the head you "
+            f"clean GPT-6.2-Sol review at high effort and passing tests on "
+            f"the head you "
             f"merge or the commit your checklist counts as tested for it, "
             f"and only with a merge commit through "
             f"`gh pr merge --merge --match-head-commit <that head>`. If "
@@ -193,6 +195,7 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"cover what you changed. Then have GPT-6.2-Sol review everything "
             f"your lane adds, at high effort: `codex review --base "
             f"origin/{base} -c model=gpt-6.2-sol -c "
+            f"review_model=gpt-6.2-sol -c "
             f"model_reasoning_effort=high -c sandbox_mode=read-only`. Run "
             f"that review as written (with plain {base} in a repo with no "
             f"origin), as a command of its own, "
