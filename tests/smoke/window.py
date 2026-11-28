@@ -3238,6 +3238,7 @@ def test_review_fixes():
           any("wrote the docs" in t for t in tail), tail)
     # a note for one workspace never crosses onto another's board (distinct
     # project folders => distinct board.md files)
+    (tmp / "d").mkdir(exist_ok=True)   # the board never creates the folder
     ws_d = mgr.create_workspace("ScopeD", project_path=str(tmp / "d"))
     bridge._dispatch("log_activity", {"agent": "X", "message": "note for D"},
                      ws=ws_d.id)
