@@ -3427,8 +3427,9 @@ def test_session_load_recovery():
     sp.write_text(_json.dumps({
         "version": 6, "ui": None,
         "workspaces": [1, "x", None,
-                       {"name": "Kept", "terminals": [None, 3]},
-                       {"name": "Odd", "terminals": "nope"}]}),
+                       {"name": "Kept", "terminals": [None, 3, {}]},
+                       {"name": "Odd", "terminals": [],
+                        "project_path": ["x"], "id": 7, "layout": None}]}),
         encoding="utf-8")
     store = SessionStore(path=sp)
     got, raised = load(store)
@@ -3436,7 +3437,10 @@ def test_session_load_recovery():
           "and terminal entries are dropped, with audit lines",
           raised is None and got["ui"] == {}
           and [w["name"] for w in got["workspaces"]] == ["Kept", "Odd"]
-          and all(w["terminals"] == [] for w in got["workspaces"])
+          and got["workspaces"][0]["terminals"] == [{}]
+          and "project_path" not in got["workspaces"][1]
+          and "id" not in got["workspaces"][1]
+          and "layout" not in got["workspaces"][1]
           and "LOAD-SKIP" in log_of(sp) and sp.is_file()
           and not store.load_notice, (got, log_of(sp)))
     check("load-recover: a wrong-typed workspaces list becomes empty",
@@ -3501,6 +3505,15 @@ def test_session_load_recovery():
     check("load-recover: ...and so is a list with no usable workspace in it",
           raised is None and got.get("workspaces") == [{"name": "Prev"}]
           and "workspaces has no usable entry" in log_of(sp), got)
+    for bad_tds, why_tds in (("null", "terminals is NoneType"),
+                             ("[null, 1]", "terminals has no usable entry")):
+        sp.write_text('{"version": 6, "workspaces": [{"name": "W", '
+                      '"terminals": %s}]}' % bad_tds, encoding="utf-8")
+        got, raised = load(SessionStore(path=sp))
+        check(f"load-recover: a workspace whose agent list is {bad_tds} is "
+              "a failed load, so the previous copy's agents survive",
+              raised is None and got.get("workspaces") == [{"name": "Prev"}]
+              and why_tds in log_of(sp), (got, log_of(sp)))
     sp.write_text('{"version": "%s"}' % ("9" * 5000), encoding="utf-8")
     got, raised = load(SessionStore(path=sp))
     check("load-recover: a quoted version past Python's digit limit is a "
@@ -3527,6 +3540,17 @@ def test_session_load_recovery():
         look_win.close()
         app.processEvents()
     setup_application(app, {})
+    class RefusingStore(SessionStore):
+        def _archive(self, src, name):
+            raise PermissionError("access is denied")
+    sp.write_text("{broken", encoding="utf-8")
+    refusing = RefusingStore(path=sp)
+    got, raised = load(refusing)
+    check("load-recover: a folder Windows refuses during recovery still "
+          "opens AI Hive, with a notice and a LOAD-ERROR line",
+          raised is None and got == {} and "LOAD-ERROR PermissionError"
+          in log_of(sp) and "could not read the folder" in refusing.load_notice,
+          (got, refusing.load_notice))
     fresh = tmp / "fresh" / "session.json"
     store = SessionStore(path=fresh)
     check("load-recover: a first run (no files at all) is quiet",

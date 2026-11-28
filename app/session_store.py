@@ -53,6 +53,11 @@ def _as_version(value) -> "int | None":
     return None
 
 
+# workspace fields that must be text when present; a missing one takes the
+# reader's default (a new id, the home folder, the default layout)
+_WORKSPACE_TEXT_FIELDS = ("id", "name", "project_path", "layout")
+
+
 def normalize_session(data: dict, audit=None) -> dict:
     """`data` with the shape every reader assumes, changed in place. Invalid
     entries are dropped (each with an audit line), never raised on. Missing
@@ -75,6 +80,13 @@ def normalize_session(data: dict, audit=None) -> dict:
                 note(f"LOAD-SKIP workspace #{i} is {type(wd).__name__}, "
                      "not an object")
                 continue
+            # read as paths and names before the window exists: a list
+            # where a folder belongs would raise in os.path.isdir
+            for key in _WORKSPACE_TEXT_FIELDS:
+                if key in wd and not isinstance(wd[key], str):
+                    note(f"LOAD-SKIP workspace #{i} {key} is "
+                         f"{type(wd[key]).__name__}, not text")
+                    del wd[key]
             if "terminals" in wd:
                 tds = wd["terminals"]
                 if not isinstance(tds, list):
@@ -132,11 +144,32 @@ class SessionStore:
             return None, f"workspaces is {type(wss).__name__}, not a list"
         if wss and not any(isinstance(wd, dict) for wd in wss):
             return None, "workspaces has no usable entry"
+        # ...and the same for a workspace's agents
+        for i, wd in enumerate(wss or []):
+            if not isinstance(wd, dict) or "terminals" not in wd:
+                continue
+            tds = wd["terminals"]
+            if not isinstance(tds, list):
+                return None, (f"workspace #{i} terminals is "
+                              f"{type(tds).__name__}, not a list")
+            if tds and not any(isinstance(td, dict) for td in tds):
+                return None, f"workspace #{i} terminals has no usable entry"
         return data, ""
 
     def load(self) -> dict:
         """The saved session, or {}. Never raises (module docstring)."""
         self.load_notice = ""
+        try:
+            return self._load()
+        except Exception as e:  # noqa: BLE001 - recovery is best effort
+            # e.g. a folder Windows refuses to list: the launch goes on
+            self._audit(f"LOAD-ERROR {type(e).__name__}: {e}")
+            self.load_notice = (
+                f"AI Hive could not read the folder of its saved session "
+                f"({self.path.parent}), so it started with no workspaces.")
+            return {}
+
+    def _load(self) -> dict:
         data, why = self._read(self.path)
         if data is not None:
             return normalize_session(data, self._audit)
