@@ -570,6 +570,16 @@ def _auto_continue_on_limit_reset_body():
           sent(fine) == "")
     check("auto-continue: the card carries an audit notice",
           any("auto-continued" in t for _s, t in cut_off.log))
+    # Claude draws each Continue, so its Enter goes: until then a submit is
+    # in flight and the next nudge would be refused (TerminalAgent.nudge)
+    from app.terminal_agent import TASK_SUBMIT_MS as _FLOOR
+    from app.widgets.main_window import AUTO_CONTINUE_TEXT
+    for ag in (cut_off, no_menu, self_cont):
+        ag._on_pty_output("pty", AUTO_CONTINUE_TEXT)
+    pump(_FLOOR + 100)
+    check("auto-continue: each Continue got its Enter",
+          not any(ag.submit_in_flight()
+                  for ag in (cut_off, no_menu, self_cont)))
 
     # the toggle actually gates it
     writes.clear()

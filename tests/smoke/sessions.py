@@ -4536,9 +4536,15 @@ def test_scheduled_message_wakes_sleeping_agent():
         agent._verify_resume_target = False
         agent.mark_asleep()
         sent[name] = []
-        agent.nudge = lambda text: (
-            agent._prompt_ready and live["on"]
-            and (sent[name].append(text) or True))
+
+        def nudge(text, on_done=None):
+            if not (agent._prompt_ready and live["on"]):
+                return False
+            sent[name].append(text)
+            if on_done is not None:     # the Enter goes in after the return
+                QTimer.singleShot(0, lambda: on_done(True))
+            return True
+        agent.nudge = nudge
         return agent, calls, live
 
     now = time.time()
@@ -4571,7 +4577,9 @@ def test_scheduled_message_wakes_sleeping_agent():
     flive["on"] = True
     first._set_status(AgentStatus.RUNNING)
     first._prompt_ready = True
+    win._card_for_agent(first.id).terminal.feed("\x1b[2J\x1b[H\u276f\xa0")
     win._tick_schedules()
+    pump(20)            # the Enter's outcome comes after the tick
     check("sched wake: the next tick delivers into the woken agent",
           sent["Due first"] == ["carry on"]
           and not first.pending_scheduled(), sent["Due first"])

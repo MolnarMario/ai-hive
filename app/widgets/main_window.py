@@ -2694,6 +2694,20 @@ class AddTerminalDialog(QDialog):
         return specs
 
 
+def _sent_now(agent, mid: str, ok: bool) -> None:
+    """Send now's outcome. A module function, not a dialog method: the
+    dialog may be closed before the Enter goes."""
+    msg = agent.find_scheduled(mid)
+    if msg is None:
+        return
+    msg.in_flight = False
+    if ok:
+        agent.mark_scheduled_sent(mid)
+    else:
+        # kept as it was; the signal takes an open list off "sending"
+        agent.scheduled_changed.emit()
+
+
 class ScheduleMessageDialog(QDialog):
     """Compose a message now, choose when it is typed in.
 
@@ -2781,6 +2795,18 @@ class ScheduleMessageDialog(QDialog):
         self.clock_edit.textEdited.connect(lambda *_: self._on_time_edited(False))
         self._set_preset(self.PRESETS[0][1])
         self.refresh_pending()
+        # the list follows the queue while open: a Send now is done only
+        # when its Enter goes in, after the click (_sent_now)
+        agent.scheduled_changed.connect(self.refresh_pending)
+
+    def done(self, r: int) -> None:
+        # the dialog outlives exec() (parented to the window), so a live
+        # connection would rebuild a hidden list on every queue change
+        try:
+            self.agent.scheduled_changed.disconnect(self.refresh_pending)
+        except (RuntimeError, TypeError):
+            pass
+        super().done(r)
 
     # ------------------------------------------------------------ helpers ---
 
@@ -2852,8 +2878,8 @@ class ScheduleMessageDialog(QDialog):
 
     def _pending_row(self, msg):
         row = QHBoxLayout()
-        missed = msg.state == scheduled_send.MISSED
-        when = ("missed" if missed
+        missed = msg.state == scheduled_send.MISSED and not msg.in_flight
+        when = ("sending" if msg.in_flight else "missed" if missed
                 else scheduled_send.format_countdown(msg.seconds_left()))
         label = QLabel(f"{when}  {_snippet(msg.text, 60)}", self)
         label.setToolTip(f"{scheduled_send.format_clock(msg.due_ts)}\n{msg.text}")
@@ -2912,10 +2938,14 @@ class ScheduleMessageDialog(QDialog):
         """Deliver a missed message immediately, on the user's say-so.
 
         Goes through `nudge` exactly as the timed path does, so this can never
-        become an assignment. A refusal (the agent is stopped) leaves the entry
-        alone so it is still there to try again."""
-        if self.agent.nudge(msg.text):
-            self.agent.mark_scheduled_sent(msg.id)
+        become an assignment. A refusal (the agent is stopped, or another
+        message is still going in) leaves the entry alone so it is still
+        there to try again. So does an Enter a restart dropped: the entry
+        goes only once its Enter was written (`_sent_now`)."""
+        agent, mid = self.agent, msg.id
+        if not msg.in_flight and agent.nudge(
+                msg.text, lambda ok: _sent_now(agent, mid, ok)):
+            msg.in_flight = True
         self.refresh_pending()
 
     # -------------------------------------------------------------- result ---
@@ -5115,9 +5145,13 @@ class MainWindow(QMainWindow):
                 self._resume_pending.discard(agent.id)
                 return
             if not agent.nudge(AUTO_CONTINUE_TEXT):
+                # not an attempt: note_limit_attempt only counts a nudge
+                # that went in
                 self._resume_pending.discard(agent.id)
+                why = ("another message still going in"
+                       if agent.submit_in_flight() else "prompt not ready")
                 self._limit_audit(f"NUDGE-SKIP agent={agent.spec.name} "
-                                  f"(prompt not ready)")
+                                  f"({why})")
                 return
             agent.note_limit_attempt()
             # released only now: from here the attempt counter is what keeps a
@@ -5321,49 +5355,107 @@ class MainWindow(QMainWindow):
     def _deliver_scheduled(self, agent, msg, now: float) -> None:
         """Type one due message into its agent, or decide it can't be.
 
+        Expiry comes FIRST. A message more than `SCHEDULE_GIVE_UP_S` past
+        its time goes MISSED without waking or typing anything, even when
+        the agent is ready: a laptop that slept from 02:55 to 09:00 must not
+        fire the 03:00 message six hours late into a conversation that has
+        moved on (the rule `TerminalAgent.restore_scheduled` applies on
+        load). MISSED, not dropped: the user chose a moment and it did not
+        happen, which they need to be able to see.
+
         Delivery is `nudge`: the user pressed a deferred Enter, they did not
         assign a task, so `current_task` must be left exactly as it is.
-        `nudge` also
-        does not stamp `_last_input_ts`, so the work it kicks off still pulses
-        the sidebar rather than reading as the user's own typing.
+        `nudge` also does not stamp `_last_input_ts`, so the work it kicks
+        off still pulses the sidebar rather than reading as the user's own
+        typing. The message counts as sent only once its Enter is written
+        (`_scheduled_done`); until then it is in flight and no tick types it
+        again.
 
-        A refusal is not a failure. The usual reasons are temporary (the agent
-        is stopped, its TUI is still booting, or it is parked on a plan-limit
-        menu where the text would land in the menu instead of the prompt), so
-        the message stays queued and is retried on the next tick. Only after
-        `SCHEDULE_GIVE_UP_S` is it given up on - and even then it is kept,
-        MISSED, rather than dropped: the user chose a moment and it did not
-        happen, which they need to be able to see.
+        A hold is not a failure (`_schedule_hold`). The usual reasons are
+        temporary, so the message stays queued and is retried on the next
+        tick until it expires.
 
         An agent asleep to free memory is woken for its message, one per
         tick, and the retries deliver it once its prompt is up. A sleep
         never stops an agent that holds a message (`sleep_due`), but a
         launch can keep one asleep and the sidebar's clock schedules onto a
-        sleeping card. Not for a message already past the give-up: that one
-        would go MISSED before the boot finished.
+        sleeping card.
         """
-        blocked = agent.is_limit_blocked()
-        if not blocked and agent.nudge(msg.text):
-            agent.mark_scheduled_sent(msg.id)
+        late = now - msg.due_ts
+        if late >= SCHEDULE_GIVE_UP_S:
+            # tried and held every tick until now: the hold says why. Never
+            # tried: the tick itself did not run (sleep, a stalled loop)
+            why = ((self._schedule_hold(agent)
+                    or "its prompt never became ready") if msg.attempts
+                   else f"it came due {int(late // 60)} minutes ago, while "
+                        f"the computer was asleep or AI Hive was busy")
+            self._miss_scheduled(agent, msg, why)
+            return
+        mid = msg.id
+        if not self._schedule_hold(agent) and agent.nudge(
+                msg.text, lambda ok: self._scheduled_done(agent, mid, ok)):
+            msg.in_flight = True
+            return
+        if (agent.is_asleep() and not self._schedule_woke
+                and self._wake_agent(agent)):
+            self._schedule_woke = True
+            self._schedule_audit(f"WAKE agent={agent.spec.name} "
+                                 f"late={int(late)}s")
+        agent.note_scheduled_attempt(msg.id)
+
+    def _schedule_hold(self, agent) -> str:
+        """Why a due message can't be typed into `agent` right now, or "".
+
+        For Claude the input box must be on screen and empty. Typed into a
+        user's half-written draft, the message would join it and submit
+        both. A screen with no recognizable box is not "empty", it is
+        unknown (TerminalCard.prompt_box_free). Every agent has a card,
+        hidden workspaces included (each workspace's page is built at load
+        and kept), so no card means something unusual: also wait."""
+        if not agent.is_running():
+            return "the agent is stopped"
+        if agent.is_limit_blocked():
+            return "the plan limit has it parked"
+        if not agent.prompt_ready():
+            return "its prompt never became ready"
+        if agent.submit_in_flight():
+            return "another message was still going in"
+        if agent.spec.provider == "claude":
+            card = self._card_for_agent(agent.id)
+            if card is None or not card.prompt_box_free():
+                return ("a draft was left in its input box"
+                        if card is not None and card.input_box_has_text()
+                        else "its input box could not be read")
+        return ""
+
+    def _scheduled_done(self, agent, mid: str, ok: bool) -> None:
+        """A scheduled message's Enter was written (`ok`) or dropped (a
+        restart came first, or the child died). Only a written Enter makes
+        it sent. A dropped one is kept: PENDING again while inside the
+        give-up window, MISSED after it."""
+        msg = agent.find_scheduled(mid)
+        if msg is None:
+            return      # cancelled while it went in
+        msg.in_flight = False
+        late = time.time() - msg.due_ts
+        if ok:
+            agent.mark_scheduled_sent(mid)
             agent.notice("[scheduled message sent]")
             if self.event_hub is not None:
                 self.event_hub.scheduled(agent, True, msg.text)
             self._schedule_audit(f"SENT agent={agent.spec.name} "
-                                 f"late={int(now - msg.due_ts)}s")
+                                 f"late={int(late)}s")
             return
-        if (agent.is_asleep() and not self._schedule_woke
-                and now - msg.due_ts < SCHEDULE_GIVE_UP_S
-                and self._wake_agent(agent)):
-            self._schedule_woke = True
-            self._schedule_audit(f"WAKE agent={agent.spec.name} "
-                                 f"late={int(now - msg.due_ts)}s")
-        agent.note_scheduled_attempt(msg.id)
-        if now - msg.due_ts < SCHEDULE_GIVE_UP_S:
+        agent.note_scheduled_attempt(mid)
+        if late < SCHEDULE_GIVE_UP_S:
+            self._schedule_audit(f"DROPPED agent={agent.spec.name} "
+                                 f"(Enter not written, retrying)")
             return
+        self._miss_scheduled(agent, msg,
+                             "it was interrupted before it was submitted")
+
+    def _miss_scheduled(self, agent, msg, why: str) -> None:
         if agent.mark_scheduled_missed(msg.id):
-            why = ("the agent is stopped" if not agent.is_running()
-                   else "the plan limit has it parked" if blocked
-                   else "its prompt never became ready")
             agent.notice(f"[scheduled message NOT sent: {why}]")
             if self.event_hub is not None:
                 self.event_hub.scheduled(agent, False, msg.text, why)

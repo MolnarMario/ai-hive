@@ -12,6 +12,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
+from typing import Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -364,6 +365,9 @@ _BOOT_DIALOG_HINTS_DESPACED = tuple(_despace(h)
 # in an earlier read, and never goes sooner than TASK_SUBMIT_MS. If the echo
 # matcher misses, the Enter goes after TASK_ECHO_TIMEOUT_MS anyway, which is
 # the old fixed-beat behavior. Other TUIs keep the plain beat.
+# One typed submit is in flight at a time, for every provider (`nudge`
+# refuses meanwhile): two bodies typed before either Enter reach the child as
+# ONE prompt, which is how two scheduled sends due together used to combine.
 TASK_SUBMIT_MS = 350
 TASK_ECHO_TIMEOUT_MS = 5000
 # How much of the task's first line must show up. Short, so an input box that
@@ -394,6 +398,11 @@ class _PendingSubmit:
     tail: str = ""    # escape-stripped output since it was typed
     echoed: bool = False
     floor: bool = False   # TASK_SUBMIT_MS has passed
+    # Claude only: the Enter also waits for the echo. Other TUIs submit at
+    # the floor.
+    wait_echo: bool = True
+    # told once whether the Enter was written (True) or dropped (False)
+    on_done: "Callable[[bool], None] | None" = None
 
 # --- "this agent was cut off by the plan limit" detection ---
 # WHICH agents to resume when the window reopens. The plan-usage reading
@@ -650,7 +659,9 @@ class TerminalAgent(QObject):
         # start, disarmed once sent. A resume replays the conversation before
         # its prompt, and text in it can read like a dialog.
         self._dialog_watch = False
-        # typed tasks still waiting for their Enter (see TASK_SUBMIT_MS)
+        # typed tasks still waiting for their Enter (see TASK_SUBMIT_MS).
+        # At most one, since `nudge` refuses while one is in flight; a list
+        # only so the echo watch and the reflow gate read it the same way.
         self._pending_submits: list[_PendingSubmit] = []
         self._resume_attempt = False  # last start() launched with --continue
         self._resume_fallback_done = False  # already retried fresh once
@@ -985,7 +996,7 @@ class TerminalAgent(QObject):
         self.clear_limit_block()
         self._forget_limit_echo()      # a new screen: nothing is an echo yet
         self._submit_gen += 1  # invalidate any pending task-submit Enter
-        self._pending_submits.clear()
+        self._drop_pending_submits()
         self._cancel_reflow()
         # first, because it can turn this launch into a fresh one
         if (self.spec.provider in ("claude", "gemini") and self.spec.resume
@@ -1249,7 +1260,7 @@ class TerminalAgent(QObject):
         self.clear_limit_block()
         self._forget_limit_echo()      # a new screen: nothing is an echo yet
         self._submit_gen += 1  # invalidate any pending task-submit Enter
-        self._pending_submits.clear()
+        self._drop_pending_submits()
         self._cancel_reflow()
         self._reset_to_launch_defaults()
         if self.spec.provider in ("claude", "gemini"):  # deliberate fresh session
@@ -2261,9 +2272,17 @@ class TerminalAgent(QObject):
                                    if len(files) > 3 else shown)
         return row
 
-    def nudge(self, text: str) -> bool:
+    def nudge(self, text: str,
+              on_done: "Callable[[bool], None] | None" = None) -> bool:
         """Type `text` at the agent's prompt and submit it, WITHOUT touching any
-        persisted metadata. Returns False when the agent can't take it.
+        persisted metadata. Returns False when the agent can't take it: not
+        ready, another typed submit still in flight (`submit_in_flight`), or
+        the text could not be written.
+
+        True means the text was typed, not that it was submitted. The Enter
+        follows later (`_write_task_to_pty`) and a restart can drop it.
+        `on_done` hears which, once, after this returns: True when the Enter
+        was written, False when it was dropped.
 
         A nudge is a message inside work the agent already has (the
         auto-continue after a plan-limit reset, a scheduled send), so it never
@@ -2278,8 +2297,14 @@ class TerminalAgent(QObject):
             return False
         if not (self._prompt_ready and self.worker.is_running()):
             return False
-        self._write_task_to_pty(text)
-        return True
+        if self._pending_submits:
+            return False
+        return self._write_task_to_pty(text, on_done)
+
+    def submit_in_flight(self) -> bool:
+        """A typed task or nudge is still waiting for its Enter. Typing
+        another now would join it into one prompt."""
+        return bool(self._pending_submits)
 
     # ------------------------------------------------- deferred messages ---
     # A scheduled message is a submit the user deferred: they typed it now and
@@ -2412,17 +2437,24 @@ class TerminalAgent(QObject):
         if self._scheduled:
             self.scheduled_changed.emit()
 
-    def _write_task_to_pty(self, text: str) -> None:
+    def _write_task_to_pty(self, text: str,
+                           on_done: "Callable[[bool], None] | None" = None
+                           ) -> bool:
+        """Type `text`, then queue its Enter. False when the text itself
+        could not be written: then no Enter is queued, because it would
+        submit whatever draft sat in the box."""
         # A reflow's reprint of the whole conversation can hold the same
         # words, and the echo watch would read them as the task drawn and
         # release the Enter early. The child gets the card's rows back first.
         self._end_reflow()
+        # counted even when the write fails: part of it may have gone in, and
+        # Ship's emptying must not Backspace over that (`typed_tasks`)
         self._typed_tasks += 1
         body = text.replace("\r\n", "\r").replace("\n", "\r")
         if "\r" in body:  # multi-line: bracketed paste, then submit
-            self.worker.write("\x1b[200~" + body + "\x1b[201~")
-        else:
-            self.worker.write(body)
+            body = "\x1b[200~" + body + "\x1b[201~"
+        if not self.worker.write(body):
+            return False
         # submit AFTER a beat, and for Claude only once it has drawn the text:
         # a CR it reads in the same chunk as the text counts as part of a paste
         # (see TASK_SUBMIT_MS). Guard on the submit generation so a restart
@@ -2431,27 +2463,33 @@ class TerminalAgent(QObject):
         # _prompt_ready: in the normal path it is always True here, and adding
         # it only risks suppressing a legitimate submit on this timing-
         # sensitive path. The generation check alone covers the restart race.
-        gen = self._submit_gen
-        if self.spec.provider != "claude":
-            QTimer.singleShot(TASK_SUBMIT_MS, lambda: self._submit_typed(gen))
-            return
-        pending = _PendingSubmit(gen, _echo_needle(text))
+        # Every provider's Enter is tracked the same way, so `nudge` can see
+        # it in flight and a restart can tell `on_done` it was dropped.
+        claude = self.spec.provider == "claude"
+        pending = _PendingSubmit(self._submit_gen,
+                                 _echo_needle(text) if claude else "",
+                                 wait_echo=claude, on_done=on_done)
         self._pending_submits.append(pending)
         QTimer.singleShot(TASK_SUBMIT_MS, lambda: self._submit_floor(pending))
-        QTimer.singleShot(TASK_ECHO_TIMEOUT_MS,
-                          lambda: self._submit_pending(pending))
+        if claude:
+            QTimer.singleShot(TASK_ECHO_TIMEOUT_MS,
+                              lambda: self._submit_pending(pending))
+        return True
 
-    def _submit_typed(self, gen: int) -> None:
-        """The Enter that submits a typed task, unless a restart came first."""
+    def _submit_typed(self, gen: int) -> bool:
+        """The Enter that submits a typed task, unless a restart came first.
+        True when it was written."""
         if (self._submit_gen == gen and self.worker.is_running()
                 and self.worker.write("\r")):
             # a delivered task and an auto-continue nudge are submits like
             # any other: their replies get a stamp
             self._note_submit()
+            return True
+        return False
 
     def _submit_floor(self, pending: _PendingSubmit) -> None:
         pending.floor = True
-        if pending.echoed:
+        if pending.echoed or not pending.wait_echo:
             self._submit_pending(pending)
 
     def _submit_pending(self, pending: _PendingSubmit) -> None:
@@ -2461,14 +2499,27 @@ class TerminalAgent(QObject):
         if pending not in self._pending_submits:
             return
         self._pending_submits.remove(pending)
-        self._submit_typed(pending.gen)
+        self._finish_submit(pending, self._submit_typed(pending.gen))
+
+    def _drop_pending_submits(self) -> None:
+        """A (re)start: no queued Enter may reach the fresh child, and each
+        one's sender hears it was dropped."""
+        dropped, self._pending_submits = self._pending_submits, []
+        for pending in dropped:
+            self._finish_submit(pending, False)
+
+    @staticmethod
+    def _finish_submit(pending: _PendingSubmit, ok: bool) -> None:
+        done, pending.on_done = pending.on_done, None
+        if done is not None:
+            done(ok)
 
     def _watch_task_echo(self, stripped: str) -> None:
         """Mark typed tasks whose text Claude has now drawn. Only output that
         arrived AFTER the text was typed counts, so a screen that already
         showed the same words can't release the Enter early."""
         for pending in list(self._pending_submits):
-            if pending.echoed:
+            if pending.echoed or not pending.wait_echo:
                 continue
             pending.tail = (pending.tail + stripped)[-2000:]
             low = _despace(pending.tail)
