@@ -950,10 +950,11 @@ class WorkspaceManager(QObject):
         # Gemini session sync (only for single-agent folders; multi-agent folders
         # leave pinned IDs alone because filesystem correlation is ambiguous).
         # The folder count includes stopped cards, but only a RUNNING card is
-        # repinned: a stopped card writes nothing, so a newer conversation in
-        # its folder is a Gemini outside AI Hive and its pin must survive.
-        # get_gemini_live_session adopts only conversations attributed to the
-        # folder, never one without metadata.
+        # repinned (plus one last pass right after its run ends): a stopped
+        # card writes nothing, so a newer conversation in its folder is a
+        # Gemini outside AI Hive and its pin must survive. Candidates are
+        # conversations attributed to the folder (never one without metadata)
+        # and written during the card's run.
         gemini_agents = [a for a in self.all_agents() if a.spec.provider == "gemini"]
         g_groups = defaultdict(list)
         for a in gemini_agents:
@@ -963,10 +964,19 @@ class WorkspaceManager(QObject):
             if len(g_group) != 1:
                 continue  # multi-agent folder: correlation is unsafe
             a = g_group[0]
-            if not a.is_running():
+            if a.is_running():
+                until = 0.0
+            elif a._run_ended_at > a._run_end_synced:
+                # once more after the run ends, covering a conversation switch
+                # in the seconds between the last tick and Stop
+                until = a._run_ended_at
+                a._run_end_synced = a._run_ended_at
+            else:
                 continue
             exclude = self.sibling_session_ids(a)
-            live_sid = session_sync.get_gemini_live_session(a.spec.cwd, exclude=exclude)
+            live_sid = session_sync.get_gemini_live_session(
+                a.spec.cwd, exclude=exclude, since=a._session_started,
+                until=until)
             if live_sid and live_sid != a.spec.session_id:
                 changed.append((a.id, a.spec.session_id, live_sid))
                 a.spec.session_id = live_sid

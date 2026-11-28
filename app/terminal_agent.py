@@ -671,10 +671,16 @@ class TerminalAgent(QObject):
         # (Grok's --continue, an unpinned Gemini) asks it, so two cards never
         # reopen one conversation.
         self._folder_mates = None
-        # this agent launched a child during this run of AI Hive. A Grok
-        # folder-mate that has resumed or rewritten the folder's latest
-        # conversation, so a second Grok resume would open the same one.
+        # a child of this agent reached RUNNING during this run of AI Hive.
+        # A Grok folder-mate that has may have resumed or rewritten the
+        # folder's latest conversation, so a second Grok resume would open
+        # the same one.
         self._started_this_run = False
+        # walltime the current run's child ended (0 = not since the last
+        # start). A Gemini card's pin is reconciled once more after it, so a
+        # conversation switch just before Stop is not lost.
+        self._run_ended_at = 0.0
+        self._run_end_synced = 0.0
         self._disposing = False       # teardown in progress (suppress retry)
         # why this agent may not start yet: its lane (git worktree) is being
         # created or repaired, or could not be restored. "" = free to start.
@@ -1021,7 +1027,6 @@ class TerminalAgent(QObject):
             self.spec.session_id = ""
         self._session_started = time.time()
         self._note_conversation(launch=True)
-        self._started_this_run = True
         self.worker.start()
         # resume + verify are one-shot restore aids: a manual restart later is
         # a deliberate fresh session
@@ -3857,12 +3862,21 @@ class TerminalAgent(QObject):
                 self.screen_reset.emit()
             self._set_status(AgentStatus.STARTING)
         elif state is WorkerState.RUNNING:
+            # a child really runs: from here it may have opened or rewritten
+            # its folder's latest conversation (a failed spawn never gets
+            # here, so it never costs a Grok folder-mate its resume)
+            self._started_this_run = True
             self._set_status(AgentStatus.RUNNING)
         elif state is WorkerState.STOPPING:
             self._set_status(AgentStatus.STOPPING)
         elif state is WorkerState.IDLE:
             self._set_status(AgentStatus.IDLE)
         # DEAD is refined by _on_finished/_on_failed
+        if (state in (WorkerState.IDLE, WorkerState.DEAD)
+                and self._run_ended_at < self._session_started):
+            # when this run ended, so live sync can reconcile its pin one
+            # last time (WorkspaceManager.sync_live_sessions)
+            self._run_ended_at = time.time()
         if self._fresh_screen and state in (WorkerState.IDLE,
                                             WorkerState.DEAD):
             # the old child is gone; its successor starts in this same call

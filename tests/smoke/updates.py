@@ -1574,12 +1574,30 @@ def test_cli_native_migration():
               "resolve_claude keeps the install you had",
               not out.ok and providers.resolve_claude() == winget_exe,
               (out, providers.resolve_claude()))
-        providers.shutil.which = lambda name: native_exe
+        # PATH lists .local\bin FIRST and the install you had after it, in a
+        # folder the WinGet guess does not cover
+        other_dir = tmp / "elsewhere-bin"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / "claude.exe").write_text("previous", encoding="utf-8")
+        real_path = os.environ.get("PATH", "")
+        providers.shutil.which = real_which
+        os.environ["PATH"] = os.pathsep.join(
+            [str(Path(native_exe).parent), str(other_dir)])
         providers.forget_claude()
-        check("cli-install: ...even when PATH itself names the refused "
-              "native file",
-              cli_update._canonical(providers.resolve_claude())
-              != native_canon, providers.resolve_claude())
+        try:
+            check("cli-install: ...even when PATH names the refused native "
+                  "file first, the install after it is found",
+                  cli_update._canonical(providers.resolve_claude())
+                  == cli_update._canonical(str(other_dir / "claude.exe")),
+                  providers.resolve_claude())
+            os.environ["PATH"] = str(Path(native_exe).parent)
+            providers.forget_claude()
+            check("cli-install: ...and with no other install the refused "
+                  "file is named outright, never a bare claude.exe",
+                  cli_update._canonical(providers.resolve_claude())
+                  == native_canon, providers.resolve_claude())
+        finally:
+            os.environ["PATH"] = real_path
         providers.shutil.which = lambda name: winget_exe
         providers.forget_claude()
         Path(native_exe).write_text("native, updated by its own updater",

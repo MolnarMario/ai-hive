@@ -273,14 +273,21 @@ def resolve_claude() -> str:
     if os.path.isfile(native) and not rejected:
         return native
     found = _claude_on_path()
-    if found and not (rejected and _same_file_path(found, native)):
+    if found and rejected and _same_file_path(found, native):
+        # .local\bin can come first on PATH: look past it
+        found = _claude_on_path_except(native)
+    if found:
         return found
     guess = os.path.join(
         os.environ.get("LOCALAPPDATA", ""),
         r"Microsoft\WinGet\Packages"
         r"\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe"
         r"\claude.exe")
-    return guess if os.path.isfile(guess) else "claude.exe"
+    if os.path.isfile(guess):
+        return guess
+    # The refused build is the only Claude Code there is. Name it rather
+    # than a bare "claude.exe", which would find the same file through PATH.
+    return native if rejected else "claude.exe"
 
 
 def native_claude_path() -> str:
@@ -373,6 +380,18 @@ def _claude_on_path() -> str:
     found = shutil.which("claude") or ""
     _CLAUDE_ON_PATH = (searched, found)
     return found
+
+
+def _claude_on_path_except(avoid: str) -> str:
+    """The first claude on PATH that is not `avoid`, "" when there is none.
+    Uncached: only a refused native build that PATH lists first needs it."""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d.strip():
+            continue
+        hit = shutil.which("claude", path=d.strip())
+        if hit and not _same_file_path(hit, avoid):
+            return hit
+    return ""
 
 
 def forget_claude() -> None:

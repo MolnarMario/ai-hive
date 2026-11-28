@@ -3376,7 +3376,36 @@ def test_grok_one_resume_per_folder():
     agents["G1"].start()
     check("grok-folder: a wake whose folder-mate is running starts fresh",
           "--continue" not in seen["G1"], seen)
+
+    # a folder-mate whose child ran and ended still took the conversation
+    agents["G2"].worker._set_state(WorkerState.RUNNING)
+    agents["G2"].worker._set_state(WorkerState.DEAD)
+    agents["G1"].worker._set_state(WorkerState.DEAD)
+    agents["G1"].spec.resume = True
+    seen.clear()
+    agents["G1"].start()
+    check("grok-folder: a folder-mate that ran during this launch, now "
+          "stopped, still makes a resume start fresh",
+          "--continue" not in seen["G1"], seen)
+
+    # ...but a spawn that failed (STARTING, then DEAD, never RUNNING) opened
+    # nothing, so it must not cost a folder-mate its resume
+    third = Path(tempfile.mkdtemp(prefix="ai-hive-grok-"))
+    pair = []
+    for name in ("Broken", "Works"):
+        a = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, name,
+                                               cwd=str(third), pty=True),
+                             autostart=False)
+        a.spec.resume, a._verify_resume_target = True, True
+        _recording(a, seen, notices)
+        pair.append(a)
+    pair[0].start()
+    pair[0].worker._set_state(WorkerState.DEAD)
+    pair[1].start()
+    check("grok-folder: a folder-mate whose spawn failed leaves the resume "
+          "to the next card", "--continue" in seen["Works"], seen)
     shutil.rmtree(other, ignore_errors=True)
+    shutil.rmtree(third, ignore_errors=True)
 
 
 def _gemini_fixture(base: Path, convs: dict, last: dict):
@@ -3456,6 +3485,49 @@ def test_gemini_pin_attribution():
               and session_sync.best_gemini_recovery_id(str(elsewhere))
               is None)
         a.worker._set_state(WorkerState.DEAD)
+
+        # only conversations written during the card's run are candidates: a
+        # brand-new chat still waiting for its metadata must not hand the pin
+        # to an older attributed one
+        win = tmp / "win"
+        win.mkdir()
+        w_old = "bbbbbbbb-0000-4000-8000-000000000001"
+        w_new = "bbbbbbbb-0000-4000-8000-000000000002"
+        w_switch = "bbbbbbbb-0000-4000-8000-000000000003"
+        w_out = "bbbbbbbb-0000-4000-8000-000000000004"
+        minted = "bbbbbbbb-0000-4000-8000-0000000000ff"
+        w = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Win",
+                                               cwd=str(win), pty=True),
+                             autostart=False)
+        w.spec.session_id = minted
+        w._session_started = now - 60
+        w.worker._set_state(WorkerState.RUNNING)
+        _gemini_fixture(store, {w_old: (now - 300, [str(win)]),
+                                w_new: (now - 5, None)}, {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a chat awaiting metadata keeps the pin off an "
+              "older attributed chat", w.spec.session_id == minted,
+              w.spec.session_id)
+        _gemini_fixture(store, {w_old: (now - 300, [str(win)]),
+                                w_new: (now - 5, [str(win)])}, {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: ...and adopts it once the metadata lands",
+              w.spec.session_id == w_new, w.spec.session_id)
+        # the user switches conversation and stops before the next tick
+        _gemini_fixture(store, {w_new: (now - 5, [str(win)]),
+                                w_switch: (now - 1, [str(win)])}, {})
+        w.worker._set_state(WorkerState.DEAD)
+        mgr.sync_live_sessions()
+        check("gemini-attr: a switch just before Stop is still captured by "
+              "the pass after the run ends", w.spec.session_id == w_switch,
+              w.spec.session_id)
+        _gemini_fixture(store, {w_switch: (now - 1, [str(win)]),
+                                w_out: (now + 60, [str(win)])},
+                        {str(win): w_out})
+        mgr.sync_live_sessions()
+        check("gemini-attr: ...and only once: later outside activity leaves "
+              "the stopped card's pin alone", w.spec.session_id == w_switch,
+              w.spec.session_id)
 
         # missing-pin recovery: the pin is gone, only the bare one is left
         _gemini_fixture(store, {s_bare: (now, None)}, {})

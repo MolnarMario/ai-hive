@@ -256,17 +256,25 @@ def best_gemini_recovery_id(cwd: str, exclude=()) -> str | None:
     return cands[-1][1]
 
 
-def get_gemini_live_session(cwd: str, exclude=()) -> str | None:
+def get_gemini_live_session(cwd: str, exclude=(), since: float = 0.0,
+                            until: float = 0.0) -> str | None:
     """Read the active Gemini session id for `cwd` from last_conversations.json
     or the newest conversation attributed to `cwd`, skipping any session_id
     in `exclude`. None when nothing is attributed to the folder: the caller
-    then keeps the pin it has."""
+    then keeps the pin it has.
+
+    `since` (the card's launch) and `until` (when its run ended) keep only
+    conversations written during that run. Without that, a brand-new chat
+    whose metadata Gemini has not written yet drops out and an OLDER
+    attributed chat would win; a card closed in that window would save it."""
     norm_cwd = os.path.normpath(cwd).lower() if cwd else ""
     if not norm_cwd:
         return None
     ex = set(exclude or ())
     trans = {sid: mt for sid, mt in list_gemini_transcripts(cwd).items()
-             if sid not in ex}
+             if sid not in ex
+             and (not since or mt >= since - _START_SLACK)
+             and (not until or mt <= until + _START_SLACK)}
     last_sid = _gemini_folder_last(norm_cwd)
     if last_sid in ex:
         last_sid = None
@@ -280,7 +288,9 @@ def get_gemini_live_session(cwd: str, exclude=()) -> str | None:
     if trans:
         cands = sorted(trans.items(), key=lambda x: x[1])
         return cands[-1][0]
-    return last_sid
+    # a folder entry with no conversation file to date it is evidence only
+    # when the caller asked for no run window
+    return None if (since or until) else last_sid
 
 
 def transcript_exists(cwd: str, session_id: str) -> bool:
