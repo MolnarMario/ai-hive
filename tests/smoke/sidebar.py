@@ -2450,8 +2450,8 @@ def test_workspace_clone_default_branch():
         # failure deletes only that, never a destination someone else made
         from app.widgets import main_window as mw
 
-        def staging_left():
-            return [n for n in os.listdir(tmp) if mw.CLONE_STAGING_TAG in n]
+        def staging_left():     # nothing else in tmp starts with a dot
+            return [n for n in os.listdir(tmp) if n.startswith(".")]
         check("clone: successes and failures leave no staging folder",
               not staging_left(), staging_left())
         real_run = mw.subprocess.run
@@ -2484,12 +2484,17 @@ def test_workspace_clone_default_branch():
               "and leaves that folder as it was",
               "appeared" in err and os.listdir(dest) == ["theirs.txt"]
               and not staging_left(), (err, staging_left()))
-        staging = mw._make_staging(tmp, "x" * 240)
-        check("clone: the staging name stays short for a long destination "
-              "name (255 characters per path part)",
-              os.path.isdir(staging) and len(os.path.basename(staging)) < 80,
-              os.path.basename(staging))
-        os.rmdir(staging)
+        names = {n: os.path.basename(mw._make_staging(tmp, n))
+                 for n in ("repo", "my-project-name", "x" * 240)}
+        check("clone: a staging name is never longer than the destination's "
+              "(6 at the least), so every cloned path fits where it fit "
+              "before, and carries the tag when there is room",
+              len(names["repo"]) == 6
+              and len(names["my-project-name"]) == 15
+              and names["my-project-name"].startswith(mw.CLONE_STAGING_TAG)
+              and len(names["x" * 240]) <= 24, names)
+        for n in names.values():
+            os.rmdir(os.path.join(tmp, n))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -2930,12 +2930,15 @@ class ScheduleMessageDialog(QDialog):
         return text, self._due_ts
 
 
-# a clone's staging folder, a sibling of its destination:
-# `.<name>.aihive-clone-<random>`
-CLONE_STAGING_TAG = ".aihive-clone-"
+# a clone's staging folder, a sibling of its destination, starts with this
+# when the destination's name is long enough to carry it (_staging_name)
+CLONE_STAGING_TAG = ".aihive-"
 # how long a finished clone's rename waits out an antivirus or indexer
 # holding a handle in the fresh folder
 CLONE_PUBLISH_TRIES, CLONE_PUBLISH_WAIT_S = 20, 0.25
+# how long an idle lane's auto-refresh, refused for local files, waits
+# before it tries again with nothing else changed
+AUTO_REFRESH_HOLD_S = 300.0
 
 
 def _remove_own_tree(path: str) -> None:
@@ -2953,15 +2956,27 @@ def _remove_own_tree(path: str) -> None:
         shutil.rmtree(path, onerror=retry)
 
 
+def _staging_name(name: str) -> str:
+    """A random staging name no longer than `name` (6 characters at the
+    least): every file of the clone sits in it before the rename, and git
+    for Windows refuses paths past its limit, so a longer staging name
+    could fail a repository that fits at the destination. It carries
+    CLONE_STAGING_TAG when there is room, so a folder a crash left behind
+    says what it is."""
+    width = max(len(name), 6)
+    token = secrets.token_hex(8)
+    if width >= len(CLONE_STAGING_TAG) + 4:
+        return (CLONE_STAGING_TAG + token)[:width]
+    return ("." + token)[:width]
+
+
 def _make_staging(parent: str, name: str) -> str:
     """A new, empty staging folder in `parent`, made by this call. Plain
     `os.mkdir`, not `tempfile.mkdtemp`: on Windows, Python 3.13 gives a
     mkdtemp folder an owner-only ACL, and the rename would publish that to
-    a shared parent's other users. The name is bounded (Windows allows 255
-    characters per path part), however long the destination's."""
+    a shared parent's other users."""
     for _ in range(100):
-        path = os.path.join(parent, f".{name[:40]}{CLONE_STAGING_TAG}"
-                                    f"{secrets.token_hex(4)}")
+        path = os.path.join(parent, _staging_name(name))
         try:
             os.mkdir(path)
             return path
@@ -3594,8 +3609,10 @@ class MainWindow(QMainWindow):
         self._done_seen: set = set()
         # lanes being fast-forwarded on their own (_refresh_idle_lanes)
         self._auto_refreshing: set[str] = set()
-        # lanes refresh_lane refused with "local", as {uid: (head, base
-        # commit)}: not tried again every poll until the lane or base moves
+        # lanes refresh_lane refused with "local", as {uid: ((head, base
+        # commit), until)}: not tried again every poll until the lane or
+        # base moves, or AUTO_REFRESH_HOLD_S passes (the user may have moved
+        # the blocking file aside, which no poll sees)
         self._auto_refresh_held: dict = {}
         # providers whose CLI was STILL INSTALLING when the user skipped the
         # update splash. Their agents are held out of the autostart, because
@@ -7204,8 +7221,7 @@ class MainWindow(QMainWindow):
             view = views.get(uid) if agent.spec.lane else None
             if (view is None or not view.can_refresh()
                     or uid in self._auto_refreshing
-                    or self._auto_refresh_held.get(uid)
-                    == (view.head, view.base_head)
+                    or self._refresh_held(uid, view)
                     or uid in self._lane_pending
                     or agent.is_busy() or agent.is_waiting()):
                 continue
@@ -7219,13 +7235,21 @@ class MainWindow(QMainWindow):
                 k=seen: self._on_lane_auto_refreshed(ws_id, u, n, ln, res,
                                                      err, k))
 
+    def _refresh_held(self, uid: str, view) -> bool:
+        """The idle lane's last auto-refresh was refused for local files,
+        and neither the lane, its base nor the hold's time has moved."""
+        held = self._auto_refresh_held.get(uid)
+        return (held is not None and held[0] == (view.head, view.base_head)
+                and time.monotonic() < held[1])
+
     def _on_lane_auto_refreshed(self, ws_id, uid, name, lane, result,
                                 error, seen=None) -> None:
         self._auto_refreshing.discard(uid)
         where = f"agent={name!r} root={lane['root']} branch={lane['branch']}"
         if error is not None:
             if getattr(error, "code", "") == "local" and seen is not None:
-                self._auto_refresh_held[uid] = seen
+                self._auto_refresh_held[uid] = (
+                    seen, time.monotonic() + AUTO_REFRESH_HOLD_S)
             # it gained work of its own since the poll: then it stays put.
             # "local": its .worktreeinclude files changed, or the base would
             # replace an ignored file; the user's Update lane says which

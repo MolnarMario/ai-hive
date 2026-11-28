@@ -3071,6 +3071,11 @@ def test_lane_refresh_keeps_local_files():
           and _git(root, "rev-parse", "HEAD") == start
           and (root / ".env").read_text() == "SECRET=mine\n",
           (err.code if err else None, str(err)))
+    os.rename(root / ".env", tmp / "env-backup")
+    check("lanes-refresh-local: moving the lane's copy aside clears it, "
+          "with the main checkout's copy still there",
+          refused(lane) is None and (root / ".env").read_text()
+          == "SECRET=committed\n" and (work / ".env").exists())
     shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -5801,6 +5806,10 @@ def test_ship_wakes_only_the_asleep_integrator():
         check("auto-refresh: ...until its base names another commit, even "
               "at the same distance (a force-push)",
               idle_poll("b2" * 20) == ["auto-refresh"])
+        win._auto_refresh_held[a.spec.uid] = (("", "b1" * 20), 0.0)
+        check("auto-refresh: ...or the hold's time runs out (the blocking "
+              "file may have been moved aside)",
+              idle_poll("b1" * 20) == ["auto-refresh"])
         snap = types.SimpleNamespace(error="", exists=True, ahead=0,
                                      dirty=[], landed="a" * 40,
                                      read_at=time.time())
