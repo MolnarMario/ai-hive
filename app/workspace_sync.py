@@ -29,6 +29,11 @@ no commit, so it can never lose work:
   which is what the user would otherwise ask an agent to run. Agents in a
   workspace without lanes always have some uncommitted work, so refusing
   any dirty folder would make the button useless there.
+* an IGNORED file is protected too. Git's default for both `merge` and
+  `checkout` silently replaces an ignored file that the incoming commits
+  start tracking (a global ignore of `.vscode/` in a repo that later
+  commits `.vscode/settings.json`), so every app-driven merge and checkout
+  passes `--no-overwrite-ignore`, and the refusal names the first files.
 
 Agent lanes are never touched: a lane branch has no upstream, and lanes
 live in their own worktrees, not in the workspace folder. The fetch does
@@ -58,6 +63,21 @@ branch and the checkout. The fetch stays outside that lock, so a slow
 network never makes a lane operation wait. Different repositories run in
 parallel. `sync_all` is the same thing on a plain thread pool, for tests and
 callers without a window.
+
+A BRANCH SWITCHED MID-SYNC
+--------------------------
+`git merge` moves whatever is checked out when it runs, and the fetch
+before it can take seconds, so an agent or the user may switch branches
+meanwhile. Every read names the branch read first (`<branch>@{upstream}`,
+`refs/heads/<branch>`), never HEAD. Inside `merge_lock`, right before the
+merge, the checked-out branch and commit are read again, and any change
+skips the sync. That lock only orders AI Hive's own git calls, so a switch
+can still land in the milliseconds before git takes `index.lock`; the
+check after the merge then reports which branch moved and where, rather
+than a pull into the original one, and never undoes it. Closing that gap
+with `update-ref` plus `read-tree -m -u` could leave a branch moved and its
+files not, which is worse than a fast-forward on the wrong branch, which
+loses no commits.
 
 AI HIVE'S OWN FOLDER
 --------------------
@@ -111,6 +131,7 @@ from enum import Enum
 
 from . import self_update
 from .cli_update import RC_TIMEOUT
+from .lanes import overwrite_refusal
 from .self_update import _first_line, _git
 
 FETCH_TIMEOUT_S = 60.0
@@ -310,8 +331,10 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
     rc, out = runner(_git(top, "config", "--get", f"branch.{branch}.remote"),
                      GIT_TIMEOUT_S)
     remote = _first_line(out) if rc == 0 else ""
+    # every read below names the branch, never HEAD: a switch during the
+    # seconds-long fetch must not mix two branches' data
     rc, out = runner(_git(top, "rev-parse", "--abbrev-ref",
-                          "--symbolic-full-name", "@{upstream}"),
+                          "--symbolic-full-name", f"{branch}@{{upstream}}"),
                      GIT_TIMEOUT_S)
     res.upstream = upstream = _first_line(out) if rc == 0 else ""
     if not remote or not upstream:
@@ -325,12 +348,13 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
                         _git_error(f"Fetching from {remote}", rc, out))
     # one call for both: every read below names these commits, not the
     # refs, so another fetch landing meanwhile cannot widen the merge
-    rc, out = runner(_git(top, "rev-parse", "HEAD^{commit}",
-                          "@{upstream}^{commit}"), GIT_TIMEOUT_S)
+    rc, out = runner(_git(top, "rev-parse", f"refs/heads/{branch}^{{commit}}",
+                          f"{branch}@{{upstream}}^{{commit}}"), GIT_TIMEOUT_S)
     shas = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
     if rc != 0 or len(shas) != 2:
         rc, out = runner(_git(top, "rev-parse", "--verify", "--quiet",
-                              "HEAD^{commit}"), GIT_TIMEOUT_S)
+                              f"refs/heads/{branch}^{{commit}}"),
+                         GIT_TIMEOUT_S)
         if rc != 0 or not _first_line(out):
             return done(Outcome.SKIPPED, f"The branch '{branch}' has no "
                                          "commits yet.")
@@ -373,23 +397,89 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
         except Exception:  # noqa: BLE001 - a notice never stops the sync
             pass
     with merge_lock if merge_lock is not None else contextlib.nullcontext():
-        rc, out = runner(_git(top, "merge", "--ff-only", "--quiet", target),
+        # the merge moves whatever is checked out NOW: make sure that is
+        # still the branch and commit read above (see A BRANCH SWITCHED
+        # MID-SYNC)
+        now_branch, now_head = _checked_out(runner, top)
+        if now_branch != branch:
+            where = (f"switched to '{now_branch}'" if now_branch
+                     else f"left '{branch}'")
+            return done(Outcome.SKIPPED, f"The folder {where} while syncing. "
+                                         "Sync again.")
+        if now_head != head:
+            return done(Outcome.SKIPPED, f"'{branch}' moved while syncing. "
+                                         "Sync again.")
+        # --no-overwrite-ignore: by default git silently replaces an ignored
+        # file (a global .vscode/ ignore, say) that the new commits track
+        rc, out = runner(_git(top, "merge", "--ff-only", "--quiet",
+                              "--no-overwrite-ignore", target),
                          MERGE_TIMEOUT_S)
     if rc != 0:
         text = out or ""
-        if "would be overwritten" in text:
-            return done(Outcome.SKIPPED,
-                        f"GitHub has {commits_text(behind)}, but they change "
-                        "files with local changes here. Commit or discard "
-                        "those, then sync again.")
+        refused = _overwrite_text(text, f"GitHub has {commits_text(behind)}")
+        if refused:
+            return done(Outcome.SKIPPED, refused)
         if "index.lock" in text:
             return done(Outcome.FAILED,
                         "Another git command was running in this folder. "
                         "Sync again in a moment.")
         return done(Outcome.FAILED, _git_error("Moving forward", rc, text))
+    now_branch, now_head = _checked_out(runner, top)
+    if now_branch != branch or now_head != target:
+        # someone switched between the check above and git's index lock.
+        # Say what moved; never undo it
+        rc, out = runner(_git(top, "rev-parse", "--verify", "--quiet",
+                              f"refs/heads/{branch}^{{commit}}"),
+                         GIT_TIMEOUT_S)
+        res.new_head = _first_line(out) if rc == 0 else ""
+        now = f"'{now_branch}'" if now_branch else "a detached HEAD"
+        if res.new_head == target:
+            res.pulled = behind
+            return done(Outcome.UPDATED,
+                        f"Pulled {commits_text(behind)} into '{branch}'. The "
+                        f"folder is now on {now}.")
+        return done(Outcome.FAILED,
+                    f"The folder switched to {now} during the sync, so git "
+                    f"moved {now} to {target[:7]} instead of '{branch}'. "
+                    f"Check {now} before you push it.")
     res.new_head, res.pulled = target, behind
     return done(Outcome.UPDATED, f"Pulled {commits_text(behind)} into "
                                  f"'{branch}'.")
+
+
+def _checked_out(runner, top: str) -> tuple:
+    """(branch, commit) checked out right now, "" for each it can't read
+    (a detached HEAD has no branch, an unborn branch no commit)."""
+    rc, out = runner(_git(top, "symbolic-ref", "--quiet", "--short", "HEAD"),
+                     GIT_TIMEOUT_S)
+    branch = _first_line(out) if rc == 0 else ""
+    rc, out = runner(_git(top, "rev-parse", "--verify", "--quiet",
+                          "HEAD^{commit}"), GIT_TIMEOUT_S)
+    return branch, _first_line(out) if rc == 0 else ""
+
+
+def _examples(paths: list) -> str:
+    """" (for example a and b)" naming the first one or two paths."""
+    if not paths:
+        return ""
+    more = " and others" if len(paths) > 2 else ""
+    return f" (for example {' and '.join(paths[:2])}{more})"
+
+
+def _overwrite_text(text: str, lead: str) -> str:
+    """The user's sentence for git refusing to overwrite files in the
+    folder, or "" when it did not refuse. `lead` says what the incoming
+    commits are ("GitHub has 2 commits")."""
+    kind, paths = overwrite_refusal(text)
+    if not kind:
+        return ""
+    if kind == "local":
+        return (f"{lead}, but they change files with local changes "
+                f"here{_examples(paths)}. Commit or discard those, then "
+                "sync again.")
+    return (f"{lead} that would replace files here that git does not track "
+            f"or ignores{_examples(paths)}. Move them aside, then sync "
+            "again.")
 
 
 def _remote_default(runner, top: str, remote: str) -> str:
@@ -481,17 +571,32 @@ def link_upstream(runner, top: str, updating=None, merge_lock=None):
         except Exception:  # noqa: BLE001 - a notice never stops the sync
             pass
     with lock:
-        rc, out = runner(_git(top, "checkout", "--quiet", "--track",
+        # still the empty folder read above: once a commit or another
+        # branch is checked out, a --track checkout would switch away
+        now_branch, now_head = _checked_out(runner, top)
+        if now_branch != branch or now_head:
+            return done(Outcome.SKIPPED, "The folder changed while syncing. "
+                                         "Sync again.")
+        # --no-overwrite-ignore: see sync_folder's merge
+        rc, out = runner(_git(top, "checkout", "--quiet",
+                              "--no-overwrite-ignore", "--track",
                               f"{remote}/{target}"), MERGE_TIMEOUT_S)
     if rc != 0:
-        if "would be overwritten" in (out or ""):
+        kind, paths = overwrite_refusal(out)
+        if kind:
             return done(Outcome.SKIPPED,
-                        "Files in this folder have the same names as files "
-                        "on GitHub. Move them aside, then sync again.")
+                        "Files in this folder, ignored by git or not, have "
+                        f"the same names as files on GitHub"
+                        f"{_examples(paths)}. Move them aside, then sync "
+                        "again.")
         return done(Outcome.FAILED,
                     _git_error(f"Checking out {remote}/{target}", rc, out))
-    rc, out = runner(_git(top, "rev-parse", "HEAD"), GIT_TIMEOUT_S)
-    res.new_head = _first_line(out) if rc == 0 else ""
+    now_branch, res.new_head = _checked_out(runner, top)
+    if now_branch != target:
+        now = f"'{now_branch}'" if now_branch else "a detached HEAD"
+        return done(Outcome.FAILED,
+                    f"Brought down '{target}' from GitHub, but the folder is "
+                    f"now on {now}. Check it before you commit.")
     res.pulled, res.behind = count, 0
     return done(Outcome.UPDATED, f"Brought down '{target}' from GitHub "
                                  f"({commits_text(count)}).")

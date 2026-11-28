@@ -11,6 +11,8 @@ import json
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from urllib.parse import urlparse
@@ -2928,6 +2930,29 @@ class ScheduleMessageDialog(QDialog):
         return text, self._due_ts
 
 
+# a clone's staging folder, a sibling of its destination:
+# `.<name>.aihive-clone-<random>`
+CLONE_STAGING_TAG = ".aihive-clone-"
+# how long a finished clone's rename waits out an antivirus or indexer
+# holding a handle in the fresh folder
+CLONE_PUBLISH_TRIES, CLONE_PUBLISH_WAIT_S = 20, 0.25
+
+
+def _remove_own_tree(path: str) -> None:
+    """Delete a folder this code made, read-only files too (git writes its
+    pack files read-only, and plain rmtree stops at them on Windows)."""
+    def retry(func, target, _exc):
+        try:
+            os.chmod(target, 0o700)
+            func(target)
+        except OSError:
+            pass
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=retry)
+    else:
+        shutil.rmtree(path, onerror=retry)
+
+
 def clone_default_branch(remote: str, destination: str) -> str:
     """Clone `remote`'s default branch into `destination`; return git's error
     text, or "" on success. A failed clone leaves no folder behind.
@@ -2936,11 +2961,25 @@ def clone_default_branch(remote: str, destination: str) -> str:
     so `main`, `master`, `trunk` or any other default name all work. Naming
     `main` here made every repo whose default is `master` fail with "Remote
     branch main not found". `--single-branch` still fetches only that branch.
+
+    The clone goes into a staging folder this call creates beside the
+    destination, then is renamed into place. Cleaning up a failure deleted
+    the DESTINATION before, so a folder another process made there after
+    the dialog's check (git then refuses it as not empty) lost its files.
+    Only the staging folder is ever deleted now, and the rename fails, on
+    Windows, rather than replace a destination that appeared meanwhile.
     """
+    destination = os.path.abspath(destination)
+    parent, name = os.path.split(destination)
+    try:
+        staging = tempfile.mkdtemp(prefix=f".{name}{CLONE_STAGING_TAG}",
+                                   dir=parent)
+    except OSError as exc:
+        return f"Could not create a folder for the clone in {parent}: {exc}"
     error = ""
     try:
         result = subprocess.run(
-            ["git", "clone", "--single-branch", remote, destination],
+            ["git", "clone", "--single-branch", remote, staging],
             capture_output=True, text=True, timeout=900,
             creationflags=0x08000000)
         if result.returncode:
@@ -2948,9 +2987,33 @@ def clone_default_branch(remote: str, destination: str) -> str:
                      "Git could not clone the repository.").strip()
     except (OSError, subprocess.SubprocessError) as exc:
         error = str(exc)
-    if error and os.path.isdir(destination):
-        shutil.rmtree(destination, ignore_errors=True)
+    if not error:
+        error = _publish_clone(staging, destination)
+    if error:
+        _remove_own_tree(staging)
     return error
+
+
+def _publish_clone(staging: str, destination: str) -> str:
+    """Rename the finished clone to `destination`: "" when it is there,
+    else why not. `os.rename` on Windows never replaces an existing folder.
+    Elsewhere it would replace an EMPTY one, which holds nothing to lose."""
+    appeared = (f"{destination} appeared while the repository was being "
+                f"cloned, so the clone was not put there.")
+    error = ""
+    for attempt in range(CLONE_PUBLISH_TRIES):
+        if os.path.lexists(destination):
+            return appeared
+        try:
+            os.rename(staging, destination)
+            return ""
+        except FileExistsError:
+            return appeared
+        except OSError as exc:  # a handle in the fresh folder: wait it out
+            error = str(exc)
+            if attempt + 1 < CLONE_PUBLISH_TRIES:
+                time.sleep(CLONE_PUBLISH_WAIT_S)
+    return f"Could not move the clone to {destination}: {error}"
 
 
 def _read_cut_offs(targets) -> list[tuple]:
@@ -3515,6 +3578,9 @@ class MainWindow(QMainWindow):
         self._done_seen: set = set()
         # lanes being fast-forwarded on their own (_refresh_idle_lanes)
         self._auto_refreshing: set[str] = set()
+        # lanes refresh_lane refused with "local", as {uid: (head, behind)}:
+        # not tried again on every poll until the lane or its base moves
+        self._auto_refresh_held: dict = {}
         # providers whose CLI was STILL INSTALLING when the user skipped the
         # update splash. Their agents are held out of the autostart, because
         # launching one now could execute a half written binary. Transient by
@@ -7122,23 +7188,33 @@ class MainWindow(QMainWindow):
             view = views.get(uid) if agent.spec.lane else None
             if (view is None or not view.can_refresh()
                     or uid in self._auto_refreshing
+                    or self._auto_refresh_held.get(uid)
+                    == (view.head, view.behind)
                     or uid in self._lane_pending
                     or agent.is_busy() or agent.is_waiting()):
                 continue
             self._auto_refreshing.add(uid)
+            self._auto_refresh_held.pop(uid, None)
             lane = dict(agent.spec.lane)
+            seen = (view.head, view.behind)
             self.lane_ops.submit(
                 lane["repo"], lanes.refresh_lane, lane, label="auto-refresh",
-                callback=lambda res, err, u=uid, n=agent.spec.name, ln=lane:
-                self._on_lane_auto_refreshed(ws_id, u, n, ln, res, err))
+                callback=lambda res, err, u=uid, n=agent.spec.name, ln=lane,
+                k=seen: self._on_lane_auto_refreshed(ws_id, u, n, ln, res,
+                                                     err, k))
 
     def _on_lane_auto_refreshed(self, ws_id, uid, name, lane, result,
-                                error) -> None:
+                                error, seen=None) -> None:
         self._auto_refreshing.discard(uid)
         where = f"agent={name!r} root={lane['root']} branch={lane['branch']}"
         if error is not None:
-            # it gained work of its own since the poll: then it stays put
-            if getattr(error, "code", "") not in ("dirty", "unmerged"):
+            if getattr(error, "code", "") == "local" and seen is not None:
+                self._auto_refresh_held[uid] = seen
+            # it gained work of its own since the poll: then it stays put.
+            # "local": its .worktreeinclude files changed, or the base would
+            # replace an ignored file; the user's Update lane says which
+            if getattr(error, "code", "") not in ("dirty", "unmerged",
+                                                  "local"):
                 self._store_audit(f"LANE-FAIL {getattr(error, 'code', 'error')}"
                                   f" auto-refresh {where}: {error}")
             return

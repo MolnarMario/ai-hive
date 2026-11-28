@@ -27,7 +27,8 @@ Step 0 findings, measured here on 2026-10-02 (git 2.51.2, Claude Code
   worktree and deletes everything in its target. A lane with a `.venv`
   junction emptied the real `.venv` of the main checkout. So `remove_lane`
   unlinks its own junctions first (`os.rmdir` removes only the link) and then
-  refuses while ANY directory link is left anywhere in the lane.
+  refuses while ANY directory link is left anywhere in the lane, or while
+  any folder in it could not be read (`directory_links` fails closed).
 * `git worktree add` took about 70 ms on a small repo.
 * `claude --resume <id>` finds a conversation from ANY folder and keeps
   appending to its original transcript file, with the new cwd on the new
@@ -119,8 +120,8 @@ REFLOG_SCAN = 500
 
 class LaneError(Exception):
     """A lane operation that did not happen. `code` says why, for the audit
-    line: exists, base, git, dirty, unmerged, links, missing, location,
-    moved."""
+    line: exists, base, git, dirty, local, unmerged, links, missing,
+    location, moved."""
 
     def __init__(self, code: str, message: str = ""):
         super().__init__(message or code)
@@ -399,27 +400,42 @@ def unlink_junctions(root: str) -> list:
     return gone
 
 
+def _entry_is_junction(entry) -> bool:
+    """`DirEntry.is_junction()` (3.12+), else the reparse attribute from an
+    `lstat` that RAISES on error: `is_junction` maps an error to False, and
+    the scan below must not read an unreadable entry as "no link"."""
+    if hasattr(entry, "is_junction"):
+        return entry.is_junction()
+    st = os.lstat(entry.path)
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400) \
+        and not entry.is_symlink()
+
+
 def directory_links(root: str, limit: int = 20) -> list:
     """Every junction or directory symlink inside `root`, not followed.
-    `git worktree remove` descends into these and deletes their targets."""
+    `git worktree remove` descends into these and deletes their targets.
+
+    Fails closed: a folder or entry it can't inspect raises
+    LaneError("links") naming the path, since an unread subtree may hold a
+    link. Stopping at `limit` is fine, any link found already refuses."""
     found, stack = [], [root]
     while stack and len(found) < limit:
+        folder = stack.pop()
         try:
-            entries = list(os.scandir(stack.pop()))
-        except OSError:
-            continue
+            entries = list(os.scandir(folder))
+        except OSError as exc:
+            raise LaneError("links", f"could not inspect {folder}: {exc}")
         for entry in entries:
             try:
-                junction = (entry.is_junction()
-                            if hasattr(entry, "is_junction")
-                            else is_junction(entry.path))
+                junction = _entry_is_junction(entry)
                 link = junction or (entry.is_symlink() and entry.is_dir())
                 if link:
                     found.append(entry.path)
                 elif entry.is_dir(follow_symlinks=False):
                     stack.append(entry.path)
-            except OSError:
-                continue
+            except OSError as exc:
+                raise LaneError("links",
+                                f"could not inspect {entry.path}: {exc}")
     return found
 
 
@@ -451,6 +467,27 @@ def ensure_exclude(repo: str) -> bool:
 
 
 # ------------------------------------------------------------ mutations ---
+
+def overwrite_refusal(text: str) -> tuple:
+    """(kind, paths) when git refused a merge or checkout because it would
+    overwrite files in the folder, else ("", []). `kind` is "local" for
+    uncommitted changes to tracked files and "untracked" for files git does
+    not track, ignored ones included: with `--no-overwrite-ignore` git lists
+    those too, instead of silently replacing them, which is its default for
+    ignored files a merge or checkout starts tracking. `paths` are the
+    tab-indented lines git prints under its refusal."""
+    kind, paths, listing = "", [], False
+    for line in (text or "").splitlines():
+        if "would be overwritten" in line:
+            if not kind:
+                kind = "local" if "local changes" in line else "untracked"
+            listing = True
+        elif listing and line[:1] == "\t" and line.strip():
+            paths.append(line.strip())
+        else:
+            listing = False
+    return kind, paths
+
 
 def _git_or_fail(args: list, cwd: str, timeout: float = WRITE_TIMEOUT) -> str:
     r = git(args, cwd, timeout)
@@ -506,33 +543,38 @@ def create_lane(lane: dict, cwd: str = "") -> dict:
     _git_or_fail(["worktree", "add", "--no-track", "-b", branch, root, start],
                  repo)
     if cwd and not os.path.isdir(cwd):
-        _discard_fresh_lane(root, branch, repo)
+        kept = _discard_fresh_lane(root, branch, repo)
         raise LaneError("location", f"{os.path.relpath(cwd, root)} is not "
                                     f"tracked in the repository, so a lane "
-                                    f"would not contain it")
+                                    f"would not contain it"
+                                    + (f" (the new lane {root} was kept: "
+                                       f"{kept})" if kept else ""))
     link_junctions(repo, root)
     copy_worktree_includes(repo, root)
     ensure_exclude(repo)
     return {**clean_lane(lane), "base": base}
 
 
-def _discard_fresh_lane(root: str, branch: str, repo: str) -> None:
+def _discard_fresh_lane(root: str, branch: str, repo: str) -> str:
     """Undo a create that turned out unusable. The lane is moments old and
     holds nothing, but the removal rules still apply: links first, no
-    `--force`, and the branch only by compare-and-delete."""
+    `--force`, and the branch only by compare-and-delete. Returns why the
+    lane was kept, "" when git was asked to remove it."""
     head = git(["rev-parse", "HEAD"], root)
     try:
         unlink_junctions(root)
-    except LaneError:
-        return
-    if directory_links(root):
-        return
+        links = directory_links(root)   # raises when the scan is incomplete
+    except LaneError as exc:
+        return str(exc)
+    if links:
+        return f"it contains links git would follow: {', '.join(links[:3])}"
     if git(["worktree", "remove", root], repo, WRITE_TIMEOUT).ok and head.ok:
         git(["update-ref", "-d", f"refs/heads/{branch}", head.out], repo)
     try:
         os.rmdir(os.path.dirname(root))     # only if it is now empty
     except OSError:
         pass
+    return ""
 
 
 def _drop_base_upstream(repo: str, branch: str, base: str) -> None:
@@ -1690,13 +1732,31 @@ def refresh_lane(lane: dict) -> str:
         raise LaneError("missing", f"the lane folder {lane['root']} is gone")
     if st.dirty:
         raise LaneError("dirty", st.describe())
+    if st.local:
+        # the lane's own copies of .worktreeinclude files (.env, local
+        # config) changed: ignored files a fast-forward could replace
+        raise LaneError("local", st.describe())
     if st.ahead or not st.merged:
         raise LaneError("unmerged", "the lane has commits of its own")
     if not st.base_ref:
         raise LaneError("base", "the lane has no base branch to follow")
     if not st.behind:
         return ""
-    _git_or_fail(["merge", "--ff-only", "--quiet", st.base_ref], lane["root"])
+    # --no-overwrite-ignore: git's default replaces an ignored file the base
+    # starts tracking without a word
+    r = git(["merge", "--ff-only", "--quiet", "--no-overwrite-ignore",
+             st.base_ref], lane["root"], WRITE_TIMEOUT)
+    if not r.ok:
+        text = "\n".join(t for t in (r.err, r.out) if t)
+        kind, paths = overwrite_refusal(text)
+        if kind:
+            more = f" (+{len(paths) - 2} more)" if len(paths) > 2 else ""
+            what = ("files with local changes" if kind == "local"
+                    else "files git does not track or ignores")
+            raise LaneError("local", f"{st.base_ref} would replace {what} "
+                                     f"in the lane: "
+                                     f"{', '.join(paths[:2]) or '?'}{more}")
+        raise LaneError("git", f"git merge --ff-only: {text or r.rc}")
     return st.base_ref
 
 

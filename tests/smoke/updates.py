@@ -3359,6 +3359,124 @@ def test_workspace_sync_connect():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_workspace_sync_keeps_ignored_files_and_branch():
+    """Review fixes #2 and #13. Git's default merge and checkout silently
+    replace an IGNORED file the incoming commits start tracking (a global
+    `.vscode/` ignore, then a repo that commits .vscode/settings.json), so
+    a sync passes --no-overwrite-ignore and names the file that blocked it.
+    And a sync only moves the branch it read: a switch during the fetch
+    skips it, a switch it could not stop is reported as what it moved.
+    Real git against temp repos."""
+    from app import workspace_sync
+    from app.workspace_sync import Outcome
+
+    run = workspace_sync.sync_runner
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-wsign-"))
+    seed = tmp / "seed"
+    seed.mkdir()
+    _sync_git(seed, "init", "-q", "-b", "main")
+    (seed / "a.txt").write_text("a\n")
+    _sync_git(seed, "add", ".")
+    _sync_git(seed, "commit", "-q", "-m", "init")
+    origin = tmp / "origin.git"
+    _sync_git(tmp, "clone", "-q", "--bare", str(seed), str(origin))
+    here, other = tmp / "here", tmp / "other"
+    _sync_git(tmp, "clone", "-q", str(origin), str(here))
+    _sync_git(tmp, "clone", "-q", str(origin), str(other))
+
+    def one(folder, runner=run, link=False):
+        return workspace_sync.sync_all(runner, [("w", "W", str(folder))],
+                                       link=link)[0]
+
+    def head(repo, ref="HEAD"):
+        return _sync_git(repo, "rev-parse", ref)
+
+    # --- an ignored local file the new commits start tracking ---------------
+    with open(here / ".git" / "info" / "exclude", "a") as fh:
+        fh.write(".vscode/\n")
+    (here / ".vscode").mkdir()
+    (here / ".vscode" / "settings.json").write_text("mine\n")
+    (other / ".vscode").mkdir()
+    (other / ".vscode" / "settings.json").write_text("theirs\n")
+    _sync_git(other, "add", "-f", ".vscode/settings.json")
+    _sync_git(other, "commit", "-q", "-m", "editor settings")
+    _sync_git(other, "push", "-q", "origin", "main")
+    before = head(here)
+    r = one(here)
+    check("ws-ignored: a pull that would replace an ignored file is skipped, "
+          "naming the file",
+          r.outcome is Outcome.SKIPPED and head(here) == before
+          and ".vscode/settings.json" in r.detail
+          and "ignores" in r.detail and "Move them aside" in r.detail
+          and workspace_sync.needs_attention(r), vars(r))
+    check("ws-ignored: ...and the ignored file is unchanged",
+          (here / ".vscode" / "settings.json").read_text() == "mine\n")
+    os.remove(here / ".vscode" / "settings.json")
+    r = one(here)
+    check("ws-ignored: once it is moved aside the pull goes through",
+          r.outcome is Outcome.UPDATED
+          and (here / ".vscode" / "settings.json").read_text()
+          == "theirs\n", vars(r))
+
+    fresh = tmp / "fresh"
+    fresh.mkdir()
+    _sync_git(fresh, "init", "-q", "-b", "main")
+    _sync_git(fresh, "remote", "add", "origin", str(origin))
+    with open(fresh / ".git" / "info" / "exclude", "a") as fh:
+        fh.write(".vscode/\n")
+    (fresh / ".vscode").mkdir()
+    (fresh / ".vscode" / "settings.json").write_text("mine\n")
+    r = one(fresh, link=True)
+    check("ws-ignored: the first checkout of a connected folder never "
+          "replaces an ignored file, and names it",
+          r.outcome is Outcome.SKIPPED and "same names" in r.detail
+          and ".vscode/settings.json" in r.detail
+          and (fresh / ".vscode" / "settings.json").read_text() == "mine\n",
+          vars(r))
+
+    # --- a branch switch during the sync ------------------------------------
+    _sync_git(here, "reset", "-q", "--hard", "HEAD~1")
+    _sync_git(here, "branch", "-q", "side")       # same commit as main
+    start = head(here)
+
+    def switching(on):
+        def runner(argv, timeout=None):
+            if on in argv and "checkout" not in argv:
+                if on == "merge":
+                    _sync_git(here, "checkout", "-q", "side")
+                    return run(argv, timeout)
+                rc, out = run(argv, timeout)
+                _sync_git(here, "checkout", "-q", "side")
+                return rc, out
+            return run(argv, timeout)
+        return runner
+
+    r = one(here, switching("fetch"))
+    check("ws-switch: a switch to another branch during the fetch skips the "
+          "sync, saying so",
+          r.outcome is Outcome.SKIPPED and "switched to 'side'" in r.detail
+          and r.branch == "main", vars(r))
+    check("ws-switch: ...and neither branch moved",
+          head(here, "refs/heads/main") == start
+          and head(here, "refs/heads/side") == start)
+
+    _sync_git(here, "checkout", "-q", "main")
+    r = one(here, switching("merge"))
+    check("ws-switch: a switch the check could not stop is reported as the "
+          "branch that moved, never as a pull into the one read",
+          r.outcome is Outcome.FAILED and "'side'" in r.detail
+          and "instead of 'main'" in r.detail
+          and head(here, "refs/heads/main") == start
+          and head(here, "refs/heads/side") == head(here, "origin/main"),
+          vars(r))
+    _sync_git(here, "checkout", "-q", "main")
+    r = one(here)
+    check("ws-switch: back on its branch, the sync pulls as usual",
+          r.outcome is Outcome.UPDATED
+          and head(here) == head(here, "origin/main"), vars(r))
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_workspace_sync_results_dialog():
     """The window a clicked sync opens (app/widgets/sync_results.py): the
     results sorted into sections worst first, each its own color, so the

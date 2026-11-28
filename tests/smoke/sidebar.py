@@ -2445,6 +2445,45 @@ def test_workspace_clone_default_branch():
         err = clone_default_branch(os.path.join(tmp, "no-such.git"), dest)
         check("clone: a bad remote returns git's error", bool(err), err)
         check("clone: a failed clone leaves no folder", not os.path.exists(dest))
+
+        # Review fix #1: the clone goes into its own staging folder, and a
+        # failure deletes only that, never a destination someone else made
+        from app.widgets import main_window as mw
+
+        def staging_left():
+            return [n for n in os.listdir(tmp) if mw.CLONE_STAGING_TAG in n]
+        check("clone: successes and failures leave no staging folder",
+              not staging_left(), staging_left())
+        real_run = mw.subprocess.run
+
+        def racing(dest):
+            def run(args, **kw):
+                os.makedirs(dest)
+                Path(dest, "theirs.txt").write_text("theirs")
+                return real_run(args, **kw)
+            return run
+
+        dest = os.path.join(tmp, "raced-fail")
+        mw.subprocess.run = racing(dest)
+        try:
+            err = clone_default_branch(os.path.join(tmp, "no-such.git"), dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a failed clone never touches a destination made during "
+              "it", bool(err) and Path(dest, "theirs.txt").read_text()
+              == "theirs" and not staging_left(), (err, staging_left()))
+
+        dest = os.path.join(tmp, "raced-ok")
+        good = bare_repo("race", ["main"], "main")
+        mw.subprocess.run = racing(dest)
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a clone whose destination appeared meanwhile says so "
+              "and leaves that folder as it was",
+              "appeared" in err and os.listdir(dest) == ["theirs.txt"]
+              and not staging_left(), (err, staging_left()))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

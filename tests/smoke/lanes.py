@@ -2995,6 +2995,139 @@ def test_lane_include_deletions():
           ok, res)
     shutil.rmtree(tmp, ignore_errors=True)
 
+
+def test_lane_refresh_keeps_local_files():
+    """Review fix #2: a lane refresh fast-forwarded over the lane's own
+    ignored files. It ignored changed `.worktreeinclude` copies (removal
+    refuses on them), and git's default merge silently replaces an ignored
+    file the base starts tracking. Both now refuse with "local", which the
+    auto-refresh takes quietly."""
+    from app import lanes
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-refresh-local-"))
+    work = _make_repo(tmp)
+    with open(work / ".gitignore", "a") as fh:
+        fh.write(".env\n")
+    (work / ".worktreeinclude").write_text(".env\n")
+    _git(work, "add", ".gitignore", ".worktreeinclude")
+    _git(work, "commit", "-q", "-m", "ignore .env")
+    _git(work, "push", "-q", "origin", "main")
+    (work / ".env").write_text("SECRET=1\n")
+    lane = _lane_for(work, "Fresh", "f4e54f" + "0" * 26)
+    root = Path(lane["root"])
+
+    def refused(ln):
+        try:
+            lanes.refresh_lane(ln)
+            return None
+        except lanes.LaneError as exc:
+            return exc
+
+    _push_to_base(tmp, work, "a.txt", "main moved\n")
+    lanes.fetch_base(str(work), "main")
+    start = _git(root, "rev-parse", "HEAD")
+    (root / ".env").write_text("SECRET=mine\n")
+    err = refused(lane)
+    check("lanes-refresh-local: a changed .worktreeinclude copy refuses the "
+          "refresh, naming it",
+          err is not None and err.code == "local" and ".env" in str(err)
+          and _git(root, "rev-parse", "HEAD") == start
+          and (root / ".env").read_text() == "SECRET=mine\n",
+          (err.code if err else None, str(err)))
+    (root / ".env").write_text("SECRET=1\n")
+    check("lanes-refresh-local: ...and once it matches again the lane moves",
+          refused(lane) is None and _git(root, "rev-parse", "HEAD")
+          == _git(work, "rev-parse", "origin/main"))
+
+    # the base starts tracking a file the lane holds, ignored (build/)
+    (root / "build").mkdir()
+    (root / "build" / "out.txt").write_text("lane's own build\n")
+    other = tmp / "other-force"
+    _git(tmp, "clone", "-q", str(tmp / "proj-origin.git"), str(other))
+    (other / "build").mkdir()
+    (other / "build" / "out.txt").write_text("committed build\n")
+    _git(other, "add", "-f", "build/out.txt")
+    _git(other, "commit", "-q", "-m", "track a build file")
+    _git(other, "push", "-q", "origin", "main")
+    lanes.fetch_base(str(work), "main")
+    start = _git(root, "rev-parse", "HEAD")
+    err = refused(lane)
+    check("lanes-refresh-local: a base commit tracking a file the lane "
+          "ignores refuses the refresh, naming the file",
+          err is not None and err.code == "local"
+          and "build/out.txt" in str(err)
+          and _git(root, "rev-parse", "HEAD") == start
+          and (root / "build" / "out.txt").read_text()
+          == "lane's own build\n", (err.code if err else None, str(err)))
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_lane_link_scan_fails_closed():
+    """Review fix #8: `directory_links` swallowed an unreadable folder and
+    reported "no links", and both lane removals took that as clearance to
+    run `git worktree remove`, which follows a junction and empties its
+    target. An incomplete scan now keeps the lane and names the path."""
+    from app import lanes
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-linkscan-"))
+    work = _make_repo(tmp)
+    lane = _lane_for(work, "Scan", "5ca115" + "0" * 26)
+    root = Path(lane["root"])
+    target = tmp / "precious"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep me\n")
+    hidden = root / "build" / "inner"           # build/ is ignored: clean
+    hidden.mkdir(parents=True)
+    link = hidden / "link"
+    lanes._make_junction(str(target), str(link))
+
+    orig_scandir, orig_runner = os.scandir, lanes.RUNNER
+    removes = []
+
+    def scandir(path="."):
+        if lanes.same_path(os.fspath(path), str(hidden)):
+            raise PermissionError(13, "Access is denied", os.fspath(path))
+        return orig_scandir(path)
+
+    def runner(args, cwd, timeout):
+        if args[:2] == ["worktree", "remove"]:
+            removes.append(args)
+        return orig_runner(args, cwd, timeout)
+
+    os.scandir, lanes.RUNNER = scandir, runner
+    try:
+        try:
+            lanes.directory_links(str(root))
+            scan_err = None
+        except lanes.LaneError as exc:
+            scan_err = exc
+        try:
+            lanes.remove_lane(lane)
+            remove_err = None
+        except lanes.LaneError as exc:
+            remove_err = exc
+        kept = lanes._discard_fresh_lane(str(root), lane["branch"],
+                                         lane["repo"])
+    finally:
+        os.scandir, lanes.RUNNER = orig_scandir, orig_runner
+    check("lanes-linkscan: a folder the scan can't read raises, naming it",
+          scan_err is not None and scan_err.code == "links"
+          and str(hidden) in str(scan_err), str(scan_err))
+    check("lanes-linkscan: remove_lane keeps the lane and names the path",
+          remove_err is not None and remove_err.code == "links"
+          and "could not inspect" in str(remove_err)
+          and str(hidden) in str(remove_err), str(remove_err))
+    check("lanes-linkscan: _discard_fresh_lane keeps the lane and says why",
+          "could not inspect" in kept and str(hidden) in kept, kept)
+    check("lanes-linkscan: ...and git worktree remove never ran",
+          removes == [], removes)
+    check("lanes-linkscan: the lane folder and the junction target are "
+          "intact", root.is_dir() and (root / "a.txt").is_file()
+          and lanes.is_junction(str(link))
+          and (target / "keep.txt").read_text() == "keep me\n")
+    os.rmdir(link)
+    shutil.rmtree(tmp, ignore_errors=True)
+
 def test_lane_include_walk():
     """The .worktreeinclude walk prunes the junction folders with pathspec
     exclusion: `--exclude=node_modules/` would list every file in it."""
@@ -5627,6 +5760,33 @@ def test_ship_wakes_only_the_asleep_integrator():
         check("ship wake: an asleep lane agent's idle lane still "
               "fast-forwards", submitted == ["auto-refresh"] and a.is_asleep(),
               submitted)
+
+        # review fix #2: a "local" refusal (changed .worktreeinclude files)
+        # is quiet, and not retried every poll until the lane or base moves
+        fails = sum(ln.startswith("LANE-FAIL") for ln in audit)
+        win._on_lane_auto_refreshed(
+            ws.id, a.spec.uid, a.spec.name, dict(a.spec.lane), None,
+            lanes.LaneError("local", "local files changed: .env"), ("", 1))
+
+        def idle_poll(behind):
+            got = []
+            win.lane_ops.submit = lambda repo, fn, *args, **kw: got.append(
+                kw.get("label"))
+            try:
+                win._refresh_idle_lanes(ws.id, {a.spec.uid: lanes.LaneView(
+                    uid=a.spec.uid, branch=a.spec.lane["branch"],
+                    root=a.spec.lane["root"], behind=behind,
+                    base_ref="origin/main")})
+            finally:
+                win.lane_ops.submit = real_submit
+                win._auto_refreshing.discard(a.spec.uid)
+            return got
+        check("auto-refresh: a local-files refusal is not audited, and the "
+              "same lane is not tried again on the next poll",
+              sum(ln.startswith("LANE-FAIL") for ln in audit) == fails
+              and idle_poll(1) == [], audit[-2:])
+        check("auto-refresh: ...until its base moves on",
+              idle_poll(2) == ["auto-refresh"])
         snap = types.SimpleNamespace(error="", exists=True, ahead=0,
                                      dirty=[], landed="a" * 40,
                                      read_at=time.time())
