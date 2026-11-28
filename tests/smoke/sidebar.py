@@ -2484,6 +2484,12 @@ def test_workspace_clone_default_branch():
               "and leaves that folder as it was",
               "appeared" in err and os.listdir(dest) == ["theirs.txt"]
               and not staging_left(), (err, staging_left()))
+        staging = mw._make_staging(tmp, "x" * 240)
+        check("clone: the staging name stays short for a long destination "
+              "name (255 characters per path part)",
+              os.path.isdir(staging) and len(os.path.basename(staging)) < 80,
+              os.path.basename(staging))
+        os.rmdir(staging)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

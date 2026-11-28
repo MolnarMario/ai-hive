@@ -5766,17 +5766,18 @@ def test_ship_wakes_only_the_asleep_integrator():
         fails = sum(ln.startswith("LANE-FAIL") for ln in audit)
         win._on_lane_auto_refreshed(
             ws.id, a.spec.uid, a.spec.name, dict(a.spec.lane), None,
-            lanes.LaneError("local", "local files changed: .env"), ("", 1))
+            lanes.LaneError("local", "local files changed: .env"),
+            ("", "b1" * 20))
 
-        def idle_poll(behind):
+        def idle_poll(base_head):
             got = []
             win.lane_ops.submit = lambda repo, fn, *args, **kw: got.append(
                 kw.get("label"))
             try:
                 win._refresh_idle_lanes(ws.id, {a.spec.uid: lanes.LaneView(
                     uid=a.spec.uid, branch=a.spec.lane["branch"],
-                    root=a.spec.lane["root"], behind=behind,
-                    base_ref="origin/main")})
+                    root=a.spec.lane["root"], behind=1,
+                    base_ref="origin/main", base_head=base_head)})
             finally:
                 win.lane_ops.submit = real_submit
                 win._auto_refreshing.discard(a.spec.uid)
@@ -5784,9 +5785,10 @@ def test_ship_wakes_only_the_asleep_integrator():
         check("auto-refresh: a local-files refusal is not audited, and the "
               "same lane is not tried again on the next poll",
               sum(ln.startswith("LANE-FAIL") for ln in audit) == fails
-              and idle_poll(1) == [], audit[-2:])
-        check("auto-refresh: ...until its base moves on",
-              idle_poll(2) == ["auto-refresh"])
+              and idle_poll("b1" * 20) == [], audit[-2:])
+        check("auto-refresh: ...until its base names another commit, even "
+              "at the same distance (a force-push)",
+              idle_poll("b2" * 20) == ["auto-refresh"])
         snap = types.SimpleNamespace(error="", exists=True, ahead=0,
                                      dirty=[], landed="a" * 40,
                                      read_at=time.time())

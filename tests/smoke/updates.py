@@ -3434,6 +3434,25 @@ def test_workspace_sync_keeps_ignored_files_and_branch():
           and (fresh / ".vscode" / "settings.json").read_text() == "mine\n",
           vars(r))
 
+    # one refusal can name both kinds, each with its own advice, and a
+    # directory the commits replace while it holds untracked files counts
+    both = ("error: Your local changes to the following files would be "
+            "overwritten by merge:\n\tsrc/app.py\nPlease commit your changes "
+            "or stash them before you merge.\nerror: The following untracked "
+            "working tree files would be overwritten by merge:\n\t.env\n"
+            "Please move or remove them before you merge.\nAborting")
+    text = workspace_sync._overwrite_text(both, "GitHub has 1 commit")
+    check("ws-ignored: tracked changes and untracked files in one refusal "
+          "each get their own advice",
+          "local changes here (for example src/app.py)" in text
+          and "not track or ignores (for example .env)" in text
+          and "move the other files aside" in text, text)
+    gone = ("error: Updating the following directories would lose untracked "
+            "files in them:\n\tcache\n\nAborting")
+    text = workspace_sync._overwrite_text(gone, "GitHub has 1 commit")
+    check("ws-ignored: a directory that would lose untracked files is named",
+          "(for example cache)" in text and "Move them aside" in text, text)
+
     # --- a branch switch during the sync ------------------------------------
     _sync_git(here, "reset", "-q", "--hard", "HEAD~1")
     _sync_git(here, "branch", "-q", "side")       # same commit as main
@@ -3462,10 +3481,11 @@ def test_workspace_sync_keeps_ignored_files_and_branch():
 
     _sync_git(here, "checkout", "-q", "main")
     r = one(here, switching("merge"))
-    check("ws-switch: a switch the check could not stop is reported as the "
-          "branch that moved, never as a pull into the one read",
-          r.outcome is Outcome.FAILED and "'side'" in r.detail
-          and "instead of 'main'" in r.detail
+    check("ws-switch: a switch the check could not stop is never reported "
+          "as a pull into the branch read: it says that one did not move "
+          "and where the folder is now",
+          r.outcome is Outcome.FAILED and "now on 'side'" in r.detail
+          and "'main' did not move" in r.detail
           and head(here, "refs/heads/main") == start
           and head(here, "refs/heads/side") == head(here, "origin/main"),
           vars(r))

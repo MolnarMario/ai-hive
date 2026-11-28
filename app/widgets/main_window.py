@@ -10,9 +10,9 @@ import os
 import json
 import re
 import shutil
+import secrets
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from urllib.parse import urlparse
@@ -2953,6 +2953,23 @@ def _remove_own_tree(path: str) -> None:
         shutil.rmtree(path, onerror=retry)
 
 
+def _make_staging(parent: str, name: str) -> str:
+    """A new, empty staging folder in `parent`, made by this call. Plain
+    `os.mkdir`, not `tempfile.mkdtemp`: on Windows, Python 3.13 gives a
+    mkdtemp folder an owner-only ACL, and the rename would publish that to
+    a shared parent's other users. The name is bounded (Windows allows 255
+    characters per path part), however long the destination's."""
+    for _ in range(100):
+        path = os.path.join(parent, f".{name[:40]}{CLONE_STAGING_TAG}"
+                                    f"{secrets.token_hex(4)}")
+        try:
+            os.mkdir(path)
+            return path
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"no free staging name in {parent}")
+
+
 def clone_default_branch(remote: str, destination: str) -> str:
     """Clone `remote`'s default branch into `destination`; return git's error
     text, or "" on success. A failed clone leaves no folder behind.
@@ -2972,8 +2989,7 @@ def clone_default_branch(remote: str, destination: str) -> str:
     destination = os.path.abspath(destination)
     parent, name = os.path.split(destination)
     try:
-        staging = tempfile.mkdtemp(prefix=f".{name}{CLONE_STAGING_TAG}",
-                                   dir=parent)
+        staging = _make_staging(parent, name)
     except OSError as exc:
         return f"Could not create a folder for the clone in {parent}: {exc}"
     error = ""
@@ -3578,8 +3594,8 @@ class MainWindow(QMainWindow):
         self._done_seen: set = set()
         # lanes being fast-forwarded on their own (_refresh_idle_lanes)
         self._auto_refreshing: set[str] = set()
-        # lanes refresh_lane refused with "local", as {uid: (head, behind)}:
-        # not tried again on every poll until the lane or its base moves
+        # lanes refresh_lane refused with "local", as {uid: (head, base
+        # commit)}: not tried again every poll until the lane or base moves
         self._auto_refresh_held: dict = {}
         # providers whose CLI was STILL INSTALLING when the user skipped the
         # update splash. Their agents are held out of the autostart, because
@@ -7189,14 +7205,14 @@ class MainWindow(QMainWindow):
             if (view is None or not view.can_refresh()
                     or uid in self._auto_refreshing
                     or self._auto_refresh_held.get(uid)
-                    == (view.head, view.behind)
+                    == (view.head, view.base_head)
                     or uid in self._lane_pending
                     or agent.is_busy() or agent.is_waiting()):
                 continue
             self._auto_refreshing.add(uid)
             self._auto_refresh_held.pop(uid, None)
             lane = dict(agent.spec.lane)
-            seen = (view.head, view.behind)
+            seen = (view.head, view.base_head)
             self.lane_ops.submit(
                 lane["repo"], lanes.refresh_lane, lane, label="auto-refresh",
                 callback=lambda res, err, u=uid, n=agent.spec.name, ln=lane,

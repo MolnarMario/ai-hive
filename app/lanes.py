@@ -468,25 +468,38 @@ def ensure_exclude(repo: str) -> bool:
 
 # ------------------------------------------------------------ mutations ---
 
-def overwrite_refusal(text: str) -> tuple:
-    """(kind, paths) when git refused a merge or checkout because it would
-    overwrite files in the folder, else ("", []). `kind` is "local" for
-    uncommitted changes to tracked files and "untracked" for files git does
-    not track, ignored ones included: with `--no-overwrite-ignore` git lists
-    those too, instead of silently replacing them, which is its default for
-    ignored files a merge or checkout starts tracking. `paths` are the
-    tab-indented lines git prints under its refusal."""
-    kind, paths, listing = "", [], False
+# git's headers over the files a merge or checkout refused to touch
+_REFUSAL_HEADERS = ("would be overwritten", "would be removed by",
+                    "would lose untracked files")
+
+
+def overwrite_refusal(text: str) -> dict:
+    """The files git refused to overwrite in a merge or checkout, by kind:
+    {"local": [...], "untracked": [...]}, holding only the kinds it named,
+    empty when it did not refuse. "local" is uncommitted changes to tracked
+    files; "untracked" is files git does not track, ignored ones included:
+    with `--no-overwrite-ignore` git lists those too, instead of silently
+    replacing them, which is its default for ignored files a merge or
+    checkout starts tracking. A directory the new commits replace while it
+    holds untracked files is "untracked" too. One refusal can name both
+    kinds. The paths are the tab-indented lines under each header."""
+    found: dict = {}
+    kind = ""
     for line in (text or "").splitlines():
-        if "would be overwritten" in line:
-            if not kind:
-                kind = "local" if "local changes" in line else "untracked"
-            listing = True
-        elif listing and line[:1] == "\t" and line.strip():
-            paths.append(line.strip())
+        if any(h in line for h in _REFUSAL_HEADERS):
+            kind = "local" if "local changes" in line else "untracked"
+            found.setdefault(kind, [])
+        elif kind and line[:1] == "\t" and line.strip():
+            found[kind].append(line.strip())
         else:
-            listing = False
-    return kind, paths
+            kind = ""
+    return found
+
+
+def refusal_examples(paths: list) -> str:
+    """"a and b" or "a and b and others" for a user's sentence."""
+    more = " and others" if len(paths) > 2 else ""
+    return f"{' and '.join(paths[:2])}{more}"
 
 
 def _git_or_fail(args: list, cwd: str, timeout: float = WRITE_TIMEOUT) -> str:
@@ -1111,6 +1124,7 @@ class LaneSnap:
     root: str
     base: str = ""
     base_ref: str = ""
+    base_head: str = ""     # the commit base_ref named at this poll
     exists: bool = True
     head: str = ""
     ahead: int = 0
@@ -1189,6 +1203,7 @@ class LaneView:
     root: str
     base: str = ""
     base_ref: str = ""
+    base_head: str = ""
     exists: bool = True
     ahead: int = 0
     behind: int = 0
@@ -1250,7 +1265,8 @@ class RepoSnapshot:
         ovs = (self.ship_overlaps[uid] if uid in self.ship_overlaps
                else self.overlaps.get(uid, []))
         return LaneView(uid=s.uid, branch=s.branch, root=s.root, base=s.base,
-                        base_ref=s.base_ref, exists=s.exists, ahead=s.ahead,
+                        base_ref=s.base_ref, base_head=s.base_head,
+                        exists=s.exists, ahead=s.ahead,
                         behind=s.behind, dirty=list(s.dirty),
                         committed=list(s.committed),
                         overlaps=list(ovs),
@@ -1311,7 +1327,9 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
                 snap.committed = committed_paths(root, snap.base_ref)
             if snap.behind:
                 snap.base_changed = base_paths(root, snap.base_ref)
-            snap.fork = _fork(root, snap.head, snap.base_ref, cache)
+            r = git(["rev-parse", snap.base_ref], root)
+            snap.base_head = r.out if r.ok else ""
+            snap.fork = _fork(root, snap.head, snap.base_head, cache)
             if snap.ahead and snap.role != INTEGRATOR_ROLE:
                 snap.done = _done_commit(root, snap.head, snap.base_ref,
                                          cache, snap.branch)
@@ -1328,16 +1346,15 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
     return snap
 
 
-def _fork(root: str, head: str, base_ref: str, cache) -> str:
-    """`git merge-base <head> <base_ref>`, cached by (head, base sha): both
-    are commits, so the answer never changes for that pair."""
-    r = git(["rev-parse", base_ref], root)
-    if not r.ok:
+def _fork(root: str, head: str, base_sha: str, cache) -> str:
+    """`git merge-base <head> <base_sha>`, cached by that pair: both are
+    commits, so the answer never changes for it."""
+    if not base_sha:
         return ""
-    key = ("fork", head, r.out)
+    key = ("fork", head, base_sha)
     if cache is not None and key in cache:
         return cache[key]
-    m = git(["merge-base", head, r.out], root)
+    m = git(["merge-base", head, base_sha], root)
     fork = m.out if m.ok else ""
     if cache is not None:
         cache[key] = fork
@@ -1748,14 +1765,13 @@ def refresh_lane(lane: dict) -> str:
              st.base_ref], lane["root"], WRITE_TIMEOUT)
     if not r.ok:
         text = "\n".join(t for t in (r.err, r.out) if t)
-        kind, paths = overwrite_refusal(text)
-        if kind:
-            more = f" (+{len(paths) - 2} more)" if len(paths) > 2 else ""
-            what = ("files with local changes" if kind == "local"
-                    else "files git does not track or ignores")
-            raise LaneError("local", f"{st.base_ref} would replace {what} "
-                                     f"in the lane: "
-                                     f"{', '.join(paths[:2]) or '?'}{more}")
+        found = overwrite_refusal(text)
+        if found:
+            paths = [p for ps in found.values() for p in ps]
+            raise LaneError("local", f"{st.base_ref} would replace files in "
+                                     f"the lane that git does not track, "
+                                     f"ignores or that have local changes: "
+                                     f"{refusal_examples(paths) or '?'}")
         raise LaneError("git", f"git merge --ff-only: {text or r.rc}")
     return st.base_ref
 

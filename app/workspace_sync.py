@@ -131,7 +131,7 @@ from enum import Enum
 
 from . import self_update
 from .cli_update import RC_TIMEOUT
-from .lanes import overwrite_refusal
+from .lanes import overwrite_refusal, refusal_examples
 from .self_update import _first_line, _git
 
 FETCH_TIMEOUT_S = 60.0
@@ -426,8 +426,8 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
         return done(Outcome.FAILED, _git_error("Moving forward", rc, text))
     now_branch, now_head = _checked_out(runner, top)
     if now_branch != branch or now_head != target:
-        # someone switched between the check above and git's index lock.
-        # Say what moved; never undo it
+        # the checkout changed between the check above and git's index
+        # lock. Say only what the refs prove; never undo anything
         rc, out = runner(_git(top, "rev-parse", "--verify", "--quiet",
                               f"refs/heads/{branch}^{{commit}}"),
                          GIT_TIMEOUT_S)
@@ -439,9 +439,10 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
                         f"Pulled {commits_text(behind)} into '{branch}'. The "
                         f"folder is now on {now}.")
         return done(Outcome.FAILED,
-                    f"The folder switched to {now} during the sync, so git "
-                    f"moved {now} to {target[:7]} instead of '{branch}'. "
-                    f"Check {now} before you push it.")
+                    f"The folder's checkout changed during the sync, so "
+                    f"which branch git moved is not certain. '{branch}' did "
+                    f"not move; the folder is now on {now}. Check it before "
+                    f"you push.")
     res.new_head, res.pulled = target, behind
     return done(Outcome.UPDATED, f"Pulled {commits_text(behind)} into "
                                  f"'{branch}'.")
@@ -460,25 +461,30 @@ def _checked_out(runner, top: str) -> tuple:
 
 def _examples(paths: list) -> str:
     """" (for example a and b)" naming the first one or two paths."""
-    if not paths:
-        return ""
-    more = " and others" if len(paths) > 2 else ""
-    return f" (for example {' and '.join(paths[:2])}{more})"
+    return f" (for example {refusal_examples(paths)})" if paths else ""
 
 
 def _overwrite_text(text: str, lead: str) -> str:
     """The user's sentence for git refusing to overwrite files in the
     folder, or "" when it did not refuse. `lead` says what the incoming
-    commits are ("GitHub has 2 commits")."""
-    kind, paths = overwrite_refusal(text)
-    if not kind:
+    commits are ("GitHub has 2 commits"). Each kind of blocker gets its own
+    advice: an ignored .env must not be "committed or discarded"."""
+    found = overwrite_refusal(text)
+    if not found:
         return ""
-    if kind == "local":
+    local, other = found.get("local"), found.get("untracked")
+    if local and other is not None:
         return (f"{lead}, but they change files with local changes "
-                f"here{_examples(paths)}. Commit or discard those, then "
+                f"here{_examples(local)} and would replace files git does "
+                f"not track or ignores{_examples(other)}. Commit or discard "
+                "the changes and move the other files aside, then sync "
+                "again.")
+    if local is not None:
+        return (f"{lead}, but they change files with local changes "
+                f"here{_examples(local)}. Commit or discard those, then "
                 "sync again.")
     return (f"{lead} that would replace files here that git does not track "
-            f"or ignores{_examples(paths)}. Move them aside, then sync "
+            f"or ignores{_examples(other)}. Move them aside, then sync "
             "again.")
 
 
@@ -582,8 +588,9 @@ def link_upstream(runner, top: str, updating=None, merge_lock=None):
                               "--no-overwrite-ignore", "--track",
                               f"{remote}/{target}"), MERGE_TIMEOUT_S)
     if rc != 0:
-        kind, paths = overwrite_refusal(out)
-        if kind:
+        found = overwrite_refusal(out)
+        if found:
+            paths = [p for ps in found.values() for p in ps]
             return done(Outcome.SKIPPED,
                         "Files in this folder, ignored by git or not, have "
                         f"the same names as files on GitHub"
