@@ -169,6 +169,18 @@ def test_winjob_assign_failure_is_reported():
               (job.child_exited, job.last_error))
     finally:
         job.close()
+    # ...even one whose exit code, 259, is STILL_ACTIVE's
+    p = subprocess.Popen([sys.executable, "-c", "raise SystemExit(259)"],
+                         creationflags=CREATE_NO_WINDOW)
+    p.wait(timeout=10)
+    job = WinJob()
+    try:
+        check("job assign fail: a child that exited with code 259 reads "
+              "as exited, not as STILL_ACTIVE",
+              p.returncode == 259 and not job.assign(p.pid)
+              and job.child_exited, (p.returncode, job.child_exited))
+    finally:
+        job.close()
 
     real_assign = WinJob.assign
 

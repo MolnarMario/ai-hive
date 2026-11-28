@@ -542,7 +542,8 @@ if sys.platform == "win32":
     _k32.QueryInformationJobObject.restype = wintypes.BOOL
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     _ERROR_INVALID_PARAMETER = 87
-    _STILL_ACTIVE = 259
+    _SYNCHRONIZE = 0x00100000
+    _WAIT_OBJECT_0 = 0
     # same explicit-prototype discipline as QueryInformationJobObject above:
     # this one hands back a HANDLE-adjacent BOOL too, and it's only ever used
     # to label a pid for a human (describe_pid), so a truncation here should
@@ -589,17 +590,16 @@ if sys.platform == "win32":
 
 def _has_exited(pid: int) -> bool:
     """True when `pid` names a process that has already ended (for the
-    JOB-ASSIGN-FAIL audit line). False when it is alive or can't be asked."""
+    JOB-ASSIGN-FAIL audit line). False when it is alive or can't be asked.
+    A zero-timeout wait, not GetExitCodeProcess: a process that exited with
+    code 259 would read as STILL_ACTIVE."""
     if sys.platform != "win32":
         return False
-    handle = _k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False,
-                              int(pid))
+    handle = _k32.OpenProcess(_SYNCHRONIZE, False, int(pid))
     if not handle:
         return ctypes.get_last_error() == _ERROR_INVALID_PARAMETER
     try:
-        code = wintypes.DWORD(0)
-        return bool(_k32.GetExitCodeProcess(handle, ctypes.byref(code))
-                    and code.value != _STILL_ACTIVE)
+        return _k32.WaitForSingleObject(handle, 0) == _WAIT_OBJECT_0
     finally:
         _k32.CloseHandle(handle)
 

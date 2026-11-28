@@ -181,42 +181,56 @@ def find_repo_root(path: str) -> str:
     whether to offer a lane, and with no lane anywhere AI Hive must start no
     git process at all. Like git, the walk never goes up into a folder named
     in GIT_CEILING_DIRECTORIES: a folder git calls no repository is none
-    here either."""
+    here either. With ceilings set, the walk starts from the resolved path,
+    as Git for Windows resolves its cwd through junctions."""
     try:
         cur = os.path.abspath(path)
     except (TypeError, ValueError):
         return ""
     if not os.path.isdir(cur):
         return ""
-    ceilings = _ceiling_dirs()
+    resolved, literal = set(), set()
+    if os.environ.get("GIT_CEILING_DIRECTORIES"):
+        try:
+            cur = os.path.realpath(cur)
+        except (OSError, ValueError):
+            pass
+        resolved, literal = _ceiling_dirs(os.path.splitdrive(cur)[0])
     while True:
         if os.path.exists(os.path.join(cur, ".git")):
             return cur
         parent = os.path.dirname(cur)
-        if parent == cur or os.path.normcase(parent) in ceilings:
+        if (parent == cur or os.path.normcase(parent) in resolved
+                or parent.replace("\\", "/") in literal):
             return ""
         cur = parent
 
 
-def _ceiling_dirs() -> set:
-    """GIT_CEILING_DIRECTORIES read the way git reads it: relative entries
-    are ignored, and entries are resolved through junctions and symlinks
-    unless they follow an empty entry, which tells git not to. The walk's
-    own path is compared as given, as git compares its cwd."""
+def _ceiling_dirs(drive: str) -> tuple:
+    """GIT_CEILING_DIRECTORIES read the way git reads it, as (resolved,
+    literal). Entries before the first empty entry are resolved through
+    junctions and symlinks, and one that starts with a single slash names
+    a folder on `drive`, the drive being searched. Entries after an empty
+    entry are compared verbatim with the walk's path in git's forward-slash
+    form, as git compares them. Relative entries are ignored."""
     raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
-    out, resolve = set(), True
+    resolved, literal, resolve = set(), set(), True
     for p in raw.split(os.pathsep):
         if not p:
             resolve = False
             continue
+        if not resolve:
+            literal.add(p)
+            continue
+        if p[:1] in ("\\", "/") and p[1:2] not in ("\\", "/"):
+            p = drive + p
         if not os.path.isabs(p):
             continue
         try:
-            p = os.path.realpath(p) if resolve else os.path.abspath(p)
+            resolved.add(os.path.normcase(os.path.realpath(p)))
         except (OSError, ValueError):
             continue
-        out.add(os.path.normcase(p))
-    return out
+    return resolved, literal
 
 
 repo_root = find_repo_root

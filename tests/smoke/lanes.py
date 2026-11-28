@@ -465,46 +465,46 @@ def test_lanes_core():
     plain.mkdir()
     check("lanes: a folder outside any repo has no root",
           lanes.find_repo_root(str(plain)) == "")
+    # GIT_CEILING_DIRECTORIES: find_repo_root finds a repo exactly when git
+    # does, for each way git reads the variable
     old_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
-    os.environ["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(
-        ["relative", str(work)] + ([old_ceiling] if old_ceiling else []))
+    real_work = os.path.realpath(str(work))
+    sub = str(work / "sub")
+    cases = [("a ceiling stops the walk below it",
+              os.pathsep.join(["relative", str(work)]), sub, False),
+             ("a ceiling still finds the repo it holds", str(work),
+              str(work), True),
+             ("an entry after an empty one is compared in git's own "
+              "forward-slash form", os.pathsep + real_work.replace("\\", "/"),
+              sub, False),
+             ("...and only in that form", os.pathsep + real_work, sub, True)]
+    if sys.platform == "win32":
+        import _winapi
+        link = tmp / "work-link"
+        _winapi.CreateJunction(str(work), str(link))
+        cases += [("a ceiling named through a junction is resolved",
+                   str(link), sub, False),
+                  ("...unless an empty entry comes before it",
+                   os.pathsep + str(link), sub, True),
+                  ("a folder opened through a junction walks its target",
+                   str(work), str(link / "sub"), False),
+                  ("a ceiling that starts with one slash is on the drive "
+                   "being searched", os.path.splitdrive(real_work)[1], sub,
+                   False)]
     try:
-        git_says = subprocess.run(
-            ["git", "-C", str(work / "sub"), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True).returncode
-        check("lanes: like git, the walk stops below a ceiling directory",
-              lanes.find_repo_root(str(work / "sub")) == "" and git_says != 0,
-              git_says)
-        check("lanes: ...and a ceiling still finds the repo it holds",
-              lanes.same_path(lanes.find_repo_root(str(work)), str(work)))
-        if sys.platform == "win32":
-            import _winapi
-            link = tmp / "work-link"
-            _winapi.CreateJunction(str(work), str(link))
-            try:
-                # git resolves a ceiling named through a junction
-                os.environ["GIT_CEILING_DIRECTORIES"] = str(link)
-                git_says = subprocess.run(
-                    ["git", "-C", str(work / "sub"), "rev-parse",
-                     "--show-toplevel"],
-                    capture_output=True, text=True).returncode
-                check("lanes: a ceiling named through a junction stops the "
-                      "walk at its target, as it stops git",
-                      lanes.find_repo_root(str(work / "sub")) == ""
-                      and git_says != 0, git_says)
-                # ...unless an empty entry before it says not to resolve
-                os.environ["GIT_CEILING_DIRECTORIES"] = os.pathsep + str(link)
-                git_says = subprocess.run(
-                    ["git", "-C", str(work / "sub"), "rev-parse",
-                     "--show-toplevel"],
-                    capture_output=True, text=True).returncode
-                check("lanes: ...and an empty entry before it keeps it "
-                      "unresolved, as git does",
-                      lanes.same_path(lanes.find_repo_root(str(work / "sub")),
-                                      str(work)) and git_says == 0, git_says)
-            finally:
-                os.rmdir(link)   # the junction only, never its target
+        for what, ceiling, start, found in cases:
+            os.environ["GIT_CEILING_DIRECTORIES"] = ceiling
+            git_found = subprocess.run(
+                ["git", "-C", start, "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True).returncode == 0
+            ours = lanes.find_repo_root(start)
+            check(f"lanes ceiling: {what}, as git says",
+                  bool(ours) == found == git_found
+                  and (not found or lanes.same_path(ours, str(work))),
+                  (ceiling, start, ours, git_found))
     finally:
+        if sys.platform == "win32":
+            os.rmdir(link)   # the junction only, never its target
         if old_ceiling is None:
             os.environ.pop("GIT_CEILING_DIRECTORIES", None)
         else:
