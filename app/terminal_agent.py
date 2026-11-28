@@ -743,9 +743,12 @@ class TerminalAgent(QObject):
         # of the box (TerminalCard.empty_input_then) stops when one comes in,
         # or its next round would Backspace that text
         self._typed_tasks = 0
-        # a deadline dropped an Enter (_submit_pending), so text AI Hive typed
-        # is still in the box. No nudge until the user touches the terminal
-        # or it restarts: one more would join that text and submit both.
+        # an Enter was dropped on a live child (_submit_pending: the give-up
+        # deadline passed, or the write failed), so text AI Hive typed is
+        # still in the box. No nudge until the user submits a line or the
+        # child restarts: one more would join that text and submit both. A
+        # cursor key or a clear doesn't count, since AI Hive can't see the
+        # box of every TUI.
         self._typed_left = False
         # "a line has been submitted to this child since it launched", and the
         # mark that turn owns. See _note_submit / _on_idle_timeout: a settle is
@@ -1331,9 +1334,9 @@ class TerminalAgent(QObject):
         self._last_input_ts = time.time()
         if data not in FOCUS_REPORTS:
             self._last_key_ts = self._last_input_ts
-            self._typed_left = False   # the box is theirs again
         submit = submits_a_line(data)
         if submit:
+            self._typed_left = False   # the user sent what was in the box
             self._note_submit()
         ok = self.worker.write(data)
         if submit and not ok:
@@ -2537,7 +2540,10 @@ class TerminalAgent(QObject):
             self._typed_left = True
             self._finish_submit(pending, False)
             return
-        self._finish_submit(pending, self._submit_typed(pending.gen))
+        ok = self._submit_typed(pending.gen)
+        if not ok and pending.gen == self._submit_gen:
+            self._typed_left = True     # same child: the text is still there
+        self._finish_submit(pending, ok)
 
     def _drop_pending_submits(self) -> None:
         """A (re)start: no queued Enter may reach the fresh child, and each

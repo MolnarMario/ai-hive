@@ -4316,12 +4316,40 @@ def test_scheduled_send_delivery_rules():
           sl.typed_text_left() and sl.worker.writes == typed
           and sl.nudge("auto-continue") is False and nxt.is_pending(),
           sl.worker.writes)
-    sl.write("\x15")                        # the user takes the box back
+    sl.write("\x1b[D")                      # a cursor key: still there
     win._tick_schedules()
-    check("sched rules: ...until the user touches the terminal",
+    check("sched rules: ...not even after a cursor key",
+          sl.typed_text_left() and sl.worker.writes == typed + ["\x1b[D"],
+          sl.worker.writes)
+    sl.write("\r")                          # the user sends the box
+    win._tick_schedules()
+    check("sched rules: ...until the user submits a line",
           not sl.typed_text_left() and sl.worker.writes[-1] == "next one",
           sl.worker.writes)
     sl.restart()
+
+    # --- the text went in, its Enter write failed on the same child -----
+    ew = seated("Enter fails", kind=AgentKind.POWERSHELL, workspace=other,
+                screen=None)
+    ew.worker.write = lambda data: (ew.worker.writes.append(data),
+                                    data != "\r")[1]
+    me = ew.schedule_message("Get-Process", now - 1)
+    win._tick_schedules()
+    pump(floor)
+    win._tick_schedules()
+    check("sched rules: a failed Enter keeps the message and types no "
+          "second copy behind the first",
+          ew.worker.writes == ["Get-Process", "\r"] and me.is_pending()
+          and not me.in_flight and ew.typed_text_left(), ew.worker.writes)
+
+    # --- expiry names no cause it did not see -----------------------------
+    gv = seated("Gave up", workspace=other)
+    mg = gv.schedule_message("held once", now - SCHEDULE_GIVE_UP_S - 5)
+    mg.attempts = 1                 # a draft held it once, then went away
+    win._tick_schedules()
+    check("sched rules: a window that passed with nothing blocking says so",
+          mg.state == ss.MISSED and any("within 15 minutes" in n
+                                        for n in gv.notes), gv.notes)
 
     # --- an open list follows an entry into and out of flight ------------
     lf = seated("Listed", workspace=other)

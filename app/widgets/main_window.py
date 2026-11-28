@@ -5387,7 +5387,9 @@ class MainWindow(QMainWindow):
             # tried and held every tick until now: the hold says why. Never
             # tried: the tick itself did not run (sleep, a stalled loop)
             why = ((self._schedule_hold(agent)
-                    or "its prompt never became ready") if msg.attempts
+                    or f"it could not go in within "
+                       f"{SCHEDULE_GIVE_UP_S // 60} minutes of its time")
+                   if msg.attempts
                    else f"it came due {int(late // 60)} minutes ago, while "
                         f"the computer was asleep or AI Hive was busy")
             self._miss_scheduled(agent, msg, why)
