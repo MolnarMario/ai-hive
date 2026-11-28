@@ -286,8 +286,12 @@ def _pending_install(repo: str, audit=None) -> "dict | None":
     except ValueError:
         marker = None
     to = marker.get("to") if isinstance(marker, dict) else None
+    # "owed": the commit an earlier, skipped install is still due for,
+    # while a later update's merge has not landed yet
+    owed = marker.get("owed") if isinstance(marker, dict) else None
+    wanted = {c.strip().lower() for c in (to, owed) if isinstance(c, str)}
     head = _resolve_head(repo)
-    if not isinstance(to, str) or not head or head != to.strip().lower():
+    if not isinstance(to, str) or not head or head not in wanted:
         audit(f"UPDATE-PENDING discard to={to!r} head={head or '?'}")
         try:
             os.remove(path)
@@ -299,7 +303,14 @@ def _pending_install(repo: str, audit=None) -> "dict | None":
 
 
 def _pip_argv(repo: str) -> list:
-    """The console python next to this one (pythonw's output is invisible)."""
+    """The checkout's own venv python, which AI Hive.bat runs, whatever
+    interpreter opened main.py (a double-click may use the system one).
+    Else the console python next to this one (pythonw's output is
+    invisible)."""
+    venv = os.path.join(repo, ".venv", "Scripts", "python.exe")
+    if os.path.isfile(venv):
+        return [venv, "-m", "pip", "install", "--disable-pip-version-check",
+                "-r", os.path.join(repo, "requirements.txt")]
     exe = sys.executable or "python"
     folder, name = os.path.split(exe)
     if name.lower() == "pythonw.exe" and os.path.isfile(
@@ -408,7 +419,14 @@ try:
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QFontDatabase, QGuiApplication
     from PySide6.QtWidgets import QApplication
-except ImportError:
+except Exception as e:
+    if not (isinstance(e, ModuleNotFoundError)
+            and (e.name or "").split(".")[0] == "PySide6"):
+        # PySide6 is there but broken (a DLL that will not load, a
+        # half-finished upgrade): name the error and keep the traceback
+        if __name__ != "__main__":
+            raise
+        _startup_failed(e)
     _fatal(
         "PySide6 is not installed for this Python interpreter.\n\n"
         "This happens when main.py is opened with the system Python "
@@ -533,21 +551,17 @@ def setup_application(app: QApplication, ui: dict | None = None,
     chrome = "Inter" if "Inter" in QFontDatabase.families() else "Segoe UI"
     app.setProperty("chromeFamily", chrome)  # reused by live font rescaling
     if ui:
-        # a hand-edited value (a list where a name belongs) keeps the
-        # default look rather than stopping the launch
-        try:
-            tid = ui_theme.saved_theme_id(ui)
-            if tid:
-                ui_theme.apply_theme(tid)
-            px = ui_theme.saved_console_px(ui)
-            if px:
-                ui_theme.CONSOLE_FONT_PX = px
-            # Options > Terminal font and Letter spacing: every card is then
-            # built and replayed once, with the cell these give
-            ui_theme.TERMINAL_FONT = ui_theme.saved_terminal_font(ui)
-            ui_theme.TERMINAL_LETTER_PX = ui_theme.saved_letter_px(ui)
-        except (TypeError, ValueError, KeyError, AttributeError):
-            pass
+        # the saved_* readers turn a hand-edited value into the default
+        tid = ui_theme.saved_theme_id(ui)
+        if tid:
+            ui_theme.apply_theme(tid)
+        px = ui_theme.saved_console_px(ui)
+        if px:
+            ui_theme.CONSOLE_FONT_PX = px
+        # Options > Terminal font and Letter spacing: every card is then
+        # built and replayed once, with the cell these give
+        ui_theme.TERMINAL_FONT = ui_theme.saved_terminal_font(ui)
+        ui_theme.TERMINAL_LETTER_PX = ui_theme.saved_letter_px(ui)
     app.setStyleSheet(build_qss(chrome))
 
 

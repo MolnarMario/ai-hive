@@ -299,6 +299,21 @@ def test_self_update():
           "watches, even one with the same requirements",
           not r.ok and r.deps_changed and g.writes() == []
           and marker_of(d).get("to") == "abc123", (r, marker_of(d)))
+    class CutOffGit(FakeGit):
+        """AI Hive stops for good the moment the merge starts."""
+        def __call__(self, argv, timeout=0):
+            if argv[0] == "git" and argv[3] == "merge":
+                raise KeyboardInterrupt
+            return super().__call__(argv, timeout)
+
+    try:
+        self_update.apply(CutOffGit(str(d)), str(d), python="py.exe")
+    except KeyboardInterrupt:
+        pass
+    check("pending-install: ...an update cut off before its merge still "
+          "names the commit the earlier install is owed for",
+          marker_of(d).get("owed") == "abc123", marker_of(d))
+    self_update.write_pending_install(str(d), "old000", "abc123")
     g = FakeGit(str(d), merge_rc=1)
     r = self_update.apply(g, g.repo, python="py.exe")
     check("pending-install: ...a refused merge leaves the owed marker as it "
@@ -2443,6 +2458,18 @@ def test_background_update():
           and not (user / ".git" / self_update.PENDING_MARKER).exists()
           and any(a.startswith("UPDATE-PENDING discard") for a in audits),
           audits)
+    self_update.write_pending_install(str(user), head, "2" * 40, owed=head)
+    owed_marker = main_mod._pending_install(str(user), audits.append)
+    check("pending-install: a marker still owed for HEAD survives an update "
+          "that never reached its merge",
+          owed_marker is not None and owed_marker.get("owed") == head,
+          owed_marker)
+    venv_py = user / ".venv" / "Scripts" / "python.exe"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_bytes(b"")
+    check("pending-install: pip runs in the checkout's own venv, whatever "
+          "python opened main.py",
+          main_mod._pip_argv(str(user))[0] == str(venv_py))
     (user / ".git" / self_update.PENDING_MARKER).write_text(
         "{not json", encoding="utf-8")
     check("pending-install: ...and so is an unreadable one",
@@ -2577,6 +2604,11 @@ def test_startup_guard():
           and imports[0].rstrip().endswith("try:")
           and "_startup_failed(e)" in imports[1].split("_STARTUP_IMPORTS_S")[0]
           and "except BaseException" not in src)
+    qt = src.split("from PySide6.QtCore import Qt", 1)[1].split("\ndef ")[0]
+    check("startup-guard: a broken (not missing) PySide6 is reported with "
+          "its error and traceback too",
+          "except Exception as e:" in qt and "_startup_failed(e)" in qt
+          and "ModuleNotFoundError" in qt and "is not installed" in qt)
     shutil.rmtree(tmp, ignore_errors=True)
 
 

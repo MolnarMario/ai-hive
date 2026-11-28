@@ -46,7 +46,10 @@ def _as_version(value) -> "int | None":
     if isinstance(value, float) and value.is_integer():
         return int(value)
     if isinstance(value, str) and value.strip().isdecimal():
-        return int(value.strip())
+        try:
+            return int(value.strip())
+        except ValueError:      # past Python's digit limit
+            return None
     return None
 
 
@@ -122,6 +125,11 @@ class SessionStore:
             if version is None:
                 return None, f"version {data['version']!r} is not a number"
             data["version"] = version
+        # with no usable workspace list the file restores nothing, and its
+        # first save would rotate the good previous generation away
+        if "workspaces" in data and not isinstance(data["workspaces"], list):
+            return None, (f"workspaces is "
+                          f"{type(data['workspaces']).__name__}, not a list")
         return data, ""
 
     def load(self) -> dict:

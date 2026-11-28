@@ -216,13 +216,17 @@ CONSOLE_FONT_PX = DEFAULT_CONSOLE_PX
 def saved_theme_id(ui: dict) -> str | None:
     """The session's saved skin, or None when it names no known theme."""
     tid = ui.get("theme")
-    return tid if tid in THEMES else None
+    # isinstance first: a hand-edited list is unhashable and `in` raises
+    return tid if isinstance(tid, str) and tid in THEMES else None
 
 
 def saved_console_px(ui: dict) -> int:
     """The session's saved console font size, or 0 when it is unset or
     outside 7 to 40 px."""
-    px = int(ui.get("console_font_px", 0) or 0)
+    try:
+        px = int(ui.get("console_font_px", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0    # a hand-edited value keeps the default
     return px if 7 <= px <= 40 else 0
 
 

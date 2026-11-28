@@ -3488,15 +3488,40 @@ def test_session_load_recovery():
           ".bak", len(baks2) == len(baks) + 1
           and (d / "session.json.bak").read_text(encoding="utf-8")
           == '{"version": "six", "workspaces": []}', baks2)
+    sp.with_suffix(".json.1").write_text(
+        '{"version": 6, "workspaces": [{"name": "Prev"}]}', encoding="utf-8")
+    sp.write_text('{"version": 6, "workspaces": null}', encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: a workspace list that is no list is a failed load, "
+          "so its first save cannot rotate the good copy away",
+          raised is None and got.get("workspaces") == [{"name": "Prev"}]
+          and "LOAD-FAIL workspaces is NoneType" in log_of(sp), got)
+    sp.write_text('{"version": "%s"}' % ("9" * 5000), encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: a quoted version past Python's digit limit is a "
+          "failed load, not a crash",
+          raised is None and got.get("workspaces") == [{"name": "Prev"}],
+          repr(raised))
+
+    look = tmp / "look" / "session.json"
+    look_store = SessionStore(path=look)
+    look_store.save({"version": 6, "workspaces": [],
+                     "ui": {"theme": [], "console_font_px": {},
+                            "terminal_font": [1]}})
     try:
-        setup_application(app, {"theme": [], "console_font_px": {},
-                                "terminal_font": [1]})
-        setup_application(app, {})
+        bad_ui = look_store.load()
+        setup_application(app, bad_ui["ui"])
+        look_win = create_main_window(look_store, bad_ui)
         look_ok, why = True, ""
     except Exception as e:  # noqa: BLE001
-        look_ok, why = False, repr(e)
-    check("load-recover: a malformed saved look keeps the defaults instead "
-          "of stopping the launch", look_ok, why)
+        look_win, look_ok, why = None, False, repr(e)
+    check("load-recover: a malformed saved look keeps the defaults in "
+          "setup and in the window, instead of stopping the launch",
+          look_ok, why)
+    if look_win is not None:
+        look_win.close()
+        app.processEvents()
+    setup_application(app, {})
     fresh = tmp / "fresh" / "session.json"
     store = SessionStore(path=fresh)
     check("load-recover: a first run (no files at all) is quiet",

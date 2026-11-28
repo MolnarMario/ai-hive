@@ -379,7 +379,8 @@ def apply(runner, repo: str = REPO_DIR, python: str = "",
                 "Could not read which version to install. Check for "
                 "updates again."))
         target = new_head
-        marked = write_pending_install(repo, old_head, new_head)
+        marked = write_pending_install(repo, old_head, new_head,
+                                       owed=old_head if still_pending else "")
         if not marked:
             return Applied(False, deps_changed=True, detail=(
                 "Updating stopped: AI Hive could not write its note in the "
@@ -508,9 +509,13 @@ def pending_install_path(repo: str = REPO_DIR) -> str:
     return os.path.join(folder, PENDING_MARKER) if folder else ""
 
 
-def write_pending_install(repo: str, from_commit: str, to_commit: str) -> bool:
+def write_pending_install(repo: str, from_commit: str, to_commit: str,
+                          owed: str = "") -> bool:
     """Record the interrupted-install marker. False when it could not be
-    written (the in-memory restart latch still holds for this run)."""
+    written (the in-memory restart latch still holds for this run).
+    `owed` names the commit an earlier, skipped install is still due for:
+    main.py accepts either commit, so an update cut off before its merge
+    moved HEAD does not lose that earlier install."""
     path = pending_install_path(repo)
     if not path:
         return False
@@ -518,6 +523,8 @@ def write_pending_install(repo: str, from_commit: str, to_commit: str) -> bool:
     import json
     body = {"from": from_commit, "to": to_commit,
             "time": datetime.datetime.now().isoformat(timespec="seconds")}
+    if owed:
+        body["owed"] = owed
     try:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
