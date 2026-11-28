@@ -83,7 +83,7 @@ _WAITING_TOOL_SET = set(WAITING_TOOLS.split("|"))
 # absolute and lives in the workspace's own .aihive folder (never a lane's).
 EDIT_TOOLS = "Edit|Write|MultiEdit|NotebookEdit"
 _EDIT_TOOL_SET = set(EDIT_TOOLS.split("|"))
-# The permission rules the lane settings file pre-approves: the GPT-6-Luna
+# The permission rules the lane settings file pre-approves: the GPT-6.2-Sol
 # review every lane runs before it flags its work, exactly as the lane prompt
 # (coordination.system_prompt_text) words it, for the bases lanes usually
 # have, in both of Claude Code's shells (write_settings_file says why). The
@@ -96,7 +96,7 @@ _EDIT_TOOL_SET = set(EDIT_TOOLS.split("|"))
 # setting, and some (sandbox_mode, an mcp_servers command) undo the read-only
 # sandbox, so a prefix rule pre-approved running anything at all. A lane on
 # another base, or a reworded command, gets the ordinary permission check.
-LANE_REVIEW_FLAGS = ("-c model=gpt-6-luna -c model_reasoning_effort=high"
+LANE_REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c model_reasoning_effort=high"
                      " -c sandbox_mode=read-only")
 LANE_REVIEW_COMMANDS = tuple(
     f"codex review --base {base} {LANE_REVIEW_FLAGS}"
@@ -762,7 +762,7 @@ def lane_stop_decision(payload: dict, env=None, now: float = 0.0) -> str:
             f"file{'' if n == 1 else 's'} ({names}). If the task you just did "
             f"is finished, commit them on your lane branch now, then do what "
             f"your lane instructions ask before the \"Task done\" line: "
-            f"merge the newest base and get a clean GPT-6-Luna review. If "
+            f"merge the newest base and get a clean GPT-6.2-Sol review. If "
             f"it is not "
             f"finished, or the user asked you not to commit, end your turn "
             f"without committing.")

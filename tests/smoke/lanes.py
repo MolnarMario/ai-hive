@@ -2404,9 +2404,9 @@ def test_lane_stop_nudge():
               "not to", "commit them on your lane branch now" in reason
               and "end your turn without committing" in reason, reason)
         check("lane-stop: ...and to merge the base and get a clean "
-              "GPT-6-Luna review before the Task done line",
-              "merge the newest base" in reason and "GPT-6-Luna" in reason
-              and reason.find("commit them") < reason.find("GPT-6-Luna"),
+              "GPT-6.2-Sol review before the Task done line",
+              "merge the newest base" in reason and "GPT-6.2-Sol" in reason
+              and reason.find("commit them") < reason.find("GPT-6.2-Sol"),
               reason)
         check("lane-stop: the reason has no em dash", "—" not in reason)
         check("lane-stop: the turn's second stop is let through",
@@ -2773,7 +2773,7 @@ def test_integrator_prompt_project_neutral():
     check("integ-neutral: a clean review, passing tests on the merged head "
           "and --match-head-commit gate every merge, doc or no doc",
           "Whatever the doc says, merge only your own pull request, only "
-          "after a clean GPT-6-Luna review and passing tests on the head "
+          "after a clean GPT-6.2-Sol review and passing tests on the head "
           "you merge or the commit your checklist counts as tested" in prompt
           and "--match-head-commit" in prompt
           and "If dev moved since you tested" in prompt, prompt)
@@ -4951,12 +4951,12 @@ def test_task_done_waits_for_the_user():
         review = prompt.find("codex review --base origin/main")
         flag = prompt.find(f'line of just "{lanes.DONE_MARK}"')
         check("task done: a lane agent merges the newest base, then gets a "
-              "GPT-6-Luna review of its whole lane at high effort, then "
+              "GPT-6.2-Sol review of its whole lane at high effort, then "
               "flags Task done", 0 < merge < review < flag
               and "git fetch origin" in prompt
               and "never one side whole" in prompt
               and "Never rebase" in prompt
-              and "model=gpt-6-luna" in prompt
+              and "model=gpt-6.2-sol" in prompt
               and "model_reasoning_effort=high" in prompt
               and "sandbox_mode=read-only" in prompt
               # the lane settings pre-approve exactly this wording
@@ -5081,7 +5081,7 @@ def test_task_done_waits_for_the_user():
         bare.deleteLater()
         prompt = i.spec.system_prompt
         check("task done: the integrator's prompt has it merge only after a "
-              "clean review", "GPT-6-Luna" in prompt
+              "clean review", "GPT-6.2-Sol" in prompt
               and "NEVER run gh pr merge" not in prompt
               and lanes.DONE_MARK in prompt)
         check("task done: the integrator's prompt has no lane review step",

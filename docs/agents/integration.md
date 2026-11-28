@@ -1,7 +1,7 @@
 # Shipping finished lanes
 
 Every laned agent ends its finished work, once it has merged the newest
-main and GPT-6-Luna has reviewed it ("Lane agents" below), with a commit whose message has a last line of just
+main and GPT-6.2-Sol has reviewed it ("Lane agents" below), with a commit whose message has a last line of just
 `Task done`. AI Hive reads every lane, sees that commit
 (`lanes.DONE_GREP`), puts a check mark on the lane chip, turns it green and
 logs it. That is all it does. A flag never tells the integrator.
@@ -21,7 +21,7 @@ AI Hive gives every workspace's integrator the same prompt
 on the base branch. Everything AI Hive-specific lives here: the version
 and CHANGELOG bump, the smoke suite, the README count and step 10's
 update of the main checkout. A project without this file gets the
-prompt's default flow: test, pull request, a clean GPT-6-Luna review, a
+prompt's default flow: test, pull request, a clean GPT-6.2-Sol review, a
 merge commit. It leaves that project's main checkout alone, because it is
 the user's working copy and a pull could change files under their editor
 or dev server.
@@ -35,7 +35,7 @@ or dev server.
 - The integrator runs the full suite, e2e included, once per pull request,
   on the commit it pushes.
 - After that run only the README count may change, with no rerun. Any
-  other change means a new commit, a new full run and a new GPT-6-Luna
+  other change means a new commit, a new full run and a new GPT-6.2-Sol
   review.
 
 Test command: `.venv\Scripts\python.exe tests\smoke_test.py`
@@ -43,7 +43,7 @@ Test command: `.venv\Scripts\python.exe tests\smoke_test.py`
 ## Lane agents
 
 Before it writes `Task done`, a lane agent brings in the newest main and
-gets its own GPT-6-Luna review. The lane prompt says so, and this section
+gets its own GPT-6.2-Sol review. The lane prompt says so, and this section
 is what it reads for this project. The agent that wrote the lane fits it
 to what shipped and fixes its own findings best. Left to the integrator's
 pull request, each fix costs a full suite run and another review, and
@@ -56,22 +56,22 @@ every other lane in the batch waits.
    Never rebase.
 3. Run the area tests (Testing policy above).
 4. Review everything the lane adds:
-   `codex review --base origin/main -c model=gpt-6-luna -c model_reasoning_effort=high -c sandbox_mode=read-only`.
+   `codex review --base origin/main -c model=gpt-6.2-sol -c model_reasoning_effort=high -c sandbox_mode=read-only`.
    Run it exactly as written, as a command of its own. AI Hive
    pre-approves only this exact text. Anything added to it goes to Claude
    Code's auto-mode check, which blocks it as "Unsanctioned
    Communication": a chain after a commit or a test run with `&&` or `;`,
    a `cd` in front, or a `2>&1` or pipe behind. Long output is fine,
    Claude Code saves it to a file the agent can read.
-   If every command Luna runs fails with `setup refresh had errors`, the
+   If every command Sol runs fails with `setup refresh had errors`, the
    npm Codex CLI's sandbox setup hit a file an open Codex app session
    holds. Run the same review with the Codex app's own binary,
    `%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe`. No rule
    pre-approves that path, so expect a permission prompt for the user to
-   answer. A reply where Luna
+   answer. A reply where Sol
    says it couldn't read the diff is not a clean review.
 5. Commit a fix for every finding that holds up, rerun the area tests and
-   review again, until Luna has nothing left that you accept as a real
+   review again, until Sol has nothing left that you accept as a real
    problem. If main moved meanwhile, merge it in again first.
 6. Flag the work with a commit whose last line is just `Task done`,
    `git commit --allow-empty` when nothing is left to commit. Name in its
@@ -154,16 +154,16 @@ batch of green lanes in separate areas can be larger.
    commits it ships, every conflict you resolved and what the resolution
    kept from each side, `Tested-commit: <full sha the suite ran on>` and
    the suite's `RESULT` line.
-8. Get the review from GPT-6-Luna at high effort:
-   `codex review --base origin/main -c model=gpt-6-luna -c model_reasoning_effort=high -c sandbox_mode=read-only`.
+8. Get the review from GPT-6.2-Sol at high effort:
+   `codex review --base origin/main -c model=gpt-6.2-sol -c model_reasoning_effort=high -c sandbox_mode=read-only`.
    Run it as a command of its own, as lane agents do (step 4 of "Lane
    agents"): chained after a push or the suite, it gets blocked.
    Fix every finding that holds up, rerun the suite, push, update the PR
    body (each finding and what you did about it) and run the review again.
-   Repeat until Luna has nothing left that you accept as a real problem.
+   Repeat until Sol has nothing left that you accept as a real problem.
    If Codex is missing or fails, stop and tell the user. Never merge
    without a clean review.
-9. Merge only when all of these hold: the last Luna review is clean, the
+9. Merge only when all of these hold: the last Sol review is clean, the
    suite passed on the PR head (or the head adds only README.md on top of
    the tested commit), `gh pr view` says MERGEABLE, and `origin/main` has
    not moved since you tested. If main moved, merge it in (a conflict

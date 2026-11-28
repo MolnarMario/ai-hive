@@ -74,8 +74,8 @@ This file holds only the rules that protect user data or fail silently.
   leaves a half-deleted worktree.
 - Shipping lanes (`docs/agents/integration.md`): a laned agent flags
   finished work with a commit line of just `Task done` (`lanes.DONE_GREP`),
-  after it merges the newest base and its own GPT-6-Luna review comes
-  back clean.
+  after it merges the newest base and its own GPT-6.2-Sol review (high
+  effort, `session_hook.LANE_REVIEW_FLAGS`) comes back clean.
   AI Hive only shows the flag on the lane chip and logs it
   (`MainWindow._log_done_lanes`). A flag never types into the integrator.
   The user decides when there is enough to ship and asks the integrator,
@@ -85,9 +85,9 @@ This file holds only the rules that protect user data or fail silently.
   work the moment it landed. Only
   the user picks the integrator, and no bridge op may pick one, merge or
   start an integration. The integrator, and no other agent, merges, and
-  only its own PR after a clean GPT-6-Luna review and a passing full suite
-  on the PR head, with `--merge --match-head-commit` (never a squash: lanes
-  clear their flag and fast-forward by ancestry).
+  only its own PR after a clean GPT-6.2-Sol review at high effort and a
+  passing full suite on the PR head, with `--merge --match-head-commit`
+  (never a squash: lanes clear their flag and fast-forward by ancestry).
 - `request_repaint` takes a ROW away and gives it back, never a column.
   Claude redraws a width change from the home position with its old line
   choice, so one column narrower writes past the screen and leaves a copy

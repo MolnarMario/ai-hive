@@ -8,6 +8,12 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.60.7
+
+- Code reviews now use GPT-6.2-Sol at high effort instead of GPT-6-Luna.
+  Lane agents get it before they mark work Task done, and the integrator
+  gets it on every pull request before it merges.
+
 ## 0.60.6
 
 - Clicking a link that ends a sentence, like "it's live at
