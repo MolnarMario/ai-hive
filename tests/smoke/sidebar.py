@@ -2446,65 +2446,52 @@ def test_workspace_clone_default_branch():
         check("clone: a bad remote returns git's error", bool(err), err)
         check("clone: a failed clone leaves no folder", not os.path.exists(dest))
 
-        # Review fix #1: the clone goes into its own staging folder, and a
-        # failure deletes only that, never a destination someone else made
+        # Review fix #1: a failed clone deleted the destination, even one
+        # another process made after the dialog's check. The destination is
+        # now made here (os.mkdir, exclusive) and only that folder goes.
         from app.widgets import main_window as mw
-
-        def staging_left():     # nothing else in tmp starts with a dot
-            return [n for n in os.listdir(tmp) if n.startswith(".")]
-        check("clone: successes and failures leave no staging folder",
-              not staging_left(), staging_left())
         real_run = mw.subprocess.run
+        ran = []
 
-        def racing(dest):
+        def counting(args, **kw):
+            ran.append(args)
+            return real_run(args, **kw)
+
+        dest = os.path.join(tmp, "appeared")
+        os.makedirs(dest)
+        Path(dest, "theirs.txt").write_text("theirs")
+        good = bare_repo("race", ["main"], "main")
+        mw.subprocess.run = counting
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a destination that appeared after the dialog's check "
+              "is reported, left as it was, and git never runs",
+              "appeared" in err and os.listdir(dest) == ["theirs.txt"]
+              and ran == [], (err, ran))
+
+        def swapping(dest, aside):
             def run(args, **kw):
-                os.makedirs(dest)
+                os.rename(dest, aside)      # someone moves ours away
+                os.makedirs(dest)           # and puts their own there
                 Path(dest, "theirs.txt").write_text("theirs")
                 return real_run(args, **kw)
             return run
 
-        dest = os.path.join(tmp, "raced-fail")
-        mw.subprocess.run = racing(dest)
+        dest, aside = (os.path.join(tmp, "swapped"),
+                       os.path.join(tmp, "swapped-aside"))
+        mw.subprocess.run = swapping(dest, aside)
         try:
             err = clone_default_branch(os.path.join(tmp, "no-such.git"), dest)
         finally:
             mw.subprocess.run = real_run
-        check("clone: a failed clone never touches a destination made during "
-              "it", bool(err) and Path(dest, "theirs.txt").read_text()
-              == "theirs" and not staging_left(), (err, staging_left()))
+        check("clone: a failed clone never deletes a folder put at the "
+              "destination in place of the one it made",
+              "left alone" in err
+              and Path(dest, "theirs.txt").read_text() == "theirs", err)
 
-        dest = os.path.join(tmp, "raced-ok")
-        good = bare_repo("race", ["main"], "main")
-        mw.subprocess.run = racing(dest)
-        try:
-            err = clone_default_branch(good, dest)
-        finally:
-            mw.subprocess.run = real_run
-        check("clone: a clone whose destination appeared meanwhile says so "
-              "and leaves that folder as it was",
-              "appeared" in err and os.listdir(dest) == ["theirs.txt"]
-              and not staging_left(), (err, staging_left()))
-        # the checkout runs at the destination, after the rename: a failure
-        # there is moved back to a staging name and deleted
-        def failing_checkout(args, **kw):
-            if "checkout" in args:
-                return subprocess.CompletedProcess(
-                    args, 1, "", "error: simulated checkout failure")
-            return real_run(args, **kw)
-        dest = os.path.join(tmp, "checkout-fails")
-        mw.subprocess.run = failing_checkout
-        try:
-            err = clone_default_branch(good, dest)
-        finally:
-            mw.subprocess.run = real_run
-        check("clone: a checkout that fails after the rename leaves neither "
-              "the destination nor a staging folder",
-              "simulated checkout failure" in err
-              and not os.path.exists(dest) and not staging_left(),
-              (err, staging_left()))
-
-        # git config keyed to the destination's path applies to its files,
-        # as it did when git cloned straight there
+        # git clones straight to the real path: config keyed to it applies
         fwork = os.path.join(tmp, "filter-work")
         git("init", "-q", fwork)
         Path(fwork, ".gitattributes").write_text("*.txt filter=mark\n")
@@ -2538,21 +2525,8 @@ def test_workspace_clone_default_branch():
         git("init", "-q", "--bare", empty)
         dest = os.path.join(tmp, "empty-clone")
         err = clone_default_branch(empty, dest)
-        check("clone: an empty repository still clones (nothing to check "
-              "out)", err == "" and os.path.isdir(os.path.join(dest, ".git"))
-              and not staging_left(), err)
-
-        names = {n: os.path.basename(mw._make_staging(tmp, n))
-                 for n in ("repo", "my-project-name", "x" * 240)}
-        check("clone: a staging name is never longer than the destination's "
-              "(6 at the least), so every cloned path fits where it fit "
-              "before, and carries the tag when there is room",
-              len(names["repo"]) == 6
-              and len(names["my-project-name"]) == 15
-              and names["my-project-name"].startswith(mw.CLONE_STAGING_TAG)
-              and len(names["x" * 240]) <= 24, names)
-        for n in names.values():
-            os.rmdir(os.path.join(tmp, n))
+        check("clone: an empty repository still clones",
+              err == "" and os.path.isdir(os.path.join(dest, ".git")), err)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -10,7 +10,6 @@ import os
 import json
 import re
 import shutil
-import secrets
 import subprocess
 import sys
 import threading
@@ -2930,12 +2929,6 @@ class ScheduleMessageDialog(QDialog):
         return text, self._due_ts
 
 
-# a clone's staging folder, a sibling of its destination, starts with this
-# when the destination's name is long enough to carry it (_staging_name)
-CLONE_STAGING_TAG = ".aihive-"
-# how long a finished clone's rename waits out an antivirus or indexer
-# holding a handle in the fresh folder
-CLONE_PUBLISH_TRIES, CLONE_PUBLISH_WAIT_S = 20, 0.25
 # how long an idle lane's auto-refresh, refused for local files, waits
 # before it tries again with nothing else changed
 AUTO_REFRESH_HOLD_S = 300.0
@@ -2956,33 +2949,14 @@ def _remove_own_tree(path: str) -> None:
         shutil.rmtree(path, onerror=retry)
 
 
-def _staging_name(name: str) -> str:
-    """A random staging name no longer than `name` (6 characters at the
-    least): every file of the clone sits in it before the rename, and git
-    for Windows refuses paths past its limit, so a longer staging name
-    could fail a repository that fits at the destination. It carries
-    CLONE_STAGING_TAG when there is room, so a folder a crash left behind
-    says what it is."""
-    width = max(len(name), 6)
-    token = secrets.token_hex(8)
-    if width >= len(CLONE_STAGING_TAG) + 4:
-        return (CLONE_STAGING_TAG + token)[:width]
-    return ("." + token)[:width]
-
-
-def _make_staging(parent: str, name: str) -> str:
-    """A new, empty staging folder in `parent`, made by this call. Plain
-    `os.mkdir`, not `tempfile.mkdtemp`: on Windows, Python 3.13 gives a
-    mkdtemp folder an owner-only ACL, and the rename would publish that to
-    a shared parent's other users."""
-    for _ in range(100):
-        path = os.path.join(parent, _staging_name(name))
-        try:
-            os.mkdir(path)
-            return path
-        except FileExistsError:
-            continue
-    raise FileExistsError(f"no free staging name in {parent}")
+def _folder_id(path: str):
+    """(device, file id) of a folder, None when it can't be read: tells the
+    folder this code made from one put at the same path later."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
 
 
 def clone_default_branch(remote: str, destination: str) -> str:
@@ -2994,98 +2968,45 @@ def clone_default_branch(remote: str, destination: str) -> str:
     `main` here made every repo whose default is `master` fail with "Remote
     branch main not found". `--single-branch` still fetches only that branch.
 
-    The clone goes into a staging folder this call creates beside the
-    destination, then is renamed into place. Cleaning up a failure deleted
-    the DESTINATION before, so a folder another process made there after
-    the dialog's check (git then refuses it as not empty) lost its files.
-    Only a folder this call made is ever deleted now, and the rename fails,
-    on Windows, rather than replace a destination that appeared meanwhile.
-
-    The staging clone is `--no-checkout`: the files are checked out once
-    the folder is at the destination, so git config keyed to that path
-    (`includeIf "gitdir:..."`, an LFS filter set up for it) applies to
-    them, as it did when git cloned straight there. A checkout that fails
-    is renamed back to a staging name before it is deleted; if that rename
-    fails, the folder stays and the error says where.
+    The destination is created here first, with `os.mkdir`, which fails
+    when anything is already there; git then clones into that empty
+    folder. Cleaning up a failure deleted the destination before, so a
+    folder another process made there after the dialog's check (git then
+    refuses it as not empty) lost its files. Now a destination that
+    appeared is reported and left alone, and only the folder this call made
+    is deleted: checked by its identity, not just its path. Git clones
+    straight to the real path, so config keyed to it (`includeIf
+    "gitdir:..."`: a URL rewrite, a credential helper, an LFS filter) and
+    the clone's hooks work as they always did. A staging folder renamed
+    into place broke all of those.
     """
     destination = os.path.abspath(destination)
-    parent, name = os.path.split(destination)
     try:
-        staging = _make_staging(parent, name)
+        os.mkdir(destination)
+    except FileExistsError:
+        return (f"{destination} appeared before the clone started, so the "
+                f"repository was not cloned there.")
     except OSError as exc:
-        return f"Could not create a folder for the clone in {parent}: {exc}"
-    error = _run_clone_git(["clone", "--single-branch", "--no-checkout",
-                            remote, staging])
-    if not error:
-        error = _publish_clone(staging, destination)
-    if error:
-        _remove_own_tree(staging)
-        return error
-    if not _run_clone_git(["-C", destination, "rev-parse", "--verify",
-                           "--quiet", "HEAD"]):
-        # an empty repository has no HEAD commit and nothing to check out
-        error = _run_clone_git(["-C", destination, "checkout", "--quiet",
-                                "-f", "HEAD"])
-    if error:
-        back = _unpublish_clone(destination, parent, name)
-        if not back:
-            return (f"{error}\nThe clone could not be cleared away and was "
-                    f"left at {destination}.")
-        _remove_own_tree(back)
-    return error
-
-
-def _run_clone_git(args: list) -> str:
-    """Run git for a clone: its error text, "" on success."""
+        return f"Could not create {destination}: {exc}"
+    made = _folder_id(destination)
+    error = ""
     try:
         result = subprocess.run(
-            ["git", *args], capture_output=True, text=True, timeout=900,
+            ["git", "clone", "--single-branch", remote, destination],
+            capture_output=True, text=True, timeout=900,
             creationflags=0x08000000)
+        if result.returncode:
+            error = (result.stderr or result.stdout or
+                     "Git could not clone the repository.").strip()
     except (OSError, subprocess.SubprocessError) as exc:
-        return str(exc)
-    if result.returncode:
-        return (result.stderr or result.stdout or
-                "Git could not clone the repository.").strip()
-    return ""
-
-
-def _unpublish_clone(destination: str, parent: str, name: str) -> str:
-    """Rename a clone this call published back to a fresh staging name, so
-    cleaning it up deletes a folder no one else can have taken: the new
-    path, or "" when the rename kept failing."""
-    for attempt in range(CLONE_PUBLISH_TRIES):
-        back = os.path.join(parent, _staging_name(name))
-        try:
-            os.rename(destination, back)
-            return back
-        except FileExistsError:
-            continue
-        except OSError:
-            if attempt + 1 < CLONE_PUBLISH_TRIES:
-                time.sleep(CLONE_PUBLISH_WAIT_S)
-    return ""
-
-
-def _publish_clone(staging: str, destination: str) -> str:
-    """Rename the finished clone to `destination`: "" when it is there,
-    else why not. `os.rename` on Windows never replaces an existing folder.
-    Elsewhere it would replace an EMPTY one, which holds nothing to lose."""
-    appeared = (f"{destination} appeared while the repository was being "
-                f"cloned, so the clone was not put there.")
-    error = ""
-    for attempt in range(CLONE_PUBLISH_TRIES):
-        if os.path.lexists(destination):
-            return appeared
-        try:
-            os.rename(staging, destination)
-            return ""
-        except FileExistsError:
-            return appeared
-        except OSError as exc:  # a handle in the fresh folder: wait it out
-            error = str(exc)
-            if attempt + 1 < CLONE_PUBLISH_TRIES:
-                time.sleep(CLONE_PUBLISH_WAIT_S)
-    return f"Could not move the clone to {destination}: {error}"
+        error = str(exc)
+    if error and os.path.lexists(destination):
+        if made is not None and _folder_id(destination) == made:
+            _remove_own_tree(destination)
+        else:
+            error += (f"\nThe folder at {destination} is not the one made "
+                      f"for the clone, so it was left alone.")
+    return error
 
 
 def _read_cut_offs(targets) -> list[tuple]:
