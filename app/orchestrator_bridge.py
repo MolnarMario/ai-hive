@@ -230,10 +230,14 @@ class OrchestratorBridge(QObject):
             wobj = self.manager.workspace(ws_id)
             if wobj is None or wobj.board is None:
                 raise _RpcError("bad_args", "no board for this workspace")
-            name = args.get("agent") or args.get("name") or "agent"
+            # checked BEFORE the defaults: `false or "agent"` would hide a
+            # malformed name. A null name is an unset optional field.
             message = args.get("message", "")
-            if not isinstance(name, str) or not isinstance(message, str):
+            if not isinstance(message, str) or any(
+                    args.get(k) is not None and not isinstance(args[k], str)
+                    for k in ("agent", "name")):
                 raise _RpcError("bad_args", "agent and message must be strings")
+            name = args.get("agent") or args.get("name") or "agent"
             ok = wobj.board.append_activity(name, message)
             return {"logged": bool(ok), "workspace_id": ws_id}
 

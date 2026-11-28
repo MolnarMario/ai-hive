@@ -484,12 +484,21 @@ def test_lanes_core():
         import _winapi
         link = tmp / "work-link"
         _winapi.CreateJunction(str(work), str(link))
+        # a junction inside another checkout that targets a subfolder, as a
+        # lane's .venv targets the main checkout's
+        inner = local / "inner-link"
+        _winapi.CreateJunction(str(work / "sub"), str(inner))
         cases += [("a ceiling named through a junction is resolved",
                    str(link), sub, False),
                   ("...unless an empty entry comes before it",
                    os.pathsep + str(link), sub, True),
                   ("a folder opened through a junction walks its target",
                    str(work), str(link / "sub"), False),
+                  ("a junction into a subfolder follows its target's "
+                   "ancestry, not the checkout it sits in", str(work),
+                   str(inner), False),
+                  ("an extended-length ceiling names the same folder",
+                   "\\\\?\\" + real_work, sub, False),
                   ("a ceiling that starts with one slash is on the drive "
                    "being searched", os.path.splitdrive(real_work)[1], sub,
                    False)]
@@ -515,7 +524,8 @@ def test_lanes_core():
                   os.path.normcase(ours) == os.path.normcase(str(link)), ours)
     finally:
         if sys.platform == "win32":
-            os.rmdir(link)   # the junction only, never its target
+            os.rmdir(link)   # the junctions only, never their targets
+            os.rmdir(inner)
         if old_ceiling is None:
             os.environ.pop("GIT_CEILING_DIRECTORIES", None)
         else:

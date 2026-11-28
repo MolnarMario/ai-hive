@@ -181,39 +181,65 @@ def find_repo_root(path: str) -> str:
     whether to offer a lane, and with no lane anywhere AI Hive must start no
     git process at all. Like git, the walk never goes up into a folder named
     in GIT_CEILING_DIRECTORIES: a folder git calls no repository is none
-    here either. The walk itself follows `path` as given, so the root comes
-    back in the caller's form (lane cwd mapping compares the two); only the
-    ceiling test resolves each parent, as Git for Windows resolves its cwd
-    through junctions."""
+    here either. With ceilings set, the walk follows the RESOLVED path, as
+    Git for Windows resolves its cwd through junctions, and the root found
+    comes back in the caller's spelling when one of `path`'s own parents
+    resolves to it (lane cwd mapping compares the two forms)."""
     try:
         cur = os.path.abspath(path)
     except (TypeError, ValueError):
         return ""
     if not os.path.isdir(cur):
         return ""
-    resolved, literal = set(), set()
-    if os.environ.get("GIT_CEILING_DIRECTORIES"):
-        resolved, literal = _ceiling_dirs(
-            os.path.splitdrive(_real(cur))[0])
+    if not os.environ.get("GIT_CEILING_DIRECTORIES"):
+        return _walk_up(cur, None)
+    real = _real(cur)
+    ceilings = _ceiling_dirs(os.path.splitdrive(real)[0])
+    root = _walk_up(real, ceilings)
+    if not root:
+        return ""
+    key = os.path.normcase(root)
+    alias = cur
+    while True:     # the caller's spelling of the same folder, if it has one
+        if os.path.normcase(_real(alias)) == key:
+            return alias
+        parent = os.path.dirname(alias)
+        if parent == alias:
+            return root
+        alias = parent
+
+
+def _walk_up(cur: str, ceilings) -> str:
+    """The first folder from `cur` up holding a `.git` entry, never going up
+    into a ceiling (`ceilings` = (resolved, literal) from _ceiling_dirs)."""
+    resolved, literal = ceilings or (set(), set())
     while True:
         if os.path.exists(os.path.join(cur, ".git")):
             return cur
         parent = os.path.dirname(cur)
-        if parent == cur:
+        if (parent == cur or os.path.normcase(parent) in resolved
+                or parent.replace("\\", "/") in literal):
             return ""
-        if resolved or literal:
-            real = _real(parent)
-            if (os.path.normcase(real) in resolved
-                    or real.replace("\\", "/") in literal):
-                return ""
         cur = parent
 
 
 def _real(path: str) -> str:
+    """`path` resolved through junctions and symlinks, in the plain form
+    (no extended-length prefix) so two spellings of one folder compare
+    equal."""
     try:
-        return os.path.realpath(path)
+        path = os.path.realpath(path)
     except (OSError, ValueError):
-        return path
+        pass
+    if path.startswith(_EXTENDED_UNC):
+        return "\\\\" + path[len(_EXTENDED_UNC):]
+    if path.startswith(_EXTENDED):
+        return path[len(_EXTENDED):]
+    return path
+
+
+_EXTENDED = "\\\\?\\"            # the extended-length prefix
+_EXTENDED_UNC = _EXTENDED + "UNC\\"
 
 
 def _ceiling_dirs(drive: str) -> tuple:
@@ -239,10 +265,7 @@ def _ceiling_dirs(drive: str) -> tuple:
             p = drive + p
         if not os.path.isabs(p):
             continue
-        try:
-            resolved.add(os.path.normcase(os.path.realpath(p)))
-        except (OSError, ValueError):
-            continue
+        resolved.add(os.path.normcase(_real(p)))
     return resolved, literal
 
 

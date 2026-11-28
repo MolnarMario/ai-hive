@@ -301,7 +301,13 @@ def test_board_pipe_rejects_bad_frames():
                        b'"args": {"message": "m"}}',
                        "a null ws (never the active board)"),
                       (b'{"id": 13, "op": "log_activity", "args": null}',
-                       "null args")):
+                       "null args"),
+                      (b'{"id": 14, "op": "log_activity", '
+                       b'"args": {"agent": false, "message": "m"}}',
+                       "a false agent name (never the default name)"),
+                      (b'{"id": 15, "op": "log_activity", '
+                       b'"args": {"name": 0, "message": "m"}}',
+                       "a zero legacy name")):
         sock = feed(raw + b"\n")
         rs = sock.replies()
         check(f"board pipe: {what} gets a bad_args reply",
