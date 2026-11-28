@@ -73,6 +73,7 @@ def test_self_update():
     def make_repo(installed, changelog_text=log):
         d = Path(tempfile.mkdtemp(prefix="ai-hive-selfupd-"))
         (d / "app").mkdir()
+        (d / ".git").mkdir()    # where the pending-install marker goes
         (d / "app" / "__init__.py").write_text(
             f'__version__ = "{installed}"\n', encoding="utf-8")
         (d / "CHANGELOG.md").write_text(changelog_text, encoding="utf-8")
@@ -246,9 +247,7 @@ def test_self_update():
 
     # --- the pending-install marker (review finding #5) -------------------
     def marked_repo():
-        d = make_repo("0.3.0")
-        (d / ".git").mkdir()
-        return d
+        return make_repo("0.3.0")
 
     def marker_of(d):
         return self_update.read_pending_install(str(d))
@@ -284,6 +283,61 @@ def test_self_update():
           r.ok and marker_of(d) == {}
           and not (d / ".git" / self_update.PENDING_MARKER).exists())
 
+    d = marked_repo()
+    shutil.rmtree(d / ".git")
+    g = FakeGit(str(d), deps_changed=True)
+    r = self_update.apply(g, g.repo, python="py.exe")
+    check("pending-install: with no marker on disk there is no merge",
+          not r.ok and g.writes() == [] and "update again" in r.detail,
+          (r.detail, g.writes()))
+
+    d = marked_repo()
+    self_update.write_pending_install(str(d), "old000", "abc123")
+    g = FakeGit(str(d))
+    r = self_update.apply(g, g.repo, python="py.exe", packages=False)
+    check("pending-install: packages still owed hold back an update nobody "
+          "watches, even one with the same requirements",
+          not r.ok and r.deps_changed and g.writes() == []
+          and marker_of(d).get("to") == "abc123", (r, marker_of(d)))
+    g = FakeGit(str(d), merge_rc=1)
+    r = self_update.apply(g, g.repo, python="py.exe")
+    check("pending-install: ...a refused merge leaves the owed marker as it "
+          "was", not r.ok and marker_of(d).get("from") == "old000"
+          and marker_of(d).get("to") == "abc123", marker_of(d))
+    g = FakeGit(str(d), pip_rc=1)
+    r = self_update.apply(g, g.repo, python="py.exe")
+    check("pending-install: ...and the user's update runs pip for them, "
+          "keeping the marker while pip fails",
+          r.ok and r.deps_changed and not r.deps_ok
+          and any(c[0] == "py.exe" for c in g.calls)
+          and marker_of(d).get("from") == "abc123", (r, marker_of(d)))
+    g = FakeGit(str(d))
+    r = self_update.apply(g, g.repo, python="py.exe")
+    check("pending-install: ...until one succeeds",
+          r.ok and r.deps_ok and marker_of(d) == {}, marker_of(d))
+
+    class TimedOutMergeGit(FakeGit):
+        """The merge times out after git already moved HEAD."""
+        merged = False
+
+        def __call__(self, argv, timeout=0):
+            if argv[0] == "git" and argv[3] == "merge":
+                self.calls.append(list(argv))
+                self.merged = True
+                return (self_update.RC_TIMEOUT, "")
+            if (argv[0] == "git" and argv[3:5] == ["rev-parse", "HEAD"]
+                    and self.merged):
+                self.calls.append(list(argv))
+                return (0, "def456\n")
+            return super().__call__(argv, timeout)
+
+    d = marked_repo()
+    g = TimedOutMergeGit(str(d), deps_changed=True)
+    r = self_update.apply(g, g.repo, python="py.exe")
+    check("pending-install: a merge that timed out after moving HEAD keeps "
+          "the marker", not r.ok and marker_of(d).get("to") == "abc123",
+          marker_of(d))
+
     # --- a file in the way of the merge (review finding #2) ---------------
     out = ("error: The following untracked working tree files would be "
            "overwritten by merge:\n\tlocal.cfg\n\ttools/x.ini\nPlease move "
@@ -300,6 +354,12 @@ def test_self_update():
           "a, b, c and 2 more" in many, many)
     check("self-update: ...and any other refusal keeps the git message",
           "fatal: boom" in self_update.merge_error(128, "fatal: boom\n"))
+    german = self_update.merge_error(1, (
+        "Fehler: Die folgenden unversionierten Dateien im Arbeitsverzeichnis "
+        "würden durch den Merge überschrieben werden:\n\tlocal.cfg\n"
+        "Bitte verschieben oder entfernen Sie diese.\nAbbruch\n"))
+    check("self-update: ...a git in another language still names the file",
+          "local.cfg" in german and "Move that file" in german, german)
 
     class MovingGit(FakeGit):
         """origin/main moves after every look, as when an agent's fetch
@@ -354,7 +414,6 @@ def test_self_update():
           and not any(c[0] == "py.exe" for c in g.calls)
           and "pip install -r requirements.txt" in r.detail, (r, g.calls))
     hm_repo = make_repo("0.3.0")
-    (hm_repo / ".git").mkdir()
     g = HeadMovesGit(str(hm_repo))
     r = self_update.apply(g, g.repo, python="py.exe", packages=False)
     check("pending-install: ...and leaves the marker, so the next launch "
@@ -2389,6 +2448,32 @@ def test_background_update():
     check("pending-install: ...and so is an unreadable one",
           main_mod._pending_install(str(user), audits.append) is None
           and not (user / ".git" / self_update.PENDING_MARKER).exists())
+
+    # the launch judges a marker only once it owns the mutex: a running AI
+    # Hive writes it just before its merge moves HEAD
+    seen = []
+    real_claim, real_audit = main_mod._claim_instance, main_mod._startup_audit
+    main_mod._claim_instance = lambda argv: seen.append(
+        self_update.read_pending_install(str(user)).get("to")) or "held"
+    main_mod._startup_audit = audits.append
+    try:
+        nothing = main_mod._settle_pending_install(str(user))
+        self_update.write_pending_install(str(user), head, "1" * 40)
+        held = main_mod._settle_pending_install(str(user))
+    finally:
+        main_mod._claim_instance = real_claim
+        main_mod._startup_audit = real_audit
+    check("pending-install: with no marker the launch claims nothing early; "
+          "with one it claims the mutex before it discards a stale marker",
+          nothing is None and held == "held" and seen == ["1" * 40]
+          and self_update.read_pending_install(str(user)) == {},
+          (nothing, held, seen))
+    src = (ROOT / "main.py").read_text(encoding="utf-8")
+    check("pending-install: main.py settles it before importing Qt or the "
+          "app",
+          0 < src.index("_EARLY_GUARD = _settle_pending_install(")
+          < src.index("from PySide6.QtCore import Qt")
+          < src.index("from app import custom_fonts"))
 
     _, user, dev = setup("pip-refused-merge")
     commit(dev, "requirements.txt", "pyte>=0.8\nnewdep>=1\n", "deps: newdep")

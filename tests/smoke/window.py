@@ -3439,10 +3439,6 @@ def test_session_load_recovery():
           and all(w["terminals"] == [] for w in got["workspaces"])
           and "LOAD-SKIP" in log_of(sp) and sp.is_file()
           and not store.load_notice, (got, log_of(sp)))
-    check("load-recover: a non-number version is dropped, never compared",
-          "version" not in normalize_session({"version": "6"})
-          and "version" not in normalize_session({"version": True})
-          and normalize_session({"version": 6})["version"] == 6)
     check("load-recover: a wrong-typed workspaces list becomes empty",
           normalize_session({"workspaces": {"a": 1}})["workspaces"] == [])
     try:
@@ -3457,6 +3453,55 @@ def test_session_load_recovery():
     if win is not None:
         win.close()
         app.processEvents()
+
+    # --- the version picks the migrations ----------------------------------
+    d = tmp / "version"
+    d.mkdir()
+    sp = d / "session.json"
+    sp.write_text('{"version": "6", "workspaces": []}', encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: a quoted version reads as that number, never as "
+          "the oldest format",
+          raised is None and got.get("version") == 6 and sp.is_file(), got)
+    sp.with_suffix(".json.1").write_text('{"version": 6, "gen": "prev"}',
+                                         encoding="utf-8")
+    sp.write_text('{"version": "six", "workspaces": []}', encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: a version that is no number is a failed load, and "
+          "the previous copy is restored",
+          raised is None and got.get("gen") == "prev"
+          and "LOAD-FAIL version 'six'" in log_of(sp), (got, log_of(sp)))
+
+    # --- a launch stopped between the rename and its first save -----------
+    store = SessionStore(path=sp)
+    got, raised = load(store)
+    check("load-recover: a missing session.json beside a session.json.1 is "
+          "recovered again, not a first run",
+          raised is None and got.get("gen") == "prev"
+          and "session.json missing" in log_of(sp)
+          and "could not find" in store.load_notice, (got, store.load_notice))
+    baks = sorted(p.name for p in d.iterdir() if ".bak" in p.name)
+    sp.write_text("{broken again", encoding="utf-8")
+    load(SessionStore(path=sp))
+    baks2 = sorted(p.name for p in d.iterdir() if ".bak" in p.name)
+    check("load-recover: a second unreadable file never replaces the first "
+          ".bak", len(baks2) == len(baks) + 1
+          and (d / "session.json.bak").read_text(encoding="utf-8")
+          == '{"version": "six", "workspaces": []}', baks2)
+    try:
+        setup_application(app, {"theme": [], "console_font_px": {},
+                                "terminal_font": [1]})
+        setup_application(app, {})
+        look_ok, why = True, ""
+    except Exception as e:  # noqa: BLE001
+        look_ok, why = False, repr(e)
+    check("load-recover: a malformed saved look keeps the defaults instead "
+          "of stopping the launch", look_ok, why)
+    fresh = tmp / "fresh" / "session.json"
+    store = SessionStore(path=fresh)
+    check("load-recover: a first run (no files at all) is quiet",
+          store.load() == {} and not store.load_notice
+          and not fresh.parent.exists())
     shutil.rmtree(tmp, ignore_errors=True)
 
 

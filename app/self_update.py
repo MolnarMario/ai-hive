@@ -355,18 +355,24 @@ def apply(runner, repo: str = REPO_DIR, python: str = "",
     if not old_head:
         return Applied(False, detail=_git_error("Reading the current commit",
                                                 rc, out))
+    # packages an earlier update could not install are still missing (the
+    # user chose to start without them): they ride along with this update
+    # whatever its own requirements.txt says
+    pending = read_pending_install(repo)
+    still_pending = bool(pending)
     # rc 1 is a change; anything else means git could not tell
     rc, _ = runner(_git(repo, "diff", "--quiet", old_head, target, "--",
                         "requirements.txt"), GIT_TIMEOUT_S)
-    if rc != 0 and not packages:
+    if (rc != 0 or still_pending) and not packages:
         # an install nobody watches only goes ahead on a clear no
         return Applied(False, deps_changed=True, detail=(
             "It needs new Python packages, so it waits for you."))
     marked = False
-    if rc != 0:
+    if rc != 0 or still_pending:
         # the merge and pip are two steps, and only a marker on disk
         # survives a failed or interrupted pip (module docstring). It
-        # names the commit, so the merge below moves to exactly that one.
+        # names the commit, so the merge below moves to exactly that one,
+        # and with no marker there is no merge.
         new_head = _resolve_commit(runner, repo, target)
         if not new_head:
             return Applied(False, detail=(
@@ -374,21 +380,34 @@ def apply(runner, repo: str = REPO_DIR, python: str = "",
                 "updates again."))
         target = new_head
         marked = write_pending_install(repo, old_head, new_head)
+        if not marked:
+            return Applied(False, deps_changed=True, detail=(
+                "Updating stopped: AI Hive could not write its note in the "
+                f".git folder ({PENDING_MARKER}) that lets it finish "
+                "installing packages if that step is cut off. Check that "
+                "the folder is writable, then update again."))
     # --no-overwrite-ignore: a gitignored local file that the update starts
     # tracking is refused, not silently replaced (git's default overwrites
     # it and exits 0)
     rc, out = runner(_git(repo, "merge", "--ff-only", "--no-overwrite-ignore",
                           "--quiet", target), MERGE_TIMEOUT_S)
     if rc != 0:
-        # still on the old commit: nothing to finish on the next launch
+        # nothing to finish on the next launch, but only when HEAD really
+        # stayed put: a merge that timed out may still have moved it
         if marked:
-            clear_pending_install(repo)
+            hrc, hout = runner(_git(repo, "rev-parse", "HEAD"), GIT_TIMEOUT_S)
+            if hrc == 0 and _first_line(hout) == old_head:
+                if still_pending:   # the earlier install is still owed
+                    write_pending_install(repo, str(pending.get("from", "")),
+                                          str(pending.get("to", "")))
+                else:
+                    clear_pending_install(repo)
         return Applied(False, detail=merge_error(rc, out), log=[out])
     result = Applied(True, version=read_installed_version(repo), log=[out])
 
     rc, _ = runner(_git(repo, "diff", "--quiet", old_head, "HEAD", "--",
                         "requirements.txt"), GIT_TIMEOUT_S)
-    result.deps_changed = rc != 0
+    result.deps_changed = rc != 0 or still_pending
     if result.deps_changed and not packages:
         # HEAD moved between the look above and the merge: the files are
         # in, the packages are not, and the text says what to run. The
@@ -434,7 +453,9 @@ def merge_error(rc: int, output: str) -> str:
     what to do about it; anything else is `_git_error`."""
     lines = (output or "").splitlines()
     for i, line in enumerate(lines):
-        if not _OVERWRITE_RE.search(line):
+        # git in another language words it differently, but keeps the
+        # shape: a line ending in a colon, then the paths, indented
+        if not (_OVERWRITE_RE.search(line) or line.rstrip().endswith(":")):
             continue
         names = []
         for follow in lines[i + 1:]:
@@ -442,7 +463,7 @@ def merge_error(rc: int, output: str) -> str:
                 break
             names.append(follow.strip())
         if not names:
-            break
+            continue
         shown = ", ".join(names[:3])
         if len(names) > 3:
             shown += f" and {len(names) - 3} more"

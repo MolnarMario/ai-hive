@@ -90,22 +90,6 @@ def _startup_failed(exc: BaseException, log_dir: str | None = None) -> None:
     _fatal(_startup_failure_message(exc, _write_startup_log(exc, log_dir)))
 
 
-try:
-    from PySide6.QtCore import Qt
-    from PySide6.QtGui import QFontDatabase, QGuiApplication
-    from PySide6.QtWidgets import QApplication
-except ImportError:
-    _fatal(
-        "PySide6 is not installed for this Python interpreter.\n\n"
-        "This happens when main.py is opened with the system Python "
-        "(e.g. by double-clicking it) instead of the project's .venv.\n\n"
-        "Launch AI Hive with \"AI Hive.bat\" (or the \"AI Hive\" shortcut) "
-        "in this folder, or run:\n"
-        "    .venv\\Scripts\\python.exe main.py\n\n"
-        "To (re)install dependencies:\n"
-        "    .venv\\Scripts\\python.exe -m pip install -r requirements.txt")
-
-
 def _single_instance_guard(
         name: str = "Local\\ai-hive-single-instance") -> "object | None":
     """Return a held handle if we're the only instance, else None.
@@ -287,11 +271,12 @@ def _startup_audit(message: str, folder: str | None = None) -> None:
         pass
 
 
-def _pending_install(repo: str, audit=_startup_audit) -> "dict | None":
+def _pending_install(repo: str, audit=None) -> "dict | None":
     """The marker when its install still has to run: HEAD is exactly the
     commit it moved to. A marker that does not match (the merge failed
     after it was written, HEAD moved on since, or HEAD cannot be read
     without git) is discarded with an audit line."""
+    audit = audit or _startup_audit
     gd = _git_dir(repo)
     path = os.path.join(gd, _PENDING_MARKER) if gd else ""
     if not path or not os.path.isfile(path):
@@ -348,11 +333,14 @@ def _ask_pending_install(message: str) -> str:
     return {6: "install", 7: "skip"}.get(answer, "quit")
 
 
-def _retry_pending_install(repo: str, marker: dict, audit=_startup_audit,
-                           ask=_ask_pending_install, run=_run_pip) -> str:
+def _retry_pending_install(repo: str, marker: dict, audit=None,
+                           ask=None, run=None) -> str:
     """Offer the package install the last update did not finish. Returns
     "installed" (marker cleared), "failed" (marker kept for the next
     launch), "skipped" or "quit"."""
+    audit = audit or _startup_audit
+    ask = ask or _ask_pending_install
+    run = run or _run_pip
     since = marker.get("time") or "an earlier update"
     choice = ask(
         "AI Hive was updated, but installing the Python packages the new "
@@ -378,15 +366,22 @@ def _retry_pending_install(repo: str, marker: dict, audit=_startup_audit,
 
 
 def _settle_pending_install(repo: str) -> "object | None":
-    """Run at launch before the app imports. Returns the single-instance
-    handle it had to claim first (pip must not replace packages a running
-    AI Hive has loaded), or None when there was nothing to install."""
-    marker = _pending_install(repo)
-    if marker is None:
+    """Run at launch before Qt and the app are imported. Returns the
+    single-instance handle it had to claim first (pip must not replace
+    packages a running AI Hive has loaded), or None when there was no
+    marker."""
+    gd = _git_dir(repo)
+    if not gd or not os.path.isfile(os.path.join(gd, _PENDING_MARKER)):
         return None
+    # claim the mutex BEFORE judging the marker: a running AI Hive writes
+    # it just before its merge moves HEAD, and a second launch in between
+    # would discard it as stale
     guard = _claim_instance(sys.argv)
     if guard is None:
         sys.exit(0)
+    marker = _pending_install(repo)
+    if marker is None:
+        return guard
     outcome = _retry_pending_install(repo, marker)
     if outcome == "quit":
         sys.exit(0)
@@ -405,6 +400,24 @@ if __name__ == "__main__":
         _EARLY_GUARD = _settle_pending_install(_REPO_DIR)
     except Exception as e:
         _startup_failed(e)
+
+
+# Qt only now: a pending install may be the one that upgrades PySide6,
+# and a Qt imported first would lock the files pip must replace
+try:
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QFontDatabase, QGuiApplication
+    from PySide6.QtWidgets import QApplication
+except ImportError:
+    _fatal(
+        "PySide6 is not installed for this Python interpreter.\n\n"
+        "This happens when main.py is opened with the system Python "
+        "(e.g. by double-clicking it) instead of the project's .venv.\n\n"
+        "Launch AI Hive with \"AI Hive.bat\" (or the \"AI Hive\" shortcut) "
+        "in this folder, or run:\n"
+        "    .venv\\Scripts\\python.exe main.py\n\n"
+        "To (re)install dependencies:\n"
+        "    .venv\\Scripts\\python.exe -m pip install -r requirements.txt")
 
 
 # The launch runs no git: AI Hive updates itself in the background once the
@@ -520,16 +533,21 @@ def setup_application(app: QApplication, ui: dict | None = None,
     chrome = "Inter" if "Inter" in QFontDatabase.families() else "Segoe UI"
     app.setProperty("chromeFamily", chrome)  # reused by live font rescaling
     if ui:
-        tid = ui_theme.saved_theme_id(ui)
-        if tid:
-            ui_theme.apply_theme(tid)
-        px = ui_theme.saved_console_px(ui)
-        if px:
-            ui_theme.CONSOLE_FONT_PX = px
-        # Options > Terminal font and Letter spacing: every card is then
-        # built and replayed once, with the cell these give
-        ui_theme.TERMINAL_FONT = ui_theme.saved_terminal_font(ui)
-        ui_theme.TERMINAL_LETTER_PX = ui_theme.saved_letter_px(ui)
+        # a hand-edited value (a list where a name belongs) keeps the
+        # default look rather than stopping the launch
+        try:
+            tid = ui_theme.saved_theme_id(ui)
+            if tid:
+                ui_theme.apply_theme(tid)
+            px = ui_theme.saved_console_px(ui)
+            if px:
+                ui_theme.CONSOLE_FONT_PX = px
+            # Options > Terminal font and Letter spacing: every card is then
+            # built and replayed once, with the cell these give
+            ui_theme.TERMINAL_FONT = ui_theme.saved_terminal_font(ui)
+            ui_theme.TERMINAL_LETTER_PX = ui_theme.saved_letter_px(ui)
+        except (TypeError, ValueError, KeyError, AttributeError):
+            pass
     app.setStyleSheet(build_qss(chrome))
 
 

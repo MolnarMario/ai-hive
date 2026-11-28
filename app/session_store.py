@@ -5,7 +5,13 @@ A LOAD THAT FAILS NEVER STOPS THE LAUNCH
 `load()` never raises. A file it cannot use (not UTF-8, which is what
 PowerShell 5.1 `Set-Content` writes; truncated JSON; a root that is not an
 object) is renamed to `session.json.bak` with a `LOAD-FAIL` line, and the
-previous generation `session.json.1` is tried next (`LOAD-RECOVER`).
+previous generation `session.json.1` is tried next (`LOAD-RECOVER`). The
+`.bak` name never replaces an older one (a timestamped name instead). A
+version that is not a number (6, "6" and 6.0 all count) is a failed load
+too: read as the oldest format, a v6 file would lose its lanes. A missing
+`session.json` beside a `session.json.1` is recovered the same way: saves
+always leave a `session.json`, so a launch stopped after the rename and
+before its first save.
 
 `session.json.1` is the last good generation only until the second save
 after that: the first save finds no `session.json` to copy, the second
@@ -31,6 +37,19 @@ from pathlib import Path
 from PySide6.QtCore import QStandardPaths
 
 
+def _as_version(value) -> "int | None":
+    """A saved version as a number: 6, "6" and 6.0 all read as 6."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isdecimal():
+        return int(value.strip())
+    return None
+
+
 def normalize_session(data: dict, audit=None) -> dict:
     """`data` with the shape every reader assumes, changed in place. Invalid
     entries are dropped (each with an audit line), never raised on. Missing
@@ -42,11 +61,6 @@ def normalize_session(data: dict, audit=None) -> dict:
     if "ui" in data and not isinstance(data["ui"], dict):
         note(f"LOAD-SKIP ui is {type(data['ui']).__name__}, not an object")
         data["ui"] = {}
-    version = data.get("version")
-    if "version" in data and (isinstance(version, bool)
-                              or not isinstance(version, int)):
-        note(f"LOAD-SKIP version {version!r} is not a number")
-        del data["version"]
     if "workspaces" in data:
         wss = data["workspaces"]
         if not isinstance(wss, list):
@@ -100,6 +114,14 @@ class SessionStore:
             return None, f"{type(e).__name__}: {e}"
         if not isinstance(data, dict):
             return None, f"root is {type(data).__name__}, not an object"
+        # the version picks the migrations: read as the wrong one, a v6
+        # file would lose its lanes, so one that names no version is not
+        # used at all (a missing version is the oldest format, as always)
+        if "version" in data:
+            version = _as_version(data["version"])
+            if version is None:
+                return None, f"version {data['version']!r} is not a number"
+            data["version"] = version
         return data, ""
 
     def load(self) -> dict:
@@ -108,50 +130,90 @@ class SessionStore:
         data, why = self._read(self.path)
         if data is not None:
             return normalize_session(data, self._audit)
-        if not why:
-            return {}
-        # keep the corrupt file for post-mortem
-        self._audit(f"LOAD-FAIL {why} -> renamed to .bak")
-        try:
-            self.path.replace(self.path.with_suffix(".json.bak"))
-        except OSError:
-            pass
         prev = self.path.with_suffix(".json.1")
+        bak = None
+        if not why:
+            # a save always leaves session.json, so a session.json.1 without
+            # one means a launch renamed an unreadable file and stopped
+            # before its first save: recover again rather than start empty
+            if not prev.is_file():
+                return {}
+            self._audit(f"LOAD-FAIL {self.path.name} missing, "
+                        f"{prev.name} present")
+            lost = (f"AI Hive could not find its saved session "
+                    f"({self.path.name})")
+        else:
+            # keep the unreadable file for post-mortem, never over an older one
+            bak = self._archive(self.path, self.path.name + ".bak")
+            self._audit(f"LOAD-FAIL {why} -> "
+                        + (f"renamed to {bak.name}" if bak else "NOT archived"))
+            lost = (f"AI Hive could not read its saved session "
+                    f"({self.path.name})")
         kept = self._keep_aside(prev)
         data, prev_why = self._read(prev)
-        bak = self.path.name + ".bak"
+        where = []
+        if bak:
+            where.append(f"the unreadable file as {bak.name}")
         if data is not None:
             self._audit(f"LOAD-RECOVER from {prev.name}"
                         + (f" (kept as {kept.name})" if kept else ""))
+            if kept:
+                where.append(f"the restored copy as {kept.name}")
             self.load_notice = (
-                f"AI Hive could not read its saved session ({self.path.name}),"
-                f" so it restored the previous copy ({prev.name}). Changes "
-                "from the last moments before AI Hive closed may be missing."
-                f"\n\nThe unreadable file was kept as {bak}"
-                + (f" and the restored copy as {kept.name}." if kept else "."))
+                f"{lost}, so it restored the previous copy ({prev.name}). "
+                "Changes from the last moments before AI Hive closed may be "
+                "missing." + self._kept_text(where))
             return normalize_session(data, self._audit)
         if prev_why:
             self._audit(f"LOAD-FAIL {prev.name} {prev_why}")
+        if kept:
+            where.append(f"the earlier copy as {kept.name}")
         self.load_notice = (
-            f"AI Hive could not read its saved session ({self.path.name}) and "
-            "found no earlier copy it could use, so it started with no "
-            f"workspaces.\n\nThe unreadable file was kept as {bak}"
-            + (f" and the earlier copy as {kept.name}." if kept else "."))
+            f"{lost} and found no earlier copy it could use, so it started "
+            "with no workspaces." + self._kept_text(where))
         return {}
+
+    @staticmethod
+    def _kept_text(where: list) -> str:
+        return ("\n\nAI Hive kept " + " and ".join(where) + "."
+                if where else "")
+
+    def _unused(self, name: str) -> Path:
+        """`name` in the session folder, or a timestamped variant of it when
+        that file exists already."""
+        path = self.path.with_name(name)
+        if not path.exists():
+            return path
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = self.path.with_name(f"{name}-{stamp}")
+        n = 1
+        while path.exists():
+            n += 1
+            path = self.path.with_name(f"{name}-{stamp}-{n}")
+        return path
+
+    def _archive(self, src: Path, name: str) -> "Path | None":
+        """Move `src` out of the way to an unused name (copy when the move
+        is refused). None when neither worked."""
+        dest = self._unused(name)
+        try:
+            src.replace(dest)
+            return dest
+        except OSError:
+            pass
+        try:
+            shutil.copy2(src, dest)
+            return dest
+        except OSError as e:
+            self._audit(f"LOAD-BAK-FAIL {src.name}: {type(e).__name__}: {e}")
+            return None
 
     def _keep_aside(self, prev: Path) -> "Path | None":
         """Copy `prev` to a name no save rotates, never over an existing
         file. None when there is nothing to keep or the copy failed."""
         if not prev.is_file():
             return None
-        keep = prev.with_name(prev.name + ".keep")
-        if keep.exists():
-            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-            keep = prev.with_name(f"{prev.name}.keep-{stamp}")
-            n = 1
-            while keep.exists():
-                n += 1
-                keep = prev.with_name(f"{prev.name}.keep-{stamp}-{n}")
+        keep = self._unused(prev.name + ".keep")
         try:
             shutil.copy2(prev, keep)
         except OSError as e:
