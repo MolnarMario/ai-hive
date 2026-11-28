@@ -1674,6 +1674,10 @@ def test_cli_native_migration():
                   and any(l.startswith("CLI-MIGRATE-NOTE")
                           for l in cli_install.audit_lines(out)),
                   (out, providers.resolve_claude()))
+            from app.widgets.update_panel import _result_text
+            check("cli-install: ...and the panel's success message shows "
+                  "that warning", "could not remove" in _result_text(out)
+                  and "—" not in _result_text(out), _result_text(out))
         providers.clear_rejected_native_claude()
 
         out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),

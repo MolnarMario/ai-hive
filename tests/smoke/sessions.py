@@ -3424,6 +3424,14 @@ def test_grok_one_resume_per_folder():
     a2 = mgr.add_terminal(ws.id, build_spec(
         AgentKind.GROK, "CwdB", cwd=str(other), pty=True,
         args=[f"--cwd={third}"]), autostart=False)
+    # a child keeps the folder it launched in when its workspace moves
+    agents["G2"]._launch_cwd = SCRATCH_CWD
+    agents["G2"].spec.cwd = str(third)
+    check("grok-folder: a card whose workspace moved still holds the folder "
+          "its child launched in",
+          agents["G2"] in mgr.folder_mates(agents["G1"]),
+          [m.spec.name for m in mgr.folder_mates(agents["G1"])])
+    agents["G2"].spec.cwd = SCRATCH_CWD
     check("grok-folder: cards whose --cwd names one folder are folder-mates",
           a2 in mgr.folder_mates(a1) and pair[0] in mgr.folder_mates(a1)
           and agents["G1"] not in mgr.folder_mates(a1),
@@ -3592,48 +3600,35 @@ def test_gemini_pin_attribution():
               "not the card's", ex_card.spec.session_id == e_old,
               ex_card.spec.session_id)
 
-        # a switch to an existing chat moves the folder's cache entry, not
-        # necessarily the chat's file; a stale, unchanged entry stays out
+        # the folder's cache entry is shared by every Gemini in the folder:
+        # a change to it alone (another client opening an older chat) is
+        # ambiguous and keeps the pin; the chat's own write decides
         c_a = "cccccccc-0000-4000-8000-000000000004"
         c_b = "cccccccc-0000-4000-8000-000000000005"
         cs_dir = tmp / "cache-switch"
         cs_dir.mkdir()
-        old_files = {c_a: (now - 500, [str(cs_dir)]),
-                     c_b: (now - 400, [str(cs_dir)])}
-        _gemini_fixture(store, old_files, {str(cs_dir): c_a})
         cs = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Cache",
                                                 cwd=str(cs_dir), pty=True),
                               autostart=False)
-        cs.spec.session_id = minted
         cs._run_started_at = _time.time() - 5
-        cs._stamp_gemini_launch()
         cs.worker._set_state(WorkerState.RUNNING)
+        a_files = {c_a: (_time.time() - 2, [str(cs_dir)]),
+                   c_b: (now - 400, [str(cs_dir)])}
+        _gemini_fixture(store, a_files, {str(cs_dir): c_a})
+        cs.spec.session_id = c_a
         mgr.sync_live_sessions()
-        check("gemini-attr: the cache entry from before launch is no "
-              "evidence", cs.spec.session_id == minted, cs.spec.session_id)
-        _gemini_fixture(store, old_files, {str(cs_dir): c_b})
+        _gemini_fixture(store, a_files, {str(cs_dir): c_b})
         mgr.sync_live_sessions()
-        check("gemini-attr: a cache switch made during the run is adopted "
-              "though the chat's file is old", cs.spec.session_id == c_b,
+        check("gemini-attr: a cache-only change never moves a running card "
+              "off the chat it is writing", cs.spec.session_id == c_a,
               cs.spec.session_id)
-        # B gets a message, then the user switches back to A (whose file
-        # stays old): the switch back counts though A was the launch entry
-        b_files = {c_a: (now - 500, [str(cs_dir)]),
-                   c_b: (_time.time() - 1.5, [str(cs_dir)])}
-        _gemini_fixture(store, b_files, {str(cs_dir): c_b})
+        _gemini_fixture(store, {c_a: a_files[c_a][0:1] + ([str(cs_dir)],),
+                                c_b: (_time.time() - 0.5, [str(cs_dir)])},
+                        {str(cs_dir): c_b})
         mgr.sync_live_sessions()
-        _gemini_fixture(store, b_files, {str(cs_dir): c_a})
-        mgr.sync_live_sessions()
-        check("gemini-attr: a switch back to the launch conversation counts",
-              cs.spec.session_id == c_a, cs.spec.session_id)
+        check("gemini-attr: ...the switched-to chat counts once its file is "
+              "written", cs.spec.session_id == c_b, cs.spec.session_id)
         cs.worker._set_state(WorkerState.DEAD)
-        # another folder's entry rewrites the shared cache after the exit
-        _gemini_fixture(store, b_files, {str(cs_dir): c_a,
-                                         str(elsewhere): c_b})
-        mgr.sync_live_sessions()
-        check("gemini-attr: a cache write after the exit never rolls back an "
-              "observed switch", cs.spec.session_id == c_a,
-              cs.spec.session_id)
 
         # Restart: the old child's last writes, just before the new child
         # starts, are not the new run's

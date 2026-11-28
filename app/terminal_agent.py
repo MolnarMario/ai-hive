@@ -683,12 +683,7 @@ class TerminalAgent(QObject):
         # before Stop is not lost.
         self._run_started_at = 0.0
         self._run_ended_at = 0.0
-        # the conversation Gemini's folder cache named when last looked at,
-        # and the newest switch seen during this run as (id, when). A switch
-        # to an existing chat can leave its file untouched, so this is the
-        # only trace of it (WorkspaceManager.sync_live_sessions).
-        self._gemini_cache_entry = None
-        self._gemini_switch = None
+        self._launch_cwd = ""          # spec.cwd when the child started
         self._disposing = False       # teardown in progress (suppress retry)
         # why this agent may not start yet: its lane (git worktree) is being
         # created or repaired, or could not be restored. "" = free to start.
@@ -1104,15 +1099,6 @@ class TerminalAgent(QObject):
         self.spec.resume = False  # start() mints the new pin
         # the restored snapshot is the never-used TUI: the new one replaces it
         self.begin_fresh_screen()
-
-    def _stamp_gemini_launch(self) -> None:
-        """A new child: its folder's cache entry is where it starts, not a
-        switch it made."""
-        self._gemini_switch = None
-        if self.spec.provider == "gemini":
-            from . import session_sync
-            self._gemini_cache_entry = session_sync.gemini_folder_last(
-                self.spec.cwd)
 
     def _mates(self) -> list:
         """Other agents of this provider in this folder, [] when unwired."""
@@ -3882,9 +3868,10 @@ class TerminalAgent(QObject):
                 # cursor was.
                 self._fresh_screen = False
                 self.screen_reset.emit()
-            # this child's run window (Gemini live sync, run end)
+            # this child's run window (Gemini live sync, run end), and the
+            # folder it works in, which a later workspace move doesn't change
             self._run_started_at = time.time()
-            self._stamp_gemini_launch()
+            self._launch_cwd = self.spec.cwd
             self._set_status(AgentStatus.STARTING)
         elif state is WorkerState.RUNNING:
             # a child really runs: from here it may have opened or rewritten

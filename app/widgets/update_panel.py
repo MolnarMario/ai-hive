@@ -426,6 +426,10 @@ def _result_text(result) -> str:
         if result.path_added:
             base += " Your PATH was updated too, so a new terminal's claude " \
                     "command will use it."
+        if result.detail:
+            # a warning the migration could not act on, e.g. a refusal it
+            # could not remove, which a restart would still honor
+            base += f" Note: {result.detail}."
         return base
     if result.action == "pause":
         return ("Automatic updates are paused. You stay on this version until "
