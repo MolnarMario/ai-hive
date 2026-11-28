@@ -4537,7 +4537,7 @@ def test_scheduled_message_wakes_sleeping_agent():
         agent.mark_asleep()
         sent[name] = []
 
-        def nudge(text, on_done=None):
+        def nudge(text, on_done=None, deadline=0.0):
             if not (agent._prompt_ready and live["on"]):
                 return False
             sent[name].append(text)

@@ -4287,6 +4287,43 @@ def test_scheduled_send_delivery_rules():
           and any("interrupted before it was submitted" in n
                   for n in rs2.notes), (mr2.state, rs2.notes))
 
+    # --- the give-up deadline holds between the text and its Enter --------
+    # (a PC that suspends there must not submit it hours later on wake)
+    sl = seated("Suspended")
+    ms = sl.schedule_message("just inside the window",
+                             _time.time() - SCHEDULE_GIVE_UP_S + 0.3)
+    win._tick_schedules()
+    typed = list(sl.worker.writes)
+    pump(600)                               # the deadline passes
+    sl._on_pty_output("", "just inside the window")
+    pump(floor)
+    check("sched rules: an Enter due past the give-up is dropped, not sent",
+          typed == ["just inside the window"]
+          and "\r" not in sl.worker.writes and ms.state == ss.MISSED,
+          (typed, sl.worker.writes, ms.state))
+
+    # --- an entry in flight can't be edited or cancelled -----------------
+    ef = seated("In flight")
+    mf = ef.schedule_message("on its way", now - 1)
+    win._tick_schedules()
+    check("sched rules: an entry in flight refuses cancel and edit",
+          mf.in_flight and not ef.cancel_scheduled(mf.id)
+          and not ef.reschedule(mf.id, "changed", now + 600)
+          and ef.find_scheduled(mf.id) is mf and mf.text == "on its way")
+    fdlg = ScheduleMessageDialog(ef, parent=win)
+    from PySide6.QtWidgets import QLabel as _QL, QToolButton as _TB
+    tools = [b.text() for b in fdlg.findChildren(_TB)]
+    check("sched rules: ...and its row offers no edit or cancel, only "
+          "'sending'", "✏" not in tools and "✕" not in tools
+          and any(lb.text().startswith("sending")
+                  for lb in fdlg.findChildren(_QL)), tools)
+    fdlg.done(0)
+    fdlg.deleteLater()
+    ef._on_pty_output("", "on its way")
+    pump(floor)
+    check("sched rules: ...until its Enter makes it sent",
+          ef.find_scheduled(mf.id) is None)
+
     # --- a Claude draft, or no box at all, is waited out ------------------
     dr = seated("Draft", screen="\x1b[2J\x1b[H❯\xa0half a thought")
     md = dr.schedule_message("scheduled text", now - 1)
@@ -4364,7 +4401,8 @@ def test_scheduled_send_delivery_rules():
     dlg.deleteLater()
 
     # --- every provider: one submit in flight -----------------------------
-    ps = seated("Shell", kind=AgentKind.POWERSHELL, screen=None)
+    ps = seated("Shell", kind=AgentKind.POWERSHELL, workspace=other,
+                screen=None)   # the first workspace is at its agent cap
     p1 = ps.schedule_message("Get-Date", now - 2)
     ps.schedule_message("Get-Location", now - 1)
     win._tick_schedules()

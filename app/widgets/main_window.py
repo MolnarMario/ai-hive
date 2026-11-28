@@ -2884,6 +2884,10 @@ class ScheduleMessageDialog(QDialog):
         label = QLabel(f"{when}  {_snippet(msg.text, 60)}", self)
         label.setToolTip(f"{scheduled_send.format_clock(msg.due_ts)}\n{msg.text}")
         row.addWidget(label, 1)
+        if msg.in_flight:
+            # typed already, its Enter on the way: nothing left to edit or
+            # cancel (TerminalAgent.cancel_scheduled refuses it too)
+            return row
         edit = QToolButton(self)
         edit.setText("✏")
         edit.setToolTip("Edit this message or its time")
@@ -5393,7 +5397,8 @@ class MainWindow(QMainWindow):
             return
         mid = msg.id
         if not self._schedule_hold(agent) and agent.nudge(
-                msg.text, lambda ok: self._scheduled_done(agent, mid, ok)):
+                msg.text, lambda ok: self._scheduled_done(agent, mid, ok),
+                deadline=msg.due_ts + SCHEDULE_GIVE_UP_S):
             msg.in_flight = True
             return
         if (agent.is_asleep() and not self._schedule_woke

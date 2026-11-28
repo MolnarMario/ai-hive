@@ -403,6 +403,10 @@ class _PendingSubmit:
     wait_echo: bool = True
     # told once whether the Enter was written (True) or dropped (False)
     on_done: "Callable[[bool], None] | None" = None
+    # walltime after which the Enter is dropped instead of written (0: none).
+    # A PC that suspends between the text and its Enter must not submit it
+    # hours later on wake.
+    deadline: float = 0.0
 
 # --- "this agent was cut off by the plan limit" detection ---
 # WHICH agents to resume when the window reopens. The plan-usage reading
@@ -2273,7 +2277,8 @@ class TerminalAgent(QObject):
         return row
 
     def nudge(self, text: str,
-              on_done: "Callable[[bool], None] | None" = None) -> bool:
+              on_done: "Callable[[bool], None] | None" = None,
+              deadline: float = 0.0) -> bool:
         """Type `text` at the agent's prompt and submit it, WITHOUT touching any
         persisted metadata. Returns False when the agent can't take it: not
         ready, another typed submit still in flight (`submit_in_flight`), or
@@ -2282,7 +2287,8 @@ class TerminalAgent(QObject):
         True means the text was typed, not that it was submitted. The Enter
         follows later (`_write_task_to_pty`) and a restart can drop it.
         `on_done` hears which, once, after this returns: True when the Enter
-        was written, False when it was dropped.
+        was written, False when it was dropped. A `deadline` (walltime) drops
+        an Enter that would go after it; the text stays in the box.
 
         A nudge is a message inside work the agent already has (the
         auto-continue after a plan-limit reset, a scheduled send), so it never
@@ -2299,7 +2305,7 @@ class TerminalAgent(QObject):
             return False
         if self._pending_submits:
             return False
-        return self._write_task_to_pty(text, on_done)
+        return self._write_task_to_pty(text, on_done, deadline)
 
     def submit_in_flight(self) -> bool:
         """A typed task or nudge is still waiting for its Enter. Typing
@@ -2350,7 +2356,9 @@ class TerminalAgent(QObject):
         """Drop a message entirely (the user cancelled it, or dismissed a
         missed one). Removes rather than marks so it stops being persisted."""
         msg = self.find_scheduled(mid)
-        if msg is None:
+        if msg is None or msg.in_flight:
+            # in flight: its text is already typed and its Enter will follow,
+            # so dropping the entry would only hide a message that still runs
             return False
         self._scheduled.remove(msg)
         self.scheduled_changed.emit()
@@ -2364,7 +2372,7 @@ class TerminalAgent(QObject):
         dead end."""
         msg = self.find_scheduled(mid)
         text = sanitize_text(text or "").strip()
-        if msg is None or not text:
+        if msg is None or msg.in_flight or not text:
             return False
         msg.text = text
         msg.due_ts = float(due_ts)
@@ -2438,8 +2446,8 @@ class TerminalAgent(QObject):
             self.scheduled_changed.emit()
 
     def _write_task_to_pty(self, text: str,
-                           on_done: "Callable[[bool], None] | None" = None
-                           ) -> bool:
+                           on_done: "Callable[[bool], None] | None" = None,
+                           deadline: float = 0.0) -> bool:
         """Type `text`, then queue its Enter. False when the text itself
         could not be written: then no Enter is queued, because it would
         submit whatever draft sat in the box."""
@@ -2468,7 +2476,8 @@ class TerminalAgent(QObject):
         claude = self.spec.provider == "claude"
         pending = _PendingSubmit(self._submit_gen,
                                  _echo_needle(text) if claude else "",
-                                 wait_echo=claude, on_done=on_done)
+                                 wait_echo=claude, on_done=on_done,
+                                 deadline=deadline)
         self._pending_submits.append(pending)
         QTimer.singleShot(TASK_SUBMIT_MS, lambda: self._submit_floor(pending))
         if claude:
@@ -2499,6 +2508,9 @@ class TerminalAgent(QObject):
         if pending not in self._pending_submits:
             return
         self._pending_submits.remove(pending)
+        if pending.deadline and time.time() >= pending.deadline:
+            self._finish_submit(pending, False)
+            return
         self._finish_submit(pending, self._submit_typed(pending.gen))
 
     def _drop_pending_submits(self) -> None:
