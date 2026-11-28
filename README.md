@@ -56,6 +56,8 @@ switching projects never pauses anything.
 - **Each card is pinned to its own conversation** and resumes it with
   `--resume <id>` at launch, following `/clear`, `/resume` and compaction.
   Two agents in one folder never swap or overwrite each other's chats.
+  Grok has no per-card pin: it resumes the folder's latest conversation,
+  so only one Grok card per folder resumes and the others start fresh.
 - **Everything that was running comes back.** Agents that were stopped come
   back showing their last screen, and start again on the first keypress.
 - **Saves are atomic, with a backup**, and the session file is never

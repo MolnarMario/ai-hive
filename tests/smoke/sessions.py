@@ -3307,6 +3307,199 @@ def test_multi_agent_session_isolation():
           agent1.spec.session_id != agent2.spec.session_id)
 
 
+def _recording(agent, seen: dict, notices: list):
+    """Stub `agent`'s worker: a start records the argv it would launch and
+    looks RUNNING, and every notice is kept. Nothing is spawned."""
+    from app.process_worker import WorkerState
+
+    def start():
+        seen[agent.spec.name] = agent.spec.effective_args()
+        agent.worker._set_state(WorkerState.STARTING)
+    agent.worker.start = start
+    real_notice = agent.notice
+
+    def notice(text):
+        notices.append((agent.spec.name, text))
+        real_notice(text)
+    agent.notice = notice
+
+
+def test_grok_one_resume_per_folder():
+    """Grok has no per-card pin: `--continue` opens the folder's most recent
+    conversation. Two restored Grok cards in one folder both got it, and two
+    agents on one conversation once truncated a Claude transcript (review
+    finding #10). Only the first to start resumes."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, WorkerState, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    other = Path(tempfile.mkdtemp(prefix="ai-hive-grok-"))
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Grok", SCRATCH_CWD)
+    audits = []
+    mgr._audit = audits.append
+    seen, notices = {}, []
+    # the same folder spelled differently is still the same folder
+    cwds = {"G1": SCRATCH_CWD, "G2": SCRATCH_CWD.upper() + os.sep,
+            "Solo": str(other)}
+    agents = {}
+    for name, cwd in cwds.items():
+        a = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, name, cwd=cwd,
+                                               pty=True), autostart=False)
+        a.spec.resume = True               # armed the way main.py restores
+        a._verify_resume_target = True
+        a.audit = audits.append
+        _recording(a, seen, notices)
+        agents[name] = a
+    for a in agents.values():
+        a.start()
+    check("grok-folder: the first Grok card in the folder resumes",
+          "--continue" in seen["G1"], seen)
+    check("grok-folder: its folder-mate starts fresh",
+          "--continue" not in seen["G2"], seen)
+    check("grok-folder: ...and says why on its card",
+          any(n == "G2" and "another Grok card in this folder" in t
+              for n, t in notices), notices)
+    check("grok-folder: a Grok card alone in its folder still resumes",
+          "--continue" in seen["Solo"]
+          and not any(n == "Solo" for n, _ in notices), (seen, notices))
+    check("grok-folder: the shared folder is audited",
+          any("GROK-SHARED-FOLDER" in a and "'G2'" in a and "fresh" in a
+              for a in audits), audits)
+
+    # a later wake (sleep, a keypress) is guarded the same way: G1 stops and
+    # sleeps, G2 is running, so G1's resume would open G2's conversation
+    agents["G1"].worker._set_state(WorkerState.DEAD)
+    agents["G1"].spec.resume = True
+    seen.clear()
+    agents["G1"].start()
+    check("grok-folder: a wake whose folder-mate is running starts fresh",
+          "--continue" not in seen["G1"], seen)
+    shutil.rmtree(other, ignore_errors=True)
+
+
+def _gemini_fixture(base: Path, convs: dict, last: dict):
+    """A fake Antigravity CLI store. `convs` maps a session id to
+    (mtime, [workspace folders] or None for no metadata)."""
+    import json as _json
+    (base / "conversations").mkdir(parents=True, exist_ok=True)
+    (base / "cache").mkdir(parents=True, exist_ok=True)
+    meta = {}
+    for sid, (mtime, folders) in convs.items():
+        db = base / "conversations" / f"{sid}.db"
+        db.write_bytes(b"x")
+        os.utime(db, (mtime, mtime))
+        if folders is not None:
+            meta[sid] = {"summary": {"ID": sid, "WorkspaceURIs": [
+                "file:///" + f.replace("\\", "/") for f in folders]}}
+    (base / "cache" / "conversation_metadata.json").write_text(
+        _json.dumps({"conversations": meta}), encoding="utf-8")
+    (base / "cache" / "last_conversations.json").write_text(
+        _json.dumps(last), encoding="utf-8")
+
+
+def test_gemini_pin_attribution():
+    """Live sync repinned STOPPED Gemini cards, and both it and the
+    missing-pin recovery took a conversation without metadata as every
+    folder's, so a card could be pinned to another folder's chat (review
+    finding #9)."""
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    from app import session_sync
+    from app.process_worker import AgentKind, WorkerState, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-gempin-"))
+    store = tmp / "agy"
+    folder = tmp / "proj"
+    elsewhere = tmp / "elsewhere"
+    folder.mkdir()
+    elsewhere.mkdir()
+    s_old = "aaaaaaaa-0000-4000-8000-000000000001"
+    s_new = "aaaaaaaa-0000-4000-8000-000000000002"
+    s_bare = "aaaaaaaa-0000-4000-8000-000000000003"
+    s_gone = "aaaaaaaa-0000-4000-8000-000000000009"
+    now = _time.time()
+    real_dir = session_sync.gemini_dir
+    session_sync.gemini_dir = lambda: str(store)
+    try:
+        _gemini_fixture(store, {s_old: (now - 300, [str(folder)])}, {})
+        mgr = WorkspaceManager()
+        ws = mgr.create_workspace("Gem", str(folder))
+        a = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Gem",
+                                               cwd=str(folder), pty=True),
+                             autostart=False)
+        a.spec.session_id = s_old
+        # a Gemini outside AI Hive opens a newer conversation in the folder
+        _gemini_fixture(store, {s_old: (now - 300, [str(folder)]),
+                                s_new: (now - 10, [str(folder)])},
+                        {str(folder): s_new})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a stopped card's pin survives a newer "
+              "conversation in its folder", a.spec.session_id == s_old,
+              a.spec.session_id)
+        a.worker._set_state(WorkerState.RUNNING)
+        mgr.sync_live_sessions()
+        check("gemini-attr: a running card adopts the attributed "
+              "conversation", a.spec.session_id == s_new, a.spec.session_id)
+
+        # a newer conversation with no metadata is nobody's
+        _gemini_fixture(store, {s_new: (now - 10, [str(folder)]),
+                                s_bare: (now, None)}, {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: live sync never adopts a conversation without "
+              "metadata", a.spec.session_id == s_new, a.spec.session_id)
+        check("gemini-attr: ...nor does another folder's lookup",
+              session_sync.get_gemini_live_session(str(elsewhere)) is None
+              and session_sync.best_gemini_recovery_id(str(elsewhere))
+              is None)
+        a.worker._set_state(WorkerState.DEAD)
+
+        # missing-pin recovery: the pin is gone, only the bare one is left
+        _gemini_fixture(store, {s_bare: (now, None)}, {})
+        seen, notices = {}, []
+        b = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Lost",
+                                               cwd=str(elsewhere), pty=True),
+                             autostart=False)
+        b.spec.session_id = s_gone
+        b.spec.resume, b._verify_resume_target = True, True
+        _recording(b, seen, notices)
+        b.start()
+        check("gemini-attr: missing-pin recovery never adopts a conversation "
+              "without metadata", s_bare not in seen["Lost"], seen)
+
+        # no pin and nothing attributed: --continue alone, fresh with a mate
+        c = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Alone",
+                                               cwd=str(elsewhere / "x"),
+                                               pty=True), autostart=False)
+        (elsewhere / "x").mkdir()
+        c.spec.session_id = ""
+        c.spec.resume, c._verify_resume_target = True, True
+        _recording(c, seen, notices)
+        c.start()
+        check("gemini-attr: an unpinned card alone in its folder still "
+              "resumes with --continue", "--continue" in seen["Alone"], seen)
+        b.worker._set_state(WorkerState.DEAD)
+        b.spec.session_id = ""
+        b.spec.resume, b._verify_resume_target = True, True
+        d = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Mate",
+                                               cwd=str(elsewhere), pty=True),
+                             autostart=False)
+        d.spec.session_id = "aaaaaaaa-0000-4000-8000-00000000000d"
+        b.start()
+        check("gemini-attr: an unpinned card with a folder-mate starts fresh "
+              "instead of --continue",
+              "--continue" not in seen["Lost"]
+              and "--conversation" not in seen["Lost"]
+              and any(n == "Lost" and "starting fresh" in t
+                      for n, t in notices), (seen, notices))
+    finally:
+        session_sync.gemini_dir = real_dir
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _sleepy_claude(mgr, ws_id, name, cwd, sid="5ee9a6e7-0000-4000-8000-00000000000a"):
     """A pty Claude agent whose worker is stubbed to look RUNNING at its
     prompt, so the sleep rules can be driven without a real child. Records

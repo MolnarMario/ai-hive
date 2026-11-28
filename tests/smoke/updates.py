@@ -1551,7 +1551,45 @@ def test_cli_native_migration():
         check("cli-install: ...and falls back to PATH when there is no native "
               "install",
               providers.resolve_claude() == winget_exe)
+
+        # --- 5.1 a REFUSED migration leaves the native file on disk, and
+        # resolve_claude must not launch it anyway (review finding #16)
+        os.environ["USERPROFILE"] = str(home)
+        native_canon = cli_update._canonical(native_exe)
+        out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),
+                                  launcher=native_exe, before="2.1.224")
+        check("cli-install: after a refused (older) migration resolve_claude "
+              "keeps the install you had",
+              not out.ok and providers.resolve_claude() == winget_exe,
+              (out, providers.resolve_claude()))
+        out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.231"}),
+                                  launcher=native_exe, before="2.1.224")
+        check("cli-install: a later verified migration selects the native "
+              "build again",
+              out.ok and cli_update._canonical(providers.resolve_claude())
+              == native_canon, (out, providers.resolve_claude()))
+        out = cli_install.migrate(_FakeInstall(), launcher=native_exe,
+                                  before="2.1.224")
+        check("cli-install: after a migration whose --version failed "
+              "resolve_claude keeps the install you had",
+              not out.ok and providers.resolve_claude() == winget_exe,
+              (out, providers.resolve_claude()))
+        providers.shutil.which = lambda name: native_exe
+        providers.forget_claude()
+        check("cli-install: ...even when PATH itself names the refused "
+              "native file",
+              cli_update._canonical(providers.resolve_claude())
+              != native_canon, providers.resolve_claude())
+        providers.shutil.which = lambda name: winget_exe
+        providers.forget_claude()
+        Path(native_exe).write_text("native, updated by its own updater",
+                                    encoding="utf-8")
+        check("cli-install: a native file replaced since the refusal is a new "
+              "candidate",
+              cli_update._canonical(providers.resolve_claude())
+              == native_canon, providers.resolve_claude())
     finally:
+        providers.clear_rejected_native_claude()
         providers.shutil.which = real_which
         providers.forget_claude()
         if real_home is None:

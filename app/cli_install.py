@@ -744,14 +744,20 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
 
     vrc, vtext = runner([launcher, "--version"], cli_update.CHECK_TIMEOUT_S)
     after = cli_update.parse_version(vtext) if vrc == 0 else ""
+    # A refused build stays on disk (the native installer owns that file),
+    # and resolve_claude picks the native launcher first. Recording it keeps
+    # the install the user had selected until a native build verifies.
     if not after:
+        providers.reject_native_claude(launcher)
         return Result(False, "migrate", before=before,
                       detail=_install_failure(rc, text, launcher))
     if before and cli_update.version_tuple(after) < \
             cli_update.version_tuple(before):
+        providers.reject_native_claude(launcher, after)
         return Result(False, "migrate", before=before, after=after,
                       detail=f"the native install is {after}, older than the "
                              f"{before} you already had, so it was not adopted")
+    providers.clear_rejected_native_claude()
     path_added = False
     if path_updater is not None:
         try:

@@ -262,14 +262,18 @@ def resolve_claude() -> str:
     Only the PATH lookup is cached (`_claude_on_path`). The native check runs
     every time, so a migration is seen on the next call even before the
     install path calls `forget_claude()`.
+
+    A native file a migration refused (older than the install it replaced,
+    or no readable version) is skipped while it is unchanged
+    (`reject_native_claude`), so AI Hive keeps launching the install it had
+    instead of the build the panel said it did not adopt.
     """
-    native = os.path.join(os.environ.get("USERPROFILE")
-                          or os.path.expanduser("~"),
-                          ".local", "bin", "claude.exe")
-    if os.path.isfile(native):
+    native = native_claude_path()
+    rejected = os.path.isfile(native) and native_claude_rejected(native)
+    if os.path.isfile(native) and not rejected:
         return native
     found = _claude_on_path()
-    if found:
+    if found and not (rejected and _same_file_path(found, native)):
         return found
     guess = os.path.join(
         os.environ.get("LOCALAPPDATA", ""),
@@ -277,6 +281,85 @@ def resolve_claude() -> str:
         r"\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe"
         r"\claude.exe")
     return guess if os.path.isfile(guess) else "claude.exe"
+
+
+def native_claude_path() -> str:
+    """Where Anthropic's native installer puts the Claude Code launcher."""
+    return os.path.join(os.environ.get("USERPROFILE")
+                        or os.path.expanduser("~"),
+                        ".local", "bin", "claude.exe")
+
+
+def _same_file_path(a: str, b: str) -> bool:
+    return (os.path.normcase(os.path.abspath(a))
+            == os.path.normcase(os.path.abspath(b)))
+
+
+def _rejected_native_record_path() -> str:
+    """AI Hive's own record of the native build a migration refused. Kept
+    in AI Hive's folder, never next to the binary: the native installer and
+    its updater own `.local\\bin`. "" when there is no LOCALAPPDATA."""
+    base = os.environ.get("LOCALAPPDATA", "")
+    return os.path.join(base, "AIHive", "rejected_native_claude.json") if base else ""
+
+
+def _file_fingerprint(path: str) -> dict | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return {"path": os.path.normcase(os.path.abspath(path)),
+            "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def reject_native_claude(path: str, version: str = "") -> bool:
+    """Record `path` as a native build a migration refused, so
+    `resolve_claude` skips it until the file changes or a later migration
+    verifies. False when the record could not be written."""
+    record = _rejected_native_record_path()
+    fp = _file_fingerprint(path)
+    if not record or fp is None:
+        return False
+    fp["version"] = version or ""
+    tmp = record + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(record), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(fp, fh)
+        os.replace(tmp, record)
+    except OSError:
+        return False
+    return True
+
+
+def clear_rejected_native_claude() -> None:
+    """A migration verified the native build: stop skipping it."""
+    record = _rejected_native_record_path()
+    if record:
+        try:
+            os.remove(record)
+        except OSError:
+            pass
+
+
+def native_claude_rejected(path: str) -> bool:
+    """True when `path` is, byte for byte as far as size and mtime tell,
+    the native build a migration refused. A file the native updater has
+    replaced since is a new candidate."""
+    record = _rejected_native_record_path()
+    if not record:
+        return False
+    try:
+        with open(record, "r", encoding="utf-8") as fh:
+            rec = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(rec, dict):
+        return False
+    fp = _file_fingerprint(path)
+    return (fp is not None and rec.get("path") == fp["path"]
+            and rec.get("size") == fp["size"]
+            and rec.get("mtime_ns") == fp["mtime_ns"])
 
 
 def _claude_on_path() -> str:

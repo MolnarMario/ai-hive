@@ -76,6 +76,14 @@ def _event_ts(rec: dict) -> float:
     return float(ts) if isinstance(ts, (int, float)) and ts > 0 else time.time()
 
 
+def _folder_key(cwd: str) -> str:
+    """`cwd` compared as a Windows folder: case, separators and a trailing
+    slash don't make it a different one. "" for no folder."""
+    if not cwd:
+        return ""
+    return os.path.normcase(os.path.normpath(os.path.abspath(cwd)))
+
+
 @dataclass
 class Workspace:
     id: str
@@ -591,6 +599,9 @@ class WorkspaceManager(QObject):
         # recovery (verify-before-resume) must never land on a peer's
         # conversation, so give the agent a live view of its folder-mates' pins
         agent._sibling_sessions = lambda a=agent: self.sibling_session_ids(a)
+        # ...and of the folder-mates themselves, for the resumes that open the
+        # folder's newest conversation (Grok's --continue, an unpinned Gemini)
+        agent._folder_mates = lambda a=agent: self.folder_mates(a)
         # so the agent can record WHY a limit banner on its screen did not
         # latch (see TerminalAgent._note_limit_skip). Routed through the
         # manager's own hook, so it is a no-op until MainWindow sets one.
@@ -830,6 +841,17 @@ class WorkspaceManager(QObject):
                 out.add(a.spec.session_id)
         return out
 
+    def folder_mates(self, agent: TerminalAgent) -> list:
+        """OTHER agents of this agent's provider whose cwd is the same
+        folder, across every workspace (a conversation on disk belongs to a
+        folder, not to a workspace)."""
+        key = _folder_key(agent.spec.cwd)
+        if not key:
+            return []
+        return [a for a in self.all_agents()
+                if a is not agent and a.spec.provider == agent.spec.provider
+                and _folder_key(a.spec.cwd) == key]
+
     def refresh_ai_titles(self) -> None:
         """Pull each running Claude/Gemini agent's latest AI conversation title
         AND its context-window occupancy from the live transcript and adopt both
@@ -926,7 +948,12 @@ class WorkspaceManager(QObject):
         changed = []
 
         # Gemini session sync (only for single-agent folders; multi-agent folders
-        # leave pinned IDs alone because filesystem correlation is ambiguous)
+        # leave pinned IDs alone because filesystem correlation is ambiguous).
+        # The folder count includes stopped cards, but only a RUNNING card is
+        # repinned: a stopped card writes nothing, so a newer conversation in
+        # its folder is a Gemini outside AI Hive and its pin must survive.
+        # get_gemini_live_session adopts only conversations attributed to the
+        # folder, never one without metadata.
         gemini_agents = [a for a in self.all_agents() if a.spec.provider == "gemini"]
         g_groups = defaultdict(list)
         for a in gemini_agents:
@@ -936,6 +963,8 @@ class WorkspaceManager(QObject):
             if len(g_group) != 1:
                 continue  # multi-agent folder: correlation is unsafe
             a = g_group[0]
+            if not a.is_running():
+                continue
             exclude = self.sibling_session_ids(a)
             live_sid = session_sync.get_gemini_live_session(a.spec.cwd, exclude=exclude)
             if live_sid and live_sid != a.spec.session_id:
