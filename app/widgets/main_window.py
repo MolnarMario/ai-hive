@@ -9510,7 +9510,10 @@ class MainWindow(QMainWindow):
                     # within seconds, and a snapshot wrapped for the width that
                     # card had yesterday can never be reflowed to today's
                     card = page.card_for(agent.id) if page is not None else None
-                    if card is not None:
+                    # ...but a held one (its folder missing) starts no child
+                    # to paint over it: it keeps its screen like any stopped
+                    # card, and a later start is a wake
+                    if card is not None and not agent.start_hold():
                         card.drop_restored_screen()
                     if ws.id == active:
                         starting.append((ws, agent))

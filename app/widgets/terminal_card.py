@@ -1289,6 +1289,7 @@ class TerminalCard(QFrame):
             self.agent.prompt_ready_changed.connect(self._on_prompt_ready)
             self.agent.dialog_before_prompt.connect(self._end_boot_veil)
             self.agent.start_coming_changed.connect(self._on_start_coming)
+            self.agent.start_hold_changed.connect(self._refresh_overlay)
             self.agent.asleep_changed.connect(self._on_asleep)
             self.agent.summary_changed.connect(self._refresh_sleep_screen)
             self.sleep_screen.resumeRequested.connect(self._resume_from_sleep)
@@ -1408,6 +1409,8 @@ class TerminalCard(QFrame):
                           self._end_boot_veil))
             pairs.append((self.agent.start_coming_changed,
                           self._on_start_coming))
+            pairs.append((self.agent.start_hold_changed,
+                          self._refresh_overlay))
             pairs.append((self.agent.asleep_changed, self._on_asleep))
             pairs.append((self.agent.summary_changed,
                           self._refresh_sleep_screen))
@@ -2164,15 +2167,20 @@ class TerminalCard(QFrame):
             return
         compact = bool(self.terminal.screen_text().strip())
         self._overlay_compact = compact
+        # a held start says why it is held (a missing folder, a lane that
+        # could not be restored): notices never reach a terminal card
+        held = self.agent.start_hold().strip().strip("[]")
         if compact:
-            self.overlay.setText("not running · press any key to resume")
+            self.overlay.setText(f"not running · {held}" if held else
+                                 "not running · press any key to resume")
             self.overlay.setStyleSheet(
                 "QLabel { background: rgba(10, 10, 12, 225);"
                 f" color: {Palette.ACCENT_ORANGE}; font-size: 12px;"
                 " font-style: italic; border-top: 1px dashed #6b5b28;"
                 " padding: 4px; }")
         else:
-            self.overlay.setText("terminal not running\n"
+            self.overlay.setText(f"terminal not running\n{held}" if held
+                                 else "terminal not running\n"
                                  "press any key to start")
             self.overlay.setStyleSheet(
                 "QLabel { background: rgba(10, 10, 12, 200);"

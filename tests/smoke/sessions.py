@@ -327,6 +327,11 @@ def test_restore_missing_folders():
           str(custom) in held and "press Restart" in held, held)
     check("missing folder: ...a terminal card with a key",
           "press a key" in by["Coder"].start_hold(), by["Coder"].start_hold())
+    card = win._pages[ws.id].card_for(by["Coder"].id)
+    banner = card.overlay.text() if card is not None else ""
+    check("missing folder: a terminal card's stopped banner names the folder "
+          "(notices never reach it)", f"folder not found: {proj}" in banner,
+          banner)
     shown = "".join(t for _s, t in by["Follows"].log)
     check("missing folder: the hold is shown on the card",
           f"folder not found: {proj}" in shown, shown[-300:])

@@ -2017,6 +2017,7 @@ def test_piped_worker_missing_cwd_fails():
     gone = tmp / "gone"
     spec = build_spec(AgentKind.CMD, "Piped", cwd=str(gone), pty=False)
     worker = ProcessWorker(spec)
+    worker._queued_lines.append("typed during a restart")
     failures, started = [], []
     worker.failed.connect(failures.append)
     worker.started.connect(started.append)
@@ -2026,6 +2027,8 @@ def test_piped_worker_missing_cwd_fails():
           worker.state is WorkerState.DEAD and len(failures) == 1, failures)
     check("piped-cwd: ...naming the folder",
           bool(failures) and str(gone) in failures[0], failures)
+    check("piped-cwd: lines queued for the failed start are dropped",
+          worker._queued_lines == [], worker._queued_lines)
     check("piped-cwd: ...and no child ran anywhere",
           started == [] and worker.process() is None and worker.pid() is None)
     worker.dispose()

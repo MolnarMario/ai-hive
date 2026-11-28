@@ -1047,6 +1047,9 @@ class ProcessWorker(QObject):
         # directory the child would inherit AI Hive's own (the app folder)
         # and work there
         if self.spec.cwd and not os.path.isdir(self.spec.cwd):
+            # lines typed for a restart that never happens are not sent to
+            # a later start either
+            self._queued_lines.clear()
             self._proc = None
             self._set_state(WorkerState.DEAD)
             self.failed.emit(f"failed to start: {self.spec.program} (folder "

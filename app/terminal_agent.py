@@ -609,6 +609,9 @@ class TerminalAgent(QObject):
     # child's command line: the manager gives the agent the workspace board
     # it could not have while the workspace folder was away
     starting = Signal()
+    # the start hold's reason changed or the hold went: a terminal card
+    # shows it on its stopped banner, since a notice reaches only line mode
+    start_hold_changed = Signal()
 
     def __init__(self, spec: AgentSpec, parent: QObject | None = None):
         super().__init__(parent)
@@ -922,6 +925,7 @@ class TerminalAgent(QObject):
         self._start_hold = reason or "[waiting for this agent's folder]"
         self._hold_folder = False
         self._set_start_coming(coming)
+        self.start_hold_changed.emit()
 
     def hold_at_restore(self, reason: str) -> None:
         """`hold_start` for the session restore, which may not start
@@ -937,9 +941,10 @@ class TerminalAgent(QObject):
         mounted yet, a folder renamed or moved). The configured folder is
         kept, never swapped for another one, and every start looks for it
         again: once it is back the start goes ahead (`_held`)."""
-        self.hold_at_restore(self._folder_reason())
         self._hold_folder = True
         self._folder_checked = ("", 0.0)
+        self.hold_at_restore(self._folder_reason())
+        self._hold_folder = True        # hold_start clears it
 
     def _folder_reason(self) -> str:
         # a line-mode card types into its input box, and a key there never
@@ -960,8 +965,11 @@ class TerminalAgent(QObject):
         """Lift the hold. Starts the agent when `run`, or when a start was
         asked for while it was held."""
         deferred = self._start_deferred
+        had = bool(self._start_hold)
         self._start_hold = ""
         self._hold_folder = False
+        if had:
+            self.start_hold_changed.emit()
         self._start_deferred = False
         try:
             if (run or deferred) and not self._disposing                     and not self.is_running():
@@ -1035,9 +1043,11 @@ class TerminalAgent(QObject):
             self._hold_folder = False
             self._start_deferred = False
             self.notice(f"[folder found: {cwd}]")
+            self.start_hold_changed.emit()
             return False
         self._start_hold = self._folder_reason()
         self.notice(self._start_hold)
+        self.start_hold_changed.emit()
         return True
 
     def start(self) -> None:

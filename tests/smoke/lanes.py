@@ -906,8 +906,18 @@ def test_lane_foreign_repo_at_lane_path():
           sorted(os.listdir(lane_root)) == before
           and (lane_root / ".git").is_dir()
           and not (lane_root / ".venv").exists())
-    st = lanes.lane_status(lane)
-    check("foreign lane: status reads it as no lane", st.exists is False)
+    try:
+        lanes.lane_status(lane)
+        serr = None
+    except lanes.LaneError as exc:
+        serr = exc
+    check("foreign lane: status refuses it rather than call the lane "
+          "missing (it may only have moved)",
+          serr is not None and serr.code == "exists", serr)
+    res = lanes.retire_lane(lane, wait_s=0)
+    check("foreign lane: ...so closing the card retires nothing",
+          not res.removed and sorted(os.listdir(lane_root)) == before
+          and _git(proj, "rev-parse", "--verify", branch), res)
     for m in (mgr, again):
         for w in list(m.workspaces):
             m.remove_workspace(w.id)
