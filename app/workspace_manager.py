@@ -1000,7 +1000,16 @@ class WorkspaceManager(QObject):
             if len(g_group) != 1:
                 continue  # multi-agent folder: correlation is unsafe
             a = g_group[0]
-            if a.is_running() or a.status is AgentStatus.STOPPING:
+            # Restart stamps _session_started after the outgoing child began
+            # and has minted the fresh pin: that child's writes must not
+            # take it back while it stops (or if the new spawn fails)
+            replaced = a._session_started > a._run_started_at
+            ended = False
+            if a.is_running():
+                until = 0.0
+            elif replaced:
+                continue
+            elif a.status is AgentStatus.STOPPING:
                 # a child asked to stop is still writing: no cutoff yet
                 until = 0.0
             elif (a._run_ended_at >= a._run_started_at > 0
@@ -1010,12 +1019,22 @@ class WorkspaceManager(QObject):
                 # writes late. The window still ends at the exit, so nothing
                 # written after it can win.
                 until = a._run_ended_at
+                ended = True
             else:
                 continue
             exclude = self.sibling_session_ids(a)
-            live_sid = session_sync.get_gemini_live_session(
+            live_sid, live_mt = session_sync.gemini_live_candidate(
                 a.spec.cwd, exclude=exclude, since=a._run_started_at,
                 until=until)
+            # the newest write this run already pinned: after the exit only
+            # something newer may move the pin, so another client touching
+            # the pinned chat later can't hand it back to an older one
+            pinned_mt = getattr(a, "_gemini_pin_mt", (0.0, 0.0))
+            pinned_mt = pinned_mt[1] if pinned_mt[0] == a._run_started_at else 0.0
+            if ended and live_sid and live_mt <= pinned_mt:
+                continue
+            if live_sid:
+                a._gemini_pin_mt = (a._run_started_at, max(live_mt, pinned_mt))
             if live_sid and live_sid != a.spec.session_id:
                 changed.append((a.id, a.spec.session_id, live_sid))
                 a.spec.session_id = live_sid

@@ -3868,16 +3868,16 @@ class TerminalAgent(QObject):
                 # cursor was.
                 self._fresh_screen = False
                 self.screen_reset.emit()
-            # this child's run window (Gemini live sync, run end), and the
-            # folder it works in, which a later workspace move doesn't change
+            # this child's run window (Gemini live sync, run end)
             self._run_started_at = time.time()
-            self._launch_cwd = self.spec.cwd
             self._set_status(AgentStatus.STARTING)
         elif state is WorkerState.RUNNING:
             # a child really runs: from here it may have opened or rewritten
             # its folder's latest conversation (a failed spawn never gets
-            # here, so it never costs a Grok folder-mate its resume)
+            # here, so it never costs a Grok folder-mate its resume), in
+            # this folder, which a later workspace move doesn't change
             self._started_this_run = True
+            self._launch_cwd = self.spec.cwd
             self._set_status(AgentStatus.RUNNING)
         elif state is WorkerState.STOPPING:
             self._set_status(AgentStatus.STOPPING)

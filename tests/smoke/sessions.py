@@ -3434,6 +3434,12 @@ def test_grok_one_resume_per_folder():
     check("grok-folder: ...and does not claim the folder it moved to",
           agents["G2"] not in mgr.folder_mates(pair[1]),
           [m.spec.name for m in mgr.folder_mates(pair[1])])
+    agents["G2"].worker._set_state(WorkerState.DEAD)
+    agents["G2"].worker._set_state(WorkerState.STARTING)   # spawn in the
+    agents["G2"].worker._set_state(WorkerState.DEAD)       # new folder fails
+    check("grok-folder: ...not even after a spawn there that failed",
+          agents["G2"] not in mgr.folder_mates(pair[1]),
+          [m.spec.name for m in mgr.folder_mates(pair[1])])
     agents["G2"].spec.cwd = SCRATCH_CWD
     check("grok-folder: cards whose --cwd names one folder are folder-mates",
           a2 in mgr.folder_mates(a1) and pair[0] in mgr.folder_mates(a1)
@@ -3644,6 +3650,40 @@ def test_gemini_pin_attribution():
         check("gemini-attr: a card whose Stop is still pending is reconciled",
               st.spec.session_id == st_new, st.spec.session_id)
         st.worker._set_state(WorkerState.DEAD)
+
+        # Restart mints the fresh pin while the outgoing child still stops:
+        # that child's writes must not take it back
+        rp_old = "cccccccc-0000-4000-8000-000000000008"
+        rp, rp_dir = ended_card("replacing", rp_old)
+        _gemini_fixture(store, {rp_old: (_time.time() - 1, [str(rp_dir)])}, {})
+        rp._session_started = _time.time()      # what restart() stamps
+        rp.spec.session_id = minted             # ...and the pin it mints
+        rp.worker._set_state(WorkerState.STOPPING)
+        mgr.sync_live_sessions()
+        check("gemini-attr: a restart's outgoing child never takes back the "
+              "fresh pin", rp.spec.session_id == minted, rp.spec.session_id)
+        rp.worker._set_state(WorkerState.DEAD)
+        mgr.sync_live_sessions()
+        check("gemini-attr: ...nor after it exits, before the new child "
+              "starts", rp.spec.session_id == minted, rp.spec.session_id)
+
+        # after the exit, another client writing the pinned chat drops it out
+        # of the window: that must not hand the pin back to an older chat
+        f_a = "cccccccc-0000-4000-8000-000000000009"
+        f_b = "cccccccc-0000-4000-8000-00000000000a"
+        fb, fb_dir = ended_card("fallback", minted)
+        run_files = {f_a: (_time.time() - 20, [str(fb_dir)]),
+                     f_b: (_time.time() - 5, [str(fb_dir)])}
+        _gemini_fixture(store, run_files, {})
+        mgr.sync_live_sessions()
+        fb.worker._set_state(WorkerState.DEAD)
+        _gemini_fixture(store, {f_a: run_files[f_a],
+                                f_b: (fb._run_ended_at + 5, [str(fb_dir)])},
+                        {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a later outside write to the pinned chat never "
+              "repins a stopped card to an older one",
+              fb.spec.session_id == f_b, fb.spec.session_id)
 
         # Restart: the old child's last writes, just before the new child
         # starts, are not the new run's

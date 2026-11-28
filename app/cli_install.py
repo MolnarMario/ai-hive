@@ -742,8 +742,13 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
     providers.forget_claude()
     _emit(on_event, "output", text or "")
 
-    probed = providers.native_claude_fingerprint(launcher)
-    vrc, vtext = runner([launcher, "--version"], cli_update.CHECK_TIMEOUT_S)
+    # the verdict is recorded against the file that was probed: a file the
+    # native updater replaces mid-probe is probed again (a few times)
+    for _attempt in range(3):
+        probed = providers.native_claude_fingerprint(launcher)
+        vrc, vtext = runner([launcher, "--version"], cli_update.CHECK_TIMEOUT_S)
+        if providers.native_claude_fingerprint(launcher) == probed:
+            break
     after = cli_update.parse_version(vtext) if vrc == 0 else ""
     # A refused build stays on disk (the native installer owns that file),
     # and resolve_claude picks the native launcher first. Recording it keeps

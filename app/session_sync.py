@@ -258,7 +258,15 @@ def best_gemini_recovery_id(cwd: str, exclude=()) -> str | None:
 
 def get_gemini_live_session(cwd: str, exclude=(), since: float = 0.0,
                             until: float = 0.0) -> str | None:
-    """Read the active Gemini session id for `cwd` from last_conversations.json
+    """`gemini_live_candidate`'s id alone."""
+    return gemini_live_candidate(cwd, exclude, since, until)[0]
+
+
+def gemini_live_candidate(cwd: str, exclude=(), since: float = 0.0,
+                          until: float = 0.0) -> tuple:
+    """(id, mtime) of the active Gemini session; (None, 0.0) for none.
+
+    Read the active Gemini session id for `cwd` from last_conversations.json
     or the newest conversation attributed to `cwd`, skipping any session_id
     in `exclude`. None when nothing is attributed to the folder: the caller
     then keeps the pin it has.
@@ -277,7 +285,7 @@ def get_gemini_live_session(cwd: str, exclude=(), since: float = 0.0,
     evidence keeps the pin."""
     norm_cwd = os.path.normpath(cwd).lower() if cwd else ""
     if not norm_cwd:
-        return None
+        return None, 0.0
     ex = set(exclude or ())
     trans = {sid: mt for sid, mt in list_gemini_transcripts(cwd).items()
              if sid not in ex
@@ -291,14 +299,14 @@ def get_gemini_live_session(cwd: str, exclude=(), since: float = 0.0,
         last_mt = trans[last_sid]
         newer = [sid for sid, mt in trans.items() if mt > last_mt + 1.0]
         if not newer:
-            return last_sid
+            return last_sid, last_mt
 
     if trans:
-        cands = sorted(trans.items(), key=lambda x: x[1])
-        return cands[-1][0]
+        sid, mt = max(trans.items(), key=lambda x: x[1])
+        return sid, mt
     # a folder entry with no conversation file to date it is evidence only
     # when the caller asked for no run window
-    return None if (since or until) else last_sid
+    return (None, 0.0) if (since or until) else (last_sid, 0.0)
 
 
 def transcript_exists(cwd: str, session_id: str) -> bool:

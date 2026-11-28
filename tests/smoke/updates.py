@@ -1680,20 +1680,25 @@ def test_cli_native_migration():
                   and "—" not in _result_text(out), _result_text(out))
         providers.clear_rejected_native_claude()
 
-        # the native updater replaces the file while the probe runs: the
-        # refusal is the probed build's, never the replacement's
-        class _Swapped(_FakeInstall):
+        # the native updater replaces the file while the probe runs: it is
+        # probed again, and the verdict is recorded against what was probed
+        class _SwappedOnce(_FakeInstall):
+            swapped = False
             def __call__(self, argv, timeout=0):
-                if argv[-1] == "--version":
+                if argv[-1] == "--version" and not self.swapped:
+                    self.swapped = True
                     Path(native_exe).write_text("native, swapped mid-probe",
                                                 encoding="utf-8")
                 return super().__call__(argv, timeout)
-        out = cli_install.migrate(_Swapped(lands={native_exe: "2.1.200"}),
-                                  launcher=native_exe, before="2.1.224")
-        check("cli-install: a file replaced during the probe is not refused "
-              "in the probed build's place",
-              not out.ok and cli_update._canonical(providers.resolve_claude())
-              == native_canon, (out, providers.resolve_claude()))
+        swap = _SwappedOnce(lands={native_exe: "2.1.200"})
+        out = cli_install.migrate(swap, launcher=native_exe, before="2.1.224")
+        probes = [a for a in swap.argvs() if a[-1] == "--version"]
+        check("cli-install: a file replaced during the probe is probed again "
+              "and the refusal holds for it",
+              not out.ok and len(probes) == 2
+              and providers.resolve_claude() == winget_exe,
+              (out, probes, providers.resolve_claude()))
+        providers.clear_rejected_native_claude()
 
         out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),
                                   launcher=native_exe, before="2.1.224")
