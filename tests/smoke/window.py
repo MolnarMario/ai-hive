@@ -3322,6 +3322,144 @@ def test_review_fixes():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_session_load_recovery():
+    """A session.json AI Hive cannot use never stops the launch (review
+    finding #6): it is renamed to .bak, session.json.1 is restored with a
+    notice and kept aside where no save rotates it, and a malformed shape is
+    normalized before any startup reader sees it."""
+    import json as _json
+    from PySide6.QtWidgets import QApplication
+
+    from app.session_store import SessionStore, normalize_session
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-loadfix-"))
+
+    def load(store):
+        try:
+            return store.load(), None
+        except Exception as e:  # noqa: BLE001 - the check is that it can't
+            return None, e
+
+    def log_of(sp):
+        try:
+            return sp.with_suffix(".log").read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
+    # --- cp1252 (what PowerShell 5.1 Set-Content writes), .json.1 is good ---
+    d = tmp / "cp1252"
+    d.mkdir()
+    sp = d / "session.json"
+    good = {"version": 6, "workspaces": [{"name": "Good", "terminals": []}]}
+    prev = sp.with_suffix(".json.1")
+    prev.write_text(_json.dumps(good), encoding="utf-8")
+    sp.write_bytes('{"workspaces": [{"name": "caf…"}]}'.encode("cp1252"))
+    store = SessionStore(path=sp)
+    got, raised = load(store)
+    keep = d / "session.json.1.keep"
+    check("load-recover: a cp1252 session.json does not raise",
+          raised is None, repr(raised))
+    check("load-recover: ...it is renamed to .bak with a LOAD-FAIL line",
+          sp.with_suffix(".json.bak").is_file() and not sp.exists()
+          and "LOAD-FAIL UnicodeDecodeError" in log_of(sp), log_of(sp))
+    check("load-recover: ...and the valid session.json.1 is restored",
+          got == good and "LOAD-RECOVER from session.json.1" in log_of(sp),
+          (got, log_of(sp)))
+    check("load-recover: ...kept aside under a name no save rotates",
+          keep.is_file()
+          and _json.loads(keep.read_text(encoding="utf-8")) == good)
+    check("load-recover: ...and the user gets a notice that says so",
+          "session.json.1" in store.load_notice
+          and "session.json.bak" in store.load_notice
+          and "session.json.1.keep" in store.load_notice
+          and "—" not in store.load_notice, store.load_notice)
+
+    kept_bytes = keep.read_bytes()
+    store.save({"version": 6, "gen": 1, "workspaces": []})
+    store.save({"version": 6, "gen": 2, "workspaces": []})
+    store.save({"version": 6, "gen": 3, "workspaces": []})
+    check("load-recover: saves after a failed load rotate session.json.1 as "
+          "usual, but the kept copy survives unchanged",
+          keep.read_bytes() == kept_bytes
+          and _json.loads(prev.read_text(encoding="utf-8")).get("gen") == 2,
+          prev.read_text(encoding="utf-8")[:80])
+
+    # a second failed load never overwrites the first kept copy
+    sp.write_text("{truncated", encoding="utf-8")
+    got2, raised = load(SessionStore(path=sp))
+    keeps = sorted(p.name for p in d.iterdir() if ".keep" in p.name)
+    check("load-recover: a later failed load keeps the first copy and adds "
+          "a timestamped one",
+          raised is None and got2.get("gen") == 2 and len(keeps) == 2
+          and keep.read_bytes() == kept_bytes, keeps)
+
+    # --- a [] root ---------------------------------------------------------
+    d = tmp / "list-root"
+    d.mkdir()
+    sp = d / "session.json"
+    sp.write_text("[]", encoding="utf-8")
+    store = SessionStore(path=sp)
+    got, raised = load(store)
+    check("load-recover: a [] root is a failed load: renamed to .bak, "
+          "audited, and an empty session",
+          raised is None and got == {}
+          and sp.with_suffix(".json.bak").read_text(encoding="utf-8") == "[]"
+          and "LOAD-FAIL root is list" in log_of(sp), (got, log_of(sp)))
+    check("load-recover: ...with a notice that nothing could be restored",
+          "no earlier copy" in store.load_notice, store.load_notice)
+    store.save({"version": 6, "workspaces": []})
+    store.save({"version": 6, "workspaces": []})
+    check("load-recover: ...and the [] file never becomes session.json.1",
+          _json.loads(sp.with_suffix(".json.1").read_text(
+              encoding="utf-8")) == {"version": 6, "workspaces": []})
+    sp.write_text('"x"', encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: a string root is refused the same way",
+          raised is None and got.get("version") == 6
+          and "LOAD-FAIL root is str" in log_of(sp), log_of(sp))
+
+    # --- malformed fields ---------------------------------------------------
+    d = tmp / "fields"
+    d.mkdir()
+    sp = d / "session.json"
+    sp.write_text(_json.dumps({
+        "version": 6, "ui": None,
+        "workspaces": [1, "x", None,
+                       {"name": "Kept", "terminals": [None, 3]},
+                       {"name": "Odd", "terminals": "nope"}]}),
+        encoding="utf-8")
+    store = SessionStore(path=sp)
+    got, raised = load(store)
+    check("load-recover: \"ui\": null becomes {} and non-object workspace "
+          "and terminal entries are dropped, with audit lines",
+          raised is None and got["ui"] == {}
+          and [w["name"] for w in got["workspaces"]] == ["Kept", "Odd"]
+          and all(w["terminals"] == [] for w in got["workspaces"])
+          and "LOAD-SKIP" in log_of(sp) and sp.is_file()
+          and not store.load_notice, (got, log_of(sp)))
+    check("load-recover: a non-number version is dropped, never compared",
+          "version" not in normalize_session({"version": "6"})
+          and "version" not in normalize_session({"version": True})
+          and normalize_session({"version": 6})["version"] == 6)
+    check("load-recover: a wrong-typed workspaces list becomes empty",
+          normalize_session({"workspaces": {"a": 1}})["workspaces"] == [])
+    try:
+        setup_application(app, got.get("ui"))
+        win = create_main_window(store, got)
+        ok, why = True, ""
+    except Exception as e:  # noqa: BLE001
+        win, ok, why = None, False, repr(e)
+    check("load-recover: the startup readers survive what load() returned",
+          ok and win is not None
+          and [w.name for w in win.manager.workspaces] == ["Kept", "Odd"], why)
+    if win is not None:
+        win.close()
+        app.processEvents()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_review_hardening_fixes():
     """Regressions for the six defects a whole-app code review surfaced:
       #1 the SessionStart hook is re-armed on restore even when the orchestrator

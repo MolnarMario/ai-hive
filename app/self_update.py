@@ -39,7 +39,18 @@ once, so an update is only attempted on a clean `main` that is an ancestor of
 commits not on GitHub) is reported as `blocked` with the reason, and no git
 command that writes is run. There is no `reset`, no `stash`: fast-forward or
 nothing. Untracked files are left alone; if the update would overwrite one,
-git itself refuses the merge and that refusal is reported.
+git itself refuses the merge and that refusal is reported, naming the file.
+That includes gitignored files (`--no-overwrite-ignore`): by default git
+replaces an ignored file that an incoming commit starts tracking.
+
+A PACKAGE INSTALL THAT FAILS IS REMEMBERED
+------------------------------------------
+An update that changes requirements.txt is a merge and then a pip install.
+If pip fails or is interrupted, the next launch would import the new code
+without its packages. So `apply` writes a marker into the checkout's git
+dir before that merge (`PENDING_MARKER`: from, to, time) and clears it only
+when pip succeeds or the merge is refused. main.py checks it before it
+imports any app module and offers the pip step again.
 
 THE LAUNCH NEVER WAITS ON GITHUB
 --------------------------------
@@ -329,6 +340,9 @@ def apply(runner, repo: str = REPO_DIR, python: str = "",
 
     Assumes `check` fetched moments ago. Re-checks `blocked_reason` first, so
     a folder that changed since the dialog opened is refused, not merged.
+    When requirements.txt changes, the pending-install marker is written
+    before the merge and cleared only once pip succeeds (or the merge is
+    refused).
 
     `packages=False` is the install nobody watches: it refuses, before the
     merge, an update that changes requirements.txt from the commit the merge
@@ -341,19 +355,35 @@ def apply(runner, repo: str = REPO_DIR, python: str = "",
     if not old_head:
         return Applied(False, detail=_git_error("Reading the current commit",
                                                 rc, out))
-    if not packages:
-        # rc 1 is a change; anything else means git could not tell, and an
-        # install nobody watches only goes ahead on a clear no
-        rc, _ = runner(_git(repo, "diff", "--quiet", old_head, target, "--",
-                            "requirements.txt"), GIT_TIMEOUT_S)
-        if rc != 0:
-            return Applied(False, deps_changed=True, detail=(
-                "It needs new Python packages, so it waits for you."))
-    rc, out = runner(_git(repo, "merge", "--ff-only", "--quiet", target),
-                     MERGE_TIMEOUT_S)
+    # rc 1 is a change; anything else means git could not tell
+    rc, _ = runner(_git(repo, "diff", "--quiet", old_head, target, "--",
+                        "requirements.txt"), GIT_TIMEOUT_S)
+    if rc != 0 and not packages:
+        # an install nobody watches only goes ahead on a clear no
+        return Applied(False, deps_changed=True, detail=(
+            "It needs new Python packages, so it waits for you."))
+    marked = False
     if rc != 0:
-        return Applied(False, detail=_git_error("Updating", rc, out),
-                       log=[out])
+        # the merge and pip are two steps, and only a marker on disk
+        # survives a failed or interrupted pip (module docstring). It
+        # names the commit, so the merge below moves to exactly that one.
+        new_head = _resolve_commit(runner, repo, target)
+        if not new_head:
+            return Applied(False, detail=(
+                "Could not read which version to install. Check for "
+                "updates again."))
+        target = new_head
+        marked = write_pending_install(repo, old_head, new_head)
+    # --no-overwrite-ignore: a gitignored local file that the update starts
+    # tracking is refused, not silently replaced (git's default overwrites
+    # it and exits 0)
+    rc, out = runner(_git(repo, "merge", "--ff-only", "--no-overwrite-ignore",
+                          "--quiet", target), MERGE_TIMEOUT_S)
+    if rc != 0:
+        # still on the old commit: nothing to finish on the next launch
+        if marked:
+            clear_pending_install(repo)
+        return Applied(False, detail=merge_error(rc, out), log=[out])
     result = Applied(True, version=read_installed_version(repo), log=[out])
 
     rc, _ = runner(_git(repo, "diff", "--quiet", old_head, "HEAD", "--",
@@ -361,17 +391,143 @@ def apply(runner, repo: str = REPO_DIR, python: str = "",
     result.deps_changed = rc != 0
     if result.deps_changed and not packages:
         # HEAD moved between the look above and the merge: the files are
-        # in, the packages are not, and the text says what to run
+        # in, the packages are not, and the text says what to run. The
+        # marker lets the next launch offer to install them.
         result.deps_ok = False
+        rc, out = runner(_git(repo, "rev-parse", "HEAD"), GIT_TIMEOUT_S)
+        if rc == 0 and _first_line(out):
+            write_pending_install(repo, old_head, _first_line(out))
     elif result.deps_changed:
+        if not marked:
+            # HEAD moved under the look above: mark before pip all the same
+            rc, out = runner(_git(repo, "rev-parse", "HEAD"), GIT_TIMEOUT_S)
+            if rc == 0 and _first_line(out):
+                marked = write_pending_install(repo, old_head,
+                                               _first_line(out))
         py = python or venv_python()
         rc, out = runner([py, "-m", "pip", "install", "--disable-pip-version-check",
                           "-r", os.path.join(repo, "requirements.txt")],
                          PIP_TIMEOUT_S)
         result.log.append(out)
         result.deps_ok = rc == 0
+        if result.deps_ok:
+            clear_pending_install(repo)
+    elif marked:
+        clear_pending_install(repo)
     result.detail = applied_text(result)
     return result
+
+
+def _resolve_commit(runner, repo: str, target: str) -> str:
+    """The full commit id `target` names now, or ""."""
+    rc, out = runner(_git(repo, "rev-parse", "--verify", "--quiet",
+                          f"{target}^{{commit}}"), GIT_TIMEOUT_S)
+    return _first_line(out) if rc == 0 else ""
+
+
+_OVERWRITE_RE = re.compile(r"would be overwritten by (?:merge|checkout)",
+                           re.I)
+
+
+def merge_error(rc: int, output: str) -> str:
+    """The sentence for a refused merge. A file in the way is named, with
+    what to do about it; anything else is `_git_error`."""
+    lines = (output or "").splitlines()
+    for i, line in enumerate(lines):
+        if not _OVERWRITE_RE.search(line):
+            continue
+        names = []
+        for follow in lines[i + 1:]:
+            if not follow[:1].isspace() or not follow.strip():
+                break
+            names.append(follow.strip())
+        if not names:
+            break
+        shown = ", ".join(names[:3])
+        if len(names) > 3:
+            shown += f" and {len(names) - 3} more"
+        one = len(names) == 1
+        return (f"Updating stopped because it would replace {shown} in the "
+                f"AI Hive folder. Move {'that file' if one else 'those files'}"
+                " somewhere else, then update again.")
+    return _git_error("Updating", rc, output)
+
+
+# ------------------------------------------------- interrupted installs ---
+# A marker in the checkout's git dir records that the merge moved to new
+# code whose packages are not installed yet. It is never tracked and stays
+# with this checkout (the same idea as `lanes.INCLUDE_MANIFEST`). main.py
+# reads it with the stdlib alone before it imports any app module, and
+# offers the pip step again when HEAD is still the marker's `to` commit.
+# main.py spells the name out too (it must not import this module).
+
+PENDING_MARKER = "aihive-update-pending.json"
+
+
+def git_dir(repo: str = REPO_DIR) -> str:
+    """The checkout's own git dir, read from disk without git, or "". A
+    worktree's `.git` is a file that points at it."""
+    dot = os.path.join(repo, ".git")
+    if os.path.isdir(dot):
+        return dot
+    try:
+        with open(dot, encoding="utf-8") as f:
+            head = f.readline().strip()
+    except OSError:
+        return ""
+    if not head.startswith("gitdir:"):
+        return ""
+    path = head[len("gitdir:"):].strip()
+    path = path if os.path.isabs(path) else os.path.join(repo, path)
+    return os.path.normpath(path) if os.path.isdir(path) else ""
+
+
+def pending_install_path(repo: str = REPO_DIR) -> str:
+    folder = git_dir(repo)
+    return os.path.join(folder, PENDING_MARKER) if folder else ""
+
+
+def write_pending_install(repo: str, from_commit: str, to_commit: str) -> bool:
+    """Record the interrupted-install marker. False when it could not be
+    written (the in-memory restart latch still holds for this run)."""
+    path = pending_install_path(repo)
+    if not path:
+        return False
+    import datetime
+    import json
+    body = {"from": from_commit, "to": to_commit,
+            "time": datetime.datetime.now().isoformat(timespec="seconds")}
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(body, f)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def read_pending_install(repo: str = REPO_DIR) -> dict:
+    """The marker's contents, or {} when there is none (or it is unreadable)."""
+    path = pending_install_path(repo)
+    if not path:
+        return {}
+    import json
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def clear_pending_install(repo: str = REPO_DIR) -> None:
+    path = pending_install_path(repo)
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 # ----------------------------------------------------------- background ---
