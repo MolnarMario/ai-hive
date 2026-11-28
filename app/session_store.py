@@ -53,6 +53,11 @@ def _as_version(value) -> "int | None":
     return None
 
 
+def _is_number(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value == value and abs(value) < 1e9)
+
+
 # workspace fields that must be text when present; a missing one takes the
 # reader's default (a new id, the home folder, the default layout)
 _WORKSPACE_TEXT_FIELDS = ("id", "name", "project_path", "layout")
@@ -69,6 +74,23 @@ def normalize_session(data: dict, audit=None) -> dict:
     if "ui" in data and not isinstance(data["ui"], dict):
         note(f"LOAD-SKIP ui is {type(data['ui']).__name__}, not an object")
         data["ui"] = {}
+    ui = data.get("ui")
+    if isinstance(ui, dict):
+        # the window reads these with .get() and int() while it is built
+        win = ui.get("window")
+        if "window" in ui and not isinstance(win, dict):
+            note(f"LOAD-SKIP ui.window is {type(win).__name__}, "
+                 "not an object")
+            del ui["window"]
+        elif isinstance(win, dict):
+            for key in ("w", "h"):
+                if key in win and not _is_number(win[key]):
+                    note(f"LOAD-SKIP ui.window.{key} {win[key]!r}")
+                    del win[key]
+        if "sidebar_width" in ui and not (ui["sidebar_width"] is None
+                                          or _is_number(ui["sidebar_width"])):
+            note(f"LOAD-SKIP ui.sidebar_width {ui['sidebar_width']!r}")
+            del ui["sidebar_width"]
     if "workspaces" in data:
         wss = data["workspaces"]
         if not isinstance(wss, list):
@@ -113,8 +135,9 @@ class SessionStore:
         self.load_notice = ""       # set by a failed load(), for the user
 
     def _read(self, path: Path):
-        """(dict, "") for a usable file, (None, why) for an unusable one,
-        (None, "") for a missing one."""
+        """(dict, "") for a usable file, (None, "") for a missing one,
+        (None, why) for one that is not a JSON object, and (dict, why) for
+        an object whose shape is wrong (`_shape_problem`)."""
         try:
             # utf-8-sig tolerates a leading BOM (e.g. if the file was ever
             # written by a BOM-adding editor/tool): a BOM must never make us
@@ -125,36 +148,50 @@ class SessionStore:
             return None, ""
         # ValueError covers JSONDecodeError and UnicodeDecodeError (a file
         # that is not UTF-8, e.g. written by PowerShell 5.1 Set-Content)
-        except (ValueError, OSError) as e:
+        # RecursionError: nesting deeper than the parser goes
+        except (ValueError, OSError, RecursionError) as e:
             return None, f"{type(e).__name__}: {e}"
         if not isinstance(data, dict):
             return None, f"root is {type(data).__name__}, not an object"
+        return data, self._shape_problem(data)
+
+    def _usable(self, path: Path):
+        """(dict, "") for a file to restore, (None, why) for one that is not
+        (why is "" for a missing file). A JSON object whose shape is wrong
+        comes back as (None, why) too; `_read` gives its data."""
+        data, why = self._read(path)
+        return (None, why) if why else (data, "")
+
+    @staticmethod
+    def _shape_problem(data: dict) -> str:
+        """Why a JSON object cannot be restored as it is, or "". Changes a
+        quoted version into its number."""
         # the version picks the migrations: read as the wrong one, a v6
         # file would lose its lanes, so one that names no version is not
         # used at all (a missing version is the oldest format, as always)
         if "version" in data:
             version = _as_version(data["version"])
             if version is None:
-                return None, f"version {data['version']!r} is not a number"
+                return f"version {data['version']!r} is not a number"
             data["version"] = version
         # with no usable workspace list the file restores nothing, and its
         # first save would rotate the good previous generation away
         wss = data.get("workspaces")
         if "workspaces" in data and not isinstance(wss, list):
-            return None, f"workspaces is {type(wss).__name__}, not a list"
+            return f"workspaces is {type(wss).__name__}, not a list"
         if wss and not any(isinstance(wd, dict) for wd in wss):
-            return None, "workspaces has no usable entry"
+            return "workspaces has no usable entry"
         # ...and the same for a workspace's agents
         for i, wd in enumerate(wss or []):
             if not isinstance(wd, dict) or "terminals" not in wd:
                 continue
             tds = wd["terminals"]
             if not isinstance(tds, list):
-                return None, (f"workspace #{i} terminals is "
-                              f"{type(tds).__name__}, not a list")
+                return (f"workspace #{i} terminals is "
+                        f"{type(tds).__name__}, not a list")
             if tds and not any(isinstance(td, dict) for td in tds):
-                return None, f"workspace #{i} terminals has no usable entry"
-        return data, ""
+                return f"workspace #{i} terminals has no usable entry"
+        return ""
 
     def load(self) -> dict:
         """The saved session, or {}. Never raises (module docstring)."""
@@ -162,17 +199,22 @@ class SessionStore:
         try:
             return self._load()
         except Exception as e:  # noqa: BLE001 - recovery is best effort
-            # e.g. a folder Windows refuses to list: the launch goes on
+            # e.g. a folder Windows refuses to list: the launch goes on, but
+            # the previous generation is kept aside first if it can be
             self._audit(f"LOAD-ERROR {type(e).__name__}: {e}")
+            try:
+                self._keep_aside(self.path.with_suffix(".json.1"))
+            except Exception:  # noqa: BLE001
+                pass
             self.load_notice = (
                 f"AI Hive could not read the folder of its saved session "
                 f"({self.path.parent}), so it started with no workspaces.")
             return {}
 
     def _load(self) -> dict:
-        data, why = self._read(self.path)
-        if data is not None:
-            return normalize_session(data, self._audit)
+        primary, why = self._read(self.path)
+        if not why and primary is not None:
+            return normalize_session(primary, self._audit)
         prev = self.path.with_suffix(".json.1")
         bak = None
         if not why:
@@ -193,7 +235,7 @@ class SessionStore:
             lost = (f"AI Hive could not read its saved session "
                     f"({self.path.name})")
         kept = self._keep_aside(prev)
-        data, prev_why = self._read(prev)
+        data, prev_why = self._usable(prev)
         where = []
         if bak:
             where.append(f"the unreadable file as {bak.name}")
@@ -211,6 +253,18 @@ class SessionStore:
             self._audit(f"LOAD-FAIL {prev.name} {prev_why}")
         if kept:
             where.append(f"the earlier copy as {kept.name}")
+        if primary is not None and _as_version(
+                primary.get("version", 1)) is not None:
+            # readable JSON in the wrong shape and nothing better: restore
+            # the parts that make sense (the file itself is archived). Not
+            # with a version that is no number: read as the oldest format,
+            # its lanes would be lost
+            self._audit(f"LOAD-SALVAGE {self.path.name}")
+            self.load_notice = (
+                f"{lost} in full and found no earlier copy it could use, so "
+                "it restored the parts it could read. Some workspaces or "
+                "agents may be missing." + self._kept_text(where))
+            return normalize_session(primary, self._audit)
         self.load_notice = (
             f"{lost} and found no earlier copy it could use, so it started "
             "with no workspaces." + self._kept_text(where))

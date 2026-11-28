@@ -3540,6 +3540,38 @@ def test_session_load_recovery():
         look_win.close()
         app.processEvents()
     setup_application(app, {})
+    sp.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: JSON nested deeper than the parser goes is a "
+          "failed load, and the previous copy is restored",
+          raised is None and got.get("workspaces") == [{"name": "Prev"}],
+          repr(raised))
+
+    salvage = tmp / "salvage" / "session.json"
+    salvage.parent.mkdir()
+    salvage.write_text(_json.dumps({"version": 6, "workspaces": [
+        {"name": "Good", "terminals": [{}]},
+        {"name": "Bad", "terminals": ""}]}), encoding="utf-8")
+    sal_store = SessionStore(path=salvage)
+    got, raised = load(sal_store)
+    check("load-recover: with no earlier copy, the readable workspaces of a "
+          "wrong-shaped file are restored and the file is archived",
+          raised is None and got.get("version") == 6
+          and [w["name"] for w in got.get("workspaces", [])] == ["Good", "Bad"]
+          and got["workspaces"][1]["terminals"] == []
+          and (salvage.parent / "session.json.bak").is_file()
+          and "parts it could read" in sal_store.load_notice
+          and "LOAD-SALVAGE" in log_of(salvage), (got, sal_store.load_notice))
+
+    geo = normalize_session({"ui": {"window": None, "sidebar_width": "x"}})
+    geo2 = normalize_session({"ui": {"window": {"w": "wide", "h": 700,
+                                                "maximized": True}}})
+    check("load-recover: malformed window geometry is dropped before the "
+          "window reads it",
+          "window" not in geo["ui"] and "sidebar_width" not in geo["ui"]
+          and geo2["ui"]["window"] == {"h": 700, "maximized": True},
+          (geo, geo2))
+
     class RefusingStore(SessionStore):
         def _archive(self, src, name):
             raise PermissionError("access is denied")
