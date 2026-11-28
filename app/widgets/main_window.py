@@ -5435,10 +5435,12 @@ class MainWindow(QMainWindow):
         return ""
 
     def _scheduled_done(self, agent, mid: str, ok: bool) -> None:
-        """A scheduled message's Enter was written (`ok`) or dropped (a
-        restart came first, or the child died). Only a written Enter makes
-        it sent. A dropped one is kept: PENDING again while inside the
-        give-up window, MISSED after it."""
+        """A scheduled message's Enter was written (`ok`) or dropped. Only a
+        written Enter makes it sent. One a restart dropped is kept: PENDING
+        again while inside the give-up window, MISSED after it. One dropped
+        on the same child (its deadline passed, or the write failed) left
+        its text in the box, so it goes MISSED at once: the user may send
+        that text by hand, and a retry would send it twice."""
         msg = agent.find_scheduled(mid)
         if msg is None:
             return      # cancelled while it went in
@@ -5453,15 +5455,18 @@ class MainWindow(QMainWindow):
                                  f"late={int(late)}s")
             return
         agent.note_scheduled_attempt(mid)
+        if agent.typed_text_left():
+            self._miss_scheduled(
+                agent, msg,
+                "its Enter could not go in (the computer slept, or the write "
+                "failed), so its text is left in the input box")
+            return
         if late < SCHEDULE_GIVE_UP_S:
             self._schedule_audit(f"DROPPED agent={agent.spec.name} "
                                  f"(Enter not written, retrying)")
             return
-        self._miss_scheduled(
-            agent, msg,
-            "its Enter came after the give-up (the computer slept?), so its "
-            "text is left in the input box" if agent.typed_text_left()
-            else "it was interrupted before it was submitted")
+        self._miss_scheduled(agent, msg,
+                             "it was interrupted before it was submitted")
 
     def _miss_scheduled(self, agent, msg, why: str) -> None:
         if agent.mark_scheduled_missed(msg.id):

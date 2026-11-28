@@ -4296,10 +4296,10 @@ def test_scheduled_send_delivery_rules():
     # (a PC that suspends there must not submit it hours later on wake)
     sl = seated("Suspended")
     ms = sl.schedule_message("just inside the window",
-                             _time.time() - SCHEDULE_GIVE_UP_S + 0.3)
+                             _time.time() - SCHEDULE_GIVE_UP_S + 0.8)
     win._tick_schedules()
     typed = list(sl.worker.writes)
-    pump(600)                               # the deadline passes
+    pump(1000)                              # the deadline passes
     sl._on_pty_output("", "just inside the window")
     pump(floor)
     check("sched rules: an Enter due past the give-up is dropped, not sent",
@@ -4337,10 +4337,35 @@ def test_scheduled_send_delivery_rules():
     win._tick_schedules()
     pump(floor)
     win._tick_schedules()
-    check("sched rules: a failed Enter keeps the message and types no "
-          "second copy behind the first",
-          ew.worker.writes == ["Get-Process", "\r"] and me.is_pending()
+    check("sched rules: a failed Enter types no second copy behind the "
+          "first", ew.worker.writes == ["Get-Process", "\r"]
           and not me.in_flight and ew.typed_text_left(), ew.worker.writes)
+    check("sched rules: ...and goes MISSED, its text left in the box, so a "
+          "hand-sent copy is never followed by a retry",
+          me.state == ss.MISSED and any("left in the input box" in n
+                                        for n in ew.notes), ew.notes)
+    ew.write("\r")                          # the user's Enter fails too
+    check("sched rules: ...a user Enter that did not go in keeps the guard",
+          ew.typed_text_left())
+    ew.worker.write = lambda data: (ew.worker.writes.append(data), True)[1]
+    ew.write("\r")
+    win._tick_schedules()
+    pump(floor)
+    check("sched rules: ...one that did releases it, and nothing is resent",
+          not ew.typed_text_left()
+          and ew.worker.writes.count("Get-Process") == 1, ew.worker.writes)
+
+    # --- too close to the give-up for its Enter: nothing is typed --------
+    tc = seated("Too close", workspace=other)
+    mt = tc.schedule_message("no time left",
+                             _time.time() - SCHEDULE_GIVE_UP_S + 0.15)
+    win._tick_schedules()
+    pump(300)
+    win._tick_schedules()
+    check("sched rules: a message its Enter can't reach in time is never "
+          "typed, and goes MISSED", tc.worker.writes == []
+          and mt.state == ss.MISSED and not tc.typed_text_left(),
+          (tc.worker.writes, mt.state))
 
     # --- expiry names no cause it did not see -----------------------------
     gv = seated("Gave up", workspace=other)

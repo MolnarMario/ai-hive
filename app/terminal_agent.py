@@ -1336,9 +1336,10 @@ class TerminalAgent(QObject):
             self._last_key_ts = self._last_input_ts
         submit = submits_a_line(data)
         if submit:
-            self._typed_left = False   # the user sent what was in the box
             self._note_submit()
         ok = self.worker.write(data)
+        if submit and ok:
+            self._typed_left = False   # the user sent what was in the box
         if submit and not ok:
             # nothing reached a child, so no reply will come to settle it
             self._close_awaited_turn()
@@ -2300,7 +2301,8 @@ class TerminalAgent(QObject):
         follows later (`_write_task_to_pty`) and a restart can drop it.
         `on_done` hears which, once, after this returns: True when the Enter
         was written, False when it was dropped. A `deadline` (walltime) drops
-        an Enter that would go after it; the text stays in the box.
+        an Enter that would go after it; the text stays in the box. Closer
+        than TASK_SUBMIT_MS to its deadline, nothing is typed at all.
 
         A nudge is a message inside work the agent already has (the
         auto-continue after a plan-limit reset, a scheduled send), so it never
@@ -2317,6 +2319,8 @@ class TerminalAgent(QObject):
             return False
         if self._pending_submits or self._typed_left:
             return False
+        if deadline and time.time() + TASK_SUBMIT_MS / 1000 >= deadline:
+            return False    # its Enter could not go out in time: type nothing
         return self._write_task_to_pty(text, on_done, deadline)
 
     def submit_in_flight(self) -> bool:
