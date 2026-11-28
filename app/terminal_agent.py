@@ -1340,6 +1340,13 @@ class TerminalAgent(QObject):
         ok = self.worker.write(data)
         if submit and ok:
             self._typed_left = False   # the user sent what was in the box
+            if self._pending_submits:
+                # ...including text AI Hive typed and had not submitted yet:
+                # that Enter was the submit, so none follows it into the
+                # next prompt, and its sender hears it went in
+                done, self._pending_submits = self._pending_submits, []
+                for pending in done:
+                    self._finish_submit(pending, True)
         if submit and not ok:
             # nothing reached a child, so no reply will come to settle it
             self._close_awaited_turn()
@@ -2545,7 +2552,8 @@ class TerminalAgent(QObject):
             self._finish_submit(pending, False)
             return
         ok = self._submit_typed(pending.gen)
-        if not ok and pending.gen == self._submit_gen:
+        if (not ok and pending.gen == self._submit_gen
+                and self.worker.is_running()):
             self._typed_left = True     # same child: the text is still there
         self._finish_submit(pending, ok)
 

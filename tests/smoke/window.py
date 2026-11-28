@@ -4282,6 +4282,32 @@ def test_scheduled_send_delivery_rules():
           mr.is_pending() and not mr.in_flight
           and rs.find_scheduled(mr.id) is mr
           and "\r" not in rs.worker.writes, (mr.state, rs.worker.writes))
+    # the child exits before the Enter: interrupted, not text left behind
+    ex = seated("Exited", workspace=other)
+    mx = ex.schedule_message("child goes away", now - 1)
+    win._tick_schedules()
+    ex.worker.is_running = lambda: False
+    pump(floor)
+    ex._on_pty_output("", "child goes away")
+    pump(floor)
+    check("sched rules: a child that exits before the Enter keeps the "
+          "message PENDING, with no text-left guard",
+          mx.is_pending() and not mx.in_flight
+          and not ex.typed_text_left(), (mx.state, ex.notes))
+
+    # the user presses Enter on the typed text first: that is the submit
+    ue = seated("User Enter", workspace=other)
+    mu = ue.schedule_message("user beats the timer", now - 1)
+    win._tick_schedules()
+    ue.write("\r")
+    ue._on_pty_output("", "user beats the timer")
+    pump(floor)
+    check("sched rules: a user Enter on the typed text sends it, and no "
+          "second Enter follows",
+          ue.worker.writes == ["user beats the timer", "\r"]
+          and ue.find_scheduled(mu.id) is None
+          and not ue.submit_in_flight(), ue.worker.writes)
+
     rs2 = seated("Restarted late")
     mr2 = rs2.schedule_message("late and caught", now - 1)
     win._tick_schedules()
@@ -4347,6 +4373,12 @@ def test_scheduled_send_delivery_rules():
     ew.write("\r")                          # the user's Enter fails too
     check("sched rules: ...a user Enter that did not go in keeps the guard",
           ew.typed_text_left())
+    real_finished = win._finished_lanes
+    win._finished_lanes = lambda _ws, agent: [(agent, None)]
+    _done, ship_why = win._ship_state(other, ew)
+    win._finished_lanes = real_finished
+    check("sched rules: ...and Ship says so before it clears any box",
+          "left its text" in ship_why, ship_why)
     ew.worker.write = lambda data: (ew.worker.writes.append(data), True)[1]
     ew.write("\r")
     win._tick_schedules()

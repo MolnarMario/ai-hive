@@ -6628,6 +6628,13 @@ class MainWindow(QMainWindow):
             why = ""
         elif not agent.is_running():
             why = "The integrator is stopped. Restart it first."
+        elif agent.typed_text_left():
+            # nudge refuses until the user submits a line, and clearing the
+            # box first would erase text the user has not seen go anywhere
+            why = ("A scheduled message that could not be submitted left "
+                   "its text in the integrator's input box. Send it with "
+                   "Enter in its card, or clear it and press Enter, then "
+                   "ship again.")
         elif agent.is_busy() or agent.is_waiting():
             why = "Wait until the integrator has finished its turn."
         elif not agent.prompt_ready():
