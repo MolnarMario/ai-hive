@@ -10,6 +10,13 @@ from pathlib import Path
 from .harness import SCRATCH_CWD, check
 
 
+def _project(folder) -> str:
+    """A project folder for a board: WorkspaceBoard.ensure() never creates
+    the project folder itself, only `.aihive` inside it."""
+    os.makedirs(folder, exist_ok=True)
+    return str(folder)
+
+
 def _entries(path) -> list[str]:
     """The top-level log entries in a board or archive file, decoded strictly
     so a file that isn't valid UTF-8 fails the test."""
@@ -51,7 +58,7 @@ def test_board_rotation():
         return f"note {i:03d}"
 
     # --- fills up, then rotates one entry per append ---
-    board = co.WorkspaceBoard(str(tmp / "ws"))
+    board = co.WorkspaceBoard(_project(tmp / "ws"))
     board.append_activity("A1", "mojibake \udc81 survives the archive")
     for i in range(1, keep):
         board.append_activity("A1", note(i))
@@ -106,7 +113,7 @@ def test_board_rotation():
           == [note(total - 2), note(total - 1)], board.read_log_tail(2))
 
     # --- a board from before rotation: cut down on its next append ---
-    legacy = co.WorkspaceBoard(str(tmp / "legacy"))
+    legacy = co.WorkspaceBoard(_project(tmp / "legacy"))
     os.makedirs(legacy.dir)
     old = (["- [Agent 2] 2026-07-06 11:42 old 000",
             "  written by hand, continued on a second line",
@@ -141,14 +148,14 @@ def test_board_rotation():
           == lines + 1 + 1 + header_lines,   # the entry, the note, the header
           (_line_count(legacy.path, legacy.archive_path), lines))
 
-    scaffolded = co.WorkspaceBoard(str(tmp / "scaffold"))
+    scaffolded = co.WorkspaceBoard(_project(tmp / "scaffold"))
     scaffolded.ensure()
     check("board-rotate: a new board says to read the archive only if needed",
           "only if you need history"
           in Path(scaffolded.path).read_text(encoding="utf-8"))
 
     # --- an archive that can't be written skips the rotation, not the note ---
-    blocked = co.WorkspaceBoard(str(tmp / "blocked"))
+    blocked = co.WorkspaceBoard(_project(tmp / "blocked"))
     for i in range(keep):
         blocked.append_activity("A1", note(i))
     os.makedirs(blocked.archive_path)   # a folder where the file should go
@@ -159,7 +166,7 @@ def test_board_rotation():
           and _message(on_board[-1]) == "still logged", (ok, len(on_board)))
 
     # --- a board write that fails after the archive append rolls it back ---
-    rb = co.WorkspaceBoard(str(tmp / "rollback"))
+    rb = co.WorkspaceBoard(_project(tmp / "rollback"))
     for i in range(keep):
         rb.append_activity("A1", note(i))
     board_bytes = Path(rb.path).read_bytes()
@@ -186,7 +193,7 @@ def test_board_rotation():
 
     # --- the log_activity tool rotates through the same serialized append ---
     mgr = WorkspaceManager()
-    ws = mgr.create_workspace("Rotate", project_path=str(tmp / "bridge"))
+    ws = mgr.create_workspace("Rotate", project_path=_project(tmp / "bridge"))
     bridge = OrchestratorBridge(mgr, str(tmp / "appdata"),
                                 active_ws=lambda: ws.id)
     for i in range(keep + 2):
@@ -345,7 +352,7 @@ def test_board_survives_hand_edits():
              "status": "idle", "task": "roster is back"}]
 
     # --- roster markers removed, five entries in the log ---
-    board = co.WorkspaceBoard(str(tmp / "nomarkers"))
+    board = co.WorkspaceBoard(_project(tmp / "nomarkers"))
     os.makedirs(board.dir)
     entries = [f"- [Agent 2] 2026-10-01 10:0{i} kept entry {i}"
                for i in range(5)]
@@ -368,7 +375,7 @@ def test_board_survives_hand_edits():
           and _message(_entries(board.path)[-1]) == "after the repair")
 
     # --- a lone marker left behind does not pair with the new roster ---
-    lone = co.WorkspaceBoard(str(tmp / "lone"))
+    lone = co.WorkspaceBoard(_project(tmp / "lone"))
     os.makedirs(lone.dir)
     Path(lone.path).write_text(
         f"{title}\n\n## Activity log\n\n{entries[0]}\n{co.ROSTER_END}\n"
@@ -382,7 +389,7 @@ def test_board_survives_hand_edits():
           and body.index(co.ROSTER_END) < body.index(co.LOG_HEADER), body)
 
     # --- the log heading removed: a fresh one goes at the end ---
-    nohead = co.WorkspaceBoard(str(tmp / "noheading"))
+    nohead = co.WorkspaceBoard(_project(tmp / "noheading"))
     os.makedirs(nohead.dir)
     original = (f"{title}\n\n{co.ROSTER_BEGIN}\n## Agents\n{co.ROSTER_END}\n\n"
                 "notes an agent wrote by hand\n"
@@ -397,4 +404,45 @@ def test_board_survives_hand_edits():
           tail.startswith("\n" + co.LOG_HEADER + "\n- [A1] ")
           and tail.rstrip("\n").endswith("after the heading was lost"), tail)
 
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_board_never_creates_the_project_folder():
+    """ensure() on a missing project folder returns False and creates
+    nothing: a makedirs there brought a renamed or unmounted folder back as
+    an empty one, and agents started in it. A present folder gets only its
+    `.aihive`, and the lane index and notices never create the folder
+    either."""
+    from app import coordination as co
+    from app import session_hook
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-board-missing-"))
+    gone = tmp / "renamed-away"
+    board = co.WorkspaceBoard(str(gone))
+    check("board-missing: ensure() on a missing project folder is False",
+          board.ensure() is False)
+    check("board-missing: ...and creates nothing", not gone.exists())
+    check("board-missing: the roster write fails rather than recreate it",
+          board.update_roster([]) is False and not gone.exists())
+    check("board-missing: so does an activity line",
+          not board.append_activity("A1", "hello") and not gone.exists())
+    for what, write in (
+            ("lanes index", lambda: session_hook.write_lanes_index(
+                os.path.join(board.dir, "lanes.json"), {"enabled": True})),
+            ("lane notice", lambda: session_hook.append_notice(
+                os.path.join(board.dir, "notices", "u.jsonl"), "k", "t"))):
+        try:
+            write()
+            raised = False
+        except OSError:
+            raised = True
+        check(f"board-missing: a {what} write raises OSError and creates "
+              f"nothing", raised and not gone.exists())
+    gone.mkdir()
+    check("board-missing: once the folder is back ensure() makes .aihive",
+          board.ensure() and os.path.isfile(board.path))
+    session_hook.append_notice(os.path.join(board.dir, "notices", "u.jsonl"),
+                               "k", "t")
+    check("board-missing: ...and a notice gets its folder inside it",
+          os.path.isfile(os.path.join(board.dir, "notices", "u.jsonl")))
     shutil.rmtree(tmp, ignore_errors=True)

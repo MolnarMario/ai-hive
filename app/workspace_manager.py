@@ -26,6 +26,8 @@ from .pty_worker import HAS_CONPTY
 from .terminal_agent import AgentStatus, AssignmentState, TerminalAgent
 
 MAX_AGENTS_PER_WORKSPACE = 12
+# audit lines kept while no `audit` is wired yet (WorkspaceManager._audit)
+AUDIT_BACKLOG_CAP = 200
 # v7: the integration queue is gone, a workspace keeps only its integrator
 # (a v6 file's integration_queue and base_branch are dropped on load);
 # v6: the integration queue; v5: agent lanes (AgentSpec.lane); v4: sidebar
@@ -133,6 +135,7 @@ class WorkspaceManager(QObject):
         # `arm_agent`, and unset is a no-op so a bare manager (the tests build
         # many) never depends on it.
         self.audit = None
+        self._audit_backlog: list[str] = []     # lines from before `audit`
         # optional (set by MainWindow): the folder render dumps go under
         # (app/render_dump.py). "" writes none, so a bare manager never does.
         self.render_dump_dir = ""
@@ -1038,7 +1041,9 @@ class WorkspaceManager(QObject):
         agents rely on the project's context files to mention the board)."""
         if agent.spec.provider not in ("claude", "gemini") or ws.board is None:
             return
-        if not ws.board.ensure():  # project dir missing / read-only
+        # project folder missing or read-only: ensure() never creates it, or
+        # a renamed or unmounted folder would come back empty and pass for it
+        if not ws.board.ensure():
             return
         agent.spec.extra_dirs = [ws.board.dir]
         if agent.spec.provider == "claude":
@@ -1052,6 +1057,13 @@ class WorkspaceManager(QObject):
                 lane=agent.spec.lane, aware=bool(agent.spec.lane),
                 integrator=bool(ws.integrator_uid
                                 and ws.integrator_uid == agent.spec.uid))
+
+    def _folder_found(self, ws: Workspace, agent: TerminalAgent) -> None:
+        """A restored agent's missing folder is back and it is starting:
+        give it the board `_apply_coordination` skipped while the folder
+        was away (ws.board.ensure() fails on a missing project folder)."""
+        if agent in ws.agents:
+            self._apply_coordination(ws, agent)
 
     def _recompute(self, ws_id: str) -> None:
         ws = self.workspace(ws_id)
@@ -1081,10 +1093,14 @@ class WorkspaceManager(QObject):
         # User-created agents persist their live running state as before. One
         # the launch queue has not started yet was running, and still is. So
         # is one asleep: the next launch decides whether it stays asleep
-        # (MainWindow.autostart_active_workspace).
+        # (MainWindow.autostart_active_workspace). So is one the restore
+        # held (its folder missing, its lane being repaired) and that has not
+        # started since: a save while a drive is away must not turn its
+        # autostart off for good.
         return {**a.spec.to_dict(),
                 "running": (a.is_running() or a.start_queued()
                             or a.is_asleep()
+                            or (a.autostart_on_restore and a.restore_held())
                             or (a.auto_created and a.autostart_on_restore)),
                 # both additive and read with a default, like "lanes": a
                 # file without them only means no agent sleeps at the next
@@ -1196,12 +1212,22 @@ class WorkspaceManager(QObject):
 
     def _audit(self, message: str) -> None:
         """Best-effort line into session.log; forensics must never break the
-        save they observe (the same rule `MainWindow._limit_audit` follows)."""
+        save they observe (the same rule `MainWindow._limit_audit` follows).
+        A line from before the window wired `audit` (the session restore runs
+        first) waits in a short backlog for `flush_audit`."""
         try:
             if self.audit is not None:
                 self.audit(message)
+            elif len(self._audit_backlog) < AUDIT_BACKLOG_CAP:
+                self._audit_backlog.append(message)
         except Exception:
             pass
+
+    def flush_audit(self) -> None:
+        """Write the lines `_audit` kept while no `audit` was wired."""
+        backlog, self._audit_backlog = self._audit_backlog, []
+        for message in backlog:
+            self._audit(message)
 
     def _render_dump(self, agent, payload: dict) -> str:
         """Save one render dump for `agent` (app/render_dump.py). The path,
@@ -1250,8 +1276,12 @@ class WorkspaceManager(QObject):
         # ...and the integrator in v6
         with_integrator = data.get("version", 1) >= INTEGRATOR_SESSION_VERSION
         for wd in data.get("workspaces", []):
+            # a configured folder is kept even when it is missing right now
+            # (a drive that mounts late, a folder renamed or moved): swapping
+            # it for ~ was saved on the next save and redirected the
+            # workspace for good. Only a path never set gets the default.
             path = wd.get("project_path", "")
-            if not path or not os.path.isdir(path):
+            if not isinstance(path, str) or not path:
                 path = os.path.expanduser("~")
             ws = Workspace(id=wd.get("id") or uuid.uuid4().hex,
                            name=wd.get("name", "Workspace"),
@@ -1270,17 +1300,36 @@ class WorkspaceManager(QObject):
                     continue
                 if not with_lanes:
                     spec.lane = {}
-                # a laned agent's folder is never swapped for the workspace
-                # folder: its conversation and its work belong to the lane.
-                # A missing lane is repaired at the same path before it starts.
-                lane_missing = bool(spec.lane) and not os.path.isdir(spec.cwd)
-                if not lane_missing:
-                    spec.cwd = (spec.cwd if os.path.isdir(spec.cwd)
-                                else ws.project_path)
+                if not spec.cwd:
+                    spec.cwd = ws.project_path
+                # No folder is ever swapped for another one. A laned agent's
+                # conversation and work belong to its lane: a missing lane,
+                # or a folder at the lane path that is not a checkout of the
+                # lane's repository, is repaired at the same path before it
+                # starts (repair refuses a foreign one). Any other missing
+                # folder holds the start until it is back. The check reads
+                # files only (no git on the GUI thread).
+                hold = ""
+                if spec.lane and not os.path.isdir(spec.cwd):
+                    hold = "lane-missing"
+                elif spec.lane and not lanes.lane_folder_matches(spec.lane):
+                    hold = "lane-foreign"
+                elif not spec.lane and not os.path.isdir(spec.cwd):
+                    hold = "folder"
                 agent = TerminalAgent(spec, parent=self)
-                if lane_missing:
-                    agent.hold_start("[restoring this agent's lane folder...]")
+                if hold == "folder":
+                    agent.hold_for_missing_folder()
+                    agent.folder_found.connect(
+                        lambda w=ws, a=agent: self._folder_found(w, a))
+                elif hold:
+                    agent.hold_at_restore(
+                        "[restoring this agent's lane folder...]"
+                        if hold == "lane-missing"
+                        else "[checking this agent's lane folder...]")
                     self._lane_repairs.append((ws.id, agent.id))
+                if hold:
+                    self._audit(f"RESTORE-HOLD {hold} agent={spec.name!r} "
+                                f"cwd={spec.cwd}")
                 agent.current_task = td.get("task", "")
                 agent.restore_scheduled(td.get("scheduled") or [])
                 agent.auto_created = bool(td.get("auto_created", False))

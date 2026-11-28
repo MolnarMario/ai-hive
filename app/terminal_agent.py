@@ -6,6 +6,7 @@ hidden workspaces keep executing and collecting logs: destroying or
 rebuilding a view can never touch the process.
 """
 
+import os
 import re
 import time
 import uuid
@@ -25,6 +26,10 @@ from .process_worker import (AgentSpec, ProcessWorker, WorkerState,
 from .pty_worker import PtyWorker
 
 LOG_CAP = 4000  # retained (stream, text) segments per agent
+# a start held for a missing folder looks for it again at most this often:
+# every keystroke on a stopped card is a start, and `isdir` on a network
+# share that is offline can block the GUI thread for seconds
+FOLDER_RECHECK_S = 3.0
 
 # The providers whose CLI resumes a pinned conversation id, so an agent of
 # theirs can be stopped to save memory and brought back exactly (see
@@ -600,6 +605,11 @@ class TerminalAgent(QObject):
     # started it again (False). The save reads is_asleep() through the
     # status change that comes with it, so this one is view only.
     asleep_changed = Signal(bool)
+    # a start held for a missing folder found it again and goes ahead
+    # (hold_for_missing_folder). Emitted just before that start, so the
+    # manager can give the agent the workspace board it could not have while
+    # the folder was away
+    folder_found = Signal()
 
     def __init__(self, spec: AgentSpec, parent: QObject | None = None):
         super().__init__(parent)
@@ -672,6 +682,14 @@ class TerminalAgent(QObject):
         # Transient, never persisted. See hold_start.
         self._start_hold = ""
         self._start_deferred = False  # a start was asked for while held
+        # the hold is for a missing cwd (hold_for_missing_folder): every
+        # start looks for the folder again and goes ahead once it is back.
+        # `_folder_checked` is (cwd, monotonic time) of the last look
+        self._hold_folder = False
+        self._folder_checked = ("", 0.0)
+        # held by the session restore (hold_at_restore) and not started
+        # since: a save keeps an autostart intent it could not act on yet
+        self._held_since_restore = False
         # the hold is a short wait for a start that WILL happen (a new lane's
         # worktree being made), not a stop: the card shows its loader, never
         # the "terminal not running" banner, for the whole wait
@@ -903,13 +921,45 @@ class TerminalAgent(QObject):
         instead of the stopped banner. A hold that may stay (a lane that could
         not be restored) leaves it False."""
         self._start_hold = reason or "[waiting for this agent's folder]"
+        self._hold_folder = False
         self._set_start_coming(coming)
+
+    def hold_at_restore(self, reason: str) -> None:
+        """`hold_start` for the session restore, which may not start
+        anything itself. Until the agent starts, `restore_held` is True, and
+        a save keeps the agent's "running" (its autostart) instead of
+        dropping it: one save while a drive is away would otherwise lose it
+        for good."""
+        self.hold_start(reason)
+        self._held_since_restore = True
+
+    def hold_for_missing_folder(self) -> None:
+        """The restore found this agent's folder missing (a drive not
+        mounted yet, a folder renamed or moved). The configured folder is
+        kept, never swapped for another one, and every start looks for it
+        again: once it is back the start goes ahead (`_held`)."""
+        self.hold_at_restore(self._folder_reason())
+        self._hold_folder = True
+        self._folder_checked = ("", 0.0)
+
+    def _folder_reason(self) -> str:
+        return (f"[folder not found: {self.spec.cwd}. Reconnect the drive or "
+                f"put the folder back, then press a key to try again]")
+
+    def restore_held(self) -> bool:
+        """Held since the session restore, never started since."""
+        return self._held_since_restore and bool(self._start_hold)
+
+    def folder_missing(self) -> bool:
+        """Held because the agent's folder was missing when last looked."""
+        return self._hold_folder and bool(self._start_hold)
 
     def release_start(self, run: bool = False) -> None:
         """Lift the hold. Starts the agent when `run`, or when a start was
         asked for while it was held."""
         deferred = self._start_deferred
         self._start_hold = ""
+        self._hold_folder = False
         self._start_deferred = False
         try:
             if (run or deferred) and not self._disposing                     and not self.is_running():
@@ -959,14 +1009,40 @@ class TerminalAgent(QObject):
     def _held(self) -> bool:
         if not self._start_hold:
             return False
+        if self._hold_folder:
+            return self._folder_still_missing()
         if not self._start_deferred:
             self.notice(self._start_hold)
         self._start_deferred = True
         return True
 
+    def _folder_still_missing(self) -> bool:
+        """The start check of a folder hold: look for the folder again, at
+        most every FOLDER_RECHECK_S (sooner when the cwd changed, as Change
+        folder does). Back: the hold goes and the start proceeds. Still
+        missing: the reason again, so a retry is never silent."""
+        cwd = self.spec.cwd
+        now = time.monotonic()
+        last_cwd, last_at = self._folder_checked
+        self._start_deferred = True
+        if cwd == last_cwd and now - last_at < FOLDER_RECHECK_S:
+            return True
+        self._folder_checked = (cwd, now)
+        if cwd and os.path.isdir(cwd):
+            self._start_hold = ""
+            self._hold_folder = False
+            self._start_deferred = False
+            self.notice(f"[folder found: {cwd}]")
+            self.folder_found.emit()
+            return False
+        self._start_hold = self._folder_reason()
+        self.notice(self._start_hold)
+        return True
+
     def start(self) -> None:
         if self._held():
             return
+        self._held_since_restore = False
         self._wake()
         # The one place every start passes through (autostart, a wake, Resume
         # all, the limit recovery, a released hold, the fresh fallback), so
@@ -1238,6 +1314,7 @@ class TerminalAgent(QObject):
     def restart(self) -> None:
         if self._held():
             return
+        self._held_since_restore = False
         self._wake()
         self._set_prompt_ready(False)
         self._ready_tail = ""

@@ -3310,6 +3310,7 @@ def test_review_fixes():
     check("mojibake: set_task strips lone surrogates",
           "\udc81" not in a1.current_task and a1.current_task.startswith("reconcile"),
           ascii(a1.current_task))
+    (tmp / "boardws").mkdir(exist_ok=True)
     board = coordination.WorkspaceBoard(str(tmp / "boardws"))
     ok = board.update_roster([{"name": "X", "role": "", "provider": "claude",
                                "model": "", "status": "idle", "task": bad}])

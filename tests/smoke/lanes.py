@@ -724,10 +724,13 @@ def test_lanes_persistence():
 
     app = QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-persist-"))
-    proj = tmp / "proj"
+    # a real lane: the restore checks that the folder at the lane path is a
+    # checkout of the lane's repository (lanes.lane_folder_matches)
+    proj = _make_repo(tmp, "proj", remote=False)
     lane_root = tmp / "proj.lanes" / "agent-1-abcdef"
-    (proj).mkdir()
-    lane_root.mkdir(parents=True)
+    lane_root.parent.mkdir()
+    _git(proj, "worktree", "add", "-q", "-b", "hive/agent-1-abcdef",
+         str(lane_root))
     lane = {"root": str(lane_root), "branch": "hive/agent-1-abcdef",
             "base": "main", "repo": str(proj)}
 
@@ -796,10 +799,107 @@ def test_lanes_persistence():
     fourth = WorkspaceManager()
     fourth.load_session_dict(old)
     a4 = fourth.workspaces[0].agents[-1]
+    # its folder is gone, and a folder is never swapped for another one:
+    # the agent keeps it and holds its start (test_restore_missing_folders)
     check("persist: a v4 session loads with no lanes",
           a4.spec.lane == {} and fourth.take_lane_repairs() == []
-          and lanes_same(a4.spec.cwd, str(proj)), (a4.spec.lane, a4.spec.cwd))
+          and lanes_same(a4.spec.cwd, str(lane_root)) and a4.folder_missing(),
+          (a4.spec.lane, a4.spec.cwd))
     for m in (mgr, again, third, fourth):
+        for w in list(m.workspaces):
+            m.remove_workspace(w.id)
+    app.processEvents()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_lane_foreign_repo_at_lane_path():
+    """A folder at a lane's path that is a checkout of ANOTHER repository
+    (the main repo was re-cloned and the kept lane folder made a standalone
+    repo) is not the lane: the identity check rejects it, the restore holds
+    the agent and queues a repair, the repair refuses without touching the
+    folder, and status reads it as no lane. A real lane passes, reached
+    through a junction too."""
+    from PySide6.QtWidgets import QApplication
+    from app import lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-foreign-"))
+    proj = _make_repo(tmp, "proj", remote=False)
+    branch = "hive/agent-1-f00f00"
+    lane_root = tmp / "proj.lanes" / "agent-1-f00f00"
+    lane_root.parent.mkdir()
+    _git(proj, "worktree", "add", "-q", "-b", branch, str(lane_root))
+    lane = {"root": str(lane_root), "branch": branch, "base": "main",
+            "repo": str(proj)}
+    check("foreign lane: a real lane passes the identity check",
+          lanes._is_worktree(str(lane_root), str(proj))
+          and lanes.lane_folder_matches(lane))
+    link = tmp / "via-junction"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(proj)],
+                   capture_output=True, creationflags=_NO_WINDOW)
+    if link.is_dir():
+        check("foreign lane: ...and so does its repo named through a "
+              "junction", lanes._is_worktree(str(lane_root), str(link))
+              and lanes.lane_folder_matches({**lane, "repo": str(link)}))
+        os.rmdir(link)
+
+    # the lane's worktree goes, and a standalone repo takes its exact path
+    _git(proj, "worktree", "remove", str(lane_root))
+    lane_root.mkdir()
+    _git(lane_root, "init", "-q", "-b", "main")
+    (lane_root / "salvaged.txt").write_text("keep me")
+    before = sorted(os.listdir(lane_root))
+    check("foreign lane: a standalone repo at the lane path fails the "
+          "identity check", not lanes._is_worktree(str(lane_root), str(proj))
+          and not lanes.lane_folder_matches(lane))
+    check("foreign lane: ...though its shape passes the old one",
+          lanes_same(_git(lane_root, "rev-parse", "--show-toplevel"),
+                     str(lane_root)))
+
+    spec = build_spec(AgentKind.CLAUDE, "Agent 1", cwd=str(lane_root))
+    spec.lane = dict(lane)
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Repo", str(proj))
+    mgr.add_terminal(ws.id, spec, autostart=False)
+    data = mgr.to_session_dict()
+    data["workspaces"][0]["terminals"][-1]["running"] = True
+    again = WorkspaceManager()
+    audits = []
+    again.audit = audits.append
+    again.load_session_dict(data)
+    agent = again.workspaces[0].agents[-1]
+    check("foreign lane: restore keeps the lane path and holds the start",
+          lanes_same(agent.spec.cwd, str(lane_root))
+          and bool(agent.start_hold()), agent.start_hold())
+    check("foreign lane: ...queues it for repair, audited",
+          again.take_lane_repairs() == [(again.workspaces[0].id, agent.id)]
+          and any("RESTORE-HOLD lane-foreign" in a for a in audits), audits)
+    started = []
+    agent.worker.start = lambda: started.append(agent.spec.cwd)
+    agent.start()
+    check("foreign lane: a start while held launches nothing", started == [])
+    check("foreign lane: ...and a save keeps it running",
+          again.to_session_dict()["workspaces"][0]["terminals"][-1]["running"]
+          is True)
+
+    try:
+        lanes.repair_lane(lane)
+        err = None
+    except lanes.LaneError as exc:
+        err = exc
+    check("foreign lane: repair refuses with LaneError exists",
+          err is not None and err.code == "exists", err)
+    check("foreign lane: ...saying the folder belongs to another repository",
+          err is not None and "another repository" in str(err), err)
+    check("foreign lane: ...and leaves the folder exactly as it was",
+          sorted(os.listdir(lane_root)) == before
+          and (lane_root / ".git").is_dir()
+          and not (lane_root / ".venv").exists())
+    st = lanes.lane_status(lane)
+    check("foreign lane: status reads it as no lane", st.exists is False)
+    for m in (mgr, again):
         for w in list(m.workspaces):
             m.remove_workspace(w.id)
     app.processEvents()
@@ -2660,6 +2760,7 @@ def test_lane_roster_file():
     from app import coordination
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-roster-"))
+    (tmp / "ws").mkdir()        # ensure() never creates the project folder
     board = coordination.WorkspaceBoard(str(tmp / "ws"))
     lane = {"root": str(tmp / "ws.lanes" / "a-1"), "branch": "hive/a-1",
             "base": "main", "repo": str(tmp / "ws")}

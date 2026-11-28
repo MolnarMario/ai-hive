@@ -322,9 +322,19 @@ class WorkspaceBoard:
 
     def ensure(self) -> bool:
         """Create the board scaffold if missing. Returns False on failure
-        (e.g. read-only or non-existent project dir)."""
+        (e.g. read-only or non-existent project dir).
+
+        Never creates the project folder itself, only `.aihive` inside it.
+        A `makedirs` here brought a renamed, moved or unmounted project
+        folder back as an empty one whenever its parent existed, and agents
+        then started in it as if nothing had happened."""
+        if not os.path.isdir(self.project_path):
+            return False
         try:
-            os.makedirs(self.dir, exist_ok=True)
+            try:
+                os.mkdir(self.dir)
+            except FileExistsError:
+                pass
             if not os.path.isfile(self.path):
                 self._write(self._scaffold())
             return True

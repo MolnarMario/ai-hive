@@ -1043,11 +1043,21 @@ class ProcessWorker(QObject):
                     pass
             old.deleteLater()
 
+        # a set folder that is missing fails the start: without a working
+        # directory the child would inherit AI Hive's own (the app folder)
+        # and work there
+        if self.spec.cwd and not os.path.isdir(self.spec.cwd):
+            self._proc = None
+            self._set_state(WorkerState.DEAD)
+            self.failed.emit(f"failed to start: {self.spec.program} (folder "
+                             f"not found: {self.spec.cwd})")
+            return
+
         proc = QProcess(self)
         self._proc = proc
         proc.setProgram(self.spec.program)
         proc.setArguments(list(self.spec.effective_args()))
-        if self.spec.cwd and os.path.isdir(self.spec.cwd):
+        if self.spec.cwd:
             proc.setWorkingDirectory(self.spec.cwd)
 
         env = QProcessEnvironment.systemEnvironment()

@@ -390,7 +390,11 @@ class LaneService(QObject):
             # written on every poll, changed or not: the fresh `ts` is what
             # keeps the hooks listening (session_hook.lanes_index_live)
             try:
-                ws.board.ensure()
+                # never makedirs a missing workspace folder back into being
+                # (write_lanes_index would): it fails here, logged once
+                if not ws.board.ensure():
+                    raise OSError(f"the workspace folder {ws.project_path} "
+                                  f"is missing or read-only")
                 session_hook.write_lanes_index(path, {**data,
                                                       "ts": time.time()})
                 self._written[path] = body
@@ -410,7 +414,9 @@ class LaneService(QObject):
         ws_by_id = {ws.id: ws for ws in self._workspaces_of(snap)}
         for s in snap.lanes:
             ws = ws_by_id.get(s.ws_id)
-            if ws is None:
+            # a missing workspace folder: the notices wait for it (they stay
+            # unnoticed) rather than append_notice recreate it empty
+            if ws is None or not ws.board.ensure():
                 continue
             if first:
                 known = session_hook.read_seen(seen_path(ws, s.uid))["keys"]

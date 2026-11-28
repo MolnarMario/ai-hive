@@ -260,6 +260,155 @@ def test_persistence_resume():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_restore_missing_folders():
+    """A workspace and agents whose folders are missing at launch (a drive
+    that mounts late, a folder renamed or moved) are never redirected: the
+    configured paths survive a save, the launch restore starts nothing, the
+    hold names the folder, nothing recreates the folder, and the saved file
+    keeps "running" so the autostart is not lost. Once the folder is back a
+    start runs in it, and Change folder points a held agent at a new one. A
+    record whose path was never set still defaults to ~."""
+    import json as _json
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from app import terminal_agent
+    from app.session_store import SessionStore
+    from app.workspace_manager import WorkspaceManager
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+
+    def pump(ms):
+        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-missing-"))
+    proj = tmp / "drive" / "proj"          # its parent stays, it goes
+    custom = tmp / "custom"
+    term = {"kind": "cmd", "role": "", "user_program": "", "user_args": [],
+            "pty": False, "running": True}
+    store = SessionStore(path=tmp / "s.json")
+    store.save({"version": 7, "active": "w", "workspaces": [{
+        "id": "w", "name": "Away", "project_path": str(proj),
+        "layout": "auto", "terminals": [
+            {**term, "name": "Follows", "cwd": str(proj)},
+            {**term, "name": "Custom", "cwd": str(custom)},
+            {**term, "name": "Idle", "cwd": str(proj), "running": False},
+            {"kind": "claude", "name": "Coder", "provider": "claude",
+             "pty": True, "cwd": str(proj), "running": True}]}]})
+    proj.parent.mkdir(parents=True)
+
+    win = create_main_window(store)
+    win.show(); pump(120)
+    ws = win.manager.workspaces[0]
+    by = {a.spec.name: a for a in ws.agents}
+    started = []
+    for a in ws.agents:
+        a.worker.start = (lambda a=a: started.append((a.spec.name,
+                                                      a.spec.cwd)))
+    win.autostart_active_workspace()
+    pump(150)
+    check("missing folder: the workspace keeps its configured folder",
+          ws.project_path == str(proj), ws.project_path)
+    check("missing folder: each agent keeps its own folder",
+          by["Follows"].spec.cwd == str(proj)
+          and by["Custom"].spec.cwd == str(custom)
+          and by["Coder"].spec.cwd == str(proj),
+          [a.spec.cwd for a in ws.agents])
+    check("missing folder: the launch restore starts nothing", started == [],
+          started)
+    check("missing folder: every agent is held for its folder",
+          all(a.folder_missing() for a in ws.agents),
+          [a.start_hold() for a in ws.agents])
+    held = by["Custom"].start_hold()
+    check("missing folder: the hold names the folder and what to do",
+          str(custom) in held and "press a key" in held, held)
+    shown = "".join(t for _s, t in by["Follows"].log)
+    check("missing folder: the hold is shown on the card",
+          f"folder not found: {proj}" in shown, shown[-300:])
+    check("missing folder: nothing recreated the project folder",
+          not proj.exists() and not custom.exists())
+    check("missing folder: the restore is audited",
+          "RESTORE-HOLD folder" in _session_log_text(store), "")
+
+    win._save_now()
+    saved = _json.loads((tmp / "s.json").read_text(encoding="utf-8"))
+    sw = saved["workspaces"][0]
+    st = {t["name"]: t for t in sw["terminals"]}
+    check("missing folder: a save keeps the configured paths",
+          sw["project_path"] == str(proj)
+          and st["Follows"]["cwd"] == str(proj)
+          and st["Custom"]["cwd"] == str(custom), sw)
+    check("missing folder: ...and keeps the held agents running",
+          st["Follows"]["running"] is True and st["Custom"]["running"] is True
+          and st["Coder"]["running"] is True, st)
+    check("missing folder: ...but not one that was stopped",
+          st["Idle"]["running"] is False, st["Idle"])
+
+    # the drive comes back: the next start runs, in the configured folder
+    proj.mkdir()
+    old_recheck = terminal_agent.FOLDER_RECHECK_S
+    by["Follows"].start()
+    check("missing folder: a retry right away does not look again (no "
+          "isdir per keystroke)", started == [] and by["Follows"].folder_missing())
+    terminal_agent.FOLDER_RECHECK_S = 0.0
+    try:
+        by["Follows"].start()
+        by["Coder"].start()
+        by["Custom"].start()
+    finally:
+        terminal_agent.FOLDER_RECHECK_S = old_recheck
+    check("missing folder: once it is back the agent starts in it",
+          ("Follows", str(proj)) in started and ("Coder", str(proj)) in started,
+          started)
+    check("missing folder: ...and its hold is gone",
+          not by["Follows"].start_hold() and not by["Follows"].restore_held())
+    check("missing folder: a Claude agent gets the board once its folder is "
+          "back", any(".aihive" in d for d in by["Coder"].spec.extra_dirs),
+          by["Coder"].spec.extra_dirs)
+    check("missing folder: an agent whose folder is still away stays held",
+          not any(n == "Custom" for n, _c in started)
+          and by["Custom"].folder_missing())
+
+    # Change folder: an agent following the workspace moves with it, and
+    # its next start looks in the new folder at once
+    proj2 = tmp / "proj2"
+    proj2.mkdir()
+    shutil.rmtree(proj)
+    win.manager.set_workspace_path(ws.id, str(proj2))
+    by["Idle"].start()
+    check("missing folder: Change folder releases a held agent into the new "
+          "folder", ("Idle", str(proj2)) in started, started)
+    win.close(); pump(150)
+
+    # a record whose path was never set keeps today's default
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "e", "name": "Empty", "project_path": "", "terminals": [
+            {**term, "name": "NoCwd", "cwd": ""}]}]})
+    home = os.path.expanduser("~")
+    e = mgr.workspaces[0]
+    check("missing folder: a workspace with no path still defaults to ~",
+          e.project_path == home and e.agents[0].spec.cwd == home
+          and not e.agents[0].start_hold(),
+          (e.project_path, e.agents[0].spec.cwd))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+    app.processEvents()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _session_log_text(store) -> str:
+    """The store's audit log (its path with .log), or "" when there is
+    none."""
+    try:
+        return Path(store.path).with_suffix(".log").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def test_transcript_backups():
     """AI Hive snapshots each pinned agent's Claude transcript on app start
     and close. The high-water copy (<id>.max.jsonl) is never replaced by
