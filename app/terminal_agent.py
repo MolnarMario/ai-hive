@@ -676,14 +676,19 @@ class TerminalAgent(QObject):
         # folder's latest conversation, so a second Grok resume would open
         # the same one.
         self._started_this_run = False
-        # walltime the current run's child ended (0 = not since the last
-        # start). A Gemini card's pin is reconciled once more after it, so a
-        # conversation switch just before Stop is not lost.
+        # walltimes this agent's current child reached STARTING and ended.
+        # Unlike _session_started (stamped before Restart kills the old
+        # child) the window holds only this child, and a Gemini card's pin
+        # keeps being reconciled for a while after it ends, so a switch just
+        # before Stop is not lost.
+        self._run_started_at = 0.0
         self._run_ended_at = 0.0
-        # the conversation Gemini's folder cache named when this run began,
-        # so live sync can tell a switch made during the run from a stale
-        # entry (session_sync.get_gemini_live_session)
-        self._gemini_launch_last = None
+        # the conversation Gemini's folder cache named when last looked at,
+        # and the newest switch seen during this run as (id, when). A switch
+        # to an existing chat can leave its file untouched, so this is the
+        # only trace of it (WorkspaceManager.sync_live_sessions).
+        self._gemini_cache_entry = None
+        self._gemini_switch = None
         self._disposing = False       # teardown in progress (suppress retry)
         # why this agent may not start yet: its lane (git worktree) is being
         # created or repaired, or could not be restored. "" = free to start.
@@ -1029,7 +1034,6 @@ class TerminalAgent(QObject):
             # new id once Codex has written the session metadata.
             self.spec.session_id = ""
         self._session_started = time.time()
-        self._stamp_gemini_launch()
         self._note_conversation(launch=True)
         self.worker.start()
         # resume + verify are one-shot restore aids: a manual restart later is
@@ -1102,9 +1106,12 @@ class TerminalAgent(QObject):
         self.begin_fresh_screen()
 
     def _stamp_gemini_launch(self) -> None:
+        """A new child: its folder's cache entry is where it starts, not a
+        switch it made."""
+        self._gemini_switch = None
         if self.spec.provider == "gemini":
             from . import session_sync
-            self._gemini_launch_last = session_sync.gemini_folder_last(
+            self._gemini_cache_entry = session_sync.gemini_folder_last(
                 self.spec.cwd)
 
     def _mates(self) -> list:
@@ -1337,7 +1344,6 @@ class TerminalAgent(QObject):
         elif self.spec.provider == "openai":
             self.spec.session_id = ""  # Codex chooses its own new thread id
         self._session_started = time.time()
-        self._stamp_gemini_launch()
         self._note_conversation(launch=True)
         # a restart is a fresh conversation: the next reply worth stamping is
         # the next one somebody asks for (see _note_submit)
@@ -3867,6 +3873,8 @@ class TerminalAgent(QObject):
             # a child is on its way by whatever path, so the launch queue
             # owes this agent nothing more (restart() never calls start())
             self._set_start_queued(False)
+            self._run_started_at = time.time()
+            self._stamp_gemini_launch()
             if self._fresh_screen:
                 # Restart's new child. _on_pty_output dropped the old one's
                 # last frames while it died, so the buffer is still the
@@ -3889,7 +3897,7 @@ class TerminalAgent(QObject):
             self._set_status(AgentStatus.IDLE)
         # DEAD is refined by _on_finished/_on_failed
         if (state in (WorkerState.IDLE, WorkerState.DEAD)
-                and self._run_ended_at < self._session_started):
+                and self._run_ended_at < self._run_started_at):
             # when this run ended, so live sync can reconcile its pin one
             # last time (WorkspaceManager.sync_live_sessions)
             self._run_ended_at = time.time()

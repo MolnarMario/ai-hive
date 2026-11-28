@@ -76,6 +76,21 @@ def _event_ts(rec: dict) -> float:
     return float(ts) if isinstance(ts, (int, float)) and ts > 0 else time.time()
 
 
+def _cli_folder(spec) -> str:
+    """The folder the agent's CLI works in: its cwd, or for Grok the last
+    `--cwd` among its arguments (custom command and extra args included),
+    taken relative to the cwd."""
+    folder = spec.cwd
+    if spec.provider == "grok":
+        args = list(spec.args or [])
+        for i, arg in enumerate(args):
+            if arg == "--cwd" and i + 1 < len(args):
+                folder = os.path.join(spec.cwd or "", args[i + 1])
+            elif arg.startswith("--cwd="):
+                folder = os.path.join(spec.cwd or "", arg[len("--cwd="):])
+    return folder
+
+
 # How long after a Gemini card's child exits live sync keeps reconciling its
 # pin (only against conversations written before the exit).
 GEMINI_FINAL_SYNC_S = 60.0
@@ -849,13 +864,14 @@ class WorkspaceManager(QObject):
     def folder_mates(self, agent: TerminalAgent) -> list:
         """OTHER agents of this agent's provider whose cwd is the same
         folder, across every workspace (a conversation on disk belongs to a
-        folder, not to a workspace)."""
-        key = _folder_key(agent.spec.cwd)
+        folder, not to a workspace). The folder is the one the CLI works
+        in, so a Grok `--cwd` in the card's arguments counts."""
+        key = _folder_key(_cli_folder(agent.spec))
         if not key:
             return []
         return [a for a in self.all_agents()
                 if a is not agent and a.spec.provider == agent.spec.provider
-                and _folder_key(a.spec.cwd) == key]
+                and _folder_key(_cli_folder(a.spec)) == key]
 
     def refresh_ai_titles(self) -> None:
         """Pull each running Claude/Gemini agent's latest AI conversation title
@@ -971,7 +987,14 @@ class WorkspaceManager(QObject):
             a = g_group[0]
             if a.is_running():
                 until = 0.0
-            elif (a._run_ended_at >= a._session_started > 0
+                # a change of the folder's cache entry while the child runs
+                # is its own switch (compared with the last entry seen, so a
+                # switch back counts too)
+                entry = session_sync.gemini_folder_last(a.spec.cwd)
+                if entry != a._gemini_cache_entry:
+                    a._gemini_cache_entry = entry
+                    a._gemini_switch = (entry, time.time()) if entry else None
+            elif (a._run_ended_at >= a._run_started_at > 0
                   and time.time() - a._run_ended_at <= GEMINI_FINAL_SYNC_S):
                 # a while longer after the run ends, covering a conversation
                 # switch between the last tick and Stop and metadata Gemini
@@ -982,8 +1005,8 @@ class WorkspaceManager(QObject):
                 continue
             exclude = self.sibling_session_ids(a)
             live_sid = session_sync.get_gemini_live_session(
-                a.spec.cwd, exclude=exclude, since=a._session_started,
-                until=until, launch_last=a._gemini_launch_last)
+                a.spec.cwd, exclude=exclude, since=a._run_started_at,
+                until=until, switch=a._gemini_switch)
             if live_sid and live_sid != a.spec.session_id:
                 changed.append((a.id, a.spec.session_id, live_sid))
                 a.spec.session_id = live_sid

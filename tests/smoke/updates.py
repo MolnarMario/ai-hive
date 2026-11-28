@@ -1615,6 +1615,16 @@ def test_cli_native_migration():
                   "file is named outright, never a bare claude.exe",
                   cli_update._canonical(providers.resolve_claude())
                   == native_canon, providers.resolve_claude())
+            # the install you had can be a claude.cmd beside the native .exe
+            beside = Path(native_exe).parent / "claude.cmd"
+            beside.write_text("@echo previous", encoding="utf-8")
+            providers.forget_claude()
+            check("cli-install: ...and a claude.cmd beside the refused "
+                  "claude.exe is found",
+                  cli_update._canonical(providers.resolve_claude())
+                  == cli_update._canonical(str(beside)),
+                  providers.resolve_claude())
+            beside.unlink()
         finally:
             os.environ["PATH"] = real_path
 
@@ -1644,6 +1654,28 @@ def test_cli_native_migration():
         providers.clear_rejected_native_claude()
         providers.shutil.which = lambda name: winget_exe
         providers.forget_claude()
+
+        # the same file verifies on a retry while the saved refusal can't be
+        # deleted (Windows refuses while a handle is open): the verified
+        # decision wins in this process, and the result says so
+        out = cli_install.migrate(_FakeInstall(), launcher=native_exe,
+                                  before="2.1.224")
+        record = (Path(os.environ["LOCALAPPDATA"]) / "AIHive"
+                  / "rejected_native_claude.json")
+        with open(record, "r", encoding="utf-8"):
+            out = cli_install.migrate(
+                _FakeInstall(lands={native_exe: "2.1.231"}),
+                launcher=native_exe, before="2.1.224")
+            check("cli-install: a verified build overrides a refusal record "
+                  "that could not be removed, and the result says so",
+                  out.ok and "could not remove" in out.detail
+                  and cli_update._canonical(providers.resolve_claude())
+                  == native_canon
+                  and any(l.startswith("CLI-MIGRATE-NOTE")
+                          for l in cli_install.audit_lines(out)),
+                  (out, providers.resolve_claude()))
+        providers.clear_rejected_native_claude()
+
         out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),
                                   launcher=native_exe, before="2.1.224")
         providers.shutil.which = lambda name: winget_exe

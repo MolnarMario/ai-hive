@@ -267,41 +267,45 @@ def best_gemini_recovery_id(cwd: str, exclude=()) -> str | None:
 
 
 def get_gemini_live_session(cwd: str, exclude=(), since: float = 0.0,
-                            until: float = 0.0,
-                            launch_last: str | None = None) -> str | None:
+                            until: float = 0.0, switch=None) -> str | None:
     """Read the active Gemini session id for `cwd` from last_conversations.json
     or the newest conversation attributed to `cwd`, skipping any session_id
     in `exclude`. None when nothing is attributed to the folder: the caller
     then keeps the pin it has.
 
-    `since` (the card's launch) and `until` (when its run ended) keep only
-    conversations written during that run. Without that, a brand-new chat
-    whose metadata Gemini has not written yet drops out and an OLDER
-    attributed chat would win; a card closed in that window would save it.
-    The slack is on the launch side only: nothing written after the child
-    exited came from it. A switch to an existing chat can leave its file
-    untouched, so the folder's cache entry also counts as written when the
-    cache changed during the run and names a different conversation than
-    at launch (`launch_last`)."""
+    `since` (the card's child reached STARTING, before it spawned) and
+    `until` (it ended) keep only conversations written during that run, with
+    no slack: nothing the child wrote can fall outside them, and anything
+    just outside is another process, such as the child a Restart replaced.
+    Without the window, a brand-new chat whose metadata Gemini has not
+    written yet drops out and an OLDER attributed chat would win; a card
+    closed in that window would save it. `switch` is (id, when) for a change of the folder's
+    cache entry the caller saw during the run: a switch to an existing chat
+    can leave its file untouched, so it counts as written at `when`, and it
+    stays a candidate after the cache entry moves on."""
     norm_cwd = os.path.normpath(cwd).lower() if cwd else ""
     if not norm_cwd:
         return None
     ex = set(exclude or ())
     attributed = {sid: mt for sid, mt in list_gemini_transcripts(cwd).items()
                   if sid not in ex}
+    if switch and switch[0] and switch[0] not in ex:
+        sid, when = switch
+        mt = attributed.get(sid)
+        if mt is None:
+            try:   # attributed when it was seen; still the card's if on disk
+                mt = os.path.getmtime(os.path.join(gemini_dir(),
+                                                   "conversations", f"{sid}.db"))
+            except OSError:
+                mt = None
+        if mt is not None:
+            attributed[sid] = max(mt, when)
+    trans = {sid: mt for sid, mt in attributed.items()
+             if (not since or mt >= since)
+             and (not until or mt <= until)}
     last_sid = _gemini_folder_last(norm_cwd)
     if last_sid in ex:
         last_sid = None
-    if since and last_sid and last_sid != launch_last and last_sid in attributed:
-        try:
-            cache_mt = os.path.getmtime(_gemini_last_path())
-        except OSError:
-            cache_mt = 0.0
-        if cache_mt >= since - _START_SLACK and (not until or cache_mt <= until):
-            attributed[last_sid] = max(attributed[last_sid], cache_mt)
-    trans = {sid: mt for sid, mt in attributed.items()
-             if (not since or mt >= since - _START_SLACK)
-             and (not until or mt <= until)}
 
     if last_sid and last_sid in trans:
         last_mt = trans[last_sid]

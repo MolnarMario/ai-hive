@@ -762,7 +762,11 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
             detail += _UNSAVED_REFUSAL
         return Result(False, "migrate", before=before, after=after,
                       detail=detail)
-    providers.clear_rejected_native_claude()
+    verified_note = ""
+    if not providers.clear_rejected_native_claude(launcher):
+        verified_note = ("AI Hive could not remove its earlier refusal of "
+                         "this build, so after a restart it may launch the "
+                         "install you had")
     path_added = False
     if path_updater is not None:
         try:
@@ -770,7 +774,7 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
         except Exception:  # noqa: BLE001 - a PATH nicety must never fail the migration
             path_added = False
     return Result(True, "migrate", before=before, after=after,
-                  path_added=path_added)
+                  detail=verified_note, path_added=path_added)
 
 
 # appended when the refusal could not be saved for later launches: this
@@ -937,6 +941,8 @@ def audit_lines(result: Result) -> list:
             if result.path_added:
                 lines.append("CLI-MIGRATE-PATH added .local\\bin to the User "
                              "PATH")
+            if detail:
+                lines.append(f"CLI-MIGRATE-NOTE {detail}")
             return lines
         return [f"CLI-MIGRATE-FAIL {detail}"]
     if action == "pause":

@@ -325,8 +325,16 @@ def _file_fingerprint(path: str) -> dict | None:
 
 
 # the refusal this process made, so it holds even when the record file
-# could not be written (that only costs the next launch)
+# could not be written (that only costs the next launch), and the build a
+# migration verified, which overrides a record that could not be deleted
 _REJECTED_NATIVE: dict | None = None
+_VERIFIED_NATIVE: dict | None = None
+
+
+def _same_fingerprint(rec, fp: dict) -> bool:
+    return (isinstance(rec, dict) and rec.get("path") == fp["path"]
+            and rec.get("size") == fp["size"]
+            and rec.get("mtime_ns") == fp["mtime_ns"])
 
 
 def reject_native_claude(path: str, version: str = "") -> bool:
@@ -334,13 +342,14 @@ def reject_native_claude(path: str, version: str = "") -> bool:
     `resolve_claude` skips it until the file changes or a later migration
     verifies. This process skips it either way; False when the record for
     later launches could not be written."""
-    global _REJECTED_NATIVE
+    global _REJECTED_NATIVE, _VERIFIED_NATIVE
     record = _rejected_native_record_path()
     fp = _file_fingerprint(path)
     if fp is None:
         return False
     fp["version"] = version or ""
     _REJECTED_NATIVE = dict(fp)
+    _VERIFIED_NATIVE = None
     if not record:
         return False
     tmp = record + ".tmp"
@@ -354,16 +363,22 @@ def reject_native_claude(path: str, version: str = "") -> bool:
     return True
 
 
-def clear_rejected_native_claude() -> None:
-    """A migration verified the native build: stop skipping it."""
-    global _REJECTED_NATIVE
+def clear_rejected_native_claude(path: str = "") -> bool:
+    """A migration verified the native build at `path`: stop skipping it.
+    This process stops either way; False when the saved refusal could not
+    be removed, so a later launch may still skip the file."""
+    global _REJECTED_NATIVE, _VERIFIED_NATIVE
     _REJECTED_NATIVE = None
+    _VERIFIED_NATIVE = _file_fingerprint(path) if path else None
     record = _rejected_native_record_path()
     if record:
         try:
             os.remove(record)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError:
+            return False
+    return True
 
 
 def native_claude_rejected(path: str) -> bool:
@@ -371,7 +386,7 @@ def native_claude_rejected(path: str) -> bool:
     the native build a migration refused. A file the native updater has
     replaced since is a new candidate."""
     fp = _file_fingerprint(path)
-    if fp is None:
+    if fp is None or _same_fingerprint(_VERIFIED_NATIVE, fp):
         return False
     records = [_REJECTED_NATIVE]
     record = _rejected_native_record_path()
@@ -381,10 +396,7 @@ def native_claude_rejected(path: str) -> bool:
                 records.append(json.load(fh))
         except (OSError, ValueError):
             pass
-    return any(isinstance(rec, dict) and rec.get("path") == fp["path"]
-               and rec.get("size") == fp["size"]
-               and rec.get("mtime_ns") == fp["mtime_ns"]
-               for rec in records)
+    return any(_same_fingerprint(rec, fp) for rec in records)
 
 
 def _claude_on_path() -> str:
@@ -402,13 +414,19 @@ def _claude_on_path() -> str:
 
 def _claude_on_path_except(avoid: str) -> str:
     """The first claude on PATH that is not `avoid`, "" when there is none.
-    Uncached: only a refused native build that PATH lists first needs it."""
+    Every PATHEXT extension in a folder is tried, so a claude.cmd beside the
+    avoided claude.exe is found. Uncached: only a refused native build that
+    PATH lists first needs it."""
+    exts = [e for e in os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";")
+            if e]
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        if not d.strip():
+        d = d.strip().strip('"')
+        if not d:
             continue
-        hit = shutil.which("claude", path=d.strip())
-        if hit and not _same_file_path(hit, avoid):
-            return hit
+        for ext in exts:
+            hit = os.path.join(d, "claude" + ext.lower())
+            if os.path.isfile(hit) and not _same_file_path(hit, avoid):
+                return hit
     return ""
 
 

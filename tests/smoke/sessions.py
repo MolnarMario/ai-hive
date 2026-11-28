@@ -3416,6 +3416,18 @@ def test_grok_one_resume_per_folder():
           "--continue into the folder-mate's chat",
           restarted and "--continue" not in restarted[0]
           and pair[0].spec.resume is False, restarted)
+
+    # the folder is the one the CLI works in: a --cwd in the card's args
+    a1 = mgr.add_terminal(ws.id, build_spec(
+        AgentKind.GROK, "CwdA", cwd=SCRATCH_CWD, pty=True,
+        args=["--cwd", str(third)]), autostart=False)
+    a2 = mgr.add_terminal(ws.id, build_spec(
+        AgentKind.GROK, "CwdB", cwd=str(other), pty=True,
+        args=[f"--cwd={third}"]), autostart=False)
+    check("grok-folder: cards whose --cwd names one folder are folder-mates",
+          a2 in mgr.folder_mates(a1) and pair[0] in mgr.folder_mates(a1)
+          and agents["G1"] not in mgr.folder_mates(a1),
+          [m.spec.name for m in mgr.folder_mates(a1)])
     shutil.rmtree(other, ignore_errors=True)
     shutil.rmtree(third, ignore_errors=True)
 
@@ -3512,7 +3524,7 @@ def test_gemini_pin_attribution():
                                                cwd=str(win), pty=True),
                              autostart=False)
         w.spec.session_id = minted
-        w._session_started = now - 60
+        w._run_started_at = now - 60
         w.worker._set_state(WorkerState.RUNNING)
         _gemini_fixture(store, {w_old: (now - 300, [str(win)]),
                                 w_new: (now - 5, None)}, {})
@@ -3549,7 +3561,7 @@ def test_gemini_pin_attribution():
                                                    cwd=str(d), pty=True),
                                  autostart=False)
             c.spec.session_id = pin
-            c._session_started = _time.time() - ran_for
+            c._run_started_at = _time.time() - ran_for
             c.worker._set_state(WorkerState.RUNNING)
             return c, d
 
@@ -3593,7 +3605,7 @@ def test_gemini_pin_attribution():
                                                 cwd=str(cs_dir), pty=True),
                               autostart=False)
         cs.spec.session_id = minted
-        cs._session_started = _time.time() - 5
+        cs._run_started_at = _time.time() - 5
         cs._stamp_gemini_launch()
         cs.worker._set_state(WorkerState.RUNNING)
         mgr.sync_live_sessions()
@@ -3604,7 +3616,38 @@ def test_gemini_pin_attribution():
         check("gemini-attr: a cache switch made during the run is adopted "
               "though the chat's file is old", cs.spec.session_id == c_b,
               cs.spec.session_id)
+        # B gets a message, then the user switches back to A (whose file
+        # stays old): the switch back counts though A was the launch entry
+        b_files = {c_a: (now - 500, [str(cs_dir)]),
+                   c_b: (_time.time() - 1.5, [str(cs_dir)])}
+        _gemini_fixture(store, b_files, {str(cs_dir): c_b})
+        mgr.sync_live_sessions()
+        _gemini_fixture(store, b_files, {str(cs_dir): c_a})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a switch back to the launch conversation counts",
+              cs.spec.session_id == c_a, cs.spec.session_id)
         cs.worker._set_state(WorkerState.DEAD)
+        # another folder's entry rewrites the shared cache after the exit
+        _gemini_fixture(store, b_files, {str(cs_dir): c_a,
+                                         str(elsewhere): c_b})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a cache write after the exit never rolls back an "
+              "observed switch", cs.spec.session_id == c_a,
+              cs.spec.session_id)
+
+        # Restart: the old child's last writes, just before the new child
+        # starts, are not the new run's
+        r_old = "cccccccc-0000-4000-8000-000000000006"
+        rs, rs_dir = ended_card("restarted", minted)
+        _gemini_fixture(store, {r_old: (_time.time() - 0.5, [str(rs_dir)])},
+                        {})
+        rs.worker._set_state(WorkerState.STARTING)   # the replacement child
+        rs.worker._set_state(WorkerState.RUNNING)
+        mgr.sync_live_sessions()
+        check("gemini-attr: after a restart the replaced child's writes "
+              "never take the fresh pin", rs.spec.session_id == minted,
+              rs.spec.session_id)
+        rs.worker._set_state(WorkerState.DEAD)
 
         # missing-pin recovery: the pin is gone, only the bare one is left
         _gemini_fixture(store, {s_bare: (now, None)}, {})
