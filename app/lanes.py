@@ -487,10 +487,12 @@ def _is_worktree(root: str, repo: str) -> bool:
         return False
     r = git(["rev-parse", "--path-format=absolute", "--show-toplevel",
              "--git-common-dir"], root)
-    lines = r.out.splitlines() if r.ok else []
-    if len(lines) < 2 or not same_path(lines[0].strip(), root):
+    # git's own delimiter only: splitlines() also splits on U+2028 and the
+    # like, which a Windows folder name may hold
+    lines = [ln.rstrip("\r") for ln in r.out.split("\n")] if r.ok else []
+    if len(lines) < 2 or not same_path(lines[0], root):
         return False
-    mine = lines[1].strip()
+    mine = lines[1]
     return (_same_dir(mine, read_common_dir(repo))
             or _same_dir(mine, common_dir(repo)))
 

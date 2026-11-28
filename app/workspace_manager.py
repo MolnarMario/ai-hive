@@ -1349,6 +1349,10 @@ class WorkspaceManager(QObject):
                 # sit on the card for good: every agent restores IDLE
                 agent.assignment = AssignmentState.IDLE
                 agent.autostart_on_restore = bool(td.get("running", False))
+                if hold == "folder" and not agent.autostart_on_restore:
+                    # no autostart will try it and say why, and a line-mode
+                    # card has no banner: the reason goes on the card now
+                    agent.notice(agent.start_hold())
                 agent.restore_last_active(td.get("last_active"))
                 agent.restored_asleep = td.get("asleep") is True
                 # Codex owns its transcript and thread id. Restore the saved

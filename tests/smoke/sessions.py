@@ -360,6 +360,10 @@ def test_restore_missing_folders():
           and st["Coder"]["running"] is True, st)
     check("missing folder: ...but not one that was stopped",
           st["Idle"]["running"] is False, st["Idle"])
+    idle_log = "".join(t for _s, t in by["Idle"].log)
+    check("missing folder: a stopped line-mode card says why at restore "
+          "(no autostart tries it)", f"folder not found: {proj}" in idle_log
+          and "press Restart" in idle_log, idle_log[-300:])
 
     # the drive comes back: the next start runs, in the configured folder
     proj.mkdir()
