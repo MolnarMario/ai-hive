@@ -8,6 +8,11 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.64.1
+
+- A lane chip's menu has Copy branch name, which puts the lane's branch
+  name on the clipboard.
+
 ## 0.64.0
 
 - A workspace whose folder is missing at startup (a late drive, an offline
