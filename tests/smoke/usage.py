@@ -1687,6 +1687,15 @@ def test_codex_usage_tracks_reported_windows():
     check("codex usage: an out-of-range number in one window keeps the "
           "other window's reading",
           huge.limit is not None and huge.limit.percent == 3, huge)
+    farout = xu.parse_usage({
+        "plan_type": "plus",
+        "rate_limit": {"primary_window": window(5 * 3600, 3, 4 * 3600),
+                       "secondary_window": window(7 * 86400, 10, 1e308)},
+    }, now)
+    check("codex usage: an unrepresentable reset is unknown, the number stays",
+          farout.secondary_limit is not None
+          and farout.secondary_limit.resets_at is None
+          and farout.secondary_limit.percent == 10, farout)
     far = xu.CodexLimit(percent=5.0, resets_at=1e300, window_seconds=7 * 86400)
     try:
         far_text = xu.format_limit(far, now=now)

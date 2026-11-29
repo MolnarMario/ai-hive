@@ -129,6 +129,13 @@ def _parse_window(window, now: float) -> CodexLimit | None:
     reset = _timestamp(window.get("reset_at") or window.get("resets_at"))
     if reset is None and _number(window.get("reset_after_seconds")):
         reset = now + float(window["reset_after_seconds"])
+    if reset is not None:
+        try:
+            datetime.fromtimestamp(reset)
+        except (OverflowError, OSError, ValueError):
+            # unrepresentable: the pill and the poller's reset timer would
+            # both fail on it, so the reset is unknown and the number stays
+            reset = None
     seconds = window.get("limit_window_seconds") or window.get("window_seconds")
     return CodexLimit(percent=max(0.0, min(100.0, float(used))), resets_at=reset,
                       window_seconds=float(seconds) if _number(seconds) and seconds > 0 else None)
