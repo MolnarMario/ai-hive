@@ -8,6 +8,16 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.63.0
+
+- Codex agents can have their own lane now: tick Own lane in the New Agent
+  dialog, or let the workspace's Lanes switch tick it for you.
+- A Codex agent in a lane follows the same steps as a Claude one before it
+  marks work Task done, with the review going the other way: Claude Opus
+  5.5 reviews its work at high effort, as GPT-6.2-Sol reviews Claude's.
+- When you ship a batch that includes a Codex lane, the integrator also gets
+  an Opus review of the pull request before it merges.
+
 ## 0.62.0
 
 - The model list for a new Codex agent now shows the models your Codex CLI

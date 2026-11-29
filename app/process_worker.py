@@ -224,6 +224,14 @@ class AgentSpec:
                                 for a in args)
                     and providers.codex_has_no_daemon(self.program)):
                 args.insert(0, "--no-daemon")
+            if self.system_prompt:
+                # a laned Codex agent's lane instructions
+                # (coordination.codex_lane_text): Codex has no
+                # --append-system-prompt, and developer_instructions adds to
+                # its own instructions instead of replacing them (verified,
+                # codex 0.172). One cmd.exe-safe line, so a codex.cmd shim
+                # passes it whole; a value that isn't TOML is taken as is.
+                args += ["-c", f"developer_instructions={self.system_prompt}"]
             if self.resume and self.session_id:
                 # Codex persists threads itself. `codex resume <id>` reopens
                 # this terminal's exact conversation instead of starting an

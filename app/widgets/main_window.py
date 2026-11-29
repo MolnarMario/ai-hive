@@ -120,6 +120,11 @@ SLEEP_TICK_MS = 60_000
 # network). Repaints only when the displayed string changes. The pollers ride
 # the same tick to follow agent activity and to notice the machine waking.
 USAGE_TICK_MS = 20000
+# The agent kinds the New Agent dialog and Ctrl+Shift+T may give a lane.
+# A Codex lane has no AI Hive hooks (overlap notices, the Stop reminder):
+# it gets its lane instructions and the Opus review step through
+# coordination.codex_lane_text.
+LANE_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI)
 
 # The usage readouts the top bar can show, and the order they sit in. PER PILL
 # rather than per provider: each window (Claude 5h/7d, Gemini 5h/7d) is its own
@@ -2620,8 +2625,8 @@ class AddTerminalDialog(QDialog):
                    f"(branch {conv.branch}) and resumes there.")
         else:
             cb.setText("Own lane (git worktree)")
-            if self._kind() != AgentKind.CLAUDE:
-                reason = "Lanes are for Claude agents for now."
+            if self._kind() not in LANE_KINDS:
+                reason = "Lanes are for Claude and Codex agents for now."
             elif resume_id:
                 reason = ("A past conversation from the workspace folder "
                           "resumes there, without a lane.")
@@ -6680,8 +6685,13 @@ class MainWindow(QMainWindow):
 
     def _type_ship(self, agent, done: list) -> None:
         """Type the ship request naming `done` into the integrator."""
-        lanes_at = ", ".join(f"{view.branch} at {view.done[:12]}"
-                             for _a, view in done)
+        # a Codex lane gets the integrator's extra Opus pass
+        # (docs/agents/integration.md), so the request says which they are
+        lanes_at = ", ".join(
+            f"{view.branch} at {view.done[:12]}"
+            + (" (written by a Codex agent)"
+               if getattr(a.spec, "provider", "") == "openai" else "")
+            for a, view in done)
         text = (f"Ship the finished lanes now: {lanes_at}. Merge each of "
                 f"those \"Task done\" commits into one integrate/ branch and "
                 f"follow your integrator instructions through to the merge.")
@@ -9229,7 +9239,7 @@ class MainWindow(QMainWindow):
         if self._last_agent_setup.get("lane"):
             # a folder walk, no git, exactly like the dialog's
             root = lanes.find_repo_root(ws.project_path)
-            if (root and spec.kind == AgentKind.CLAUDE
+            if (root and spec.kind in LANE_KINDS
                     and lanes.same_path(root, ws.project_path)):
                 repo = root
         agent = self._add_new_agent(ws, spec, repo)

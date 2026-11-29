@@ -7,6 +7,8 @@ the `## Agents` roster block from live agent state; agents append to the
 tells them to read the board for peer awareness and post their own updates —
 so agents in the same workspace coordinate and avoid duplicate work. The
 board lives inside the workspace folder, so different workspaces are isolated.
+A laned Codex agent gets lane instructions too (codex_lane_text), through
+`-c developer_instructions=`, with Claude Opus 5.5 as its reviewer.
 
 The board stays small. Every agent reads it before substantial work, so its
 size is paid in tokens on every task: an unrotated board reached ~80 KB. Each
@@ -30,6 +32,45 @@ from . import lanes
 # runs as a standalone hook script, so it keeps its own copy.
 REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
                 " -c model_reasoning_effort=high -c sandbox_mode=read-only")
+
+# The other direction: a Codex lane agent's review before its "Task done"
+# flag, and the integrator's extra pass on a batch with a Codex lane, is
+# Claude Opus 5.5 at high effort, headless. Read-only: the reviewer may only
+# read files and run git's read commands, and may never edit. A plain prompt,
+# not the /code-review skill: under -p the skill reports its findings in a
+# UI tool and prints only a summary (measured, claude 2.1.332). Single
+# quotes, because Codex runs commands in PowerShell, and because the whole
+# Codex prompt must survive cmd.exe (see CMD_UNSAFE).
+OPUS_REVIEW_MODEL = "claude-opus-5-5"
+OPUS_REVIEW_TOOLS = ("Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),"
+                     "Bash(git show:*),Bash(git status:*)")
+OPUS_REVIEW_PROMPT = (
+    "Review every change this branch adds since {base} (git diff "
+    "{base}...HEAD) for correctness bugs, at high effort. Change nothing. "
+    "For each finding give the file and line, a severity (important, nit or "
+    "pre_existing) and a concrete failure scenario. End with the line NO "
+    "FINDINGS when there is nothing to fix.")
+# A Codex agent's lane prompt reaches it as one `-c developer_instructions=`
+# argument. Through an npm codex.cmd shim that argument passes cmd.exe,
+# which acts on these characters even inside quotes once an escaped quote
+# has flipped its quote state, and ends the command line at a newline.
+CMD_UNSAFE = '"%^&|<>' + chr(13) + chr(10)
+
+
+def cmd_safe(text: str) -> str:
+    """`text` without the characters cmd.exe would act on (CMD_UNSAFE)."""
+    return "".join(ch for ch in str(text) if ch not in CMD_UNSAFE)
+
+
+def opus_review_command(base_ref: str) -> str:
+    """The exact Opus review command for a lane that starts from `base_ref`
+    (e.g. origin/main)."""
+    base = cmd_safe(base_ref).replace("'", "")
+    return (f"claude -p '{OPUS_REVIEW_PROMPT.format(base=base)}' "
+            f"--model {OPUS_REVIEW_MODEL} --effort high "
+            f"--allowedTools '{OPUS_REVIEW_TOOLS}' "
+            f"--disallowedTools 'Edit,Write,NotebookEdit'")
+
 
 BOARD_DIRNAME = ".aihive"
 BOARD_FILENAME = "board.md"
@@ -60,7 +101,8 @@ _STATUS_ICON = {
 
 def system_prompt_text(workspace_name: str, agent_name: str,
                        board_path: str, lane: dict | None = None,
-                       aware: bool = False, integrator: bool = False) -> str:
+                       aware: bool = False, integrator: bool = False,
+                       provider: str = "claude") -> str:
     """The board etiquette every Claude agent gets, plus a lane section for
     an agent with its own git worktree (app/lanes.py). The board path is
     always the workspace's own absolute one: a lane has no board of its own.
@@ -97,6 +139,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     ready: the integrator starts when the user asks it to, never because a
     lane was flagged."""
     laned = bool(lane and lane.get("root") and lane.get("branch"))
+    if provider == "openai":
+        return codex_lane_text(workspace_name, agent_name, board_path, lane)
     if laned and aware:
         roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
         read = (f"Before starting substantial work, read the roster at "
@@ -241,6 +285,67 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"a test count in the README: the integrator does that once per "
             f"pull request, in projects that keep them.")
     return text
+
+
+def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
+                    lane: dict | None) -> str:
+    """The lane instructions a laned Codex agent gets, or "" for a Codex
+    agent without a lane (it gets none, as before lanes took Codex).
+
+    The same flow as a Claude lane (commit, merge the newest base, test,
+    review, fix, then the "Task done" line) with the review going the other
+    way: Claude Opus 5.5 at high effort (opus_review_command), as Claude
+    lanes get GPT-6.2-Sol. Codex has no AI Hive hooks or board tool, so it
+    hears of no overlaps and logs nothing; it skims the roster instead.
+
+    It reaches Codex as one `-c developer_instructions=` argument
+    (process_worker.AgentSpec.effective_args), so it is one line with no
+    character cmd.exe acts on (CMD_UNSAFE), user text included: "Task done"
+    goes unquoted, and the review command quotes with single quotes."""
+    if not (lane and lane.get("root") and lane.get("branch")):
+        return ""
+    base = lane.get("base") or "main"
+    roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
+    review = opus_review_command(f"origin/{base}")
+    text = (
+        f"You are the agent {agent_name}, one of several AI Hive agents "
+        f"working together in the {workspace_name} workspace. Before "
+        f"starting substantial work, read the roster at {roster} to see who "
+        f"is working on what. You work in your own git worktree (your lane) "
+        f"at {lane['root']}, on the branch {lane['branch']}, which starts "
+        f"from {base}. Commit each finished task on your lane branch "
+        f"yourself, without asking first. Then get it ready to ship, in this "
+        f"order. Run git fetch origin and merge origin/{base} into your "
+        f"lane, so your work fits what shipped since your lane started. In "
+        f"a repo with no origin, use plain {base} here and in the review "
+        f"below. Resolve a conflict by keeping what both sides meant, never "
+        f"one side whole, and if they cannot both hold, stop and tell the "
+        f"user. Never rebase. Run the tests that cover what you changed. "
+        f"Then have Claude Opus 5.5 review everything your lane adds, at "
+        f"high effort, by running this exactly as written, as a command of "
+        f"its own: {review} It only reads, and prints its findings. Commit a "
+        f"fix for every finding that holds up and review again, until Opus "
+        f"finds nothing you accept as a real problem. Only then make a "
+        f"commit whose message ends with a line of just Task done (git "
+        f"commit --allow-empty when nothing is left to commit), and name in "
+        f"its body each finding you rejected and why. That line marks your "
+        f"work ready to ship, so never put it on unfinished or unreviewed "
+        f"work. If {base} has docs/agents/integration.md, read its section "
+        f"for lane agents first, but keep Claude Opus 5.5 and the command "
+        f"above as your reviewer, whatever reviewer that section names. If "
+        f"the claude command is missing or keeps failing, leave the Task "
+        f"done line off and tell the user the work is not reviewed. The "
+        f"lane is private: nothing in it reaches {base} until the user has "
+        f"the integrator ship it. Never edit files in other worktrees or in "
+        f"the main checkout at {lane.get('repo', '')}, never commit to "
+        f"{base}, never push and never open a pull request: your work "
+        f"reaches {base} through the integrator. Any .venv, venv or "
+        f"node_modules folder in your lane is a link to the main checkout's "
+        f"copy, so installing packages there changes them for every lane. "
+        f"Do not bump the version or edit the CHANGELOG or a test count in "
+        f"the README: the integrator does that once per pull request, in "
+        f"projects that keep them.")
+    return cmd_safe(text)
 
 
 def _with_lane_columns(lines: list, rows: list) -> list:
