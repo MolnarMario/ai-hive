@@ -26,7 +26,7 @@ merge commit. It leaves that project's main checkout alone, because it is
 the user's working copy and a pull could change files under their editor
 or dev server.
 
-How an agent acts on review findings, lane or integrator, is written once,
+How a Claude lane or the integrator acts on review findings is written once,
 in `SOL_REVIEW_RULES` in `app/coordination.py`, and both prompts carry it.
 An agent whose instructions lack those rules (a card started before AI Hive
 had them) reads them from that file on main and follows them.

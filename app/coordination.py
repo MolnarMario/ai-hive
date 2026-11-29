@@ -40,10 +40,10 @@ REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
 # nothing") never came. Keep this short: a rulebook here gives Sol more to
 # pick at, which is the tedium the switch from Luna was not meant to add.
 SOL_REVIEW_RULES = (
-    "Sol's findings are suggestions for you to judge, not orders. Fix the "
-    "ones that matter and review again. When nothing left is worth "
-    "fixing, the review is clean, even if Sol still lists findings: write "
-    "down each one you skipped and why.")
+    "The reviewer's findings are suggestions for you to judge, not orders. "
+    "Fix the ones that matter and review again. When nothing left is worth "
+    "fixing, the review is clean, even if the reviewer still lists "
+    "findings: write down each one you skipped and why.")
 
 # The other direction: a Codex lane agent's review before its "Task done"
 # flag, and the integrator's extra pass on a batch with a Codex lane, is

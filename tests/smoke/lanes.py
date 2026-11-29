@@ -6478,7 +6478,7 @@ def test_sol_review_rules_one_source_and_agent_judges():
 
     rules = coordination.SOL_REVIEW_RULES
     check("sol-rules: the agent judges and decides when the review is clean",
-          "suggestions for you to judge, not orders" in rules
+          "findings are suggestions for you to judge, not orders" in rules
           and "When nothing left is worth fixing, the review is clean"
           in rules and "you skipped and why" in rules)
     check("sol-rules: short, one line, no em dash, no round cap",
