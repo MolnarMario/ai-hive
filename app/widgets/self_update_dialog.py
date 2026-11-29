@@ -208,12 +208,23 @@ class SelfUpdateDialog(QDialog):
     def _on_update(self) -> None:
         if self._busy or self._runner is None:
             return
+        # install exactly the commit whose version and notes this dialog
+        # shows: agents fetch all day in this folder, so origin/main may
+        # have moved since the check
+        target = self._check.commit
+        if not target:
+            self._result = self_update.Applied(False, detail=(
+                "This check did not record which version it found. Close "
+                "this window and check for updates again."))
+            self.auditRequested.emit("SELF-UPDATE apply refused: no commit")
+            self._refresh()
+            return
         self._busy = True
         self._result = None
         self.auditRequested.emit("SELF-UPDATE apply start")
         self._refresh()
         runner, repo = self._runner, self._repo
-        job = Job(lambda: self_update.apply(runner, repo), self)
+        job = Job(lambda: self_update.apply(runner, repo, target=target), self)
         job.finished.connect(self._on_applied)
         job.start()
 

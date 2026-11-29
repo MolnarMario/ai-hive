@@ -8,6 +8,46 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.63.1
+
+- Agents no longer go round and round on GPT-6.2-Sol reviews. They treat
+  Sol's findings as suggestions, fix the ones that matter, and mark work
+  Task done once nothing left is worth fixing, listing what they skipped.
+
+## 0.63.0
+
+- Codex agents can have their own lane now: tick Own lane in the New Agent
+  dialog, or let the workspace's Lanes switch tick it for you.
+- A Codex agent in a lane follows the same steps as a Claude one before it
+  marks work Task done, with the review going the other way: Claude Opus
+  5.5 reviews its work at high effort, as GPT-6.2-Sol reviews Claude's.
+- When you ship a batch that includes a Codex lane, the integrator also gets
+  an Opus review of the pull request before it merges.
+
+## 0.62.0
+
+- The model list for a new Codex agent now shows the models your Codex CLI
+  offers (GPT-6.2-Sol, GPT-6.2-Astra and the rest), in Codex's own order,
+  instead of an outdated built-in list.
+- A second GPT usage pill can show your ChatGPT account's other usage
+  window (for example the weekly one), named after the window it reports.
+  Turn it on or off from the usage tracker menu like the others.
+
+## 0.61.0
+
+- A damaged or hand-edited session file no longer stops AI Hive from
+  opening. The bad file is kept as session.json.bak, your previous save is
+  restored with a notice, and that copy is also kept as
+  session.json.1.keep so later saves can't replace it.
+- Any error while AI Hive starts now shows a message naming the log file
+  with the details, instead of AI Hive silently not opening. A missing
+  Python package comes with the pip command that installs it.
+- If installing an update's Python packages fails or is cut off, the next
+  launch offers to install them before it loads the new code.
+- An update never overwrites a local file it would start tracking, even a
+  gitignored one. It names the file instead.
+- The update dialog installs exactly the version its check showed.
+
 ## 0.60.7
 
 - Code reviews now use GPT-6.2-Sol at high effort instead of GPT-6-Luna.

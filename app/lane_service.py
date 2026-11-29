@@ -412,6 +412,12 @@ class LaneService(QObject):
             ws = ws_by_id.get(s.ws_id)
             if ws is None:
                 continue
+            # only Claude's lane hooks read notices (and mark them seen); for
+            # a Codex lane the file would only grow, and grow again on every
+            # start, since nothing ever marks a notice seen
+            if not any(a.spec.uid == s.uid and a.spec.provider == "claude"
+                       for a in ws.agents):
+                continue
             if first:
                 known = session_hook.read_seen(seen_path(ws, s.uid))["keys"]
                 self._noticed.update((s.uid, k) for k in known)

@@ -31,8 +31,10 @@ _ROWS = (
      "so the agent hears about a conflict before anyone merges."),
     ("Task done",
      "A developer saying \"ready to merge\". When an agent finishes its "
-     "task it merges the newest main into its lane, GPT-6.2-Sol reviews "
-     "the lane, the agent fixes what Sol finds, and then it commits with "
+     "task it merges the newest main into its lane, the other company's "
+     "model reviews the lane (GPT-6.2-Sol for a Claude agent, Claude Opus "
+     "5.5 for a Codex agent), the agent fixes what it finds, and then it "
+     "commits with "
      "a last line of just Task done. "
      "Nothing ships "
      "until you ask the integrator, or pick Ship finished lanes on its "
