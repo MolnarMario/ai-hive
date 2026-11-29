@@ -50,7 +50,9 @@ If pip fails or is interrupted, the next launch would import the new code
 without its packages. So `apply` writes a marker into the checkout's git
 dir before that merge (`PENDING_MARKER`: from, to, time) and clears it only
 when pip succeeds or the merge is refused. main.py checks it before it
-imports any app module and offers the pip step again.
+imports any app module and offers the pip step again. Should the marker
+be lost anyway, a missing package still stops the launch with a message
+that names the pip command, never silently.
 
 THE LAUNCH NEVER WAITS ON GITHUB
 --------------------------------
@@ -355,80 +357,44 @@ def apply(runner, repo: str = REPO_DIR, python: str = "",
     if not old_head:
         return Applied(False, detail=_git_error("Reading the current commit",
                                                 rc, out))
-    # packages an earlier update could not install are still missing (the
-    # user chose to start without them): they ride along with this update
-    # whatever its own requirements.txt says
-    pending = read_pending_install(repo)
-    still_pending = bool(pending)
     # rc 1 is a change; anything else means git could not tell
     rc, _ = runner(_git(repo, "diff", "--quiet", old_head, target, "--",
                         "requirements.txt"), GIT_TIMEOUT_S)
-    if (rc != 0 or still_pending) and not packages:
+    if rc != 0 and not packages:
         # an install nobody watches only goes ahead on a clear no
         return Applied(False, deps_changed=True, detail=(
             "It needs new Python packages, so it waits for you."))
     marked = False
-    if rc != 0 or still_pending:
+    if rc != 0:
         # the merge and pip are two steps, and only a marker on disk
-        # survives a failed or interrupted pip (module docstring). It
-        # names the commit, so the merge below moves to exactly that one,
-        # and with no marker there is no merge.
+        # survives a failed or interrupted pip (module docstring). It names
+        # the commit, so the merge below moves to exactly that one.
         new_head = _resolve_commit(runner, repo, target)
         if not new_head:
             return Applied(False, detail=(
                 "Could not read which version to install. Check for "
                 "updates again."))
         target = new_head
-        marked = write_pending_install(repo, old_head, new_head,
-                                       owed=old_head if still_pending else "")
-        if not marked:
-            return Applied(False, deps_changed=True, detail=(
-                "Updating stopped: AI Hive could not write its note in the "
-                f".git folder ({PENDING_MARKER}) that lets it finish "
-                "installing packages if that step is cut off. Check that "
-                "the folder is writable, then update again."))
+        marked = write_pending_install(repo, old_head, new_head)
     # --no-overwrite-ignore: a gitignored local file that the update starts
     # tracking is refused, not silently replaced (git's default overwrites
     # it and exits 0)
     rc, out = runner(_git(repo, "merge", "--ff-only", "--no-overwrite-ignore",
                           "--quiet", target), MERGE_TIMEOUT_S)
     if rc != 0:
-        # nothing to finish on the next launch, but only when HEAD really
-        # stayed put: a merge that timed out may still have moved it
-        if marked:
-            hrc, hout = runner(_git(repo, "rev-parse", "HEAD"), GIT_TIMEOUT_S)
-            # a fast-forward that wrote the files but not the ref (a stale
-            # main.lock) leaves new requirements on disk under the old HEAD
-            drc, _ = runner(_git(repo, "diff", "--quiet", old_head, "--",
-                                 "requirements.txt"), GIT_TIMEOUT_S)
-            if hrc == 0 and _first_line(hout) == old_head and drc != 0:
-                write_pending_install(repo, old_head, target, owed=old_head)
-            elif hrc == 0 and _first_line(hout) == old_head:
-                if still_pending:   # the earlier install is still owed
-                    _write_marker(repo, pending)
-                else:
-                    clear_pending_install(repo)
+        if marked:      # still on the old commit: nothing to finish
+            clear_pending_install(repo)
         return Applied(False, detail=merge_error(rc, out), log=[out])
     result = Applied(True, version=read_installed_version(repo), log=[out])
 
     rc, _ = runner(_git(repo, "diff", "--quiet", old_head, "HEAD", "--",
                         "requirements.txt"), GIT_TIMEOUT_S)
-    result.deps_changed = rc != 0 or still_pending
+    result.deps_changed = rc != 0
     if result.deps_changed and not packages:
         # HEAD moved between the look above and the merge: the files are
-        # in, the packages are not, and the text says what to run. The
-        # marker lets the next launch offer to install them.
+        # in, the packages are not, and the text says what to run
         result.deps_ok = False
-        rc, out = runner(_git(repo, "rev-parse", "HEAD"), GIT_TIMEOUT_S)
-        if rc == 0 and _first_line(out):
-            write_pending_install(repo, old_head, _first_line(out))
     elif result.deps_changed:
-        if not marked:
-            # HEAD moved under the look above: mark before pip all the same
-            rc, out = runner(_git(repo, "rev-parse", "HEAD"), GIT_TIMEOUT_S)
-            if rc == 0 and _first_line(out):
-                marked = write_pending_install(repo, old_head,
-                                               _first_line(out))
         py = python or venv_python()
         rc, out = runner([py, "-m", "pip", "install", "--disable-pip-version-check",
                           "-r", os.path.join(repo, "requirements.txt")],
@@ -455,13 +421,11 @@ _OVERWRITE_RE = re.compile(r"would be overwritten by (?:merge|checkout)",
 
 
 def merge_error(rc: int, output: str) -> str:
-    """The sentence for a refused merge. A file in the way is named, with
-    what to do about it; anything else is `_git_error`."""
+    """The sentence for a merge git refused because local files are in the
+    way, naming them; anything else is `_git_error` (git's own words)."""
     lines = (output or "").splitlines()
     for i, line in enumerate(lines):
-        # git in another language words it differently, but keeps the
-        # shape: a line ending in a colon, then the paths, indented
-        if not (_OVERWRITE_RE.search(line) or line.rstrip().endswith(":")):
+        if not _OVERWRITE_RE.search(line):
             continue
         names = []
         for follow in lines[i + 1:]:
@@ -469,18 +433,11 @@ def merge_error(rc: int, output: str) -> str:
                 break
             names.append(follow.strip())
         if not names:
-            continue
+            break
         shown = ", ".join(names[:3])
         if len(names) > 3:
             shown += f" and {len(names) - 3} more"
         one = len(names) == 1
-        if not _OVERWRITE_RE.search(line):
-            # git in another language, or a folder git would replace: the
-            # listed path may be a folder with tracked files in it, so only
-            # what the user added there may be moved
-            return (f"Updating stopped because files you added in the AI "
-                    f"Hive folder are in the way: {shown}. Move what you "
-                    "added there somewhere else, then update again.")
         return (f"Updating stopped because it would replace {shown} in the "
                 f"AI Hive folder. Move {'that file' if one else 'those files'}"
                 " somewhere else, then update again.")
@@ -499,21 +456,9 @@ PENDING_MARKER = "aihive-update-pending.json"
 
 
 def git_dir(repo: str = REPO_DIR) -> str:
-    """The checkout's own git dir, read from disk without git, or "". A
-    worktree's `.git` is a file that points at it."""
+    """The checkout's `.git` folder, or "" when there is none."""
     dot = os.path.join(repo, ".git")
-    if os.path.isdir(dot):
-        return dot
-    try:
-        with open(dot, encoding="utf-8") as f:
-            head = f.readline().strip()
-    except (OSError, ValueError):   # ValueError: a pointer not in UTF-8
-        return ""
-    if not head.startswith("gitdir:"):
-        return ""
-    path = head[len("gitdir:"):].strip()
-    path = path if os.path.isabs(path) else os.path.join(repo, path)
-    return os.path.normpath(path) if os.path.isdir(path) else ""
+    return dot if os.path.isdir(dot) else ""
 
 
 def pending_install_path(repo: str = REPO_DIR) -> str:
@@ -521,29 +466,17 @@ def pending_install_path(repo: str = REPO_DIR) -> str:
     return os.path.join(folder, PENDING_MARKER) if folder else ""
 
 
-def write_pending_install(repo: str, from_commit: str, to_commit: str,
-                          owed: str = "") -> bool:
+def write_pending_install(repo: str, from_commit: str,
+                          to_commit: str) -> bool:
     """Record the interrupted-install marker. False when it could not be
-    written (the in-memory restart latch still holds for this run).
-    `owed` names the commit an earlier, skipped install is still due for:
-    main.py accepts either commit, so an update cut off before its merge
-    moved HEAD does not lose that earlier install."""
+    written (the in-memory restart latch still holds for this run)."""
     path = pending_install_path(repo)
     if not path:
         return False
     import datetime
+    import json
     body = {"from": from_commit, "to": to_commit,
             "time": datetime.datetime.now().isoformat(timespec="seconds")}
-    if owed:
-        body["owed"] = owed
-    return _write_marker(repo, body)
-
-
-def _write_marker(repo: str, body: dict) -> bool:
-    path = pending_install_path(repo)
-    if not path:
-        return False
-    import json
     try:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:

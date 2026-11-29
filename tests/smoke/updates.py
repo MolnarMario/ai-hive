@@ -88,7 +88,6 @@ def test_self_update():
             self.remote_log, self.merge_rc = remote_log, merge_rc
             self.deps_changed, self.pip_rc = deps_changed, pip_rc
             self.delay = delay
-            self.disk_rc = 0
             self.calls = []
 
         def __call__(self, argv, timeout=0):
@@ -122,8 +121,6 @@ def test_self_update():
                     return (0, "")
                 return (self.merge_rc, "error: Your local changes would be "
                                        "overwritten by merge")
-            if cmd[0] == "diff" and len(cmd) == 5:   # the files on disk
-                return (self.disk_rc, "")
             if cmd[0] == "diff":
                 return (1 if self.deps_changed else 0, "")
             return (0, "")
@@ -280,96 +277,11 @@ def test_self_update():
           not r.ok and marker_of(d) == {}
           and not any(c[0] == "py.exe" for c in g.calls), marker_of(d))
     d = marked_repo()
-    g = FakeGit(str(d), deps_changed=True, merge_rc=1)
-    g.disk_rc = 1
-    r = self_update.apply(g, g.repo, python="py.exe")
-    check("pending-install: a failed merge that still wrote the new "
-          "requirements to disk keeps the marker, owed for the old HEAD",
-          not r.ok and marker_of(d).get("owed") == "abc123", marker_of(d))
-    d = marked_repo()
     g = FakeGit(str(d))
     r = self_update.apply(g, g.repo, python="py.exe")
     check("pending-install: an update with the same requirements writes none",
           r.ok and marker_of(d) == {}
           and not (d / ".git" / self_update.PENDING_MARKER).exists())
-
-    d = marked_repo()
-    shutil.rmtree(d / ".git")
-    g = FakeGit(str(d), deps_changed=True)
-    r = self_update.apply(g, g.repo, python="py.exe")
-    check("pending-install: with no marker on disk there is no merge",
-          not r.ok and g.writes() == [] and "update again" in r.detail,
-          (r.detail, g.writes()))
-
-    d = marked_repo()
-    self_update.write_pending_install(str(d), "old000", "abc123")
-    g = FakeGit(str(d))
-    r = self_update.apply(g, g.repo, python="py.exe", packages=False)
-    check("pending-install: packages still owed hold back an update nobody "
-          "watches, even one with the same requirements",
-          not r.ok and r.deps_changed and g.writes() == []
-          and marker_of(d).get("to") == "abc123", (r, marker_of(d)))
-    class CutOffGit(FakeGit):
-        """AI Hive stops for good the moment the merge starts."""
-        def __call__(self, argv, timeout=0):
-            if argv[0] == "git" and argv[3] == "merge":
-                raise KeyboardInterrupt
-            return super().__call__(argv, timeout)
-
-    try:
-        self_update.apply(CutOffGit(str(d)), str(d), python="py.exe")
-    except KeyboardInterrupt:
-        pass
-    check("pending-install: ...an update cut off before its merge still "
-          "names the commit the earlier install is owed for",
-          marker_of(d).get("owed") == "abc123", marker_of(d))
-    self_update.write_pending_install(str(d), "old000", "fff999",
-                                      owed="abc123")
-    g = FakeGit(str(d), merge_rc=1)
-    self_update.apply(g, g.repo, python="py.exe")
-    check("pending-install: ...a refused merge puts back the whole earlier "
-          "marker, its owed commit too",
-          marker_of(d).get("owed") == "abc123"
-          and marker_of(d).get("to") == "fff999", marker_of(d))
-    self_update.write_pending_install(str(d), "old000", "abc123")
-    g = FakeGit(str(d), merge_rc=1)
-    r = self_update.apply(g, g.repo, python="py.exe")
-    check("pending-install: ...a refused merge leaves the owed marker as it "
-          "was", not r.ok and marker_of(d).get("from") == "old000"
-          and marker_of(d).get("to") == "abc123", marker_of(d))
-    g = FakeGit(str(d), pip_rc=1)
-    r = self_update.apply(g, g.repo, python="py.exe")
-    check("pending-install: ...and the user's update runs pip for them, "
-          "keeping the marker while pip fails",
-          r.ok and r.deps_changed and not r.deps_ok
-          and any(c[0] == "py.exe" for c in g.calls)
-          and marker_of(d).get("from") == "abc123", (r, marker_of(d)))
-    g = FakeGit(str(d))
-    r = self_update.apply(g, g.repo, python="py.exe")
-    check("pending-install: ...until one succeeds",
-          r.ok and r.deps_ok and marker_of(d) == {}, marker_of(d))
-
-    class TimedOutMergeGit(FakeGit):
-        """The merge times out after git already moved HEAD."""
-        merged = False
-
-        def __call__(self, argv, timeout=0):
-            if argv[0] == "git" and argv[3] == "merge":
-                self.calls.append(list(argv))
-                self.merged = True
-                return (self_update.RC_TIMEOUT, "")
-            if (argv[0] == "git" and argv[3:5] == ["rev-parse", "HEAD"]
-                    and self.merged):
-                self.calls.append(list(argv))
-                return (0, "def456\n")
-            return super().__call__(argv, timeout)
-
-    d = marked_repo()
-    g = TimedOutMergeGit(str(d), deps_changed=True)
-    r = self_update.apply(g, g.repo, python="py.exe")
-    check("pending-install: a merge that timed out after moving HEAD keeps "
-          "the marker", not r.ok and marker_of(d).get("to") == "abc123",
-          marker_of(d))
 
     # --- a file in the way of the merge (review finding #2) ---------------
     out = ("error: The following untracked working tree files would be "
@@ -387,19 +299,6 @@ def test_self_update():
           "a, b, c and 2 more" in many, many)
     check("self-update: ...and any other refusal keeps the git message",
           "fatal: boom" in self_update.merge_error(128, "fatal: boom\n"))
-    german = self_update.merge_error(1, (
-        "Fehler: Die folgenden unversionierten Dateien im Arbeitsverzeichnis "
-        "würden durch den Merge überschrieben werden:\n\tlocal.cfg\n"
-        "Bitte verschieben oder entfernen Sie diese.\nAbbruch\n"))
-    check("self-update: ...a git in another language still names the file",
-          "local.cfg" in german and "Move what you added" in german, german)
-    folder = self_update.merge_error(1, (
-        "error: Updating the following directories would lose untracked "
-        "files in them:\n\ttools/extra\n\nAborting\n"))
-    check("self-update: ...a folder the update would replace asks to move "
-          "only the files added there, not the folder",
-          "tools/extra" in folder and "Move what you added" in folder
-          and "Move that file" not in folder, folder)
 
     class MovingGit(FakeGit):
         """origin/main moves after every look, as when an agent's fetch
@@ -453,12 +352,6 @@ def test_self_update():
           r.ok and r.deps_changed and not r.deps_ok
           and not any(c[0] == "py.exe" for c in g.calls)
           and "pip install -r requirements.txt" in r.detail, (r, g.calls))
-    hm_repo = make_repo("0.3.0")
-    g = HeadMovesGit(str(hm_repo))
-    r = self_update.apply(g, g.repo, python="py.exe", packages=False)
-    check("pending-install: ...and leaves the marker, so the next launch "
-          "offers the install",
-          self_update.read_pending_install(g.repo).get("to") == "abc123")
 
     # the dialog installs the commit it showed, even after origin/main moved
     # (review finding #12)
@@ -2437,26 +2330,6 @@ def test_background_update():
     check("pending-install: ...also from packed-refs",
           not (user / ".git" / "refs" / "heads" / "main").exists()
           and main_mod._resolve_head(str(user)) == head)
-    wt = root / "pip-fails" / "wt"
-    git(user, "worktree", "add", "-q", "--detach", str(wt))
-    git(wt, "switch", "-q", "-c", "side")
-    check("pending-install: ...and in a worktree, whose .git is a file",
-          main_mod._git_dir(str(wt)) == self_update.git_dir(str(wt))
-          and main_mod._git_dir(str(wt)) != main_mod._git_dir(str(user))
-          and main_mod._resolve_head(str(wt)) == head)
-    bad_ptr = root / "pip-fails" / "bad-pointer"
-    bad_ptr.mkdir()
-    (bad_ptr / ".git").write_bytes(b"gitdir: " + bytes([255, 254, 128])
-                                   + b"\n")
-    try:
-        ptr_ok = (main_mod._git_dir(str(bad_ptr)) == ""
-                  and self_update.git_dir(str(bad_ptr)) == "")
-    except Exception as e:  # noqa: BLE001
-        ptr_ok = repr(e)
-    check("pending-install: a worktree pointer that is not UTF-8 reads as "
-          "no git folder instead of stopping the launch", ptr_ok is True,
-          ptr_ok)
-
     audits = []
     found_marker = main_mod._pending_install(str(user), audits.append)
     check("pending-install: the next launch finds it",
@@ -2495,12 +2368,6 @@ def test_background_update():
           and not (user / ".git" / self_update.PENDING_MARKER).exists()
           and any(a.startswith("UPDATE-PENDING discard") for a in audits),
           audits)
-    self_update.write_pending_install(str(user), head, "2" * 40, owed=head)
-    owed_marker = main_mod._pending_install(str(user), audits.append)
-    check("pending-install: a marker still owed for HEAD survives an update "
-          "that never reached its merge",
-          owed_marker is not None and owed_marker.get("owed") == head,
-          owed_marker)
     venv_py = user / ".venv" / "Scripts" / "python.exe"
     venv_py.parent.mkdir(parents=True)
     venv_py.write_bytes(b"")

@@ -209,20 +209,9 @@ _PENDING_MARKER = "aihive-update-pending.json"
 
 
 def _git_dir(repo: str) -> str:
-    """The checkout's own git dir, or "". A worktree's `.git` is a file."""
+    """The checkout's `.git` folder, or "" when there is none."""
     dot = os.path.join(repo, ".git")
-    if os.path.isdir(dot):
-        return dot
-    try:
-        with open(dot, encoding="utf-8") as f:
-            head = f.readline().strip()
-    except (OSError, ValueError):   # ValueError: a pointer not in UTF-8
-        return ""
-    if not head.startswith("gitdir:"):
-        return ""
-    path = head[len("gitdir:"):].strip()
-    path = path if os.path.isabs(path) else os.path.join(repo, path)
-    return os.path.normpath(path) if os.path.isdir(path) else ""
+    return dot if os.path.isdir(dot) else ""
 
 
 def _read_text(path: str) -> str:
@@ -246,13 +235,10 @@ def _resolve_head(repo: str) -> str:
     if not head.startswith("ref:"):
         return head if _SHA_RE.fullmatch(head) else ""
     ref = head[len("ref:"):].strip()
-    common = _read_text(os.path.join(gd, "commondir")).strip()
-    common = os.path.normpath(os.path.join(gd, common)) if common else gd
-    for folder in dict.fromkeys((gd, common)):
-        sha = _read_text(os.path.join(folder, *ref.split("/"))).strip()
-        if _SHA_RE.fullmatch(sha):
-            return sha
-    for line in _read_text(os.path.join(common, "packed-refs")).splitlines():
+    sha = _read_text(os.path.join(gd, *ref.split("/"))).strip()
+    if _SHA_RE.fullmatch(sha):
+        return sha
+    for line in _read_text(os.path.join(gd, "packed-refs")).splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[1] == ref and _SHA_RE.fullmatch(parts[0]):
             return parts[0]
@@ -287,12 +273,8 @@ def _pending_install(repo: str, audit=None) -> "dict | None":
     except ValueError:
         marker = None
     to = marker.get("to") if isinstance(marker, dict) else None
-    # "owed": the commit an earlier, skipped install is still due for,
-    # while a later update's merge has not landed yet
-    owed = marker.get("owed") if isinstance(marker, dict) else None
-    wanted = {c.strip().lower() for c in (to, owed) if isinstance(c, str)}
     head = _resolve_head(repo)
-    if not isinstance(to, str) or not head or head not in wanted:
+    if not isinstance(to, str) or not head or head != to.strip().lower():
         audit(f"UPDATE-PENDING discard to={to!r} head={head or '?'}")
         try:
             os.remove(path)
@@ -554,7 +536,6 @@ def setup_application(app: QApplication, ui: dict | None = None,
     chrome = "Inter" if "Inter" in QFontDatabase.families() else "Segoe UI"
     app.setProperty("chromeFamily", chrome)  # reused by live font rescaling
     if ui:
-        # the saved_* readers turn a hand-edited value into the default
         tid = ui_theme.saved_theme_id(ui)
         if tid:
             ui_theme.apply_theme(tid)

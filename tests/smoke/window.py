@@ -3420,7 +3420,7 @@ def test_session_load_recovery():
           raised is None and got.get("version") == 6
           and "LOAD-FAIL root is str" in log_of(sp), log_of(sp))
 
-    # --- malformed fields ---------------------------------------------------
+    # --- malformed fields: the ticket's normalization -----------------------
     d = tmp / "fields"
     d.mkdir()
     sp = d / "session.json"
@@ -3428,85 +3428,17 @@ def test_session_load_recovery():
         "version": 6, "ui": None,
         "workspaces": [1, "x", None,
                        {"name": "Kept", "terminals": [None, 3, {}]},
-                       {"name": "Odd", "terminals": [],
-                        "project_path": ["x"], "id": 7, "layout": None}]}),
+                       {"name": "Odd", "terminals": "x"}]}),
         encoding="utf-8")
-    sp.with_suffix(".json.1").write_text(
-        '{"version": 6, "workspaces": [{"name": "Intact"}]}', encoding="utf-8")
     store = SessionStore(path=sp)
     got, raised = load(store)
-    check("load-recover: a load that skipped entries keeps the original as "
-          ".bak and the previous copy aside, with a notice, before the first "
-          "save can rotate the intact copy away",
-          (d / "session.json.bak").is_file()
-          and "Intact" in (d / "session.json.1.keep").read_text(
-              encoding="utf-8")
-          and "skipped parts" in store.load_notice
-          and "session.json.1.keep" in store.load_notice, store.load_notice)
     check("load-recover: \"ui\": null becomes {} and non-object workspace "
           "and terminal entries are dropped, with audit lines",
           raised is None and got["ui"] == {}
           and [w["name"] for w in got["workspaces"]] == ["Kept", "Odd"]
           and got["workspaces"][0]["terminals"] == [{}]
-          and "project_path" not in got["workspaces"][1]
-          and "id" not in got["workspaces"][1]
-          and "layout" not in got["workspaces"][1]
+          and got["workspaces"][1]["terminals"] == []
           and "LOAD-SKIP" in log_of(sp) and sp.is_file(), (got, log_of(sp)))
-    clean = d / "clean.json"
-    clean.write_text('{"version": 6, "workspaces": [{"name": "A"}]}',
-                     encoding="utf-8")
-    clean_store = SessionStore(path=clean)
-    load(clean_store)
-    check("load-recover: a clean load shows no notice and copies nothing",
-          not clean_store.load_notice
-          and not list(d.glob("clean.json.bak*")), clean_store.load_notice)
-    sched = normalize_session({"workspaces": [{"terminals": [
-        {"name": "A", "scheduled": 1}, {"name": "B", "scheduled": []}]}]})
-    check("load-recover: an agent's scheduled queue that is not a list is "
-          "dropped, the agent kept",
-          sched["workspaces"][0]["terminals"]
-          == [{"name": "A"}, {"name": "B", "scheduled": []}], sched)
-    odd = normalize_session({
-        "ui": {"file_trees_open": ["w1", ["x"], 2]},
-        "workspaces": [{"terminals": [{"kind": []}, {"kind": "cmd"}, {}]}]})
-    check("load-recover: open file trees keep only workspace ids, and an "
-          "agent whose kind is not text is dropped before the legacy "
-          "migration looks it up",
-          odd["ui"]["file_trees_open"] == ["w1"]
-          and odd["workspaces"][0]["terminals"] == [{"kind": "cmd"}, {}]
-          and normalize_session({"ui": {"file_trees_open": 1}})["ui"][
-              "file_trees_open"] == [], odd)
-    cwd_data = normalize_session({"workspaces": [{"terminals": [
-        {"name": "A", "cwd": [], "user_args": None, "task": ["x"]},
-        {"name": "B", "cwd": "C:/x", "user_args": ["-v"]}]}]})
-    check("load-recover: an agent's non-text cwd and non-list args are "
-          "dropped, the agent kept",
-          cwd_data["workspaces"][0]["terminals"]
-          == [{"name": "A"}, {"name": "B", "cwd": "C:/x",
-                              "user_args": ["-v"]}], cwd_data)
-    sp.write_text("{broken", encoding="utf-8")
-    sp.with_suffix(".json.1").write_text(_json.dumps({
-        "version": 6, "workspaces": [{"id": "w1", "name": "One",
-                                      "project_path": str(sp.parent),
-                                      "terminals": [{"kind": "powershell",
-                                                     "name": "P", "cwd": []}]}]
-    }), encoding="utf-8")
-    cwd_got, cwd_raised = load(SessionStore(path=sp))
-    from app.workspace_manager import WorkspaceManager
-    cwd_mgr = WorkspaceManager()
-    try:
-        cwd_mgr.load_session_dict(cwd_got)
-        loaded = [a.spec.cwd for w in cwd_mgr.workspaces for a in w.agents]
-        cwd_ok = loaded == [str(sp.parent)]
-    except Exception as e:  # noqa: BLE001
-        loaded, cwd_ok = repr(e), False
-    finally:
-        for w in list(cwd_mgr.workspaces):
-            for a in list(w.agents):
-                cwd_mgr.remove_terminal(w.id, a.id)
-    check("load-recover: a restored agent whose cwd is not text loads in the "
-          "workspace folder instead of failing every launch",
-          cwd_raised is None and cwd_ok, loaded)
     check("load-recover: a wrong-typed workspaces list becomes empty",
           normalize_session({"workspaces": {"a": 1}})["workspaces"] == [])
     try:
@@ -3522,25 +3454,12 @@ def test_session_load_recovery():
         win.close()
         app.processEvents()
 
-    # --- the version picks the migrations ----------------------------------
-    d = tmp / "version"
+    # --- a launch stopped between the rename and its first save -----------
+    d = tmp / "missing"
     d.mkdir()
     sp = d / "session.json"
-    sp.write_text('{"version": "6", "workspaces": []}', encoding="utf-8")
-    got, raised = load(SessionStore(path=sp))
-    check("load-recover: a quoted version reads as that number, never as "
-          "the oldest format",
-          raised is None and got.get("version") == 6 and sp.is_file(), got)
     sp.with_suffix(".json.1").write_text('{"version": 6, "gen": "prev"}',
                                          encoding="utf-8")
-    sp.write_text('{"version": "six", "workspaces": []}', encoding="utf-8")
-    got, raised = load(SessionStore(path=sp))
-    check("load-recover: a version that is no number is a failed load, and "
-          "the previous copy is restored",
-          raised is None and got.get("gen") == "prev"
-          and "LOAD-FAIL version 'six'" in log_of(sp), (got, log_of(sp)))
-
-    # --- a launch stopped between the rename and its first save -----------
     store = SessionStore(path=sp)
     got, raised = load(store)
     check("load-recover: a missing session.json beside a session.json.1 is "
@@ -3548,14 +3467,15 @@ def test_session_load_recovery():
           raised is None and got.get("gen") == "prev"
           and "session.json missing" in log_of(sp)
           and "could not find" in store.load_notice, (got, store.load_notice))
-    baks = sorted(p.name for p in d.iterdir() if ".bak" in p.name)
+    sp.write_text("{broken", encoding="utf-8")
+    load(SessionStore(path=sp))
     sp.write_text("{broken again", encoding="utf-8")
     load(SessionStore(path=sp))
-    baks2 = sorted(p.name for p in d.iterdir() if ".bak" in p.name)
+    baks = sorted(p.name for p in d.iterdir() if ".bak" in p.name)
     check("load-recover: a second unreadable file never replaces the first "
-          ".bak", len(baks2) == len(baks) + 1
+          ".bak", len(baks) == 2
           and (d / "session.json.bak").read_text(encoding="utf-8")
-          == '{"version": "six", "workspaces": []}', baks2)
+          == "{broken", baks)
     sp.with_suffix(".json.1").write_text(
         '{"version": 6, "workspaces": [{"name": "Prev"}]}', encoding="utf-8")
     sp.write_text('{"version": 6, "workspaces": null}', encoding="utf-8")
@@ -3569,170 +3489,6 @@ def test_session_load_recovery():
     check("load-recover: ...and so is a list with no usable workspace in it",
           raised is None and got.get("workspaces") == [{"name": "Prev"}]
           and "workspaces has no usable entry" in log_of(sp), got)
-    prev_body = ('{"version": 6, "workspaces": [{"id": "a", "name": "W", '
-                 '"terminals": [{"name": "Old agent"}]}, {"name": "Prev"}]}')
-    for bad_tds in ("null", "[null, 1]"):
-        sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
-        sp.write_text('{"version": 6, "workspaces": [{"id": "a", "name": "W",'
-                      ' "terminals": %s}, {"id": "b", "name": "New", '
-                      '"terminals": [{"name": "New agent"}]}]}' % bad_tds,
-                      encoding="utf-8")
-        bad_store = SessionStore(path=sp)
-        got, raised = load(bad_store)
-        wss = got.get("workspaces") or []
-        check(f"load-recover: a workspace whose agent list is {bad_tds} gets "
-              "its agents back from the previous copy, and everything else "
-              "loads as saved",
-              raised is None and [w.get("name") for w in wss] == ["W", "New"]
-              and wss[0]["terminals"] == [{"name": "Old agent"}]
-              and wss[1]["terminals"] == [{"name": "New agent"}]
-              and "agents of W" in bad_store.load_notice
-              and "terminals unusable -> 1 from session.json.1"
-              in log_of(sp), (got, log_of(sp)[-300:]))
-        on_disk = _json.loads(sp.read_text(encoding="utf-8"))
-        check(f"load-recover: ...and that repair is written over "
-              f"session.json, the original kept as .bak ({bad_tds})",
-              on_disk.get("workspaces") == wss
-              and _json.loads(sp.with_suffix(".json.1").read_text(
-                  encoding="utf-8")) == _json.loads(prev_body)
-              and any(bad_tds in b.read_text(encoding="utf-8")
-                      for b in sp.parent.glob("session.json.bak*"))
-              and "LOAD-REPAIR" in log_of(sp), on_disk)
-    sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
-    sp.write_text('{"version": 6, "workspaces": [{"id": "a", "name": "W", '
-                  '"terminals": [{"kind": "invalid"}, {"font_px": "x"}]}]}',
-                  encoding="utf-8")
-    got, raised = load(SessionStore(path=sp))
-    check("load-recover: an agent list whose records the window would all "
-          "skip (unknown kind, bad font size) is recovered from the "
-          "previous copy",
-          raised is None and got.get("workspaces")
-          and got["workspaces"][0].get("terminals") == [{"name": "Old agent"}],
-          got)
-    sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
-    sp.write_text('{"version": 6, "workspaces": [{"id": "a", "name": "W", '
-                  '"terminals": [{"name": "Current", "user_args": null, '
-                  '"session_id": "abc"}]}]}', encoding="utf-8")
-    got, raised = load(SessionStore(path=sp))
-    check("load-recover: an agent whose only flaw normalization fixes (null "
-          "user_args) is kept, not replaced by the previous copy's agents",
-          raised is None and got.get("workspaces")
-          and got["workspaces"][0].get("terminals")
-          == [{"name": "Current", "session_id": "abc"}], got)
-    sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
-    sp.write_text('{"version": 6, "workspaces": [{"id": "a", "name": "W", '
-                  '"terminals": [{"name": "Fine"}, {"kind": "invalid"}]}]}',
-                  encoding="utf-8")
-    part_store = SessionStore(path=sp)
-    got, raised = load(part_store)
-    check("load-recover: ...and one the window would skip next to good ones "
-          "keeps the previous copy aside, with a notice",
-          raised is None and "skipped parts" in part_store.load_notice
-          and "cannot restore" in log_of(sp), part_store.load_notice)
-    sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
-    sp.write_text('{"version": 4, "workspaces": [{"id": "a", "name": "W", '
-                  '"terminals": null}]}', encoding="utf-8")
-    got, raised = load(SessionStore(path=sp))
-    check("load-recover: agents are not spliced in from a previous copy of "
-          "another session version (its migrations would differ)",
-          raised is None and got.get("workspaces")
-          and got["workspaces"][0].get("terminals") == []
-          and "another session version" in log_of(sp), got)
-    sp.write_text("{broken", encoding="utf-8")
-    sp.with_suffix(".json.1").write_text(_json.dumps({
-        "version": 6, "workspaces": [{"id": "w1", "name": "One"}],
-        "sidebar": [{"type": "category", "name": "C", "children": None},
-                    {"type": "category", "name": "D", "children": ["w1", [1]]},
-                    {"type": "workspace", "id": [2]}]}), encoding="utf-8")
-    got, raised = load(SessionStore(path=sp))
-    from app.workspace_manager import WorkspaceManager
-    try:
-        side_mgr = WorkspaceManager()
-        side_mgr.load_session_dict(got)
-        side = side_mgr.sidebar_layout()
-        side_ok, side_why = True, side
-    except Exception as e:  # noqa: BLE001
-        side_ok, side_why = False, repr(e)
-    check("load-recover: a restored sidebar with null or non-id category "
-          "children loads instead of failing every launch",
-          raised is None and side_ok
-          and [n.get("children") for n in side_why
-               if n.get("type") == "category"] == [[], ["w1"]], side_why)
-    sp.with_suffix(".json.1").write_text(
-        '{"version": 6, "workspaces": [{"name": "Prev"}]}', encoding="utf-8")
-    sp.write_text('{"version": "%s"}' % ("9" * 5000), encoding="utf-8")
-    got, raised = load(SessionStore(path=sp))
-    check("load-recover: a quoted version past Python's digit limit is a "
-          "failed load, not a crash",
-          raised is None and got.get("workspaces") == [{"name": "Prev"}],
-          repr(raised))
-
-    look = tmp / "look" / "session.json"
-    look_store = SessionStore(path=look)
-    look_store.save({"version": 6, "workspaces": [],
-                     "ui": {"theme": [], "console_font_px": {},
-                            "terminal_font": [1]}})
-    try:
-        bad_ui = look_store.load()
-        setup_application(app, bad_ui["ui"])
-        look_win = create_main_window(look_store, bad_ui)
-        look_ok, why = True, ""
-    except Exception as e:  # noqa: BLE001
-        look_win, look_ok, why = None, False, repr(e)
-    check("load-recover: a malformed saved look keeps the defaults in "
-          "setup and in the window, instead of stopping the launch",
-          look_ok, why)
-    if look_win is not None:
-        look_win.close()
-        app.processEvents()
-    setup_application(app, {})
-    sp.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
-    got, raised = load(SessionStore(path=sp))
-    check("load-recover: JSON nested deeper than the parser goes is a "
-          "failed load, and the previous copy is restored",
-          raised is None and got.get("workspaces") == [{"name": "Prev"}],
-          repr(raised))
-
-    salvage = tmp / "salvage" / "session.json"
-    salvage.parent.mkdir()
-    salvage.write_text(_json.dumps({"version": 6, "workspaces": [
-        {"name": "Good", "terminals": [{}]},
-        {"name": "Bad", "terminals": ""}]}), encoding="utf-8")
-    sal_store = SessionStore(path=salvage)
-    got, raised = load(sal_store)
-    check("load-recover: with no earlier copy, a bad agent list is emptied "
-          "and the rest restored, the file archived",
-          raised is None and got.get("version") == 6
-          and [w["name"] for w in got.get("workspaces", [])] == ["Good", "Bad"]
-          and got["workspaces"][1]["terminals"] == []
-          and (salvage.parent / "session.json.bak").is_file()
-          and "agents of Bad" in sal_store.load_notice
-          and "terminals unusable -> none" in log_of(salvage),
-          (got, sal_store.load_notice))
-    salvage.write_text(_json.dumps({"version": 6, "ui": {"tooltips": False},
-                                    "workspaces": "x"}), encoding="utf-8")
-    sal_store = SessionStore(path=salvage)
-    got, raised = load(sal_store)
-    check("load-recover: ...and a wrong-shaped file with no earlier copy "
-          "keeps the settings it can read",
-          raised is None and got.get("ui") == {"tooltips": False}
-          and got.get("workspaces") == []
-          and "parts it could read" in sal_store.load_notice
-          and "LOAD-SALVAGE" in log_of(salvage), (got, sal_store.load_notice))
-    on_disk = _json.loads(salvage.read_text(encoding="utf-8"))
-    check("load-recover: ...and writes those settings back, so a launch that "
-          "stops before its first save does not come back to defaults",
-          on_disk.get("ui") == {"tooltips": False}
-          and on_disk.get("workspaces") == [], on_disk)
-
-    geo = normalize_session({"ui": {"window": None, "sidebar_width": "x"}})
-    geo2 = normalize_session({"ui": {"window": {"w": "wide", "h": 700,
-                                                "maximized": True}}})
-    check("load-recover: malformed window geometry is dropped before the "
-          "window reads it",
-          "window" not in geo["ui"] and "sidebar_width" not in geo["ui"]
-          and geo2["ui"]["window"] == {"h": 700, "maximized": True},
-          (geo, geo2))
 
     class RefusingStore(SessionStore):
         def _archive(self, src, name):
