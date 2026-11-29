@@ -2723,9 +2723,12 @@ def _sent_now(agent, mid: str, ok: bool) -> None:
     if ok:
         agent.mark_scheduled_sent(mid)
     elif agent.typed_text_left():
+        # off the list: its text lives in the box now, and a Send now on a
+        # list entry after the user's own Enter would send it twice
+        agent.cancel_scheduled(mid)
         agent.notice(f"[scheduled message NOT sent: its Enter could not go "
-                     f"in, so its text is left in the input box. "
-                     f"{LEFT_TEXT_HELP}]")
+                     f"in, so its text is left in the input box and taken "
+                     f"off the list. {LEFT_TEXT_HELP}]")
 
 
 class ScheduleMessageDialog(QDialog):
@@ -5194,11 +5197,22 @@ class MainWindow(QMainWindow):
                 self._app_esc_at[agent.id] = time.time()
                 agent.write("\x1b")
 
+        def entered(ok: bool) -> None:
+            # its Enter failed on a live child: the text is left in the box
+            # and nudge refuses until a line is submitted, so every retry
+            # would skip in silence. Say so on the card.
+            if not ok and agent.typed_text_left():
+                self._limit_audit(f"NUDGE-LEFT agent={agent.spec.name} "
+                                  f"(Enter not written, text left in box)")
+                agent.notice(f"[auto-continue NOT submitted: its Enter could "
+                             f"not go in, so its text is left in the input "
+                             f"box. {LEFT_TEXT_HELP}]")
+
         def send():
             if self._closing or not agent.is_running():
                 self._resume_pending.discard(agent.id)
                 return
-            if not agent.nudge(AUTO_CONTINUE_TEXT):
+            if not agent.nudge(AUTO_CONTINUE_TEXT, entered):
                 # not an attempt: note_limit_attempt only counts a nudge
                 # that went in
                 self._resume_pending.discard(agent.id)
@@ -5512,8 +5526,11 @@ class MainWindow(QMainWindow):
             self._miss_scheduled(
                 agent, msg,
                 f"its Enter could not go in (the computer slept, or the write "
-                f"failed), so its text is left in the input box. "
-                f"{LEFT_TEXT_HELP}")
+                f"failed), so its text is left in the input box and taken off "
+                f"the list. {LEFT_TEXT_HELP}")
+            # its text lives in the box now: a Send now on the list entry
+            # after the user's own Enter would send it twice
+            agent.cancel_scheduled(mid)
             return
         if late < SCHEDULE_GIVE_UP_S:
             self._schedule_audit(f"DROPPED agent={agent.spec.name} "

@@ -546,11 +546,17 @@ def _auto_continue_on_limit_reset_body():
     settle(fine, "all done\n")           # was never cut off
     settle(no_menu, BANNER)
     settle(self_cont, NEW_BANNER)
-    ws.agents.extend([cut_off, busy, fine, no_menu, self_cont])
+    # its Continue goes in, its Enter write fails on the live child
+    enter_fails = mk("EnterFails")
+    enter_fails.worker.write = (
+        lambda d, w=enter_fails.worker: (
+            writes.setdefault(id(w), []).append(d), d != "\r")[1])
+    settle(enter_fails, NEW_BANNER)
+    ws.agents.extend([cut_off, busy, fine, no_menu, self_cont, enter_fails])
 
     from app.widgets.main_window import AUTO_CONTINUE_STAGGER_MS as _STAGGER
     win._resume_blocked_agents()
-    pump(AUTO_CONTINUE_SETTLE_MS + 2 * _STAGGER)
+    pump(AUTO_CONTINUE_SETTLE_MS + 3 * _STAGGER)
     sent = lambda ag: "".join(writes.get(id(ag.worker), []))
     check("auto-continue: the cut-off agent parked on the old menu got Esc "
           "then Continue",
@@ -580,6 +586,16 @@ def _auto_continue_on_limit_reset_body():
     check("auto-continue: each Continue got its Enter",
           not any(ag.submit_in_flight()
                   for ag in (cut_off, no_menu, self_cont)))
+    enter_fails._on_pty_output("pty", AUTO_CONTINUE_TEXT)
+    pump(_FLOOR + 100)
+    check("auto-continue: a Continue whose Enter failed says its text is "
+          "left in the box, and how to unblock it",
+          enter_fails.typed_text_left()
+          and any("auto-continue NOT submitted" in t
+                  and "Press Enter in its card" in t
+                  for _s, t in enter_fails.log),
+          [t for _s, t in enter_fails.log])
+    ws.agents.remove(enter_fails)
 
     # the toggle actually gates it
     writes.clear()

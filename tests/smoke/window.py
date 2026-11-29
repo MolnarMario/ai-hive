@@ -4476,10 +4476,15 @@ def test_scheduled_send_delivery_rules():
     check("sched rules: ...says it expired while asleep or busy",
           any("came due 20 minutes ago" in n for n in exp.notes), exp.notes)
     sleepy = seated("Expired asleep")
+    sleepy.worker.is_running = lambda: False
+    sleepy.spec.session_id = "11111111-2222-3333-4444-555555555555"
     sleepy.mark_asleep()
-    sleepy.schedule_message("also old", now - 20 * 60)
+    so = sleepy.schedule_message("also old", now - 20 * 60)
+    check("sched rules: (the expiry fixture really is asleep)",
+          sleepy.is_asleep())
     win._tick_schedules()
-    check("sched rules: ...and wakes nothing", woke == [], woke)
+    check("sched rules: ...and wakes nothing", woke == []
+          and so.state == ss.MISSED and sleepy.is_asleep(), (woke, so.state))
     win._wake_agent = real_wake
 
     # --- #4: two messages due in one tick go as two submits ---------------
@@ -4644,6 +4649,8 @@ def test_scheduled_send_delivery_rules():
           "hand-sent copy is never followed by a retry",
           me.state == ss.MISSED and any("left in the input box" in n
                                         for n in ew.notes), ew.notes)
+    check("sched rules: ...and off the list, so no Send now can follow the "
+          "user's own Enter", ew.find_scheduled(me.id) is None)
     ew.write("\r")                          # the user's Enter fails too
     check("sched rules: ...a user Enter that did not go in keeps the guard",
           ew.typed_text_left())
@@ -4685,6 +4692,7 @@ def test_scheduled_send_delivery_rules():
     pump(floor)
     check("sched rules: a Send now whose Enter fails says its text is left "
           "and how to unblock it", fm.state == ss.MISSED
+          and sf.find_scheduled(fm.id) is None
           and any("Press Enter in its card" in n for n in sf.notes),
           sf.notes)
     ew.worker.write = lambda data: (ew.worker.writes.append(data), True)[1]
