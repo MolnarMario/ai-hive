@@ -8,6 +8,15 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.62.0
+
+- The model list for a new Codex agent now shows the models your Codex CLI
+  offers (GPT-6.2-Sol, GPT-6.2-Astra and the rest), in Codex's own order,
+  instead of an outdated built-in list.
+- A second GPT usage pill can show your ChatGPT account's other usage
+  window (for example the weekly one), named after the window it reports.
+  Turn it on or off from the usage tracker menu like the others.
+
 ## 0.61.0
 
 - A damaged or hand-edited session file no longer stops AI Hive from
