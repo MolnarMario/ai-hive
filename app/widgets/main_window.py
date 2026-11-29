@@ -3716,6 +3716,7 @@ class MainWindow(QMainWindow):
         self.manager.prompt_events_path = self._prompt_events_path
         manager.arm_agent = self._arm_agent_mcp  # arm new agents before they start
         manager.audit = self._store_audit   # so a degraded save leaves a trace
+        manager.flush_audit()               # ...and the restore's holds too
         # doubled rows in a card's scrollback save their stream next to it
         manager.render_dump_dir = str(self.store.path.parent)
         self._rearm_agent_configs()  # restored claude agents re-acquire MCP tools
@@ -5985,7 +5986,9 @@ class MainWindow(QMainWindow):
         if card is not None and card.is_pty and card.terminal is not None:
             card.terminal.flush_resize()
         agent.start()
-        return not agent.is_asleep()
+        # a held start (a lane repair that failed, a folder still missing)
+        # wakes the card so its banner says why, yet starts no child
+        return not agent.is_asleep() and not agent.start_hold()
 
     def _keeps_asleep_at_launch(self, agent, now: float) -> bool:
         """Should the launch restore leave this saved-running agent asleep?
@@ -8236,6 +8239,8 @@ class MainWindow(QMainWindow):
         self._sync_activity_buttons()
         # agents the launch has not reached yet: the user is looking now
         self._start_queued_in(ws_id)
+        if ws is not None:
+            self._retry_folder_holds(ws)
         # an agent may have added or removed its folder's origin meanwhile
         self._probe_repo_state([ws_id])
 
@@ -9693,7 +9698,12 @@ class MainWindow(QMainWindow):
             page = self._pages.get(ws.id)
             for agent in ws.agents:
                 if agent.autostart_on_restore and not agent.is_running():
-                    if self._keeps_asleep_at_launch(agent, now):
+                    # an agent held for its missing folder shows why on its
+                    # stopped banner, never under a sleep screen. One held
+                    # for a lane repair keeps its sleep: the repair's release
+                    # then has no start to run
+                    if (not agent.folder_missing()
+                            and self._keeps_asleep_at_launch(agent, now)):
                         # Options > Free up RAM: idle long enough at close
                         # to stay asleep. Its card keeps last session's
                         # screen under the sleep screen, and a click
@@ -9712,7 +9722,10 @@ class MainWindow(QMainWindow):
                     # within seconds, and a snapshot wrapped for the width that
                     # card had yesterday can never be reflowed to today's
                     card = page.card_for(agent.id) if page is not None else None
-                    if card is not None:
+                    # ...but a held one (its folder missing) starts no child
+                    # to paint over it: it keeps its screen like any stopped
+                    # card, and a later start is a wake
+                    if card is not None and not agent.start_hold():
                         card.drop_restored_screen()
                     if ws.id == active:
                         starting.append((ws, agent))
@@ -9788,6 +9801,22 @@ class MainWindow(QMainWindow):
             return
         ws, agent = self._launch_queue.pop(0)
         self._start_launch_queued(ws, agent)
+
+    def _retry_folder_holds(self, ws: Workspace) -> None:
+        """Opening a workspace tries again the agents the launch meant to
+        start but held for a missing folder: a drive reconnected since then
+        starts them now. One the user left stopped stays stopped, and each
+        agent's recheck interval keeps quick switching from looking at a
+        dead share again and again."""
+        for agent in list(ws.agents):
+            if (agent.folder_missing() and agent.restore_held()
+                    and agent.autostart_on_restore
+                    and not agent.is_running()):
+                card = self._card_for_agent(agent.id)
+                if (card is not None and card.is_pty
+                        and card.terminal is not None):
+                    card.terminal.flush_resize()
+                agent.start()
 
     def _start_queued_in(self, ws_id: str) -> None:
         """The user opened a workspace whose launch restore is still queued:

@@ -3302,6 +3302,7 @@ def test_review_fixes():
           any("wrote the docs" in t for t in tail), tail)
     # a note for one workspace never crosses onto another's board (distinct
     # project folders => distinct board.md files)
+    (tmp / "d").mkdir(exist_ok=True)   # the board never creates the folder
     ws_d = mgr.create_workspace("ScopeD", project_path=str(tmp / "d"))
     bridge._dispatch("log_activity", {"agent": "X", "message": "note for D"},
                      ws=ws_d.id)
@@ -3374,6 +3375,7 @@ def test_review_fixes():
     check("mojibake: set_task strips lone surrogates",
           "\udc81" not in a1.current_task and a1.current_task.startswith("reconcile"),
           ascii(a1.current_task))
+    (tmp / "boardws").mkdir(exist_ok=True)
     board = coordination.WorkspaceBoard(str(tmp / "boardws"))
     ok = board.update_roster([{"name": "X", "role": "", "provider": "claude",
                                "model": "", "status": "idle", "task": bad}])

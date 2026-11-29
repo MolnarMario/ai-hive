@@ -260,6 +260,374 @@ def test_persistence_resume():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_restore_missing_folders():
+    """A workspace and agents whose folders are missing at launch (a drive
+    that mounts late, a folder renamed or moved) are never redirected: the
+    configured paths survive a save, the launch restore starts nothing, the
+    hold names the folder, nothing recreates the folder, and the saved file
+    keeps "running" so the autostart is not lost. Once the folder is back a
+    start runs in it, and Change folder points a held agent at a new one. A
+    record whose path was never set still defaults to ~."""
+    import json as _json
+    import time
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from app import terminal_agent
+    from app.session_store import SessionStore
+    from app.workspace_manager import WorkspaceManager
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+
+    def pump(ms):
+        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-missing-"))
+    proj = tmp / "drive" / "proj"          # its parent stays, it goes
+    custom = tmp / "custom"
+    term = {"kind": "cmd", "role": "", "user_program": "", "user_args": [],
+            "pty": False, "running": True}
+    store = SessionStore(path=tmp / "s.json")
+    store.save({"version": 7, "active": "w", "workspaces": [{
+        "id": "w", "name": "Away", "project_path": str(proj),
+        "layout": "auto", "terminals": [
+            {**term, "name": "Follows", "cwd": str(proj)},
+            {**term, "name": "Custom", "cwd": str(custom)},
+            {**term, "name": "Idle", "cwd": str(proj), "running": False},
+            {"kind": "claude", "name": "Coder", "provider": "claude",
+             "pty": True, "cwd": str(proj), "running": True}]}]})
+    proj.parent.mkdir(parents=True)
+
+    win = create_main_window(store)
+    win.show(); pump(120)
+    ws = win.manager.workspaces[0]
+    by = {a.spec.name: a for a in ws.agents}
+    started = []
+    for a in ws.agents:
+        a.worker.start = (lambda a=a: started.append((a.spec.name,
+                                                      a.spec.cwd)))
+    looks = []
+    real_ta_isdir = terminal_agent.os.path.isdir
+
+    def ta_isdir(p):
+        looks.append(p)
+        return real_ta_isdir(p)
+    terminal_agent.os.path.isdir = ta_isdir
+    try:
+        win.autostart_active_workspace()
+    finally:
+        terminal_agent.os.path.isdir = real_ta_isdir
+    pump(150)
+    check("missing folder: the autostart right after the restore does not "
+          "look for each held folder again", looks == [], looks)
+    check("missing folder: the workspace keeps its configured folder",
+          ws.project_path == str(proj), ws.project_path)
+    check("missing folder: each agent keeps its own folder",
+          by["Follows"].spec.cwd == str(proj)
+          and by["Custom"].spec.cwd == str(custom)
+          and by["Coder"].spec.cwd == str(proj),
+          [a.spec.cwd for a in ws.agents])
+    check("missing folder: the launch restore starts nothing", started == [],
+          started)
+    check("missing folder: every agent is held for its folder",
+          all(a.folder_missing() for a in ws.agents),
+          [a.start_hold() for a in ws.agents])
+    held = by["Custom"].start_hold()
+    check("missing folder: the hold names the folder and what to do (a "
+          "line-mode card retries with Restart)",
+          str(custom) in held and "press Restart" in held, held)
+    check("missing folder: ...a terminal card with a key",
+          "press a key" in by["Coder"].start_hold(), by["Coder"].start_hold())
+    card = win._pages[ws.id].card_for(by["Coder"].id)
+    banner = card.overlay.text() if card is not None else ""
+    check("missing folder: a terminal card's stopped banner names the folder "
+          "(notices never reach it)", f"folder not found: {proj}" in banner,
+          banner)
+    check("missing folder: ...wrapped, with the whole reason as its tooltip",
+          card is not None and card.overlay.wordWrap()
+          and f"folder not found: {proj}" in card.overlay.toolTip())
+    by["Coder"].mark_asleep()
+    by["Coder"].start()
+    check("missing folder: a held start never stays under a sleep screen",
+          not by["Coder"].is_asleep() and started == [])
+    shown = "".join(t for _s, t in by["Follows"].log)
+    check("missing folder: the hold is shown on the card",
+          f"folder not found: {proj}" in shown, shown[-300:])
+    check("missing folder: ...once, though the autostart tried it too",
+          shown.count(f"folder not found: {proj}") == 1, shown[-300:])
+    check("missing folder: nothing recreated the project folder",
+          not proj.exists() and not custom.exists())
+    check("missing folder: the restore is audited",
+          "RESTORE-HOLD folder" in _session_log_text(store), "")
+
+    win._save_now()
+    saved = _json.loads((tmp / "s.json").read_text(encoding="utf-8"))
+    sw = saved["workspaces"][0]
+    st = {t["name"]: t for t in sw["terminals"]}
+    check("missing folder: a save keeps the configured paths",
+          sw["project_path"] == str(proj)
+          and st["Follows"]["cwd"] == str(proj)
+          and st["Custom"]["cwd"] == str(custom), sw)
+    check("missing folder: ...and keeps the held agents running",
+          st["Follows"]["running"] is True and st["Custom"]["running"] is True
+          and st["Coder"]["running"] is True, st)
+    check("missing folder: ...but not one that was stopped",
+          st["Idle"]["running"] is False, st["Idle"])
+    idle_log = "".join(t for _s, t in by["Idle"].log)
+    check("missing folder: a stopped line-mode card says why at restore "
+          "(no autostart tries it)", f"folder not found: {proj}" in idle_log
+          and "press Restart" in idle_log, idle_log[-300:])
+
+    # the drive comes back: the next start runs, in the configured folder
+    proj.mkdir()
+    old_recheck = terminal_agent.FOLDER_RECHECK_S
+    by["Follows"].start()
+    check("missing folder: a retry right away does not look again (no "
+          "isdir per keystroke)", started == [] and by["Follows"].folder_missing())
+    terminal_agent.FOLDER_RECHECK_S = 0.0
+    try:
+        # opening the workspace again retries what the launch held
+        other = win.manager.create_workspace("Other", str(tmp))
+        win.manager.set_active(other.id); pump(50)
+        win.manager.set_active(ws.id); pump(50)
+        switched = list(started)
+        by["Follows"].start()
+        by["Coder"].start()
+        by["Custom"].start()
+    finally:
+        terminal_agent.FOLDER_RECHECK_S = old_recheck
+    check("missing folder: opening the workspace again starts the held "
+          "agents whose folder is back", ("Follows", str(proj)) in switched
+          and ("Coder", str(proj)) in switched, switched)
+    check("missing folder: ...but not one the user left stopped",
+          not any(n == "Idle" for n, _c in switched), switched)
+    check("missing folder: once it is back the agent starts in it",
+          ("Follows", str(proj)) in started and ("Coder", str(proj)) in started,
+          started)
+    check("missing folder: ...and its hold is gone",
+          not by["Follows"].start_hold() and not by["Follows"].restore_held())
+    check("missing folder: a Claude agent gets the board once its folder is "
+          "back", any(".aihive" in d for d in by["Coder"].spec.extra_dirs),
+          by["Coder"].spec.extra_dirs)
+    check("missing folder: an agent whose folder is still away stays held",
+          not any(n == "Custom" for n, _c in started)
+          and by["Custom"].folder_missing())
+
+    # Change folder: an agent following the workspace moves with it, and
+    # its next start looks in the new folder at once
+    proj2 = tmp / "proj2"
+    proj2.mkdir()
+    shutil.rmtree(proj)
+    by["Idle"].spec.cwd = str(proj).replace(os.sep, "/").upper()
+    win.manager.set_workspace_path(ws.id, str(proj2))
+    by["Idle"].start()
+    check("missing folder: Change folder releases a held agent into the new "
+          "folder, whatever spelling its saved path has",
+          ("Idle", str(proj2)) in started, started)
+    win.close(); pump(150)
+
+    # a sleeping agent: one held for a lane repair keeps its sleep at
+    # launch (the repair's release then starts nothing), and one held for
+    # its folder is awake to show why but saves as asleep
+    lane_root = tmp / "lanes" / "a-1"
+    store2 = SessionStore(path=tmp / "s2.json")
+    store2.save({"version": 7, "active": "z", "workspaces": [{
+        "id": "z", "name": "Sleepy", "project_path": str(tmp),
+        "layout": "auto", "terminals": [
+            {"kind": "claude", "name": "LaneSleeper", "provider": "claude", "session_id": "11111111-1111-4111-8111-111111111111",
+             "pty": True, "cwd": str(lane_root), "running": True,
+             "asleep": True, "lane": {"root": str(lane_root),
+                                      "branch": "hive/a-1", "base": "main",
+                                      "repo": str(tmp / "norepo")}},
+            {"kind": "claude", "name": "FolderSleeper", "provider": "claude", "session_id": "22222222-2222-4222-8222-222222222222",
+             "pty": True, "cwd": str(tmp / "away2"), "running": True,
+             "asleep": True}]}]})
+    win = create_main_window(store2)
+    win.show(); pump(120)
+    win._sleep_idle = win._sleep_at_startup = True
+    zs = {a.spec.name: a for a in win.manager.workspaces[0].agents}
+    for a in zs.values():
+        a.worker.start = lambda: None
+    win.autostart_active_workspace()
+    pump(100)
+    check("missing folder: an agent held for its lane repair keeps its sleep",
+          zs["LaneSleeper"].is_asleep(), zs["LaneSleeper"].start_hold())
+    check("missing folder: one held for its folder is awake to show why",
+          not zs["FolderSleeper"].is_asleep()
+          and zs["FolderSleeper"].folder_missing())
+    win._save_now()
+    z = {t["name"]: t for t in _json.loads(
+        (tmp / "s2.json").read_text(encoding="utf-8"))["workspaces"][0][
+            "terminals"]}
+    check("missing folder: ...and still saves as asleep and running",
+          z["FolderSleeper"]["asleep"] is True
+          and z["FolderSleeper"]["running"] is True, z["FolderSleeper"])
+    check("missing folder: waking a held sleeper to type into it reports "
+          "that nothing started", win._wake_agent(zs["LaneSleeper"]) is False
+          and zs["LaneSleeper"].start_hold(), zs["LaneSleeper"].start_hold())
+    win.close(); pump(150)
+
+    # one look at a missing workspace folder per workspace, not per agent
+    import app.workspace_manager as wm_mod
+    gone_ws = tmp / "offline-share"
+    looks = []
+    real_isdir = os.path.isdir
+
+    def counting_isdir(p):
+        if (os.path.normcase(os.path.normpath(str(p)))
+                == os.path.normcase(str(gone_ws))):
+            looks.append(p)
+        return real_isdir(p)
+    wm_mod.os.path.isdir = counting_isdir
+    try:
+        mgr = WorkspaceManager()
+        mgr.load_session_dict({"version": 7, "workspaces": [{
+            "id": "o", "name": "Offline", "project_path": str(gone_ws),
+            "terminals": [{"kind": "claude", "name": f"C{i}",
+                           "provider": "claude", "pty": True,
+                           "cwd": str(gone_ws), "running": True}
+                          for i in range(4)] + [
+                {"kind": "openai", "name": f"X{i}", "provider": "openai",
+                 "pty": True, "cwd": str(tmp / f"xl{i}"), "running": True,
+                 "lane": {"root": str(tmp / f"xl{i}"), "branch": f"hive/x{i}",
+                          "base": "main", "repo": str(gone_ws)}}
+                for i in range(3)]}]})
+    finally:
+        wm_mod.os.path.isdir = real_isdir
+    check("missing folder: seven agents (three Codex lanes) in an offline "
+          "workspace cost a few looks, not one or more each",
+          len(looks) <= 2, len(looks))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # a record whose path was never set keeps today's default
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "e", "name": "Empty", "project_path": "", "terminals": [
+            {**term, "name": "NoCwd", "cwd": ""}]}]})
+    home = os.path.expanduser("~")
+    e = mgr.workspaces[0]
+    check("missing folder: a workspace with no path still defaults to ~",
+          e.project_path == home and e.agents[0].spec.cwd == home
+          and not e.agents[0].start_hold(),
+          (e.project_path, e.agents[0].spec.cwd))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # the workspace folder is away but a Claude agent's own folder is not:
+    # it starts, and it gets the board once the workspace is back
+    away = tmp / "away"
+    mine = tmp / "mine"
+    mine.mkdir()
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "a", "name": "Away", "project_path": str(away), "terminals": [
+            {"kind": "claude", "name": "Mine", "provider": "claude",
+             "pty": True, "cwd": str(mine), "running": True},
+            {"kind": "claude", "name": "Laner", "provider": "claude",
+             "pty": True, "cwd": str(tmp / "lanes" / "b-1"),
+             "lane": {"root": str(tmp / "lanes" / "b-1"),
+                      "branch": "hive/b-1", "base": "main",
+                      "repo": str(away)}}]}]})
+    laner = mgr.workspaces[0].agents[1]
+    check("missing folder: a laned Claude agent keeps its lane rules while "
+          "the workspace folder is away (the board waits)",
+          "Task done" in laner.spec.system_prompt
+          and not laner.spec.extra_dirs, laner.spec.system_prompt[:200])
+    own = mgr.workspaces[0].agents[0]
+    own.worker.start = lambda: None
+    check("missing folder: an agent whose own folder is there is not held, "
+          "and has no board yet", not own.start_hold()
+          and not own.spec.extra_dirs and not away.exists())
+    away.mkdir()
+    own.start()
+    check("missing folder: ...its next start gives it the board",
+          own.spec.extra_dirs == [str(away / ".aihive")], own.spec.extra_dirs)
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # agents with folders of their own starting in a row while the
+    # workspace folder is away: one look at it, not one per start
+    away3 = tmp / "away3"
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "r", "name": "Row", "project_path": str(away3), "terminals": [
+            {"kind": "claude", "name": f"R{i}", "provider": "claude",
+             "pty": True, "cwd": str(mine), "running": True}
+            for i in range(3)]}]})
+    row = mgr.workspaces[0].agents
+    for a in row:
+        a.worker.start = lambda: None
+    board_looks = []
+    real_isdir = os.path.isdir
+
+    def away3_isdir(p):
+        if (os.path.normcase(os.path.normpath(str(p)))
+                == os.path.normcase(str(away3))):
+            board_looks.append(p)
+        return real_isdir(p)
+    wm_mod.os.path.isdir = away3_isdir
+    try:
+        for a in row:
+            a.start()
+    finally:
+        wm_mod.os.path.isdir = real_isdir
+    check("missing folder: three starts in a row look for the away "
+          "workspace folder once", len(board_looks) == 1, len(board_looks))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # a look that outlasts the recheck interval (a dead share): the
+    # interval runs from its end, so keys queued meanwhile don't each look
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "s", "name": "Slow", "project_path": str(tmp), "terminals": [
+            {**term, "name": "Slow", "cwd": str(tmp / "slow-share")}]}]})
+    slow = mgr.workspaces[0].agents[0]
+    clock = [time.monotonic() + 100.0]
+    slow_looks = []
+
+    def slow_isdir(p):
+        slow_looks.append(p)
+        clock[0] += 2 * terminal_agent.FOLDER_RECHECK_S
+        return False
+
+    class _Clock:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def monotonic():
+            return clock[0]
+    real_time = terminal_agent.time
+    terminal_agent.time = _Clock()
+    terminal_agent.os.path.isdir = slow_isdir
+    try:
+        slow.start()
+        slow.start()
+    finally:
+        terminal_agent.os.path.isdir = real_isdir
+        terminal_agent.time = real_time
+    check("missing folder: a slow look starts the recheck interval when it "
+          "ends", len(slow_looks) == 1, len(slow_looks))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+    app.processEvents()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _session_log_text(store) -> str:
+    """The store's audit log (its path with .log), or "" when there is
+    none."""
+    try:
+        return Path(store.path).with_suffix(".log").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def test_transcript_backups():
     """AI Hive snapshots each pinned agent's Claude transcript on app start
     and close. The high-water copy (<id>.max.jsonl) is never replaced by

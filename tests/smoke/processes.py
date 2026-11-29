@@ -2144,3 +2144,36 @@ def test_windowless_console():
           same == "True", out)
     check("console: a second call leaves the console alone",
           again == "existing", out)
+
+
+def test_piped_worker_missing_cwd_fails():
+    """A piped (line-mode) spec whose folder is set but missing fails its
+    start with a message naming the folder. It used to start anyway with
+    no working directory, so the child ran in AI Hive's own folder."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import (AgentKind, ProcessWorker, WorkerState,
+                                    build_spec)
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-piped-cwd-"))
+    gone = tmp / "gone"
+    spec = build_spec(AgentKind.CMD, "Piped", cwd=str(gone), pty=False)
+    worker = ProcessWorker(spec)
+    worker._queued_lines.append("typed during a restart")
+    failures, started = [], []
+    worker.failed.connect(failures.append)
+    worker.started.connect(started.append)
+    worker.start()
+    app.processEvents()
+    check("piped-cwd: a missing folder fails the start",
+          worker.state is WorkerState.DEAD and len(failures) == 1, failures)
+    check("piped-cwd: ...naming the folder",
+          bool(failures) and str(gone) in failures[0], failures)
+    check("piped-cwd: lines queued for the failed start are dropped",
+          worker._queued_lines == [], worker._queued_lines)
+    check("piped-cwd: ...and no child ran anywhere",
+          started == [] and worker.process() is None and worker.pid() is None)
+    worker.dispose()
+    worker.deleteLater()
+    app.processEvents()
+    shutil.rmtree(tmp, ignore_errors=True)

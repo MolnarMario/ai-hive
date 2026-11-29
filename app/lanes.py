@@ -534,11 +534,63 @@ def _git_or_fail(args: list, cwd: str, timeout: float = WRITE_TIMEOUT) -> str:
     return r.out
 
 
-def _is_worktree(root: str) -> bool:
+def _same_dir(a: str, b: str) -> bool:
+    """Two spellings of one folder: equal once normalized, or the same
+    file on disk (a junction, a subst drive or a short name in one of them).
+    Without the second test a lane reached through a junction would read as
+    another repository's and never be repaired or started again."""
+    if not a or not b:
+        return False
+    if _norm(a) == _norm(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _is_worktree(root: str, repo: str) -> bool:
+    """`root` is a checkout of `repo`: its own top folder, with `repo`'s
+    git common dir. The shape alone (a `.git` and a matching toplevel) also
+    passed a standalone repository made at a kept lane path, and the old
+    agent then resumed its lane conversation inside it while repair linked
+    the shared junctions there. Repair, status, removal and the poll all go
+    through here. One git call: the common dir comes with the toplevel, and
+    `repo`'s is read from its files, with git asked only on a mismatch."""
     if not os.path.isdir(root) or not os.path.exists(os.path.join(root, ".git")):
         return False
-    r = git(["rev-parse", "--show-toplevel"], root)
-    return r.ok and same_path(r.out, root)
+    r = git(["rev-parse", "--path-format=absolute", "--show-toplevel",
+             "--git-common-dir"], root)
+    # git's own delimiter only: splitlines() also splits on U+2028 and the
+    # like, which a Windows folder name may hold
+    lines = [ln.rstrip("\r") for ln in r.out.split("\n")] if r.ok else []
+    if len(lines) < 2 or not same_path(lines[0], root):
+        return False
+    mine = lines[1]
+    return (_same_dir(mine, read_common_dir(repo))
+            or _same_dir(mine, common_dir(repo)))
+
+
+def _foreign_checkout(root: str, repo: str) -> bool:
+    """`root` is a git checkout whose git dir exists and is not `repo`'s
+    (a standalone repository made at the lane path), as opposed to a broken
+    or pruned worktree of `repo` itself."""
+    if not os.path.exists(os.path.join(root, ".git")):
+        return False
+    mine = read_common_dir(root)
+    return os.path.isdir(mine) and not _same_dir(mine, read_common_dir(repo))
+
+
+def lane_folder_matches(lane: dict) -> bool:
+    """The restore's identity check, on the GUI thread, so without git
+    (`read_common_dir`): the folder at the lane's root is a checkout of the
+    lane's repository. False when it has no `.git`, when either common dir
+    can't be read, or when they differ. False only costs a repair on the
+    lane queue, where `_is_worktree` asks git and passes an intact lane."""
+    root, repo = lane.get("root") or "", lane.get("repo") or ""
+    if not root or not os.path.exists(os.path.join(root, ".git")):
+        return False
+    return _same_dir(read_common_dir(root), read_common_dir(repo))
 
 
 def create_lane(lane: dict, cwd: str = "") -> dict:
@@ -630,7 +682,7 @@ def repair_lane(lane: dict) -> tuple:
         raise LaneError("missing", f"the repository {repo} is gone")
     git(["worktree", "prune"], repo, WRITE_TIMEOUT)
     base = lane.get("base") or default_base(repo)
-    if _is_worktree(root):
+    if _is_worktree(root, repo):
         _drop_base_upstream(repo, branch, base)
         link_junctions(repo, root)
         ensure_exclude(repo)
@@ -638,6 +690,11 @@ def repair_lane(lane: dict) -> tuple:
     if os.path.lexists(root):
         if os.path.isdir(root) and not os.listdir(root):
             os.rmdir(root)
+        elif _foreign_checkout(root, repo):
+            # left exactly as it is, and the agent stays held
+            raise LaneError("exists",
+                            f"the folder at {root} belongs to another "
+                            f"repository, so it was left alone")
         else:
             raise LaneError("exists",
                             f"{root} exists but is not this lane's worktree")
@@ -730,7 +787,18 @@ def lane_status(lane: dict) -> LaneStatus:
     root, branch, repo = lane["root"], lane["branch"], lane["repo"]
     base = lane.get("base") or default_base(repo)
     base_ref = start_ref(repo, base)
-    if not _is_worktree(root):
+    present = _is_worktree(root, repo)      # once: both decisions read it
+    if not present and _foreign_checkout(root, repo):
+        # another repository at the lane path: the lane may only have moved
+        # (`git worktree move`), so it is not "missing" and nothing may
+        # retire it, or the branch it has checked out would be deleted
+        raise LaneError("exists", f"the folder at {root} belongs to another "
+                                  f"repository")
+    if not present and lane_folder_matches(lane):
+        # this lane's own checkout by its files, but git could not read it
+        # (a timeout, a lock, a move in progress): unknown, never "missing"
+        raise LaneError("git", f"could not read the lane at {root}")
+    if not present:
         r = git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
                 repo)
         head = r.out if r.ok else ""
@@ -1321,7 +1389,7 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
                     root=root, base=lane.get("base") or "",
                     role=entry.get("role", ""), read_at=time.time())
     try:
-        if not _is_worktree(root):
+        if not _is_worktree(root, repo):
             snap.exists = False
             return snap
         snap.base = snap.base or default_base(repo)
