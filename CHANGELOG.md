@@ -8,6 +8,21 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.61.0
+
+- A damaged or hand-edited session file no longer stops AI Hive from
+  opening. The bad file is kept as session.json.bak, your previous save is
+  restored with a notice, and that copy is also kept as
+  session.json.1.keep so later saves can't replace it.
+- Any error while AI Hive starts now shows a message naming the log file
+  with the details, instead of AI Hive silently not opening. A missing
+  Python package comes with the pip command that installs it.
+- If installing an update's Python packages fails or is cut off, the next
+  launch offers to install them before it loads the new code.
+- An update never overwrites a local file it would start tracking, even a
+  gitignored one. It names the file instead.
+- The update dialog installs exactly the version its check showed.
+
 ## 0.60.7
 
 - Code reviews now use GPT-6.2-Sol at high effort instead of GPT-6-Luna.

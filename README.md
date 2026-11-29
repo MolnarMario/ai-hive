@@ -270,7 +270,10 @@ offers to wait for working agents first.
 
 It only ever fast-forwards `main`. A clone that is on another branch, has
 local changes to tracked files or has local commits is left alone, and the
-button says why. By hand:
+button says why. An update never replaces a local file it would start
+tracking, even a gitignored one; it names the file instead. If installing
+an update's Python packages fails or is cut off, the next launch offers to
+install them before it loads the new code. By hand:
 
 ```powershell
 git pull --ff-only
@@ -357,7 +360,11 @@ Each of these has a regression test:
 - A save is never silent. Skipped and failed saves leave a line in
   `session.log`, and one broken agent can't stop the rest from saving.
 - Saves are atomic (temp file, then rename). A file that fails to load is
-  kept as `.json.bak`, never deleted.
+  kept as `.json.bak`, never deleted, and the previous save
+  (`session.json.1`) is restored with a notice. That copy is first kept
+  as `session.json.1.keep`, so later saves can't rotate it away.
+- Any error while AI Hive starts shows a message with the log file that
+  holds the details, never a silent exit.
 - A kernel mutex lets only one copy run, and fails closed.
 - Pinned agents resume with `--resume <id>`, never `--continue`, so two
   agents in one folder can't race for the same conversation.
@@ -377,7 +384,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-5009 checks drive the real app headlessly with real child processes, in up
+5062 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
