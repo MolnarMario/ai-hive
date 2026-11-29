@@ -90,6 +90,22 @@ CLAUDE_MODELS = (
 )
 CLAUDE_EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
 
+# Codex CLI's picker-visible catalog as of 2026-11-28. Used before Codex has
+# written a usable local catalog.
+CODEX_MODELS = (
+    ("Default", ""),
+    ("GPT-6.2-Sol", "gpt-6.2-sol"),
+    ("GPT-6.2-Astra", "gpt-6.2-astra"),
+    ("GPT-6.1 Terra", "gpt-6.1-terra"),
+    ("GPT-6.1-Sol", "gpt-6.1-sol"),
+    ("GPT-6-Astra", "gpt-6-astra"),
+    ("GPT-6-Sol", "gpt-6-sol"),
+    ("GPT-6-Luna", "gpt-6-luna"),
+    ("GPT-5.6-Sol", "gpt-5.6-sol"),
+    ("GPT-5.6-Terra", "gpt-5.6-terra"),
+    ("GPT-5.6-Luna", "gpt-5.6-luna"),
+)
+
 GEMINI_MODELS = (
     ("Default", ""),
     ("Gemini 3.8 Flash (High)", "Gemini 3.8 Flash (High)"),
@@ -201,14 +217,7 @@ PROVIDERS: dict[str, Provider] = {
         note="Anthropic Claude Code: full interactive agent."),
     "openai": Provider(
         key="openai", display="OpenAI (Codex CLI)", exe_names=("codex",),
-        models=(("Default", ""),
-                # Keep the moving flagship on its stable alias.  The OpenAI
-                # model registry currently maps gpt-5.6 to GPT-5.6 Sol; using
-                # the alias lets a new Codex terminal follow that update.
-                ("GPT-5.6 (Sol)", "gpt-5.6"),
-                ("GPT-5.6 Terra", "gpt-5.6-terra"),
-                ("GPT-5.6 Luna", "gpt-5.6-luna"),
-                ("GPT-5.5", "gpt-5.5")),
+        models=CODEX_MODELS,
         base_cmd="codex", model_flag="--model {model}",
         note="Requires the OpenAI Codex CLI (`codex`) on PATH."),
     "gemini": Provider(
@@ -480,6 +489,35 @@ def _json_file(path: str) -> dict:
         data = {}
     _JSON_CACHE[path] = (st.st_mtime, st.st_size, data)
     return data
+
+
+def codex_available_models(codex_home: str) -> tuple[tuple[str, str], ...]:
+    """Use the CLI's last cached picker catalog, ordered by its priority."""
+    models = _json_file(os.path.join(codex_home, "models_cache.json")).get("models")
+    if not isinstance(models, list):
+        return CODEX_MODELS
+
+    entries = {}
+    for model in models:
+        if not isinstance(model, dict) or model.get("visibility") != "list":
+            continue
+        slug = model.get("slug")
+        # The ID becomes a command-line argument, including through .cmd shims.
+        if (not isinstance(slug, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", slug)):
+            continue
+        label = model.get("display_name")
+        label = label.strip() if isinstance(label, str) else ""
+        priority = model.get("priority")
+        if type(priority) is not int:
+            priority = float("inf")
+        entries.setdefault(slug, (priority, label or slug))
+
+    if not entries:
+        return CODEX_MODELS
+    ordered = sorted(entries.items(), key=lambda item: item[1][0])
+    return (("Default", ""),) + tuple(
+        (label, slug) for slug, (_, label) in ordered)
 
 
 def gemini_user_default_settings() -> dict:

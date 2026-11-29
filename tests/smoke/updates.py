@@ -73,6 +73,7 @@ def test_self_update():
     def make_repo(installed, changelog_text=log):
         d = Path(tempfile.mkdtemp(prefix="ai-hive-selfupd-"))
         (d / "app").mkdir()
+        (d / ".git").mkdir()    # where the pending-install marker goes
         (d / "app" / "__init__.py").write_text(
             f'__version__ = "{installed}"\n', encoding="utf-8")
         (d / "CHANGELOG.md").write_text(changelog_text, encoding="utf-8")
@@ -209,7 +210,8 @@ def test_self_update():
     merges = [c for c in g.calls if c[0] == "git" and c[3] == "merge"]
     check("self-update: apply is one fast-forward-only merge of origin/main",
           r.ok and merges == [["git", "-C", g.repo, "merge", "--ff-only",
-                               "--quiet", "origin/main"]], (r, merges))
+                               "--no-overwrite-ignore", "--quiet",
+                               "origin/main"]], (r, merges))
     check("self-update: apply reports the new version and asks for a restart",
           r.version == "0.4.0" and "Restart AI Hive" in r.detail
           and not r.deps_changed
@@ -242,6 +244,61 @@ def test_self_update():
     check("self-update: audit lines name the outcome",
           self_update.audit_line(r).startswith("SELF-UPDATE apply ok=False")
           and "status=update_available" in self_update.audit_line(c))
+
+    # --- the pending-install marker (review finding #5) -------------------
+    def marked_repo():
+        return make_repo("0.3.0")
+
+    def marker_of(d):
+        return self_update.read_pending_install(str(d))
+
+    d = marked_repo()
+    g = FakeGit(str(d), deps_changed=True, pip_rc=1)
+    r = self_update.apply(g, g.repo, python="py.exe")
+    merges = [c for c in g.calls if c[0] == "git" and c[3] == "merge"]
+    check("pending-install: a failed pip leaves the marker on disk, naming "
+          "the commits",
+          r.ok and not r.deps_ok and marker_of(d).get("to") == "abc123"
+          and marker_of(d).get("from") == "abc123"
+          and marker_of(d).get("time")
+          and (d / ".git" / self_update.PENDING_MARKER).is_file(),
+          marker_of(d))
+    check("pending-install: ...and the merge moved to exactly that commit",
+          merges and merges[0][-1] == "abc123", merges)
+    d = marked_repo()
+    g = FakeGit(str(d), deps_changed=True, pip_rc=0)
+    r = self_update.apply(g, g.repo, python="py.exe")
+    check("pending-install: a successful pip clears it",
+          r.ok and r.deps_ok and marker_of(d) == {}, marker_of(d))
+    d = marked_repo()
+    g = FakeGit(str(d), deps_changed=True, merge_rc=1)
+    r = self_update.apply(g, g.repo, python="py.exe")
+    check("pending-install: a refused merge leaves no marker",
+          not r.ok and marker_of(d) == {}
+          and not any(c[0] == "py.exe" for c in g.calls), marker_of(d))
+    d = marked_repo()
+    g = FakeGit(str(d))
+    r = self_update.apply(g, g.repo, python="py.exe")
+    check("pending-install: an update with the same requirements writes none",
+          r.ok and marker_of(d) == {}
+          and not (d / ".git" / self_update.PENDING_MARKER).exists())
+
+    # --- a file in the way of the merge (review finding #2) ---------------
+    out = ("error: The following untracked working tree files would be "
+           "overwritten by merge:\n\tlocal.cfg\n\ttools/x.ini\nPlease move "
+           "or remove them before you merge.\nAborting\n")
+    text = self_update.merge_error(1, out)
+    check("self-update: a merge refused over local files names them and "
+          "says what to do",
+          "local.cfg" in text and "tools/x.ini" in text
+          and "Move those files" in text and "update again" in text
+          and "—" not in text, text)
+    many = self_update.merge_error(1, "error: x would be overwritten by "
+                                      "merge:\n\ta\n\tb\n\tc\n\td\n\te\n")
+    check("self-update: ...a long list is shortened",
+          "a, b, c and 2 more" in many, many)
+    check("self-update: ...and any other refusal keeps the git message",
+          "fatal: boom" in self_update.merge_error(128, "fatal: boom\n"))
 
     class MovingGit(FakeGit):
         """origin/main moves after every look, as when an agent's fetch
@@ -295,6 +352,34 @@ def test_self_update():
           r.ok and r.deps_changed and not r.deps_ok
           and not any(c[0] == "py.exe" for c in g.calls)
           and "pip install -r requirements.txt" in r.detail, (r, g.calls))
+
+    # the dialog installs the commit it showed, even after origin/main moved
+    # (review finding #12)
+    from app.widgets.self_update_dialog import SelfUpdateDialog
+    mg = MovingGit(str(make_repo("0.3.0")))
+    shown = self_update.check(mg, mg.repo, running="0.3.0")
+    dlg = SelfUpdateDialog(shown, runner=mg, repo=mg.repo)
+    dlg.update_btn.click()
+    wait_until(lambda: dlg._result is not None)
+    pinned = [cl[-1] for cl in mg.calls if cl[0] == "git" and cl[3] == "merge"]
+    check("self-update: the dialog merges the commit its check showed, not "
+          "where origin/main points by then",
+          shown.commit == "sha1" and pinned == ["sha1"]
+          and dlg._result is not None and dlg._result.ok, (pinned, shown))
+    dlg.close()
+    g = FakeGit(str(make_repo("0.3.0")))
+    shown = self_update.check(g, g.repo, running="0.3.0")
+    shown.commit = ""
+    dlg = SelfUpdateDialog(shown, runner=g, repo=g.repo)
+    g.calls.clear()
+    dlg.update_btn.click()
+    pump(30)
+    check("self-update: ...and a check without a commit is refused with a "
+          "request to check again, never merged from origin/main",
+          g.calls == [] and dlg._result is not None and not dlg._result.ok
+          and "check for updates again" in dlg.body_label.text(),
+          (g.calls, dlg.body_label.text()))
+    dlg.close()
 
     g = FakeGit(str(make_repo("0.3.0")))
     found, applied = self_update.background_update(g, g.repo, "0.3.0",
@@ -2174,6 +2259,166 @@ def test_background_update():
     check("bg-update: an unreachable GitHub is an error and changes nothing",
           found.status is Status.ERROR and "Checking GitHub" in found.detail
           and applied is None and version(user) == "0.1.0", found)
+
+    # a gitignored local file that the update starts tracking is refused,
+    # not overwritten (review finding #2; plain --ff-only replaces it)
+    _, user, dev = setup("ignored")
+    commit(dev, ".gitignore", "local.cfg\n", "ignore local.cfg")
+    git(dev, "push", "-q", "origin", "main")
+    git(user, "pull", "-q", "--ff-only")
+    write(user, "local.cfg", "mine\n")
+    write(dev, "local.cfg", "theirs\n")
+    git(dev, "add", "-f", "local.cfg")
+    git(dev, "commit", "-q", "-m", "track local.cfg")
+    merge_new_version(dev)
+    found, applied = self_update.background_update(run, str(user), "0.1.0")
+    check("bg-update: an update that would replace an ignored local file is "
+          "refused, names it, and the file is untouched",
+          applied is not None and not applied.ok
+          and "local.cfg" in applied.detail and "Move" in applied.detail
+          and (user / "local.cfg").read_text(encoding="utf-8") == "mine\n"
+          and version(user) == "0.1.0", applied)
+
+    # the commit the dialog showed is the commit installed, even when an
+    # agent's fetch moved origin/main in between (review finding #12)
+    _, user, dev = setup("moved")
+    merge_new_version(dev)
+    shown = self_update.check(run, str(user), "0.1.0")
+    commit(dev, "notes.txt", "a\nlater\n", "later")
+    git(dev, "push", "-q", "origin", "main")
+    git(user, "fetch", "-q", "origin", "main")
+    applied = self_update.apply(run, str(user), target=shown.commit)
+    check("bg-update: apply with the checked commit installs exactly it",
+          applied.ok and shown.commit
+          and git(user, "rev-parse", "HEAD") == shown.commit
+          and git(user, "rev-parse", "origin/main") != shown.commit,
+          (applied, shown.commit))
+
+    # --- an interrupted package install (review finding #5) ---------------
+    import main as main_mod
+    check("pending-install: main.py and the updater name the same marker",
+          main_mod._PENDING_MARKER == self_update.PENDING_MARKER)
+    pips = []
+
+    def pip_rc(rc):
+        def runner(argv, timeout=0):
+            if argv[0] != "git":
+                pips.append(list(argv))
+                return rc, "pip says no"
+            return run(argv, timeout)
+        return runner
+
+    _, user, dev = setup("pip-fails")
+    commit(dev, "requirements.txt", "pyte>=0.8\nnewdep>=1\n", "deps: newdep")
+    merge_new_version(dev)
+    failing = pip_rc(1)
+    shown = self_update.check(failing, str(user), "0.1.0")
+    applied = self_update.apply(failing, str(user), python="py.exe",
+                                target=shown.commit)
+    head = git(user, "rev-parse", "HEAD")
+    marker = self_update.read_pending_install(str(user))
+    check("pending-install: a failed pip after a real merge leaves the "
+          "marker in .git, pointing at the new HEAD",
+          applied.ok and not applied.deps_ok and pips
+          and marker.get("to") == head == shown.commit
+          and (user / ".git" / self_update.PENDING_MARKER).is_file()
+          and git(user, "status", "--porcelain") == "", (applied, marker))
+    check("pending-install: main.py reads HEAD without git, the same commit",
+          main_mod._resolve_head(str(user)) == head
+          and main_mod._git_dir(str(user)) == self_update.git_dir(str(user)))
+    git(user, "pack-refs", "--all")
+    check("pending-install: ...also from packed-refs",
+          not (user / ".git" / "refs" / "heads" / "main").exists()
+          and main_mod._resolve_head(str(user)) == head)
+    audits = []
+    found_marker = main_mod._pending_install(str(user), audits.append)
+    check("pending-install: the next launch finds it",
+          found_marker is not None and found_marker.get("to") == head,
+          found_marker)
+    ran = []
+    outcome = main_mod._retry_pending_install(
+        str(user), found_marker, audits.append, ask=lambda text: "install",
+        run=lambda argv, repo: ran.append(argv) or 1)
+    check("pending-install: a retry that fails keeps the marker",
+          outcome == "failed" and ran and ran[0][1:4] == ["-m", "pip",
+                                                         "install"]
+          and ran[0][-1] == os.path.join(str(user), "requirements.txt")
+          and self_update.read_pending_install(str(user)), (outcome, ran))
+    outcome = main_mod._retry_pending_install(
+        str(user), found_marker, audits.append, ask=lambda text: "skip",
+        run=lambda argv, repo: ran.append(argv) or 0)
+    check("pending-install: choosing No starts without pip and keeps it",
+          outcome == "skipped" and len(ran) == 1
+          and self_update.read_pending_install(str(user)), outcome)
+    outcome = main_mod._retry_pending_install(
+        str(user), found_marker, audits.append, ask=lambda text: "install",
+        run=lambda argv, repo: 0)
+    check("pending-install: a later successful pip clears the marker",
+          outcome == "installed"
+          and self_update.read_pending_install(str(user)) == {}
+          and main_mod._pending_install(str(user), audits.append) is None
+          and any("pip ok" in a for a in audits), (outcome, audits))
+
+    self_update.write_pending_install(str(user), head, "0" * 40)
+    stale_runs = []
+    stale = main_mod._pending_install(str(user), audits.append)
+    check("pending-install: a marker whose commit is not HEAD is discarded "
+          "at launch, with an audit line and no pip",
+          stale is None and stale_runs == []
+          and not (user / ".git" / self_update.PENDING_MARKER).exists()
+          and any(a.startswith("UPDATE-PENDING discard") for a in audits),
+          audits)
+    venv_py = user / ".venv" / "Scripts" / "python.exe"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_bytes(b"")
+    check("pending-install: pip runs in the checkout's own venv, whatever "
+          "python opened main.py",
+          main_mod._pip_argv(str(user))[0] == str(venv_py))
+    (user / ".git" / self_update.PENDING_MARKER).write_text(
+        "{not json", encoding="utf-8")
+    check("pending-install: ...and so is an unreadable one",
+          main_mod._pending_install(str(user), audits.append) is None
+          and not (user / ".git" / self_update.PENDING_MARKER).exists())
+
+    # the launch judges a marker only once it owns the mutex: a running AI
+    # Hive writes it just before its merge moves HEAD
+    seen = []
+    real_claim, real_audit = main_mod._claim_instance, main_mod._startup_audit
+    main_mod._claim_instance = lambda argv: seen.append(
+        self_update.read_pending_install(str(user)).get("to")) or "held"
+    main_mod._startup_audit = audits.append
+    try:
+        nothing = main_mod._settle_pending_install(str(user))
+        self_update.write_pending_install(str(user), head, "1" * 40)
+        held = main_mod._settle_pending_install(str(user))
+    finally:
+        main_mod._claim_instance = real_claim
+        main_mod._startup_audit = real_audit
+    check("pending-install: with no marker the launch claims nothing early; "
+          "with one it claims the mutex before it discards a stale marker",
+          nothing is None and held == "held" and seen == ["1" * 40]
+          and self_update.read_pending_install(str(user)) == {},
+          (nothing, held, seen))
+    src = (ROOT / "main.py").read_text(encoding="utf-8")
+    check("pending-install: main.py settles it before importing Qt or the "
+          "app",
+          0 < src.index("_EARLY_GUARD = _settle_pending_install(")
+          < src.index("from PySide6.QtCore import Qt")
+          < src.index("from app import custom_fonts"))
+
+    _, user, dev = setup("pip-refused-merge")
+    commit(dev, "requirements.txt", "pyte>=0.8\nnewdep>=1\n", "deps: newdep")
+    commit(dev, "extra.txt", "theirs\n", "extra")
+    merge_new_version(dev)
+    write(user, "extra.txt", "mine\n")
+    shown = self_update.check(failing, str(user), "0.1.0")
+    pips.clear()
+    applied = self_update.apply(failing, str(user), python="py.exe",
+                                target=shown.commit)
+    check("pending-install: a refused merge leaves no marker and runs no pip",
+          not applied.ok and "extra.txt" in applied.detail and pips == []
+          and self_update.read_pending_install(str(user)) == {}
+          and version(user) == "0.1.0", applied)
     shutil.rmtree(root, ignore_errors=True)
 
     src = (ROOT / "main.py").read_text(encoding="utf-8")
@@ -2193,6 +2438,92 @@ def test_background_update():
     factory = src.split("def create_main_window(", 1)[1].split("\ndef ")[0]
     check("bg-update: the factory the suite shares never starts it",
           "start_app_update_checks" not in factory)
+
+
+def test_startup_guard():
+    """Any exception while AI Hive starts shows a message (it runs under
+    pythonw, where an uncaught one exits with no window and no trace). The
+    message builder and the failure path are tested directly: launching
+    main.py would take the single-instance mutex and start the real app."""
+    import contextlib
+    import io
+    import main as main_mod
+
+    missing = ModuleNotFoundError("No module named 'tzdata'", name="tzdata")
+    check("startup-guard: a third-party import failure reads as a missing "
+          "package, an app or stdlib one does not",
+          main_mod._is_missing_package(missing)
+          and main_mod._is_missing_package(
+              ImportError("cannot import name 'X'", name="PySide6.QtCore"))
+          and not main_mod._is_missing_package(
+              ModuleNotFoundError("x", name="app.widgets.gone"))
+          and not main_mod._is_missing_package(
+              ModuleNotFoundError("x", name="json"))
+          and not main_mod._is_missing_package(ValueError("x")))
+    text = main_mod._startup_failure_message(missing, r"C:\logs\startup.log")
+    check("startup-guard: the message names the error, the exact pip "
+          "command and the log file",
+          "ModuleNotFoundError: No module named 'tzdata'" in text
+          and ".venv\\Scripts\\python.exe -m pip install -r requirements.txt"
+          in text and r"C:\logs\startup.log" in text
+          and "\u2014" not in text, text)
+    other = main_mod._startup_failure_message(KeyError("ui"), "")
+    check("startup-guard: any other error names itself, without the pip "
+          "advice", "KeyError" in other and "pip" not in other, other)
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-startup-guard-"))
+    try:
+        raise RuntimeError("boom at startup")
+    except RuntimeError as e:
+        exc = e
+    old = os.environ.get("AI_HIVE_NO_MSGBOX")
+    os.environ["AI_HIVE_NO_MSGBOX"] = "1"
+    err = io.StringIO()
+    code = None
+    try:
+        with contextlib.redirect_stderr(err):
+            main_mod._startup_failed(exc, str(tmp))
+    except SystemExit as e:
+        code = e.code
+    finally:
+        if old is None:
+            os.environ.pop("AI_HIVE_NO_MSGBOX", None)
+        else:
+            os.environ["AI_HIVE_NO_MSGBOX"] = old
+    os.environ["AI_HIVE_NO_MSGBOX"] = "1"
+    try:
+        unasked = main_mod._ask_pending_install("install?")
+    finally:
+        if old is None:
+            os.environ.pop("AI_HIVE_NO_MSGBOX", None)
+        else:
+            os.environ["AI_HIVE_NO_MSGBOX"] = old
+    check("startup-guard: with no prompt to ask in, a pending install is "
+          "never run unasked", unasked == "skip", unasked)
+    log = tmp / "startup-error.log"
+    body = log.read_text(encoding="utf-8") if log.is_file() else ""
+    check("startup-guard: a failure exits 1 with the message and writes the "
+          "traceback to the log it names",
+          code == 1 and "RuntimeError: boom at startup" in err.getvalue()
+          and str(log) in err.getvalue() and "Traceback" in body
+          and "boom at startup" in body, (code, err.getvalue(), body))
+
+    src = (ROOT / "main.py").read_text(encoding="utf-8")
+    body_src = src.split("\ndef main() -> int:", 1)[1].split("\ndef ", 1)[0]
+    imports = src.split("from app import custom_fonts", 1)
+    check("startup-guard: main() and the app imports report through "
+          "_startup_failed, catching Exception (SystemExit passes)",
+          body_src.lstrip().splitlines()[1].strip() == "try:"
+          and "except Exception as e:\n        _startup_failed(e)" in body_src
+          and imports[0].rstrip().endswith("try:")
+          and "_startup_failed(e)" in imports[1].split("_STARTUP_IMPORTS_S")[0]
+          and "except BaseException" not in src)
+    qt = src.split("from PySide6.QtCore import Qt", 1)[1].split("\ndef ")[0]
+    check("startup-guard: a broken (not missing) PySide6 is reported with "
+          "its error and traceback too",
+          "except Exception as e:" in qt and "_startup_failed(e)" in qt
+          and "ModuleNotFoundError" in qt and "is not installed" in qt)
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_restart_to_update():
