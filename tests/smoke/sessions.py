@@ -409,10 +409,12 @@ def test_restore_missing_folders():
     proj2 = tmp / "proj2"
     proj2.mkdir()
     shutil.rmtree(proj)
+    by["Idle"].spec.cwd = str(proj).replace(os.sep, "/").upper()
     win.manager.set_workspace_path(ws.id, str(proj2))
     by["Idle"].start()
     check("missing folder: Change folder releases a held agent into the new "
-          "folder", ("Idle", str(proj2)) in started, started)
+          "folder, whatever spelling its saved path has",
+          ("Idle", str(proj2)) in started, started)
     win.close(); pump(150)
 
     # a sleeping agent: one held for a lane repair keeps its sleep at
@@ -475,11 +477,17 @@ def test_restore_missing_folders():
             "terminals": [{"kind": "claude", "name": f"C{i}",
                            "provider": "claude", "pty": True,
                            "cwd": str(gone_ws), "running": True}
-                          for i in range(4)]}]})
+                          for i in range(4)] + [
+                {"kind": "openai", "name": f"X{i}", "provider": "openai",
+                 "pty": True, "cwd": str(tmp / f"xl{i}"), "running": True,
+                 "lane": {"root": str(tmp / f"xl{i}"), "branch": f"hive/x{i}",
+                          "base": "main", "repo": str(gone_ws)}}
+                for i in range(3)]}]})
     finally:
         wm_mod.os.path.isdir = real_isdir
-    check("missing folder: four agents in an offline workspace cost a few "
-          "looks, not one or more each", len(looks) <= 2, len(looks))
+    check("missing folder: seven agents (three Codex lanes) in an offline "
+          "workspace cost a few looks, not one or more each",
+          len(looks) <= 2, len(looks))
     for w in list(mgr.workspaces):
         mgr.remove_workspace(w.id)
 

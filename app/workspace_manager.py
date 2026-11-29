@@ -280,7 +280,10 @@ class WorkspaceManager(QObject):
         # cwds), and re-inject coordination so Claude flags/system-prompt track
         # the new board. Takes effect on the next (re)start of each agent.
         for agent in ws.agents:
-            if agent.spec.cwd == old_path:
+            # the restore takes D:\Proj and d:/proj for one folder, so Change
+            # folder must too, or a held agent stays on the moved one
+            if not agent.spec.lane and lanes.same_path(agent.spec.cwd,
+                                                       old_path):
                 agent.spec.cwd = path
             self._apply_coordination(ws, agent)
         self.workspacePathChanged.emit(ws_id, path)
@@ -1053,7 +1056,9 @@ class WorkspaceManager(QObject):
             if agent.spec.lane and ws.board is not None:
                 # the text only names the roster's path, so a board folder
                 # that can't be created now must not cost the lane its rules
-                ws.board.ensure()
+                # (and one the restore found away is not probed again)
+                if folder_ok:
+                    ws.board.ensure()
                 agent.spec.system_prompt = coordination.system_prompt_text(
                     ws.name, agent.spec.name, ws.board.path,
                     lane=agent.spec.lane, aware=True, provider="openai")
