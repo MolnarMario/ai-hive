@@ -3597,7 +3597,8 @@ class MainWindow(QMainWindow):
                 active=lambda provs=source.agent_providers:
                     usage_poll.provider_active(self.manager.all_agents(), provs),
                 wanted=lambda keys=source.tracker_keys:
-                    any(self._usage_trackers.get(k) for k in keys),
+                    any(self._usage_trackers.get(k)
+                        and self._tracker_has_control(k) for k in keys),
                 parent=self)
             # the poller feeds its own pills; the bar only re-decides which
             # of them have something to show
@@ -4181,6 +4182,17 @@ class MainWindow(QMainWindow):
     def usage_poller(self, name: str) -> usage_poll.UsagePoller:
         """The poller behind one usage source ("claude", "gemini", "codex")."""
         return self._usage_pollers[name]
+
+    def _tracker_has_control(self, key: str) -> bool:
+        """Can the user see and switch this tracker off right now? A Codex
+        tracker whose window the account doesn't report has no menu entry
+        and no X, so it must not keep the poller running on its own. Before
+        the first reading every window is unknown, and a saved tracker that
+        is on still counts, or nothing would ever poll to find its window."""
+        if key not in CODEX_TRACKER_KEYS:
+            return True
+        pill = self.top_bar.usage_pills_for((key,))[0]
+        return not pill.has_reading() or pill.tracker_label() is not None
 
     def _poller_for(self, key: str) -> usage_poll.UsagePoller | None:
         return next((p for p in self._usage_pollers.values()

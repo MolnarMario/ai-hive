@@ -98,7 +98,10 @@ def _credentials() -> tuple[str, str, str]:
 
 
 def _number(value) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:   # a JSON integer too large for a float
+        return False
 
 
 def _timestamp(value) -> float | None:

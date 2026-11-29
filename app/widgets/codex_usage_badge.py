@@ -35,6 +35,10 @@ class CodexUsageBadge(UsagePillBadge):
             return "Codex usage"
         return None
 
+    def has_reading(self) -> bool:
+        """Has any usage reading reached this pill yet?"""
+        return self._usage is not None
+
     def has_content(self) -> bool:
         return self.tracker_label() is not None and super().has_content()
 

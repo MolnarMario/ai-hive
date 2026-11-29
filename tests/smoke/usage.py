@@ -1679,6 +1679,14 @@ def test_codex_usage_tracks_reported_windows():
         "rateLimit": {"primaryWindow": {"used_percent": "bad"},
                       "secondaryWindow": window(7 * 86400, 95, 90)},
     }, now)
+    huge = xu.parse_usage({
+        "plan_type": "plus",
+        "rate_limit": {"primary_window": window(5 * 3600, 3, 4 * 3600),
+                       "secondary_window": window(7 * 86400, 10 ** 400, 60)},
+    }, now)
+    check("codex usage: an out-of-range number in one window keeps the "
+          "other window's reading",
+          huge.limit is not None and huge.limit.percent == 3, huge)
     far = xu.CodexLimit(percent=5.0, resets_at=1e300, window_seconds=7 * 86400)
     try:
         far_text = xu.format_limit(far, now=now)
@@ -1758,6 +1766,15 @@ def test_codex_usage_tracks_reported_windows():
                   not first.isVisible() and second.isVisible()
                   and second._text.startswith("7d GPT 5% left")
                   and list(codex_actions()) == ["Codex weekly usage"])
+            # GPT-6.2-Sol review: with only the weekly window reported, the
+            # primary tracker is on but has no entry or X; closing the only
+            # pill must stop the poller, not leave a hidden tracker polling
+            second.close_btn.click()
+            check("codex usage: closing the only reported window's pill stops "
+                  "polling, whatever hidden tracker is still on",
+                  win._usage_trackers["codex_five_hour"]
+                  and not win._usage_pollers["codex"].wanted())
+            codex_actions()["Codex weekly usage"].trigger()
             win._on_codex_usage_ready(go)
             check("codex usage: a return to one window removes the weekly option",
                   first.isVisible() and not second.isVisible()
@@ -1772,6 +1789,17 @@ def test_codex_usage_tracks_reported_windows():
             check("codex usage: two windows of one length get distinct options",
                   list(codex_actions()) == ["Codex weekly usage",
                                             "Codex secondary usage"])
+
+            fresh = create_main_window(SessionStore(path=Path(tmp) / "f.json"))
+            try:
+                fresh._restore_ui_state({"ui": {"usage_trackers": {
+                    "codex_five_hour": False, "codex_secondary": True}}})
+                check("codex usage: a saved weekly-only choice still polls "
+                      "before the first reading",
+                      fresh._usage_pollers["codex"].wanted())
+            finally:
+                fresh.close()
+                app.processEvents()
 
             win._restore_ui_state({"ui": {"usage_trackers": {"codex_five_hour": False}}})
             win._on_codex_usage_ready(plus)
