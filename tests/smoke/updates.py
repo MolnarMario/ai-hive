@@ -1636,7 +1636,167 @@ def test_cli_native_migration():
         check("cli-install: ...and falls back to PATH when there is no native "
               "install",
               providers.resolve_claude() == winget_exe)
+
+        # --- 5.1 a REFUSED migration leaves the native file on disk, and
+        # resolve_claude must not launch it anyway (review finding #16)
+        os.environ["USERPROFILE"] = str(home)
+        native_canon = cli_update._canonical(native_exe)
+        out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),
+                                  launcher=native_exe, before="2.1.224")
+        check("cli-install: after a refused (older) migration resolve_claude "
+              "keeps the install you had",
+              not out.ok and providers.resolve_claude() == winget_exe,
+              (out, providers.resolve_claude()))
+        out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.231"}),
+                                  launcher=native_exe, before="2.1.224")
+        check("cli-install: a later verified migration selects the native "
+              "build again",
+              out.ok and cli_update._canonical(providers.resolve_claude())
+              == native_canon, (out, providers.resolve_claude()))
+        out = cli_install.migrate(_FakeInstall(), launcher=native_exe,
+                                  before="2.1.224")
+        check("cli-install: after a migration whose --version failed "
+              "resolve_claude keeps the install you had",
+              not out.ok and providers.resolve_claude() == winget_exe,
+              (out, providers.resolve_claude()))
+        # PATH lists .local\bin FIRST and the install you had after it, in a
+        # folder the WinGet guess does not cover
+        other_dir = tmp / "elsewhere-bin"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / "claude.exe").write_text("previous", encoding="utf-8")
+        real_path = os.environ.get("PATH", "")
+        providers.shutil.which = real_which
+        os.environ["PATH"] = os.pathsep.join(
+            [str(Path(native_exe).parent), str(other_dir)])
+        providers.forget_claude()
+        try:
+            check("cli-install: ...even when PATH names the refused native "
+                  "file first, the install after it is found",
+                  cli_update._canonical(providers.resolve_claude())
+                  == cli_update._canonical(str(other_dir / "claude.exe")),
+                  providers.resolve_claude())
+            # .local\bin reached through a junction is the same refused file
+            alias = tmp / "alias-bin"
+            aliased = True
+            try:
+                import _winapi
+                _winapi.CreateJunction(str(Path(native_exe).parent),
+                                       str(alias))
+            except (ImportError, OSError):
+                aliased = False
+            os.environ["PATH"] = os.pathsep.join([str(alias), str(other_dir)])
+            providers.forget_claude()
+            check("cli-install: ...also when PATH reaches the refused file "
+                  "through a junction",
+                  (not aliased)
+                  or cli_update._canonical(providers.resolve_claude())
+                  == cli_update._canonical(str(other_dir / "claude.exe")),
+                  providers.resolve_claude())
+            if aliased:
+                os.rmdir(alias)          # the junction only, never its target
+            os.environ["PATH"] = str(Path(native_exe).parent)
+            providers.forget_claude()
+            check("cli-install: ...and with no other install the refused "
+                  "file is named outright, never a bare claude.exe",
+                  cli_update._canonical(providers.resolve_claude())
+                  == native_canon, providers.resolve_claude())
+            # the install you had can be a claude.cmd beside the native .exe
+            beside = Path(native_exe).parent / "claude.cmd"
+            beside.write_text("@echo previous", encoding="utf-8")
+            providers.forget_claude()
+            check("cli-install: ...and a claude.cmd beside the refused "
+                  "claude.exe is found",
+                  cli_update._canonical(providers.resolve_claude())
+                  == cli_update._canonical(str(beside)),
+                  providers.resolve_claude())
+            beside.unlink()
+        finally:
+            os.environ["PATH"] = real_path
+
+        # a refusal whose record can't be written still holds in this
+        # process, and the panel says a restart may not keep it
+        providers.clear_rejected_native_claude()
+        providers.shutil.which = lambda name: winget_exe
+        providers.forget_claude()
+        real_local = os.environ.get("LOCALAPPDATA")
+        blocker = tmp / "not-a-folder"
+        blocker.write_text("x", encoding="utf-8")
+        os.environ["LOCALAPPDATA"] = str(blocker)
+        try:
+            out = cli_install.migrate(
+                _FakeInstall(lands={native_exe: "2.1.200"}),
+                launcher=native_exe, before="2.1.224")
+            check("cli-install: an unsaved refusal still keeps the install "
+                  "you had, and says it was not saved",
+                  not out.ok and "could not save" in out.detail
+                  and providers.resolve_claude() == winget_exe,
+                  (out, providers.resolve_claude()))
+        finally:
+            if real_local is None:
+                os.environ.pop("LOCALAPPDATA", None)
+            else:
+                os.environ["LOCALAPPDATA"] = real_local
+        providers.clear_rejected_native_claude()
+        providers.shutil.which = lambda name: winget_exe
+        providers.forget_claude()
+
+        # the same file verifies on a retry while the saved refusal can't be
+        # deleted (Windows refuses while a handle is open): the verified
+        # decision wins in this process, and the result says so
+        out = cli_install.migrate(_FakeInstall(), launcher=native_exe,
+                                  before="2.1.224")
+        record = (Path(os.environ["LOCALAPPDATA"]) / "AIHive"
+                  / "rejected_native_claude.json")
+        with open(record, "r", encoding="utf-8"):
+            out = cli_install.migrate(
+                _FakeInstall(lands={native_exe: "2.1.231"}),
+                launcher=native_exe, before="2.1.224")
+            check("cli-install: a verified build overrides a refusal record "
+                  "that could not be removed, and the result says so",
+                  out.ok and "could not remove" in out.detail
+                  and cli_update._canonical(providers.resolve_claude())
+                  == native_canon
+                  and any(l.startswith("CLI-MIGRATE-NOTE")
+                          for l in cli_install.audit_lines(out)),
+                  (out, providers.resolve_claude()))
+            from app.widgets.update_panel import _result_text
+            check("cli-install: ...and the panel's success message shows "
+                  "that warning", "could not remove" in _result_text(out)
+                  and "—" not in _result_text(out), _result_text(out))
+        providers.clear_rejected_native_claude()
+
+        # the native updater replaces the file while the probe runs: it is
+        # probed again, and the verdict is recorded against what was probed
+        class _SwappedOnce(_FakeInstall):
+            swapped = False
+            def __call__(self, argv, timeout=0):
+                if argv[-1] == "--version" and not self.swapped:
+                    self.swapped = True
+                    Path(native_exe).write_text("native, swapped mid-probe",
+                                                encoding="utf-8")
+                return super().__call__(argv, timeout)
+        swap = _SwappedOnce(lands={native_exe: "2.1.200"})
+        out = cli_install.migrate(swap, launcher=native_exe, before="2.1.224")
+        probes = [a for a in swap.argvs() if a[-1] == "--version"]
+        check("cli-install: a file replaced during the probe is probed again "
+              "and the refusal holds for it",
+              not out.ok and len(probes) == 2
+              and providers.resolve_claude() == winget_exe,
+              (out, probes, providers.resolve_claude()))
+        providers.clear_rejected_native_claude()
+
+        out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),
+                                  launcher=native_exe, before="2.1.224")
+        providers.shutil.which = lambda name: winget_exe
+        providers.forget_claude()
+        Path(native_exe).write_text("native, updated by its own updater",
+                                    encoding="utf-8")
+        check("cli-install: a native file replaced since the refusal is a new "
+              "candidate",
+              cli_update._canonical(providers.resolve_claude())
+              == native_canon, providers.resolve_claude())
     finally:
+        providers.clear_rejected_native_claude()
         providers.shutil.which = real_which
         providers.forget_claude()
         if real_home is None:

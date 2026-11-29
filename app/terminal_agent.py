@@ -669,6 +669,24 @@ class TerminalAgent(QObject):
         # resolves sibling agents' pinned ids in this cwd (set by the manager),
         # so recovery never lands on a peer's conversation
         self._sibling_sessions = None
+        # resolves the OTHER agents of this provider in this folder (set by
+        # the manager). A resume that opens the folder's newest conversation
+        # (Grok's --continue, an unpinned Gemini) asks it, so two cards never
+        # reopen one conversation.
+        self._folder_mates = None
+        # a child of this agent reached RUNNING during this run of AI Hive.
+        # A Grok folder-mate that has may have resumed or rewritten the
+        # folder's latest conversation, so a second Grok resume would open
+        # the same one.
+        self._started_this_run = False
+        # walltimes this agent's current child reached STARTING and ended.
+        # Unlike _session_started (stamped before Restart kills the old
+        # child) the window holds only this child, and a Gemini card's pin
+        # keeps being reconciled for a while after it ends, so a switch just
+        # before Stop is not lost.
+        self._run_started_at = 0.0
+        self._run_ended_at = 0.0
+        self._launch_cwd = ""          # spec.cwd when the child started
         self._disposing = False       # teardown in progress (suppress retry)
         # why this agent may not start yet: its lane (git worktree) is being
         # created or repaired, or could not be restored. "" = free to start.
@@ -993,7 +1011,10 @@ class TerminalAgent(QObject):
         self._submit_gen += 1  # invalidate any pending task-submit Enter
         self._pending_submits.clear()
         self._cancel_reflow()
-        # first, because it can turn this launch into a fresh one
+        # first, because it can turn this launch into a fresh one. Grok's is
+        # not gated on the restore flag: every Grok resume is folder-wide.
+        if self.spec.provider == "grok" and self.spec.resume:
+            self._guard_grok_folder_resume()
         if (self.spec.provider in ("claude", "gemini") and self.spec.resume
                 and self._verify_resume_target):
             self._recover_missing_resume_target()
@@ -1035,9 +1056,12 @@ class TerminalAgent(QObject):
         agent somebody else's chat, possibly one a claude outside AI Hive was
         still writing.
 
-        Gemini resumes the most recent conversation in this folder instead,
-        excluding sibling agents' conversations so two agents sharing a
-        folder never resume the same transcript (that once truncated one)."""
+        Gemini resumes the most recent conversation attributed to this
+        folder instead, excluding sibling agents' conversations so two agents
+        sharing a folder never resume the same transcript (that once
+        truncated one). With no pin and nothing attributed, a Gemini agent
+        alone in its folder falls back to `--continue`; one with a
+        folder-mate starts fresh."""
         from . import session_sync
         if self.spec.provider == "gemini":
             if session_sync.gemini_transcript_exists(self.spec.cwd, self.spec.session_id):
@@ -1049,6 +1073,15 @@ class TerminalAgent(QObject):
                 self.notice("[pinned conversation missing; recovering the most "
                             "recent one in this folder]")
                 self.spec.session_id = candidate
+                return
+            if not self.spec.session_id and self._mates():
+                # effective_args would fall back to `--continue`, the folder's
+                # newest conversation, which may be the folder-mate's. Alone in
+                # the folder `--continue` is fine: the CLI scopes it there.
+                self.notice("[this agent has no conversation of its own to "
+                            "resume; starting fresh]")
+                self.spec.resume = False  # start() mints the new pin
+                self.begin_fresh_screen()
             return
 
         if not self.spec.session_id:
@@ -1071,6 +1104,41 @@ class TerminalAgent(QObject):
                     "starting fresh]")
         self.spec.resume = False  # start() mints the new pin
         # the restored snapshot is the never-used TUI: the new one replaces it
+        self.begin_fresh_screen()
+
+    def _mates(self) -> list:
+        """Other agents of this provider in this folder, [] when unwired."""
+        if self._folder_mates is None:
+            return []
+        try:
+            return list(self._folder_mates())
+        except Exception:
+            return []
+
+    def _guard_grok_folder_resume(self) -> None:
+        """Grok has no per-card pin: `--continue` opens the folder's most
+        recent conversation, so two Grok cards in one folder would both
+        reopen it (two agents on one conversation once truncated a Claude
+        transcript). Only the first Grok card of a folder to start during
+        this run resumes; a later one, or one whose folder-mate is running,
+        starts fresh."""
+        mates = self._mates()
+        if not mates:
+            return
+        taken = [m for m in mates
+                 if m.is_running() or getattr(m, "_started_this_run", False)]
+        if self.audit is not None:
+            try:
+                self.audit(f"GROK-SHARED-FOLDER agent={self.spec.name!r} "
+                           f"mates={len(mates)} "
+                           f"{'fresh' if taken else 'resume'}")
+            except Exception:
+                pass
+        if not taken:
+            return
+        self.notice("[another Grok card in this folder already resumed the "
+                    "folder's latest conversation; starting fresh]")
+        self.spec.resume = False
         self.begin_fresh_screen()
 
     def stop(self) -> None:
@@ -1258,6 +1326,11 @@ class TerminalAgent(QObject):
         self._pending_submits.clear()
         self._cancel_reflow()
         self._reset_to_launch_defaults()
+        # a restart is a fresh session, so a restore's pending resume goes:
+        # left armed, a Grok card ran `--continue` into a folder-mate's chat
+        # and a Claude one `--resume` of the id minted below
+        self.spec.resume = False
+        self._verify_resume_target = False
         if self.spec.provider in ("claude", "gemini"):  # deliberate fresh session
             self.spec.session_id = str(uuid.uuid4())
         elif self.spec.provider == "openai":
@@ -3816,14 +3889,27 @@ class TerminalAgent(QObject):
                 # cursor was.
                 self._fresh_screen = False
                 self.screen_reset.emit()
+            # this child's run window (Gemini live sync, run end)
+            self._run_started_at = time.time()
             self._set_status(AgentStatus.STARTING)
         elif state is WorkerState.RUNNING:
+            # a child really runs: from here it may have opened or rewritten
+            # its folder's latest conversation (a failed spawn never gets
+            # here, so it never costs a Grok folder-mate its resume), in
+            # this folder, which a later workspace move doesn't change
+            self._started_this_run = True
+            self._launch_cwd = self.spec.cwd
             self._set_status(AgentStatus.RUNNING)
         elif state is WorkerState.STOPPING:
             self._set_status(AgentStatus.STOPPING)
         elif state is WorkerState.IDLE:
             self._set_status(AgentStatus.IDLE)
         # DEAD is refined by _on_finished/_on_failed
+        if (state in (WorkerState.IDLE, WorkerState.DEAD)
+                and self._run_ended_at < self._run_started_at):
+            # when this run ended, so live sync can reconcile its pin one
+            # last time (WorkspaceManager.sync_live_sessions)
+            self._run_ended_at = time.time()
         if self._fresh_screen and state in (WorkerState.IDLE,
                                             WorkerState.DEAD):
             # the old child is gone; its successor starts in this same call

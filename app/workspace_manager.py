@@ -76,6 +76,48 @@ def _event_ts(rec: dict) -> float:
     return float(ts) if isinstance(ts, (int, float)) and ts > 0 else time.time()
 
 
+def _cli_folder(spec, cwd: str | None = None) -> str:
+    """The folder the agent's CLI works in: its cwd (`cwd` overrides the
+    spec's), or for Grok the last `--cwd` among its arguments (custom command
+    and extra args included), taken relative to the cwd."""
+    base = spec.cwd if cwd is None else cwd
+    folder = base
+    if spec.provider == "grok":
+        args = list(spec.args or [])
+        for i, arg in enumerate(args):
+            if arg == "--cwd" and i + 1 < len(args):
+                folder = os.path.join(base or "", args[i + 1])
+            elif arg.startswith("--cwd="):
+                folder = os.path.join(base or "", arg[len("--cwd="):])
+    return folder
+
+
+def _mate_folders(agent) -> set:
+    """Folder keys `agent` holds a conversation in. Once a child of it has
+    run this launch, that is the folder the child launched in, even if the
+    card's workspace moved since; otherwise where its spec points."""
+    launched = getattr(agent, "_launch_cwd", "")
+    if launched and (agent.is_running()
+                     or getattr(agent, "_started_this_run", False)):
+        key = _folder_key(_cli_folder(agent.spec, launched))
+    else:
+        key = _folder_key(_cli_folder(agent.spec))
+    return {key} if key else set()
+
+
+# How long after a Gemini card's child exits live sync keeps reconciling its
+# pin (only against conversations written before the exit).
+GEMINI_FINAL_SYNC_S = 60.0
+
+
+def _folder_key(cwd: str) -> str:
+    """`cwd` compared as a Windows folder: case, separators and a trailing
+    slash don't make it a different one. "" for no folder."""
+    if not cwd:
+        return ""
+    return os.path.normcase(os.path.normpath(os.path.abspath(cwd)))
+
+
 @dataclass
 class Workspace:
     id: str
@@ -591,6 +633,9 @@ class WorkspaceManager(QObject):
         # recovery (verify-before-resume) must never land on a peer's
         # conversation, so give the agent a live view of its folder-mates' pins
         agent._sibling_sessions = lambda a=agent: self.sibling_session_ids(a)
+        # ...and of the folder-mates themselves, for the resumes that open the
+        # folder's newest conversation (Grok's --continue, an unpinned Gemini)
+        agent._folder_mates = lambda a=agent: self.folder_mates(a)
         # so the agent can record WHY a limit banner on its screen did not
         # latch (see TerminalAgent._note_limit_skip). Routed through the
         # manager's own hook, so it is a no-op until MainWindow sets one.
@@ -830,6 +875,19 @@ class WorkspaceManager(QObject):
                 out.add(a.spec.session_id)
         return out
 
+    def folder_mates(self, agent: TerminalAgent) -> list:
+        """OTHER agents of this agent's provider whose cwd is the same
+        folder, across every workspace (a conversation on disk belongs to a
+        folder, not to a workspace). The folder is the one the CLI works
+        in, so a Grok `--cwd` in the card's arguments counts, and so does
+        the folder a child launched in before its workspace moved."""
+        key = _folder_key(_cli_folder(agent.spec))
+        if not key:
+            return []
+        return [a for a in self.all_agents()
+                if a is not agent and a.spec.provider == agent.spec.provider
+                and key in _mate_folders(a)]
+
     def refresh_ai_titles(self) -> None:
         """Pull each running Claude/Gemini agent's latest AI conversation title
         AND its context-window occupancy from the live transcript and adopt both
@@ -926,7 +984,13 @@ class WorkspaceManager(QObject):
         changed = []
 
         # Gemini session sync (only for single-agent folders; multi-agent folders
-        # leave pinned IDs alone because filesystem correlation is ambiguous)
+        # leave pinned IDs alone because filesystem correlation is ambiguous).
+        # The folder count includes stopped cards, but only a RUNNING card is
+        # repinned (plus one last pass right after its run ends): a stopped
+        # card writes nothing, so a newer conversation in its folder is a
+        # Gemini outside AI Hive and its pin must survive. Candidates are
+        # conversations attributed to the folder (never one without metadata)
+        # and written during the card's run.
         gemini_agents = [a for a in self.all_agents() if a.spec.provider == "gemini"]
         g_groups = defaultdict(list)
         for a in gemini_agents:
@@ -936,8 +1000,41 @@ class WorkspaceManager(QObject):
             if len(g_group) != 1:
                 continue  # multi-agent folder: correlation is unsafe
             a = g_group[0]
+            # Restart stamps _session_started after the outgoing child began
+            # and has minted the fresh pin: that child's writes must not
+            # take it back while it stops (or if the new spawn fails)
+            replaced = a._session_started > a._run_started_at
+            ended = False
+            if a.is_running():
+                until = 0.0
+            elif replaced:
+                continue
+            elif a.status is AgentStatus.STOPPING:
+                # a child asked to stop is still writing: no cutoff yet
+                until = 0.0
+            elif (a._run_ended_at >= a._run_started_at > 0
+                  and time.time() - a._run_ended_at <= GEMINI_FINAL_SYNC_S):
+                # a while longer after the run ends, covering a conversation
+                # switch between the last tick and Stop and metadata Gemini
+                # writes late. The window still ends at the exit, so nothing
+                # written after it can win.
+                until = a._run_ended_at
+                ended = True
+            else:
+                continue
             exclude = self.sibling_session_ids(a)
-            live_sid = session_sync.get_gemini_live_session(a.spec.cwd, exclude=exclude)
+            live_sid, live_mt = session_sync.gemini_live_candidate(
+                a.spec.cwd, exclude=exclude, since=a._run_started_at,
+                until=until)
+            # the newest write this run already pinned: after the exit only
+            # something newer may move the pin, so another client touching
+            # the pinned chat later can't hand it back to an older one
+            pinned_mt = getattr(a, "_gemini_pin_mt", (0.0, 0.0))
+            pinned_mt = pinned_mt[1] if pinned_mt[0] == a._run_started_at else 0.0
+            if ended and live_sid and live_mt <= pinned_mt:
+                continue
+            if live_sid:
+                a._gemini_pin_mt = (a._run_started_at, max(live_mt, pinned_mt))
             if live_sid and live_sid != a.spec.session_id:
                 changed.append((a.id, a.spec.session_id, live_sid))
                 a.spec.session_id = live_sid
