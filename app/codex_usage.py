@@ -180,7 +180,10 @@ def format_limit(limit: CodexLimit, now: float | None = None,
     until_reset = limit.resets_at - now
     if until_reset <= 0:
         return f"{head}, resets now"
-    reset = datetime.fromtimestamp(limit.resets_at)
+    try:
+        reset = datetime.fromtimestamp(limit.resets_at)
+    except (OverflowError, OSError, ValueError):
+        return head     # a reset the platform can't represent: show the number
     if until_reset >= 86400:
         return (f"{head}, resets in {format_countdown_dh(until_reset)}"
                 f" on {reset:%d %b at %H:%M}")

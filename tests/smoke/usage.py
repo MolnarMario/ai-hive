@@ -1679,6 +1679,13 @@ def test_codex_usage_tracks_reported_windows():
         "rateLimit": {"primaryWindow": {"used_percent": "bad"},
                       "secondaryWindow": window(7 * 86400, 95, 90)},
     }, now)
+    far = xu.CodexLimit(percent=5.0, resets_at=1e300, window_seconds=7 * 86400)
+    try:
+        far_text = xu.format_limit(far, now=now)
+    except (OverflowError, OSError, ValueError) as exc:
+        far_text = repr(exc)
+    check("codex usage: a reset time the platform can't represent still "
+          "shows the number", far_text == "7d GPT 5% used", far_text)
     check("codex usage: plan and both windows reach the shared polling policy",
           plus.plan == "plus" and plus.ok and up.limits_of(plus) == plus.limits
           and [limit.percent for limit in plus.limits] == [3, 5]
