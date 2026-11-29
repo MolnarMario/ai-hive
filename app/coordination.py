@@ -483,11 +483,15 @@ class WorkspaceBoard:
         if not os.path.isdir(self.project_path):
             return False
         try:
-            try:
-                os.mkdir(self.dir)
-            except FileExistsError:
-                if not os.path.isdir(self.dir):     # a file in its place
-                    return False
+            # an existing .aihive needs no mkdir: in a project folder that
+            # denies creating entries, mkdir fails with PermissionError even
+            # though the board folder is already there and writable
+            if not os.path.isdir(self.dir):
+                try:
+                    os.mkdir(self.dir)
+                except FileExistsError:
+                    if not os.path.isdir(self.dir):     # a file in its place
+                        return False
             if not os.path.isfile(self.path):
                 self._write(self._scaffold())
             return True

@@ -940,11 +940,12 @@ class TerminalAgent(QObject):
         """The restore found this agent's folder missing (a drive not
         mounted yet, a folder renamed or moved). The configured folder is
         kept, never swapped for another one, and every start looks for it
-        again: once it is back the start goes ahead (`_held`)."""
-        self._hold_folder = True
-        self._folder_checked = ("", 0.0)
+        again: once it is back the start goes ahead (`_held`). The restore
+        just looked, so that look counts as the last one: the launch's
+        autostart, moments later, doesn't stat a dead share again per card."""
         self.hold_at_restore(self._folder_reason())
         self._hold_folder = True        # hold_start clears it
+        self._folder_checked = (self.spec.cwd, time.monotonic())
 
     def _folder_reason(self) -> str:
         # a line-mode card types into its input box, and a key there never

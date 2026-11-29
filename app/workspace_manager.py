@@ -1066,6 +1066,15 @@ class WorkspaceManager(QObject):
         # and asking again per agent costs a timeout each on a dead share
         if not folder_ok or not ws.board.ensure():
             self._coordination_pending.add(agent.id)    # retried at start
+            if agent.spec.provider == "claude" and agent.spec.lane:
+                # the lane's rules (review, "Task done") only name the
+                # roster's path: a lane whose workspace folder is away must
+                # not start without them. The board itself waits.
+                agent.spec.system_prompt = coordination.system_prompt_text(
+                    ws.name, agent.spec.name, ws.board.path,
+                    lane=agent.spec.lane, aware=True,
+                    integrator=bool(ws.integrator_uid
+                                    and ws.integrator_uid == agent.spec.uid))
             return
         self._coordination_pending.discard(agent.id)
         agent.spec.extra_dirs = [ws.board.dir]
@@ -1376,9 +1385,10 @@ class WorkspaceManager(QObject):
                 # sit on the card for good: every agent restores IDLE
                 agent.assignment = AssignmentState.IDLE
                 agent.autostart_on_restore = bool(td.get("running", False))
-                if hold == "folder" and not agent.autostart_on_restore:
-                    # no autostart will try it and say why, and a line-mode
-                    # card has no banner: the reason goes on the card now
+                if hold == "folder":
+                    # a line-mode card has no banner, and the autostart's
+                    # start, inside the recheck interval, adds no line: the
+                    # reason goes on the card now
                     agent.notice(agent.start_hold())
                 agent.restore_last_active(td.get("last_active"))
                 agent.restored_asleep = td.get("asleep") is True

@@ -5850,7 +5850,9 @@ class MainWindow(QMainWindow):
         if card is not None and card.is_pty and card.terminal is not None:
             card.terminal.flush_resize()
         agent.start()
-        return not agent.is_asleep()
+        # a held start (a lane repair that failed, a folder still missing)
+        # wakes the card so its banner says why, yet starts no child
+        return not agent.is_asleep() and not agent.start_hold()
 
     def _keeps_asleep_at_launch(self, agent, now: float) -> bool:
         """Should the launch restore leave this saved-running agent asleep?

@@ -449,4 +449,17 @@ def test_board_never_creates_the_project_folder():
                                "k", "t")
     check("board-missing: ...and a notice gets its folder inside it",
           os.path.isfile(os.path.join(board.dir, "notices", "u.jsonl")))
+    # a project folder that denies creating entries: mkdir raises
+    # PermissionError there even when .aihive already exists
+    real_mkdir = co.os.mkdir
+
+    def denied(*_a, **_k):
+        raise PermissionError(13, "Access is denied")
+    co.os.mkdir = denied
+    try:
+        reused = board.ensure()
+    finally:
+        co.os.mkdir = real_mkdir
+    check("board-missing: an existing .aihive is reused where the project "
+          "folder denies creating entries", reused is True)
     shutil.rmtree(tmp, ignore_errors=True)

@@ -307,8 +307,20 @@ def test_restore_missing_folders():
     for a in ws.agents:
         a.worker.start = (lambda a=a: started.append((a.spec.name,
                                                       a.spec.cwd)))
-    win.autostart_active_workspace()
+    looks = []
+    real_ta_isdir = terminal_agent.os.path.isdir
+
+    def ta_isdir(p):
+        looks.append(p)
+        return real_ta_isdir(p)
+    terminal_agent.os.path.isdir = ta_isdir
+    try:
+        win.autostart_active_workspace()
+    finally:
+        terminal_agent.os.path.isdir = real_ta_isdir
     pump(150)
+    check("missing folder: the autostart right after the restore does not "
+          "look for each held folder again", looks == [], looks)
     check("missing folder: the workspace keeps its configured folder",
           ws.project_path == str(proj), ws.project_path)
     check("missing folder: each agent keeps its own folder",
@@ -342,6 +354,8 @@ def test_restore_missing_folders():
     shown = "".join(t for _s, t in by["Follows"].log)
     check("missing folder: the hold is shown on the card",
           f"folder not found: {proj}" in shown, shown[-300:])
+    check("missing folder: ...once, though the autostart tried it too",
+          shown.count(f"folder not found: {proj}") == 1, shown[-300:])
     check("missing folder: nothing recreated the project folder",
           not proj.exists() and not custom.exists())
     check("missing folder: the restore is audited",
@@ -437,6 +451,9 @@ def test_restore_missing_folders():
     check("missing folder: ...and still saves as asleep and running",
           z["FolderSleeper"]["asleep"] is True
           and z["FolderSleeper"]["running"] is True, z["FolderSleeper"])
+    check("missing folder: waking a held sleeper to type into it reports "
+          "that nothing started", win._wake_agent(zs["LaneSleeper"]) is False
+          and zs["LaneSleeper"].start_hold(), zs["LaneSleeper"].start_hold())
     win.close(); pump(150)
 
     # one look at a missing workspace folder per workspace, not per agent
@@ -489,7 +506,17 @@ def test_restore_missing_folders():
     mgr.load_session_dict({"version": 7, "workspaces": [{
         "id": "a", "name": "Away", "project_path": str(away), "terminals": [
             {"kind": "claude", "name": "Mine", "provider": "claude",
-             "pty": True, "cwd": str(mine), "running": True}]}]})
+             "pty": True, "cwd": str(mine), "running": True},
+            {"kind": "claude", "name": "Laner", "provider": "claude",
+             "pty": True, "cwd": str(tmp / "lanes" / "b-1"),
+             "lane": {"root": str(tmp / "lanes" / "b-1"),
+                      "branch": "hive/b-1", "base": "main",
+                      "repo": str(away)}}]}]})
+    laner = mgr.workspaces[0].agents[1]
+    check("missing folder: a laned Claude agent keeps its lane rules while "
+          "the workspace folder is away (the board waits)",
+          "Task done" in laner.spec.system_prompt
+          and not laner.spec.extra_dirs, laner.spec.system_prompt[:200])
     own = mgr.workspaces[0].agents[0]
     own.worker.start = lambda: None
     check("missing folder: an agent whose own folder is there is not held, "
