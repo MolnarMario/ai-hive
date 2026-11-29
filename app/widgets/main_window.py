@@ -3030,23 +3030,30 @@ def clone_default_branch(remote: str, destination: str) -> str:
 
 def _is_clone_of(destination: str, remote: str) -> bool:
     """Whether `destination` holds git's (partial) clone of `remote`: its
-    `.git/config` names that remote as origin. A local path is stored
-    absolute, so paths compare normalized."""
+    `.git/config` names that remote, under any name (clone.defaultRemoteName
+    can make it other than origin). A local path is stored absolute, so
+    paths compare normalized."""
     config = os.path.join(destination, ".git", "config")
     if not os.path.isfile(config):
         return False
     try:
         result = subprocess.run(
-            ["git", "config", "--file", config, "--get", "remote.origin.url"],
+            ["git", "config", "--file", config, "--get-regexp",
+             r"^remote\..*\.url$"],
             capture_output=True, text=True, timeout=30,
             creationflags=0x08000000)
     except (OSError, subprocess.SubprocessError):
         return False
-    url = result.stdout.strip() if result.returncode == 0 else ""
+    if result.returncode:
+        return False
 
     def norm(p):
         return os.path.normcase(os.path.abspath(p))
-    return bool(url) and (url == remote or norm(url) == norm(remote))
+    for line in result.stdout.splitlines():
+        url = line.partition(" ")[2].strip()
+        if url and (url == remote or norm(url) == norm(remote)):
+            return True
+    return False
 
 
 def _remove_own_tree(path: str) -> None:

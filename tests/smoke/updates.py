@@ -3849,6 +3849,9 @@ def test_workspace_sync_keeps_ignored_files_and_branch():
           "sync, saying so",
           r.outcome is Outcome.SKIPPED and "switched to 'side'" in r.detail
           and r.branch == "main", vars(r))
+    check("ws-switch: ...with GitHub's commits counted, so a launch sync "
+          "still tells the user (needs_attention)",
+          r.behind == 1 and workspace_sync.needs_attention(r), vars(r))
     check("ws-switch: ...and neither branch moved",
           head(here, "refs/heads/main") == start
           and head(here, "refs/heads/side") == start)

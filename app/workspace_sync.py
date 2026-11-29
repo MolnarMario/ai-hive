@@ -361,11 +361,6 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
                                     "fetch.")
     head, target = shas
     res.old_head = res.new_head = head
-    # the fetch took a while: a switch meanwhile must not get an answer
-    # about the branch it left ("up to date") either
-    moved = _moved_text(runner, top, branch, head)
-    if moved:
-        return done(Outcome.SKIPPED, moved)
     rc, out = runner(_git(top, "rev-list", "--left-right", "--count",
                           f"{head}...{target}"), GIT_TIMEOUT_S)
     parts = out.split() if rc == 0 else []
@@ -374,6 +369,13 @@ def sync_folder(runner, top: str, app_repo: str = "", updating=None,
                                                rc, out))
     ahead, behind = int(parts[0]), int(parts[1])
     res.behind, res.ahead = behind, ahead
+    # the fetch took a while: a switch meanwhile must not get an answer
+    # about the branch it left ("up to date") either. Counted first, so a
+    # skip with commits waiting still needs_attention (a launch sync shows
+    # it)
+    moved = _moved_text(runner, top, branch, head)
+    if moved:
+        return done(Outcome.SKIPPED, moved)
     if behind == 0:
         if ahead:
             return done(Outcome.UP_TO_DATE,

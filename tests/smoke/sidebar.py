@@ -2561,7 +2561,10 @@ def test_workspace_clone_default_branch():
         # it is removed, so a retry with the same name works
         dest = os.path.join(tmp, "checkout-fails")
         bad = Path(tmp, "bad.cfg")
-        bad.write_text('[filter "mark"]\n\tsmudge = false\n\trequired = true\n')
+        # the remote gets another name (clone.defaultRemoteName): still
+        # git's own partial clone
+        bad.write_text('[filter "mark"]\n\tsmudge = false\n\trequired = true\n'
+                       '[clone]\n\tdefaultRemoteName = upstream\n')
         os.environ["GIT_CONFIG_GLOBAL"] = str(bad)
         try:
             err = clone_default_branch(fbare, dest)
