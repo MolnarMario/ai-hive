@@ -1217,7 +1217,7 @@ class WorkspaceManager(QObject):
         else:
             self._board_missed.pop(ws_id, None)
 
-    def _recompute(self, ws_id: str) -> None:
+    def _recompute(self, ws_id: str, folder_ok: bool = True) -> None:
         ws = self.workspace(ws_id)
         if ws is None:
             return
@@ -1226,8 +1226,11 @@ class WorkspaceManager(QObject):
         # Best-effort by definition: NO board problem (encoding, locks,
         # permissions) may ever propagate — _recompute runs during session
         # load, and an exception here once killed the app at startup.
+        # `folder_ok` False: the restore already found the project folder
+        # missing, and each look at an offline share can block for seconds
+        # before the window is up; the next recompute writes the roster.
         board = ws.board
-        if board is not None and (
+        if board is not None and folder_ok and (
                 os.path.isfile(board.path)
                 or any(a.spec.provider in ("claude", "gemini")
                        for a in ws.agents)):
@@ -1532,7 +1535,7 @@ class WorkspaceManager(QObject):
             if with_integrator:
                 self._restore_integrator(ws, wd)
             self.terminalCountChanged.emit(ws.id, len(ws.agents))
-            self._recompute(ws.id)
+            self._recompute(ws.id, folder_ok=here)
         # restore the sidebar layout (order + categories); absent on <v4 -> all
         # workspaces stay uncategorized in load order (normalize appends them)
         sidebar = data.get("sidebar")

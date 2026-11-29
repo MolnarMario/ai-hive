@@ -520,7 +520,17 @@ def test_restore_missing_folders():
                 == os.path.normcase(str(gone_ws))):
             looks.append(p)
         return real_isdir(p)
+    # any file look inside it is a look at the share too (the board file)
+    under = []
+    real_isfile = os.path.isfile
+
+    def counting_isfile(p):
+        if os.path.normcase(os.path.normpath(str(p))).startswith(
+                os.path.normcase(str(gone_ws)) + os.sep):
+            under.append(p)
+        return real_isfile(p)
     wm_mod.os.path.isdir = counting_isdir
+    wm_mod.os.path.isfile = counting_isfile
     try:
         mgr = WorkspaceManager()
         mgr.load_session_dict({"version": 7, "workspaces": [{
@@ -536,9 +546,12 @@ def test_restore_missing_folders():
                 for i in range(3)]}]})
     finally:
         wm_mod.os.path.isdir = real_isdir
+        wm_mod.os.path.isfile = real_isfile
     check("missing folder: seven agents (three Codex lanes) in an offline "
           "workspace cost a few looks, not one or more each",
           len(looks) <= 2, len(looks))
+    check("missing folder: ...and the load writes no roster into it (no "
+          "look for its board file)", under == [], under)
     for w in list(mgr.workspaces):
         mgr.remove_workspace(w.id)
 
@@ -3933,6 +3946,26 @@ def test_gemini_pin_attribution():
               session_sync.get_gemini_live_session(str(elsewhere)) is None
               and session_sync.best_gemini_recovery_id(str(elsewhere))
               is None)
+        # the folder's cache entry names a conversation whose metadata lists
+        # only another folder: conflicting evidence is no attribution. With
+        # no metadata yet (Gemini writes it late) the entry still counts
+        s_theirs = "aaaaaaaa-0000-4000-8000-000000000004"
+        _gemini_fixture(store, {s_new: (now - 10, [str(folder)]),
+                                s_theirs: (now, [str(elsewhere)])},
+                        {str(folder): s_theirs})
+        check("gemini-attr: a cache entry contradicted by the "
+              "conversation's own folders is not the folder's",
+              set(session_sync.list_gemini_transcripts(str(folder)))
+              == {s_new}
+              and s_theirs in session_sync.list_gemini_transcripts(
+                  str(elsewhere)),
+              session_sync.list_gemini_transcripts(str(folder)))
+        _gemini_fixture(store, {s_new: (now - 10, [str(folder)]),
+                                s_theirs: (now, None)},
+                        {str(folder): s_theirs})
+        check("gemini-attr: ...one with no metadata yet still is",
+              s_theirs in session_sync.list_gemini_transcripts(str(folder)),
+              session_sync.list_gemini_transcripts(str(folder)))
         a.worker._set_state(WorkerState.DEAD)
 
         # only conversations written during the card's run are candidates: a

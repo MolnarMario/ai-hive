@@ -24,7 +24,7 @@ em dashes: this text is shown in the app.
   instead of being sent hours late. Only one scheduled message goes into an
   agent at a time, and it counts as sent only once its Enter went in.
 - Two Grok cards in one folder no longer reopen the same conversation: the
-  first resumes it and the others start fresh, with a note on the card.
+  first resumes it and the others start fresh.
   Gemini cards no longer pick up another card's conversation either.
 - If Windows refuses to put an agent's processes under AI Hive's control,
   the card says so instead of failing quietly.

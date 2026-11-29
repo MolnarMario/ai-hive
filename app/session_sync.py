@@ -178,7 +178,9 @@ def list_gemini_transcripts(cwd: str) -> dict:
 
     Only a conversation positively attributed to the folder counts: one whose
     metadata lists the folder among its WorkspaceURIs, or the folder's own
-    entry in last_conversations.json. A conversation without metadata
+    entry in last_conversations.json, unless that conversation's metadata
+    names other folders only (conflicting evidence). A conversation without
+    metadata
     belongs to no folder: counting it as every folder's pinned cards to
     conversations from other folders. Gemini can write the metadata of a
     brand-new conversation late; live sync then pins it on a later tick."""
@@ -217,21 +219,28 @@ def list_gemini_transcripts(cwd: str) -> dict:
     folder_last = _gemini_folder_last(norm_cwd)
     filtered = {}
     for sid, mtime in out.items():
-        if sid == folder_last or _gemini_uris_match(meta_map.get(sid), norm_cwd):
+        info = meta_map.get(sid)
+        # the folder's cache entry counts unless the conversation's own
+        # metadata names other folders only: conflicting evidence is none
+        if _gemini_uris_match(info, norm_cwd) or (
+                sid == folder_last and not _gemini_uris(info)):
             filtered[sid] = mtime
     return filtered
+
+
+def _gemini_uris(info) -> list:
+    """The WorkspaceURIs a conversation's metadata lists, [] for none."""
+    if not isinstance(info, dict):
+        return []
+    summary = info.get("summary")
+    uris = summary.get("WorkspaceURIs") if isinstance(summary, dict) else None
+    return [u for u in uris if isinstance(u, str)] if isinstance(uris, list)         else []
 
 
 def _gemini_uris_match(info, norm_cwd: str) -> bool:
     """True when a conversation's metadata lists the folder in its
     WorkspaceURIs."""
-    if not isinstance(info, dict):
-        return False
-    summary = info.get("summary")
-    uris = summary.get("WorkspaceURIs") if isinstance(summary, dict) else None
-    if not isinstance(uris, list):
-        return False
-    for u in uris:
+    for u in _gemini_uris(info):
         if isinstance(u, str) and u.startswith("file:///"):
             path = urllib.parse.unquote(u[8:])
             if os.path.normpath(path).lower() == norm_cwd:
