@@ -8,6 +8,27 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.64.0
+
+- A workspace whose folder is missing at startup (a late drive, an offline
+  share, a renamed folder) no longer moves to your home folder. Its agents
+  wait with a note saying why, and start when you start them once the
+  folder is back.
+- An agent in a lane checks that its lane really is that lane before it
+  starts, and a missing lane folder is repaired in place.
+- Workspace sync and lane refresh no longer overwrite your gitignored local
+  files (editor settings and the like). They stop and name the file.
+- Removing a lane and a failed clone never delete files that were not
+  theirs.
+- A scheduled message that came due while the PC slept is marked missed
+  instead of being sent hours late. Only one scheduled message goes into an
+  agent at a time, and it counts as sent only once its Enter went in.
+- Two Grok cards in one folder no longer reopen the same conversation: the
+  first resumes it and the others start fresh, with a note on the card.
+  Gemini cards no longer pick up another card's conversation either.
+- If Windows refuses to put an agent's processes under AI Hive's control,
+  the card says so instead of failing quietly.
+
 ## 0.63.1
 
 - Agents no longer go round and round on GPT-6.2-Sol reviews. They treat
