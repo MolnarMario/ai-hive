@@ -6493,8 +6493,10 @@ def test_sol_review_rules_one_source_and_converge():
           and "a concrete path the reason missed" in rules
           and "[P3]," not in rules
           and "each round runs both on the same commit" in rules
-          and "Merging a newer base after the last round gets one more "
-          "review" in rules
+          and "Merging a newer base after a clean last round gets one more "
+          "review of the result, once" in rules
+          and "or the base moves again, stop" in rules
+          and "A confirmed security hole holds up" in rules
           and n == 3, rules)
     check("sol-rules: one line, no em dash (it is typed into prompts)",
           "\n" not in rules and "\u2014" not in rules)

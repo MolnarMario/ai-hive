@@ -53,9 +53,11 @@ SOL_REVIEW_RULES = (
     "concrete failure that can happen in real use, loses or corrupts data, "
     "breaks a rule in the project's CLAUDE.md or AGENTS.md, or fails a "
     "test. Sol's [P0] to [P3] tag is a hint, not the bar: check the failure "
-    "it describes against the code yourself. Do not fix a hardening idea, a "
-    "style point, or a failure that needs someone to misuse the code on "
-    "purpose, whatever its tag; note each with a one-line reason. Fix "
+    "it describes against the code yourself. A confirmed security hole "
+    "holds up even when only a deliberate attacker reaches it. Do not fix "
+    "a hardening idea, a style point, or any other failure that needs "
+    "someone to misuse the code on purpose, whatever its tag; note each "
+    "with a one-line reason. Fix "
     "every finding "
     "that holds up in one commit per round, with the smallest change that "
     "removes the failure, and add no guards for neighbouring cases Sol did "
@@ -73,9 +75,10 @@ SOL_REVIEW_RULES = (
     f"{REVIEW_MAX_ROUNDS} review rounds: if round {REVIEW_MAX_ROUNDS} still "
     "finds a problem that holds up, fix it and run the tests, then do not "
     "review again; stop and tell the user the review is not settling and "
-    "what it keeps finding. Merging a newer base after the last round gets "
-    "one more review of the result; if that one is not clean, stop and "
-    "tell the user the same way.")
+    "what it keeps finding. Merging a newer base after a clean last round "
+    "gets one more review of the result, once; if that one is not clean, "
+    "or the base moves again, stop and tell the user the same way, and "
+    "never ship on a review of an older head.")
 
 # The other direction: a Codex lane agent's review before its "Task done"
 # flag, and the integrator's extra pass on a batch with a Codex lane, is
