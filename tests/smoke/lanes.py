@@ -6496,7 +6496,10 @@ def test_codex_lanes_get_the_opus_review():
           "read-only, never codex review",
           "claude -p '" in cmd and "--model claude-opus-5-5" in cmd
           and "--effort high" in cmd
+          and "--permission-mode dontAsk" in cmd
+          and "--no-session-persistence" in cmd
           and "--disallowedTools 'Edit,Write,NotebookEdit'" in cmd
+          and coordination.CODEX_REVIEW_MARK in prompt
           and "Bash(git diff:*)" in cmd and "codex review" not in prompt
           and "keep Claude Opus 5.5" in prompt, cmd)
     doc = (Path(__file__).resolve().parents[2] / "docs" / "agents"
@@ -6517,6 +6520,11 @@ def test_codex_lanes_get_the_opus_review():
           "argument, before resume",
           at >= 0 and args[at + 1] == "developer_instructions=" + prompt
           and at < args.index("resume"), args[-6:])
+    spec.custom_command = "my-codex.cmd --profile x"
+    check("codex lane: a custom command stays as typed",
+          not any(a.startswith("developer_instructions=")
+                  for a in spec.effective_args()))
+    spec.custom_command = ""
     spec.system_prompt = ""
     check("codex lane: no instructions, no -c argument",
           "-c" not in spec.effective_args())

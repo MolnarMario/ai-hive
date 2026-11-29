@@ -254,7 +254,9 @@ Lanes are for git projects where several agents change code at once.
    Claude agent, Claude Opus 5.5 for a Codex agent, both at high effort),
    fixes what it finds, and commits `Task done`. Its chip gets a check mark
    and turns green. A Codex lane gets no overlap notices, since those run
-   on Claude Code hooks.
+   on Claude Code hooks, and Codex's sandbox keeps `.git` read-only, so its
+   commits and merges in the lane go through Codex's approval (answered by
+   its auto-reviewer when you set `approvals_reviewer = "auto_review"`).
 4. When you want to ship, click the integrator's chip and choose **Ship
    finished lanes**. It merges the finished lanes into one `integrate/`
    branch, tests it, opens a pull request, gets it reviewed until clean and

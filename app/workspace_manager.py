@@ -1041,8 +1041,10 @@ class WorkspaceManager(QObject):
             # review step (coordination.codex_lane_text); one without a lane
             # gets nothing, as before
             agent.spec.system_prompt = ""
-            if (agent.spec.lane and ws.board is not None
-                    and ws.board.ensure()):
+            if agent.spec.lane and ws.board is not None:
+                # the text only names the roster's path, so a board folder
+                # that can't be created now must not cost the lane its rules
+                ws.board.ensure()
                 agent.spec.system_prompt = coordination.system_prompt_text(
                     ws.name, agent.spec.name, ws.board.path,
                     lane=agent.spec.lane, aware=True, provider="openai")

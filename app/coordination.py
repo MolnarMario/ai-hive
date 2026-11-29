@@ -36,12 +36,19 @@ REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
 # The other direction: a Codex lane agent's review before its "Task done"
 # flag, and the integrator's extra pass on a batch with a Codex lane, is
 # Claude Opus 5.5 at high effort, headless. Read-only: the reviewer may only
-# read files and run git's read commands, and may never edit. A plain prompt,
+# read files and run git's read commands, and may never edit: dontAsk
+# refuses anything else even under a settings file that bypasses
+# permissions. --no-session-persistence: a saved review transcript in a lane
+# folder would show up as a conversation to resume there (and, run by the
+# integrator, could be taken for its own live conversation). A plain prompt,
 # not the /code-review skill: under -p the skill reports its findings in a
 # UI tool and prints only a summary (measured, claude 2.1.332). Single
 # quotes, because Codex runs commands in PowerShell, and because the whole
 # Codex prompt must survive cmd.exe (see CMD_UNSAFE).
 OPUS_REVIEW_MODEL = "claude-opus-5-5"
+# the line a Codex lane puts in its Task done commit, so an integrator asked
+# by hand (no ship request to mark the lane) still finds the Codex lanes
+CODEX_REVIEW_MARK = "Reviewed by Claude Opus 5.5"
 OPUS_REVIEW_TOOLS = ("Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),"
                      "Bash(git show:*),Bash(git status:*)")
 OPUS_REVIEW_PROMPT = (
@@ -68,6 +75,7 @@ def opus_review_command(base_ref: str) -> str:
     base = cmd_safe(base_ref).replace("'", "")
     return (f"claude -p '{OPUS_REVIEW_PROMPT.format(base=base)}' "
             f"--model {OPUS_REVIEW_MODEL} --effort high "
+            f"--permission-mode dontAsk --no-session-persistence "
             f"--allowedTools '{OPUS_REVIEW_TOOLS}' "
             f"--disallowedTools 'Edit,Write,NotebookEdit'")
 
@@ -327,8 +335,9 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
         f"fix for every finding that holds up and review again, until Opus "
         f"finds nothing you accept as a real problem. Only then make a "
         f"commit whose message ends with a line of just Task done (git "
-        f"commit --allow-empty when nothing is left to commit), and name in "
-        f"its body each finding you rejected and why. That line marks your "
+        f"commit --allow-empty when nothing is left to commit). In its body "
+        f"put the line {CODEX_REVIEW_MARK}, and name each finding you "
+        f"rejected and why. That line marks your "
         f"work ready to ship, so never put it on unfinished or unreviewed "
         f"work. If {base} has docs/agents/integration.md, read its section "
         f"for lane agents first, but keep Claude Opus 5.5 and the command "
@@ -344,7 +353,9 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
         f"copy, so installing packages there changes them for every lane. "
         f"Do not bump the version or edit the CHANGELOG or a test count in "
         f"the README: the integrator does that once per pull request, in "
-        f"projects that keep them.")
+        f"projects that keep them. Your sandbox keeps .git read-only, so git "
+        f"add, commit, merge and fetch in your lane ask for approval: ask for "
+        f"it, never work around it.")
     return cmd_safe(text)
 
 

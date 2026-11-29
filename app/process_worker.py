@@ -224,8 +224,10 @@ class AgentSpec:
                                 for a in args)
                     and providers.codex_has_no_daemon(self.program)):
                 args.insert(0, "--no-daemon")
-            if self.system_prompt:
-                # a laned Codex agent's lane instructions
+            if self.system_prompt and not self.custom_command:
+                # a laned Codex agent's lane instructions. A custom command
+                # is the user's own invocation and stays as typed, as for
+                # --no-daemon below.
                 # (coordination.codex_lane_text): Codex has no
                 # --append-system-prompt, and developer_instructions adds to
                 # its own instructions instead of replacing them (verified,
