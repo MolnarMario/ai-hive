@@ -6590,6 +6590,9 @@ def test_codex_lanes_get_the_opus_review():
                   "a Codex agent",
                   delivered and f"{lane_c['branch']} at {'c' * 12} (written "
                   "by a Codex agent)" in delivered[0], delivered)
+            check("codex lane: the ship request itself asks for the Opus "
+                  "pass", "Claude Opus 5.5 review" in delivered[0]
+                  and "\n" not in delivered[0], delivered)
     finally:
         win.close()
         app.processEvents()

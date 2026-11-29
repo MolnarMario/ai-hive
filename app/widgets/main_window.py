@@ -6695,6 +6695,12 @@ class MainWindow(QMainWindow):
         text = (f"Ship the finished lanes now: {lanes_at}. Merge each of "
                 f"those \"Task done\" commits into one integrate/ branch and "
                 f"follow your integrator instructions through to the merge.")
+        if any(getattr(a.spec, "provider", "") == "openai" for a, _v in done):
+            # said here too: an integrator resumed from before Codex lanes
+            # may still hold instructions that never mention this pass
+            text += (" A lane written by a Codex agent also needs a clean "
+                     "Claude Opus 5.5 review of the pull request at high "
+                     "effort before you merge, as your instructions give it.")
         if not agent.nudge(text):
             self._lane_message("Nothing shipped",
                                f"{agent.spec.name} could not take the "
@@ -7236,8 +7242,9 @@ class MainWindow(QMainWindow):
         box.setTextFormat(Qt.TextFormat.PlainText)    # it holds file names
         box.setInformativeText(
             f"Folder: {lane['root']}\nBranch: {lane['branch']}\n\nTo keep "
-            f"working on it, pick its conversation under Conversation in "
-            f"the New Agent dialog.")
+            f"working on it with Claude, pick its conversation under "
+            f"Conversation in the New Agent dialog. With Codex, run codex "
+            f"resume in that folder.")
         keep = box.addButton("Keep", QMessageBox.ButtonRole.AcceptRole)
         open_btn = box.addButton("Open folder",
                                  QMessageBox.ButtonRole.ActionRole)
