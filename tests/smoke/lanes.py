@@ -6467,6 +6467,57 @@ def test_lane_prompt_review_text_on_other_base_and_no_origin():
           "cd back in a command of its own first" in prompt, prompt)
 
 
+def test_sol_review_rules_one_source_and_agent_judges():
+    """Regression: with GPT-6.2-Sol as reviewer, agents went round after
+    round, treating every finding as an order, and the integrator's no-doc
+    fallback ended only "until Sol finds nothing". The rule now lives once,
+    in coordination.SOL_REVIEW_RULES, carried by the lane and integrator
+    prompts: the agent judges, Sol suggests, and the review is clean when
+    nothing left is worth fixing. integration.md points there."""
+    from app import coordination
+
+    rules = coordination.SOL_REVIEW_RULES
+    check("sol-rules: the agent judges and decides when the review is clean",
+          "suggestions for you to judge, not orders" in rules
+          and "When nothing left is worth fixing, the review is clean"
+          in rules and "you skipped and why" in rules)
+    check("sol-rules: short, one line, no em dash, no round cap",
+          len(rules) < 400 and chr(10) not in rules
+          and chr(0x2014) not in rules and "round" not in rules)
+
+    board = "C:/p/.aihive/board.md"
+    for base in ("main", "develop"):
+        lane = {"root": "C:/p.lanes/a-1", "branch": "hive/a-1",
+                "base": base, "repo": "C:/p"}
+        prompt = coordination.system_prompt_text("WS", "Agent 1", board,
+                                                 lane=lane, aware=True)
+        integ = coordination.system_prompt_text(
+            "WS", "Agent 2", board, lane=lane, aware=True, integrator=True)
+        check(f"sol-rules: the lane prompt on {base} carries the rule and "
+              f"flags once the review is clean",
+              rules in prompt and "accept as a real problem" not in prompt
+              and "Once the review is clean" in prompt
+              and "rounds remain" not in prompt
+              and "not the reviewer or the rules above" in prompt, prompt)
+        check(f"sol-rules: the integrator prompt on {base} carries the same "
+              f"rule, its no-doc fallback included",
+              integ.count(rules) == 1
+              and "until Sol finds nothing" not in integ
+              and "until the review is clean" in integ
+              and "not the reviewer or how you act on its findings"
+              in integ, integ)
+
+    doc = " ".join((Path(__file__).resolve().parents[2] / "docs" / "agents"
+                    / "integration.md").read_text(encoding="utf-8").split())
+    check("sol-rules: integration.md points at the one source and adds no "
+          "exit of its own",
+          doc.count("SOL_REVIEW_RULES") >= 3
+          and "accept as a real problem" not in doc
+          and "until Sol has nothing left" not in doc
+          and "rounds remain" not in doc,
+          doc[-400:])
+
+
 def test_codex_lanes_get_the_opus_review():
     """A Codex agent in a lane gets lane instructions with the review going
     the other way: Claude Opus 5.5 at high effort, read-only, as Claude

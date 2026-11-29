@@ -33,6 +33,18 @@ from . import lanes
 REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
                 " -c model_reasoning_effort=high -c sandbox_mode=read-only")
 
+# How an agent acts on a Sol review, lane or integrator, written once here;
+# docs/agents/integration.md points here. The agent that wrote the code is
+# the judge: Sol only suggests. Agents treated every Sol finding as an
+# order, and Sol always has one more, so the old exit ("until Sol finds
+# nothing") never came. Keep this short: a rulebook here gives Sol more to
+# pick at, which is the tedium the switch from Luna was not meant to add.
+SOL_REVIEW_RULES = (
+    "Sol's findings are suggestions for you to judge, not orders. Fix the "
+    "ones that matter and review again. When nothing left is worth "
+    "fixing, the review is clean, even if Sol still lists findings: write "
+    "down each one you skipped and why.")
+
 # The other direction: a Codex lane agent's review before its "Task done"
 # flag, and the integrator's extra pass on a batch with a Codex lane, is
 # Claude Opus 5.5 at high effort, headless. Read-only: the reviewer may only
@@ -154,6 +166,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     oldest flag first, keeping both lanes' intent; only two changes that
     can't both hold go back to the user, so a red lane needs no special
     handling from them.
+    Both the integrator and the lane prompt carry SOL_REVIEW_RULES word
+    for word, so every agent judges a Sol review the same way.
     Every other laned agent flags finished work with a "Task
     done" commit line (lanes.DONE_MARK). The flag only marks the work
     ready: the integrator starts when the user asks it to, never because a
@@ -201,13 +215,16 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"pull request and tell the user. If {base} has a checklist "
             f"for shipping lanes at docs/agents/integration.md, read it "
             f"from {base} and follow it: it says how this project tests, "
-            f"versions and finishes a release, but not the reviewer: "
+            f"versions and finishes a release, but not the reviewer or how "
+            f"you act on its findings: "
             f"whatever model it names, every review is GPT-6.2-Sol at high "
             f"effort, run as a command of its own: `codex review --base "
-            f"origin/{base} {REVIEW_FLAGS}`. Without it, run the "
+            f"origin/{base} {REVIEW_FLAGS}`. {SOL_REVIEW_RULES} Put each "
+            f"finding and what you did about it in the pull request body. "
+            f"Without the doc, run the "
             f"project's tests, open the pull request, have GPT-6.2-Sol "
-            f"review it at high effort, fix every valid finding and review "
-            f"again until Sol finds nothing, then merge it yourself. Bump "
+            f"review it at high effort, fix and review again that way "
+            f"until the review is clean, then merge it yourself. Bump "
             f"a version or edit a CHANGELOG only when that doc asks for "
             f"it, and update the main checkout at {lane.get('repo', '')} "
             f"only when it says to (fast-forward only, never when it has "
@@ -281,16 +298,17 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"own first), no 2>&1 and no pipe "
             f"(Claude Code saves long output to a file you can read). "
             f"{review_approval}"
-            f"Commit "
-            f"a fix for every finding that holds up and review again, until "
-            f"Sol finds nothing you accept as a real problem. Only then "
+            f"{SOL_REVIEW_RULES} Commit each round's fixes and rerun those "
+            f"tests before the next review. Once the review is clean, "
             f"make a commit whose message ends with a line of just "
             f"\"{lanes.DONE_MARK}\" (`git commit --allow-empty` when nothing "
-            f"is left to commit). That line marks your work ready to ship, "
+            f"is left to commit), with the findings you skipped and why in "
+            f"its body. That line marks your work ready to ship, "
             f"so never put it on unfinished or unreviewed work. If {base} "
             f"has docs/agents/integration.md, read its section for lane "
             f"agents first, as it can change these commands, but not the "
-            f"reviewer: whatever model it names, review with GPT-6.2-Sol "
+            f"reviewer or the rules above for acting on its findings: "
+            f"whatever model it names, review with GPT-6.2-Sol "
             f"and the flags above. If Codex is "
             f"missing or keeps failing, leave the line off and tell the user "
             f"the work is not reviewed. The lane is private: "
