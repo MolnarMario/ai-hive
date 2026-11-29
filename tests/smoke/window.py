@@ -3466,6 +3466,16 @@ def test_session_load_recovery():
           "dropped, the agent kept",
           sched["workspaces"][0]["terminals"]
           == [{"name": "A"}, {"name": "B", "scheduled": []}], sched)
+    odd = normalize_session({
+        "ui": {"file_trees_open": ["w1", ["x"], 2]},
+        "workspaces": [{"terminals": [{"kind": []}, {"kind": "cmd"}, {}]}]})
+    check("load-recover: open file trees keep only workspace ids, and an "
+          "agent whose kind is not text is dropped before the legacy "
+          "migration looks it up",
+          odd["ui"]["file_trees_open"] == ["w1"]
+          and odd["workspaces"][0]["terminals"] == [{"kind": "cmd"}, {}]
+          and normalize_session({"ui": {"file_trees_open": 1}})["ui"][
+              "file_trees_open"] == [], odd)
     cwd_data = normalize_session({"workspaces": [{"terminals": [
         {"name": "A", "cwd": [], "user_args": None, "task": ["x"]},
         {"name": "B", "cwd": "C:/x", "user_args": ["-v"]}]}]})

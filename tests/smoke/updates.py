@@ -392,13 +392,13 @@ def test_self_update():
         "würden durch den Merge überschrieben werden:\n\tlocal.cfg\n"
         "Bitte verschieben oder entfernen Sie diese.\nAbbruch\n"))
     check("self-update: ...a git in another language still names the file",
-          "local.cfg" in german and "Move that file" in german, german)
+          "local.cfg" in german and "Move what you added" in german, german)
     folder = self_update.merge_error(1, (
         "error: Updating the following directories would lose untracked "
         "files in them:\n\ttools/extra\n\nAborting\n"))
     check("self-update: ...a folder the update would replace asks to move "
           "only the files added there, not the folder",
-          "tools/extra" in folder and "files you added in" in folder
+          "tools/extra" in folder and "Move what you added" in folder
           and "Move that file" not in folder, folder)
 
     class MovingGit(FakeGit):

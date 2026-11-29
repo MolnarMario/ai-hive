@@ -452,7 +452,6 @@ def _resolve_commit(runner, repo: str, target: str) -> str:
 
 _OVERWRITE_RE = re.compile(r"would be overwritten by (?:merge|checkout)",
                            re.I)
-_LOSE_UNTRACKED_RE = re.compile(r"would lose untracked files", re.I)
 
 
 def merge_error(rc: int, output: str) -> str:
@@ -475,12 +474,13 @@ def merge_error(rc: int, output: str) -> str:
         if len(names) > 3:
             shown += f" and {len(names) - 3} more"
         one = len(names) == 1
-        if _LOSE_UNTRACKED_RE.search(line):
-            # a folder the update turns into a file: only what the user
-            # added there is in the way, its tracked files must stay
-            return (f"Updating stopped because it would remove files you "
-                    f"added in {shown} in the AI Hive folder. Move those "
-                    "files somewhere else, then update again.")
+        if not _OVERWRITE_RE.search(line):
+            # git in another language, or a folder git would replace: the
+            # listed path may be a folder with tracked files in it, so only
+            # what the user added there may be moved
+            return (f"Updating stopped because files you added in the AI "
+                    f"Hive folder are in the way: {shown}. Move what you "
+                    "added there somewhere else, then update again.")
         return (f"Updating stopped because it would replace {shown} in the "
                 f"AI Hive folder. Move {'that file' if one else 'those files'}"
                 " somewhere else, then update again.")

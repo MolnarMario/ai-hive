@@ -121,6 +121,13 @@ def normalize_session(data: dict, audit=None) -> dict:
                                           or _is_number(ui["sidebar_width"])):
             note(f"LOAD-SKIP ui.sidebar_width {ui['sidebar_width']!r}")
             del ui["sidebar_width"]
+        # the sidebar uses each entry as a dict key while the window builds
+        trees = ui.get("file_trees_open")
+        if "file_trees_open" in ui and not (isinstance(trees, list) and all(
+                isinstance(t, str) for t in trees)):
+            note(f"LOAD-SKIP ui.file_trees_open {trees!r}")
+            ui["file_trees_open"] = ([t for t in trees if isinstance(t, str)]
+                                     if isinstance(trees, list) else [])
     if "workspaces" in data:
         wss = data["workspaces"]
         if not isinstance(wss, list):
@@ -145,10 +152,13 @@ def normalize_session(data: dict, audit=None) -> dict:
                     note(f"LOAD-SKIP workspace #{i} terminals is "
                          f"{type(tds).__name__}, not a list")
                     tds = []
-                good = [td for td in tds if isinstance(td, dict)]
+                # the loader looks a kind up in a set before its own guard,
+                # so a kind that is no text would stop every workspace
+                good = [td for td in tds if isinstance(td, dict) and isinstance(
+                    td.get("kind", ""), str)]
                 if len(good) != len(tds):
                     note(f"LOAD-SKIP workspace #{i}: {len(tds) - len(good)} "
-                         "terminal entries are not objects")
+                         "terminal entries are not objects with a text kind")
                 for td in good:
                     # AgentSpec.from_dict passes these through unconverted,
                     # and os.path.isdir on a list cwd raises mid-restore; a
