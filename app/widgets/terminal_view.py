@@ -884,7 +884,7 @@ class TerminalView(QWidget):
 
     def __init__(self, rows: int = 30, cols: int = 100, parent=None,
                  font_px: int = 0, claude_repaints: bool = False,
-                 prompt_box: bool = True):
+                 prompt_box: bool = True, codex_wraps: bool = False):
         super().__init__(parent)
         # the '> ' prompt row is an AI CLI's input box, so a copy that
         # starts in it leaves the glyph out (_box_text_starts). A shell card
@@ -893,9 +893,9 @@ class TerminalView(QWidget):
         # take back the copies a Claude repaint from the top row scrolls
         # into history (see _drop_repaint_copies). Only Claude cards: the
         # bytes can't tell that repaint from a program reprinting rows on
-        # purpose, and Claude's classic renderer is the one measured. A copy
-        # unwraps Claude's rows only here too (selected_text).
+        # purpose, and Claude's classic renderer is the one measured.
         self._claude_repaints = claude_repaints
+        self._codex_wraps = codex_wraps
         self.setObjectName("TerminalView")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
@@ -3785,16 +3785,17 @@ class TerminalView(QWidget):
         return (a, b) if a <= b else (b, a)
 
     def selected_text(self, unwrap: bool = True) -> str:
-        """The selection as text. With `unwrap`, rows Claude wrapped join
-        back into one line (app/soft_wrap.py), in a Claude card on the main
-        screen only: the rules read Claude's layout, and a shell or a
-        full-screen program breaks lines where they look the same. The
+        """The selection as text. With `unwrap`, rows wrapped by Claude or
+        Codex join back into one line (app/soft_wrap.py) on the main screen.
+        The rules infer wraps from each provider's layout. The
         find bar passes False, since its search matches row by row.
         A selection that starts in the input box leaves out what isn't
         typed text (_box_text_starts)."""
         rng = self._selection_range()
         if rng is None:
             return ""
+        unwrap = (unwrap and (self._claude_repaints or self._codex_wraps)
+                  and not self.screen.mode & _ALT_SCREEN_MODES)
         (r0, c0), (r1, c1) = rng
         # copy what is painted, plus any rows a scroll carried off screen
         hist = (self._history_list() if r0 < 0 or self._scroll_offset
@@ -3802,23 +3803,31 @@ class TerminalView(QWidget):
         off = min(self._scroll_offset, len(hist))
         cols = self.screen.columns
         box = self._box_text_starts(r0, off)
-        rows, texts, wide = [], [], []
+        rows, texts, keep_breaks = [], [], []
         for r in range(r0, r1 + 1):
             row = self._line_at_row(r, hist, off)
             if row is None:     # history wiped under the selection
                 continue
-            cells = [row[c].data for c in range(cols)]
+            chars = [row[c] for c in range(cols)]
+            cells = [ch.data for ch in chars]
             start = max(c0 if r == r0 else 0, box.get(r, 0))
             end = c1 if r == r1 else cols - 1
-            rows.append(cells)
             texts.append("".join(cells[start:end + 1]).rstrip())
+            if not unwrap:
+                continue
+            rows.append(cells)
             # a history row from before the card narrowed: pyte trims the
             # live rows on a resize but not history, and a row cut at the
             # new edge would look full and join
-            wide.append(any(k >= cols and ch.data.strip()
-                            for k, ch in row.items()))
-        if not (unwrap and self._claude_repaints
-                and not self.screen.mode & _ALT_SCREEN_MODES):
+            wide = any(k >= cols and ch.data.strip() for k, ch in row.items())
+            # Codex paints submitted prompts on a background and highlighted
+            # code with a foreground color. Reply prose has default-colored
+            # text, with color on individual spans such as links and code.
+            styled = self._codex_wraps and not any(
+                ch.data.strip() and ch.fg == ch.bg == "default"
+                for ch in chars[2:])
+            keep_breaks.append(wide or styled)
+        if not unwrap:
             return "\n".join(texts)
 
         def above():
@@ -3836,15 +3845,14 @@ class TerminalView(QWidget):
                 for row in reversed(self.screen.history.top):
                     yield [row[c].data for c in range(cols)]
 
-        # a row Claude wrapped joins the one above it, so a pasted
-        # paragraph stays one paragraph
         out = texts[:1]
-        seps = soft_wrap.joins(rows, cols, above())
+        seps = soft_wrap.joins(rows, cols, above(), codex=self._codex_wraps)
         for i, (sep, text) in enumerate(zip(seps, texts[1:])):
-            if sep is None or wide[i] or wide[i + 1]:
+            if sep is None or keep_breaks[i] or keep_breaks[i + 1]:
                 out.append(text)
-            else:
-                # no space after a first row the selection holds none of
+            elif text:
+                # No separator if the selection starts past the preceding
+                # row's text or ends before the continuation's first word.
                 out[-1] += (sep if out[-1] else "") + text.lstrip()
         return "\n".join(out)
 
