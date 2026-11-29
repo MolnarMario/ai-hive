@@ -2975,7 +2975,9 @@ def clone_default_branch(remote: str, destination: str) -> str:
     refuses it as not empty) lost its files. Now a destination that
     appeared is reported and left alone, and a failure only removes the
     folder this call made, checked by its identity, not just its path.
-    Once git has written its `.git` there, all of it goes: git leaves a
+    Once git has written its `.git` there (its config names `remote` as
+    origin, which git writes before it fetches, so another process's `git
+    init` is not taken for it), all of it goes: git leaves a
     partial clone behind when the checkout fails ("Clone succeeded, but
     checkout failed": a path too long, a required filter) or when the
     timeout kills it, and a folder left there would block every retry with
@@ -3011,7 +3013,7 @@ def clone_default_branch(remote: str, destination: str) -> str:
         if made is None or _folder_id(destination) != made:
             error += (f"\nThe folder at {destination} is not the one made "
                       f"for the clone, so it was left alone.")
-        elif os.path.lexists(os.path.join(destination, ".git")):
+        elif _is_clone_of(destination, remote):
             _remove_own_tree(destination)
             if os.path.lexists(destination):
                 error += (f"\nThe partial clone at {destination} could not "
@@ -3024,6 +3026,27 @@ def clone_default_branch(remote: str, destination: str) -> str:
                 error += (f"\nFiles that git did not write were found in "
                           f"{destination}, so the folder was left as it is.")
     return error
+
+
+def _is_clone_of(destination: str, remote: str) -> bool:
+    """Whether `destination` holds git's (partial) clone of `remote`: its
+    `.git/config` names that remote as origin. A local path is stored
+    absolute, so paths compare normalized."""
+    config = os.path.join(destination, ".git", "config")
+    if not os.path.isfile(config):
+        return False
+    try:
+        result = subprocess.run(
+            ["git", "config", "--file", config, "--get", "remote.origin.url"],
+            capture_output=True, text=True, timeout=30,
+            creationflags=0x08000000)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    url = result.stdout.strip() if result.returncode == 0 else ""
+
+    def norm(p):
+        return os.path.normcase(os.path.abspath(p))
+    return bool(url) and (url == remote or norm(url) == norm(remote))
 
 
 def _remove_own_tree(path: str) -> None:

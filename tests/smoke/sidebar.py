@@ -2488,6 +2488,25 @@ def test_workspace_clone_default_branch():
               bool(err) and dest in err and "left as it is" in err
               and Path(dest, "theirs.txt").read_text() == "theirs", err)
 
+        def initing(dest):
+            def run(args, **kw):
+                if args[:2] == ["git", "clone"]:
+                    real_run(["git", "init", "-q", dest],
+                             capture_output=True)
+                return real_run(args, **kw)
+            return run
+
+        dest = os.path.join(tmp, "inited-into")
+        mw.subprocess.run = initing(dest)
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a repository another process made in the folder "
+              "before git started is not taken for a partial clone",
+              bool(err) and "left as it is" in err
+              and os.path.isdir(os.path.join(dest, ".git")), err)
+
         def swapping(dest, aside):
             def run(args, **kw):
                 os.rename(dest, aside)      # someone moves ours away
