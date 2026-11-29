@@ -68,7 +68,8 @@ def _is_number(value) -> bool:
 # reader's default (a new id, the home folder, the default layout)
 _WORKSPACE_TEXT_FIELDS = ("id", "name", "project_path", "layout")
 _AGENT_TEXT_FIELDS = ("name", "role", "cwd", "user_program", "model",
-                      "effort", "permission_mode", "custom_command")
+                      "effort", "permission_mode", "custom_command", "task",
+                      "provider")
 
 
 def normalize_session(data: dict, audit=None) -> dict:
@@ -333,7 +334,26 @@ class SessionStore:
         if not why and primary is not None:
             if self._bad_agent_lists(primary):
                 return self._patch_agent_lists(primary)
-            return normalize_session(primary, self._audit)
+            skipped = []
+
+            def note(message):
+                skipped.append(message)
+                self._audit(message)
+            normalize_session(primary, note)
+            if skipped:
+                # the first save rotates this trimmed session over
+                # session.json.1, which may hold the only intact copy
+                bak = self._archive(self.path, self.path.name + ".bak",
+                                    move=False)
+                kept = self._keep_aside(self.path.with_suffix(".json.1"))
+                where = [f"the original file as {bak.name}"] if bak else []
+                if kept:
+                    where.append(f"the previous copy as {kept.name}")
+                self.load_notice = (
+                    "AI Hive skipped parts of its saved session "
+                    f"({self.path.name}) that it could not read. Everything "
+                    "else loaded as saved." + self._kept_text(where))
+            return primary
         prev = self.path.with_suffix(".json.1")
         bak = None
         if not why:

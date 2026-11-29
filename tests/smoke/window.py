@@ -3431,8 +3431,18 @@ def test_session_load_recovery():
                        {"name": "Odd", "terminals": [],
                         "project_path": ["x"], "id": 7, "layout": None}]}),
         encoding="utf-8")
+    sp.with_suffix(".json.1").write_text(
+        '{"version": 6, "workspaces": [{"name": "Intact"}]}', encoding="utf-8")
     store = SessionStore(path=sp)
     got, raised = load(store)
+    check("load-recover: a load that skipped entries keeps the original as "
+          ".bak and the previous copy aside, with a notice, before the first "
+          "save can rotate the intact copy away",
+          (d / "session.json.bak").is_file()
+          and "Intact" in (d / "session.json.1.keep").read_text(
+              encoding="utf-8")
+          and "skipped parts" in store.load_notice
+          and "session.json.1.keep" in store.load_notice, store.load_notice)
     check("load-recover: \"ui\": null becomes {} and non-object workspace "
           "and terminal entries are dropped, with audit lines",
           raised is None and got["ui"] == {}
@@ -3441,8 +3451,15 @@ def test_session_load_recovery():
           and "project_path" not in got["workspaces"][1]
           and "id" not in got["workspaces"][1]
           and "layout" not in got["workspaces"][1]
-          and "LOAD-SKIP" in log_of(sp) and sp.is_file()
-          and not store.load_notice, (got, log_of(sp)))
+          and "LOAD-SKIP" in log_of(sp) and sp.is_file(), (got, log_of(sp)))
+    clean = d / "clean.json"
+    clean.write_text('{"version": 6, "workspaces": [{"name": "A"}]}',
+                     encoding="utf-8")
+    clean_store = SessionStore(path=clean)
+    load(clean_store)
+    check("load-recover: a clean load shows no notice and copies nothing",
+          not clean_store.load_notice
+          and not list(d.glob("clean.json.bak*")), clean_store.load_notice)
     sched = normalize_session({"workspaces": [{"terminals": [
         {"name": "A", "scheduled": 1}, {"name": "B", "scheduled": []}]}]})
     check("load-recover: an agent's scheduled queue that is not a list is "
@@ -3450,7 +3467,7 @@ def test_session_load_recovery():
           sched["workspaces"][0]["terminals"]
           == [{"name": "A"}, {"name": "B", "scheduled": []}], sched)
     cwd_data = normalize_session({"workspaces": [{"terminals": [
-        {"name": "A", "cwd": [], "user_args": None},
+        {"name": "A", "cwd": [], "user_args": None, "task": ["x"]},
         {"name": "B", "cwd": "C:/x", "user_args": ["-v"]}]}]})
     check("load-recover: an agent's non-text cwd and non-list args are "
           "dropped, the agent kept",
