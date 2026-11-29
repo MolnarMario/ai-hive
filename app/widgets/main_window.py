@@ -9933,16 +9933,33 @@ class MainWindow(QMainWindow):
         start but held for a missing folder: a drive reconnected since then
         starts them now. One the user left stopped stays stopped, and each
         agent's recheck interval keeps quick switching from looking at a
-        dead share again and again."""
+        dead share again and again. One whose CLI is still installing waits,
+        as at launch (`autostart_active_workspace`): a half-written
+        executable must not be started.
+
+        A folder found still missing in this pass is not looked at again for
+        the other agents in it: `isdir` on an offline share can block the GUI
+        thread for seconds, once per look."""
+        still_missing: set[str] = set()
         for agent in list(ws.agents):
             if (agent.folder_missing() and agent.restore_held()
                     and agent.autostart_on_restore
                     and not agent.is_running()):
+                if agent.spec.provider in self._update_installing:
+                    agent.notice("[not started: a CLI update is still "
+                                 "installing]")
+                    continue
+                folder = os.path.normcase(os.path.normpath(
+                    agent.spec.cwd or "."))
+                if folder in still_missing:
+                    continue
                 card = self._card_for_agent(agent.id)
                 if (card is not None and card.is_pty
                         and card.terminal is not None):
                     card.terminal.flush_resize()
                 agent.start()
+                if agent.folder_missing():
+                    still_missing.add(folder)
 
     def _start_queued_in(self, ws_id: str) -> None:
         """The user opened a workspace whose launch restore is still queued:

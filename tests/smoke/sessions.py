@@ -380,6 +380,33 @@ def test_restore_missing_folders():
           "(no autostart tries it)", f"folder not found: {proj}" in idle_log
           and "press Restart" in idle_log, idle_log[-300:])
 
+    # a switch while the folder is still away looks for it once on the GUI
+    # thread, not once per held agent in it (isdir on an offline share
+    # blocks the GUI)
+    looks = []
+    real_isdir = os.path.isdir
+    old_recheck = terminal_agent.FOLDER_RECHECK_S
+    terminal_agent.FOLDER_RECHECK_S = 0.0
+    import threading as _th
+    # GUI-thread looks only: the repo-state probe runs on its own thread
+    os.path.isdir = lambda p: ((looks.append(str(p))
+                                if _th.current_thread() is _th.main_thread()
+                                else None), real_isdir(p))[1]
+    try:
+        away = win.manager.create_workspace("Away", str(tmp))
+        win.manager.set_active(away.id); pump(50)
+        looks.clear()
+        win.manager.set_active(ws.id); pump(50)
+    finally:
+        os.path.isdir = real_isdir
+        terminal_agent.FOLDER_RECHECK_S = old_recheck
+    check("missing folder: opening the workspace looks for a missing folder "
+          "once, whatever the agents held in it",
+          looks.count(str(proj)) == 1 and started == []
+          and by["Follows"].folder_missing()
+          and by["Coder"].folder_missing(), looks)
+    win.manager.remove_workspace(away.id)
+
     # the drive comes back: the next start runs, in the configured folder
     proj.mkdir()
     old_recheck = terminal_agent.FOLDER_RECHECK_S
@@ -390,6 +417,14 @@ def test_restore_missing_folders():
     try:
         # opening the workspace again retries what the launch held
         other = win.manager.create_workspace("Other", str(tmp))
+        # a Claude CLI still installing (the update splash was skipped):
+        # folder recovery keeps the launch restore's install guard
+        win._update_installing = ("claude",)
+        win.manager.set_active(other.id); pump(50)
+        win.manager.set_active(ws.id); pump(50)
+        installing = list(started)
+        coder_log = "".join(t for _s, t in by["Coder"].log)
+        win._update_installing = ()
         win.manager.set_active(other.id); pump(50)
         win.manager.set_active(ws.id); pump(50)
         switched = list(started)
@@ -403,6 +438,11 @@ def test_restore_missing_folders():
           and ("Coder", str(proj)) in switched, switched)
     check("missing folder: ...but not one the user left stopped",
           not any(n == "Idle" for n, _c in switched), switched)
+    check("missing folder: a recovered agent whose CLI is still installing "
+          "is not started", not any(n == "Coder" for n, _c in installing)
+          and ("Follows", str(proj)) in installing, installing)
+    check("missing folder: ...and its card says why",
+          "a CLI update is still installing" in coder_log, coder_log[-300:])
     check("missing folder: once it is back the agent starts in it",
           ("Follows", str(proj)) in started and ("Coder", str(proj)) in started,
           started)

@@ -1785,6 +1785,35 @@ def test_cli_native_migration():
               (out, probes, providers.resolve_claude()))
         providers.clear_rejected_native_claude()
 
+        # replaced during every probe: no answer belongs to the file on disk,
+        # so an acceptable one verifies nothing, the refusal holds and PATH
+        # is left alone
+        cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),
+                            launcher=native_exe, before="2.1.224")
+
+        class _AlwaysSwapped(_FakeInstall):
+            n = 0
+            def __call__(self, argv, timeout=0):
+                if argv[-1] == "--version":
+                    self.n += 1
+                    Path(native_exe).write_text(f"native, swap {self.n}",
+                                                encoding="utf-8")
+                return super().__call__(argv, timeout)
+        path_calls = []
+        providers.shutil.which = lambda name: winget_exe
+        providers.forget_claude()
+        out = cli_install.migrate(
+            _AlwaysSwapped(lands={native_exe: "2.1.231"}), launcher=native_exe,
+            before="2.1.224", path_updater=lambda: path_calls.append(1))
+        record = (Path(os.environ["LOCALAPPDATA"]) / "AIHive"
+                  / "rejected_native_claude.json")
+        check("cli-install: a file replaced during every probe is never "
+              "verified, keeps the refusal and leaves PATH alone",
+              not out.ok and "kept changing" in out.detail
+              and path_calls == [] and record.is_file(),
+              (out, path_calls, record.is_file()))
+        providers.clear_rejected_native_claude()
+
         out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),
                                   launcher=native_exe, before="2.1.224")
         providers.shutil.which = lambda name: winget_exe
