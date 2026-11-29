@@ -77,10 +77,11 @@ This file holds only the rules that protect user data or fail silently.
   after it merges the newest base and its own review comes back clean:
   GPT-6.2-Sol at high effort for a Claude lane
   (`session_hook.LANE_REVIEW_FLAGS`), Claude Opus 5.5 at high effort for a
-  Codex lane (`coordination.opus_review_command`). A Codex lane's
-  instructions reach it as one `-c developer_instructions=` argument, so
-  `coordination.codex_lane_text` stays one line with no `CMD_UNSAFE`
-  character (a `codex.cmd` shim passes cmd.exe).
+  Codex lane (`coordination.opus_review_command`, read-only through
+  `--tools`, `--setting-sources local` and `dontAsk`). A Codex lane's
+  instructions reach it as one `-c developer_instructions=` argument:
+  `coordination.codex_lane_text` stays one line, and a `.cmd`/`.bat` shim
+  launch drops every `CMD_UNSAFE` character, since cmd.exe parses it.
   AI Hive only shows the flag on the lane chip and logs it
   (`MainWindow._log_done_lanes`). A flag never types into the integrator.
   The user decides when there is enough to ship and asks the integrator,

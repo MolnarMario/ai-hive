@@ -36,15 +36,20 @@ REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
 # The other direction: a Codex lane agent's review before its "Task done"
 # flag, and the integrator's extra pass on a batch with a Codex lane, is
 # Claude Opus 5.5 at high effort, headless. Read-only: the reviewer may only
-# read files and run git's read commands, and may never edit: dontAsk
-# refuses anything else even under a settings file that bypasses
-# permissions. --no-session-persistence: a saved review transcript in a lane
+# read files and run git's read commands. --tools leaves it no editing tool,
+# --setting-sources local drops the allow rules of the user's and the
+# project's settings (`--allowedTools` only adds approvals, so an inherited
+# Bash(git:*) let it run git writes), dontAsk refuses everything else, and
+# --strict-mcp-config loads no MCP server. Not `--setting-sources ""`:
+# Windows PowerShell 5.1 drops an empty argument to a native program, and
+# a fresh lane has no settings.local.json anyway. --no-session-persistence:
+# a saved review transcript in a lane
 # folder would show up as a conversation to resume there (and, run by the
 # integrator, could be taken for its own live conversation). A plain prompt,
 # not the /code-review skill: under -p the skill reports its findings in a
 # UI tool and prints only a summary (measured, claude 2.1.332). Single
-# quotes, because Codex runs commands in PowerShell, and because the whole
-# Codex prompt must survive cmd.exe (see CMD_UNSAFE).
+# quotes, because Codex runs commands in PowerShell, and because a Codex
+# prompt launched through a codex.cmd shim must survive cmd.exe (CMD_UNSAFE).
 OPUS_REVIEW_MODEL = "claude-opus-5-5"
 # the line a Codex lane puts in its Task done commit, so an integrator asked
 # by hand (no ship request to mark the lane) still finds the Codex lanes
@@ -60,7 +65,9 @@ OPUS_REVIEW_PROMPT = (
 # A Codex agent's lane prompt reaches it as one `-c developer_instructions=`
 # argument. Through an npm codex.cmd shim that argument passes cmd.exe,
 # which acts on these characters even inside quotes once an escaped quote
-# has flipped its quote state, and ends the command line at a newline.
+# has flipped its quote state, and ends the command line at a newline. Only
+# a shim launch drops them (process_worker): a codex.exe gets the text as
+# is, so a path like C:\R&D reaches it unchanged.
 CMD_UNSAFE = '"%^&|<>' + chr(13) + chr(10)
 
 
@@ -72,12 +79,13 @@ def cmd_safe(text: str) -> str:
 def opus_review_command(base_ref: str) -> str:
     """The exact Opus review command for a lane that starts from `base_ref`
     (e.g. origin/main)."""
-    base = cmd_safe(base_ref).replace("'", "")
+    base = str(base_ref).replace("'", "")
     return (f"claude -p '{OPUS_REVIEW_PROMPT.format(base=base)}' "
             f"--model {OPUS_REVIEW_MODEL} --effort high "
-            f"--permission-mode dontAsk --no-session-persistence "
-            f"--allowedTools '{OPUS_REVIEW_TOOLS}' "
-            f"--disallowedTools 'Edit,Write,NotebookEdit'")
+            f"--setting-sources local --tools 'Read,Grep,Glob,Bash' "
+            f"--strict-mcp-config --permission-mode dontAsk "
+            f"--no-session-persistence "
+            f"--allowedTools '{OPUS_REVIEW_TOOLS}'")
 
 
 BOARD_DIRNAME = ".aihive"
@@ -202,8 +210,12 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"uncommitted changes). Otherwise leave it alone and tell the "
             f"user {base} moved, so they pull when they are ready. Whatever "
             f"the doc says, merge only your own pull request, only after a "
-            f"clean GPT-6.2-Sol review at high effort and passing tests on "
-            f"the head you "
+            f"clean GPT-6.2-Sol review at high effort (and, when the request "
+            f"names a lane written by a Codex agent or a lane's "
+            f"{lanes.DONE_MARK} commit says {CODEX_REVIEW_MARK}, a clean "
+            f"Claude Opus 5.5 review at high effort too, as a command of its "
+            f"own: {opus_review_command('origin/' + base)}) and passing "
+            f"tests on the head you "
             f"merge or the commit your checklist counts as tested for it, "
             f"and only with a merge commit through "
             f"`gh pr merge --merge --match-head-commit <that head>`. If "
@@ -308,8 +320,9 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
 
     It reaches Codex as one `-c developer_instructions=` argument
     (process_worker.AgentSpec.effective_args), so it is one line with no
-    character cmd.exe acts on (CMD_UNSAFE), user text included: "Task done"
-    goes unquoted, and the review command quotes with single quotes."""
+    character cmd.exe acts on (CMD_UNSAFE) of its own: "Task done" goes unquoted, and the
+    review command quotes with single quotes. User text (names, paths) is
+    kept as is here; a shim launch strips it there."""
     if not (lane and lane.get("root") and lane.get("branch")):
         return ""
     base = lane.get("base") or "main"
@@ -356,7 +369,8 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
         f"projects that keep them. Your sandbox keeps .git read-only, so git "
         f"add, commit, merge and fetch in your lane ask for approval: ask for "
         f"it, never work around it.")
-    return cmd_safe(text)
+    # one line: a newline would end a shim's command line
+    return text.replace("\r", " ").replace("\n", " ")
 
 
 def _with_lane_columns(lines: list, rows: list) -> list:

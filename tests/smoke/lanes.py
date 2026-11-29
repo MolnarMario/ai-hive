@@ -2779,11 +2779,16 @@ def test_integrator_prompt_project_neutral():
     check("integ-neutral: a clean review, passing tests on the merged head "
           "and --match-head-commit gate every merge, doc or no doc",
           "Whatever the doc says, merge only your own pull request, only "
-          "after a clean GPT-6.2-Sol review at high effort and passing "
-          "tests on the head "
-          "you merge or the commit your checklist counts as tested" in prompt
+          "after a clean GPT-6.2-Sol review at high effort" in prompt
+          and "and passing tests on the head you merge or the commit your "
+          "checklist counts as tested" in prompt
           and "--match-head-commit" in prompt
           and "If dev moved since you tested" in prompt, prompt)
+    check("integ-neutral: a batch with a Codex lane also needs a clean "
+          "Opus 5.5 review before the merge, doc or no doc",
+          coordination.opus_review_command("origin/dev") in prompt
+          and coordination.CODEX_REVIEW_MARK in prompt
+          and "written by a Codex agent" in prompt, prompt)
     check("integ-neutral: the integrator reviews with GPT-6.2-Sol at high "
           "effort through the pre-approved flags, whatever a checklist names",
           "codex review --base origin/dev " + coordination.REVIEW_FLAGS
@@ -6481,9 +6486,18 @@ def test_codex_lanes_get_the_opus_review():
         'W&S "x" 50%', 'Agent <10> | ^', "C:/p/.aihive/board.md", lane=lane,
         aware=True, provider="openai")
     cmd = coordination.opus_review_command("origin/main")
-    check("codex lane: the prompt has no character cmd.exe acts on, even "
-          "from user text", hostile and not any(
-              ch in hostile for ch in coordination.CMD_UNSAFE), hostile[:200])
+    check("codex lane: names and paths reach a codex.exe unchanged, on one "
+          "line", 'W&S "x" 50%' in hostile and "Agent <10> | ^" in hostile
+          and "\n" not in hostile, hostile[:200])
+    shim = build_spec(AgentKind.OPENAI, "Agent 10", cwd="C:/p", pty=True)
+    shim.program = r"C:\npm\codex.cmd"
+    shim.system_prompt = hostile
+    sent = next((a for a in shim.effective_args()
+                 if a.startswith("developer_instructions=")), "")
+    check("codex lane: through a codex.cmd shim no character cmd.exe acts "
+          "on is left", sent and not any(
+              ch in sent for ch in coordination.CMD_UNSAFE)
+          and "Task done" in sent, sent[:200])
     prompt = coordination.system_prompt_text(
         "WS", "Agent 10", "C:/p/.aihive/board.md", lane=lane, aware=True,
         provider="openai")
@@ -6498,7 +6512,9 @@ def test_codex_lanes_get_the_opus_review():
           and "--effort high" in cmd
           and "--permission-mode dontAsk" in cmd
           and "--no-session-persistence" in cmd
-          and "--disallowedTools 'Edit,Write,NotebookEdit'" in cmd
+          and "--tools 'Read,Grep,Glob,Bash'" in cmd
+          and "--setting-sources local" in cmd
+          and "--strict-mcp-config" in cmd
           and coordination.CODEX_REVIEW_MARK in prompt
           and "Bash(git diff:*)" in cmd and "codex review" not in prompt
           and "keep Claude Opus 5.5" in prompt, cmd)
@@ -6520,10 +6536,12 @@ def test_codex_lanes_get_the_opus_review():
           "argument, before resume",
           at >= 0 and args[at + 1] == "developer_instructions=" + prompt
           and at < args.index("resume"), args[-6:])
-    spec.custom_command = "my-codex.cmd --profile x"
-    check("codex lane: a custom command stays as typed",
-          not any(a.startswith("developer_instructions=")
-                  for a in spec.effective_args()))
+    spec.custom_command = "my-codex --profile x"
+    custom = next((a for a in spec.effective_args()
+                   if a.startswith("developer_instructions=")), "")
+    check("codex lane: a custom command still gets the lane instructions, "
+          "made safe for cmd.exe", custom and "Task done" in custom
+          and not any(ch in custom for ch in coordination.CMD_UNSAFE))
     spec.custom_command = ""
     spec.system_prompt = ""
     check("codex lane: no instructions, no -c argument",
