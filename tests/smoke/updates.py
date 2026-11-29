@@ -3501,6 +3501,23 @@ def test_workspace_sync_connect():
           and _sync_git(same, "rev-parse", "--abbrev-ref", "@{upstream}")
           == "origin/main", vars(r))
 
+    # a custom fetch refspec: bare --track would name the branch 'main'
+    # (from the remote's ref), not the 'vendor/main' it was told to check out
+    vendored = tmp / "vendored"
+    vendored.mkdir()
+    _sync_git(vendored, "init", "-q", "-b", "vendor/main")
+    _sync_git(vendored, "remote", "add", "origin", str(origin))
+    _sync_git(vendored, "config", "remote.origin.fetch",
+              "+refs/heads/*:refs/remotes/origin/vendor/*")
+    r = linked(vendored)
+    check("ws-connect: a custom fetch refspec checks out the branch it "
+          "named and reports it brought down",
+          r.outcome is Outcome.UPDATED and r.pulled == 2
+          and _sync_git(vendored, "symbolic-ref", "--short", "HEAD")
+          == "vendor/main"
+          and _sync_git(vendored, "rev-parse", "--abbrev-ref", "@{upstream}")
+          == "origin/vendor/main", vars(r))
+
     clash = tmp / "clash"
     clash.mkdir()
     (clash / "a.txt").write_text("my own a\n")

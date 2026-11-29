@@ -607,10 +607,13 @@ def link_upstream(runner, top: str, updating=None, merge_lock=None):
         if now_branch != branch or now_head:
             return done(Outcome.SKIPPED, "The folder changed while syncing. "
                                          "Sync again.")
-        # --no-overwrite-ignore: see sync_folder's merge
+        # --no-overwrite-ignore: see sync_folder's merge. -b names the
+        # branch: bare --track derives it from the remote ref, and a custom
+        # fetch refspec (refs/remotes/origin/vendor/*) makes that differ
         rc, out = runner(_git(top, "checkout", "--quiet",
-                              "--no-overwrite-ignore", "--track",
-                              f"{remote}/{target}"), MERGE_TIMEOUT_S)
+                              "--no-overwrite-ignore", "-b", target,
+                              "--track", f"{remote}/{target}"),
+                         MERGE_TIMEOUT_S)
     if rc != 0:
         found = overwrite_refusal(out)
         if found:

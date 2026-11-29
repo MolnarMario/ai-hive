@@ -1759,10 +1759,14 @@ def _local_in_the_way(root: str, st: LaneStatus) -> list:
         # a path the lane TRACKS (the base started tracking a former
         # include file) is git's own business: its fast-forward refuses a
         # tracked edit by itself, and a clean one must not be held
-        t = git(["ls-files", "-z", "--", *real], root)
-        if t.ok:
-            tracked = {p.rstrip("/") for p in _z_list(t.out) if p}
-            names = [n for n in names if n.rstrip("/") not in tracked]
+        # in chunks, like _include_candidates: one call with every long
+        # path can pass the Windows command-line limit
+        tracked = set()
+        for i in range(0, len(real), 50):
+            t = git(["ls-files", "-z", "--", *real[i:i + 50]], root)
+            if t.ok:
+                tracked |= {p.rstrip("/") for p in _z_list(t.out) if p}
+        names = [n for n in names if n.rstrip("/") not in tracked]
     if not names:
         return []
     r = git(["diff", "--name-only", "-z", "HEAD", st.base_ref], root)
