@@ -6467,39 +6467,23 @@ def test_lane_prompt_review_text_on_other_base_and_no_origin():
           "cd back in a command of its own first" in prompt, prompt)
 
 
-def test_sol_review_rules_one_source_and_converge():
-    """Regression: with GPT-6.2-Sol as reviewer, lanes and the integrator
-    went round after round. Each review starts cold, re-raises rejected
-    findings and picks at the last fix, and the only exit was "until Sol
-    finds nothing you accept as a real problem" (the integrator's no-doc
-    fallback just "until Sol finds nothing"). The rules now live once, in
-    coordination.SOL_REVIEW_RULES, carried word for word by the lane and
-    integrator prompts, with a bar, a rejected-stays-rejected rule and a
-    round cap; integration.md points there and restates none of it."""
+def test_sol_review_rules_one_source_and_agent_judges():
+    """Regression: with GPT-6.2-Sol as reviewer, agents went round after
+    round, treating every finding as an order, and the integrator's no-doc
+    fallback ended only "until Sol finds nothing". The rule now lives once,
+    in coordination.SOL_REVIEW_RULES, carried by the lane and integrator
+    prompts: the agent judges, Sol suggests, and the review is clean when
+    nothing left is worth fixing. integration.md points there."""
     from app import coordination
 
     rules = coordination.SOL_REVIEW_RULES
-    n = coordination.REVIEW_MAX_ROUNDS
-    check("sol-rules: a fix bar, rejected stays rejected, one fix commit "
-          "per round and a round cap that ends in telling the user",
-          "holds up only when it names a concrete failure" in rules
-          and "Do not fix a hardening idea" in rules
-          and "stays rejected when it comes back in other words" in rules
-          and "one commit per round" in rules
-          and "add no guards for neighbouring cases" in rules
-          and f"at most {n} review rounds" in rules
-          and "tell the user the review is not settling" in rules
-          and "a later fix or merge that changed the code" in rules
-          and "a concrete path the reason missed" in rules
-          and "[P3]," not in rules
-          and "each round runs both on the same commit" in rules
-          and "Merging a newer base after a clean last round gets one more "
-          "review of the result, once" in rules
-          and "or the base moves again, stop" in rules
-          and "A confirmed security hole holds up" in rules
-          and n == 3, rules)
-    check("sol-rules: one line, no em dash (it is typed into prompts)",
-          "\n" not in rules and "\u2014" not in rules)
+    check("sol-rules: the agent judges and decides when the review is clean",
+          "suggestions for you to judge, not orders" in rules
+          and "When nothing left is worth fixing, the review is clean"
+          in rules and "you skipped and why" in rules)
+    check("sol-rules: short, one line, no em dash, no round cap",
+          len(rules) < 400 and chr(10) not in rules
+          and chr(0x2014) not in rules and "round" not in rules)
 
     board = "C:/p/.aihive/board.md"
     for base in ("main", "develop"):
@@ -6509,37 +6493,28 @@ def test_sol_review_rules_one_source_and_converge():
                                                  lane=lane, aware=True)
         integ = coordination.system_prompt_text(
             "WS", "Agent 2", board, lane=lane, aware=True, integrator=True)
-        check(f"sol-rules: the lane prompt on {base} carries the rules, "
-              f"flags only a clean review and names rejected findings",
+        check(f"sol-rules: the lane prompt on {base} carries the rule and "
+              f"flags once the review is clean",
               rules in prompt and "accept as a real problem" not in prompt
-              and "Only once the review is clean" in prompt
-              and "each finding you rejected and why" in prompt
-              and "not settling gets no Task done line" in prompt
-              and "review again while rounds remain" in prompt
+              and "Once the review is clean" in prompt
+              and "rounds remain" not in prompt
               and "not the reviewer or the rules above" in prompt, prompt)
         check(f"sol-rules: the integrator prompt on {base} carries the same "
-              f"rules, its no-doc fallback included, and no checklist "
-              f"overrides them",
-              rules in integ and integ.count(rules) == 1
+              f"rule, its no-doc fallback included",
+              integ.count(rules) == 1
               and "until Sol finds nothing" not in integ
-              and "by those rules until the review is clean" in integ
+              and "until the review is clean" in integ
               and "not the reviewer or how you act on its findings"
               in integ, integ)
 
     doc = " ".join((Path(__file__).resolve().parents[2] / "docs" / "agents"
                     / "integration.md").read_text(encoding="utf-8").split())
-    check("sol-rules: integration.md points at the one source for both "
-          "lanes and the integrator and restates no exit of its own",
-          doc.count("coordination.SOL_REVIEW_RULES") >= 2
+    check("sol-rules: integration.md points at the one source and adds no "
+          "exit of its own",
+          doc.count("SOL_REVIEW_RULES") >= 3
           and "accept as a real problem" not in doc
           and "until Sol has nothing left" not in doc
-          and "fix every one that holds up" not in doc
-          and doc.count("review again while rounds remain") == 2
-          and doc.count("run the review again while rounds remain") == 1
-          and "not by the Sol review rules" in doc
-          and "how the two reviews share a round" in doc
-          and "lack those rules" in doc
-          and "`SOL_REVIEW_RULES` in `app/coordination.py`" in doc,
+          and "rounds remain" not in doc and "settle" not in doc,
           doc[-400:])
 
 

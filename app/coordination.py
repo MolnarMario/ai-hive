@@ -33,52 +33,18 @@ from . import lanes
 REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
                 " -c model_reasoning_effort=high -c sandbox_mode=read-only")
 
-# How an agent acts on a Sol review, lane or integrator: the one place these
-# rules are written. docs/agents/integration.md points here, never restates
-# them. Each `codex review` starts cold over the whole diff, with no memory
-# of earlier rounds, and GPT-6.2-Sol at high effort digs far deeper than
-# GPT-6-Luna did. With only "until Sol finds nothing you accept as a real
-# problem" as the exit, agents went round after round: Sol raised rejected
-# findings again in new words, found edge cases in the previous round's fix,
-# and always had another hardening idea, and the agent accepted anything
-# plausible, so each fix gave the next round more to read. The bar, the
-# rejected-stays-rejected rule, the one-commit-per-round fix and the round
-# cap make it converge in about as many rounds as Luna took, while a real
-# bug still gets fixed. The cap ends in "tell the user", never in a flag or
-# a merge: a review that won't settle is for a person to look at.
-REVIEW_MAX_ROUNDS = 3
+# How an agent acts on a Sol review, lane or integrator, written once here;
+# docs/agents/integration.md points here. The agent that wrote the code is
+# the judge: Sol only suggests. Agents treated every Sol finding as an
+# order, and Sol always has one more, so the old exit ("until Sol finds
+# nothing") never came. Keep this short: a rulebook here gives Sol more to
+# pick at, which is the tedium the switch from Luna was not meant to add.
 SOL_REVIEW_RULES = (
-    "How to act on Sol's findings: read the whole review and judge every "
-    "finding before you fix any. A finding holds up only when it names a "
-    "concrete failure that can happen in real use, loses or corrupts data, "
-    "breaks a rule in the project's CLAUDE.md or AGENTS.md, or fails a "
-    "test. Sol's [P0] to [P3] tag is a hint, not the bar: check the failure "
-    "it describes against the code yourself. A confirmed security hole "
-    "holds up even when only a deliberate attacker reaches it. Do not fix "
-    "a hardening idea, a style point, or any other failure that needs "
-    "someone to misuse the code on purpose, whatever its tag; note each "
-    "with a one-line reason. Fix "
-    "every finding "
-    "that holds up in one commit per round, with the smallest change that "
-    "removes the failure, and add no guards for neighbouring cases Sol did "
-    "not raise: new code is what the next round picks at. A finding you "
-    "already rejected stays rejected when it comes back in other words, and "
-    "so does one a lane's Task done commit rejected, as long as its reason "
-    "still holds: a later fix or merge that changed the code the reason "
-    "rested on, or a review that shows a concrete path the reason missed, "
-    "reopens it. Otherwise it does not count and does not start another "
-    "round. The "
-    "review is clean when nothing left holds up. When a second reviewer is "
-    "required too, each round runs both on the same commit before that "
-    "round's one fix commit, their findings are judged together, and both "
-    "must be clean on the head you ship. Run at most "
-    f"{REVIEW_MAX_ROUNDS} review rounds: if round {REVIEW_MAX_ROUNDS} still "
-    "finds a problem that holds up, fix it and run the tests, then do not "
-    "review again; stop and tell the user the review is not settling and "
-    "what it keeps finding. Merging a newer base after a clean last round "
-    "gets one more review of the result, once; if that one is not clean, "
-    "or the base moves again, stop and tell the user the same way, and "
-    "never ship on a review of an older head.")
+    "Sol's findings are suggestions for you to judge, not orders. Fix the "
+    "ones that matter and review again. A finding you already turned down "
+    "needs no new answer when it comes back. When nothing left is worth "
+    "fixing, the review is clean, even if Sol still lists findings: write "
+    "down each one you skipped and why.")
 
 # The other direction: a Codex lane agent's review before its "Task done"
 # flag, and the integrator's extra pass on a batch with a Codex lane, is
@@ -258,7 +224,7 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"finding and what you did about it in the pull request body. "
             f"Without the doc, run the "
             f"project's tests, open the pull request, have GPT-6.2-Sol "
-            f"review it at high effort, fix and review again by those rules "
+            f"review it at high effort, fix and review again that way "
             f"until the review is clean, then merge it yourself. Bump "
             f"a version or edit a CHANGELOG only when that doc asks for "
             f"it, and update the main checkout at {lane.get('repo', '')} "
@@ -333,15 +299,12 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"own first), no 2>&1 and no pipe "
             f"(Claude Code saves long output to a file you can read). "
             f"{review_approval}"
-            f"{SOL_REVIEW_RULES} After each fix commit, rerun those tests, "
-            f"and review again while rounds remain. Only once the review "
-            f"is clean, "
+            f"{SOL_REVIEW_RULES} Commit each round's fixes and rerun those "
+            f"tests before the next review. Once the review is clean, "
             f"make a commit whose message ends with a line of just "
             f"\"{lanes.DONE_MARK}\" (`git commit --allow-empty` when nothing "
-            f"is left to commit), and name in its body each finding you "
-            f"rejected and why, so nobody reopens it. A review that is not "
-            f"settling gets no {lanes.DONE_MARK} line. That line marks your "
-            f"work ready to ship, "
+            f"is left to commit), with the findings you skipped and why in "
+            f"its body. That line marks your work ready to ship, "
             f"so never put it on unfinished or unreviewed work. If {base} "
             f"has docs/agents/integration.md, read its section for lane "
             f"agents first, as it can change these commands, but not the "

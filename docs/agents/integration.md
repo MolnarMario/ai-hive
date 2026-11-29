@@ -82,13 +82,12 @@ every other lane in the batch waits.
 5. Act on the findings by the review rules in your lane instructions.
    They are written in one place, `coordination.SOL_REVIEW_RULES`, and
    nothing in this file changes them. After each fix commit, rerun the
-   area tests, and review again while rounds remain. If main moved
+   area tests and review again. If main moved
    meanwhile, merge it in again first.
 6. Once the review is clean, flag the work with a commit whose last line
    is just `Task done`, `git commit --allow-empty` when nothing is left to
    commit. Name in its body each finding you rejected and why, so the
-   integrator can carry it into the pull request. A review that didn't
-   settle within its rounds gets no flag: tell the user instead.
+   integrator can carry it into the pull request.
 
 If Codex is missing or keeps failing, leave the flag off and tell the user
 the work isn't reviewed.
@@ -187,15 +186,15 @@ batch of green lanes in separate areas can be larger.
    instructions (`coordination.SOL_REVIEW_RULES`, the same rules the lanes
    follow; nothing in this file changes them). After each fix commit,
    rerun the suite, push, update the PR body (each finding and what you
-   did about it), and run the review again while rounds remain.
+   did about it) and run the review again.
    If Codex is missing or fails, stop and tell the user. Never merge
-   without a clean review, and never after one that didn't settle.
+   without a clean review.
    When the ship request marks a lane "(written by a Codex agent)", or a
    lane's `Task done` commit carries `Reviewed by Claude Opus 5.5`, also
    get a review from Claude Opus 5.5 at high effort, as its own command:
    `claude -p 'Review every change this branch adds since origin/main (git diff origin/main...HEAD) for correctness bugs, at high effort. Change nothing. For each finding give the file and line, a severity (important, nit or pre_existing) and a concrete failure scenario. End with the line NO FINDINGS when there is nothing to fix.' --model claude-opus-5-5 --effort high --setting-sources= --tools 'Read,Grep,Glob,Bash' --strict-mcp-config --permission-mode dontAsk --no-session-persistence --allowedTools 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)'`.
-   Its findings go by the same review rules as Sol's, which also say how
-   the two reviews share a round. Merge only when both reviews are clean.
+   Its findings go by the same review rules as Sol's. Merge only when
+   both reviews are clean.
 9. Merge only when all of these hold: the last Sol review (and, for a
    batch with a Codex lane, the last Opus review) is clean, the
    suite passed on the PR head (or the head adds only README.md on top of
