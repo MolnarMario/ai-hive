@@ -6492,6 +6492,9 @@ def test_sol_review_rules_one_source_and_converge():
           and "a later fix or merge that changed the code" in rules
           and "a concrete path the reason missed" in rules
           and "[P3]," not in rules
+          and "each round runs both on the same commit" in rules
+          and "Merging a newer base after the last round gets one more "
+          "review" in rules
           and n == 3, rules)
     check("sol-rules: one line, no em dash (it is typed into prompts)",
           "\n" not in rules and "\u2014" not in rules)
@@ -6521,8 +6524,8 @@ def test_sol_review_rules_one_source_and_converge():
               and "not the reviewer or how you act on its findings"
               in integ, integ)
 
-    doc = (Path(__file__).resolve().parents[2] / "docs" / "agents"
-           / "integration.md").read_text(encoding="utf-8")
+    doc = " ".join((Path(__file__).resolve().parents[2] / "docs" / "agents"
+                    / "integration.md").read_text(encoding="utf-8").split())
     check("sol-rules: integration.md points at the one source for both "
           "lanes and the integrator and restates no exit of its own",
           doc.count("coordination.SOL_REVIEW_RULES") >= 2
@@ -6532,7 +6535,10 @@ def test_sol_review_rules_one_source_and_converge():
           and doc.count("review again while rounds remain") == 2
           and doc.count("run the review again while rounds remain") == 1
           and "not by the Sol review rules" in doc
-          and "both reviews on the same commit" in doc, doc[-400:])
+          and "how the two reviews share a round" in doc
+          and "lack those rules" in doc
+          and "`SOL_REVIEW_RULES` in `app/coordination.py`" in doc,
+          doc[-400:])
 
 
 def test_codex_lanes_get_the_opus_review():

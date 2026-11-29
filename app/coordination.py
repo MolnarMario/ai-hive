@@ -66,11 +66,16 @@ SOL_REVIEW_RULES = (
     "rested on, or a review that shows a concrete path the reason missed, "
     "reopens it. Otherwise it does not count and does not start another "
     "round. The "
-    "review is clean when nothing left holds up. Run at most "
+    "review is clean when nothing left holds up. When a second reviewer is "
+    "required too, each round runs both on the same commit before that "
+    "round's one fix commit, their findings are judged together, and both "
+    "must be clean on the head you ship. Run at most "
     f"{REVIEW_MAX_ROUNDS} review rounds: if round {REVIEW_MAX_ROUNDS} still "
     "finds a problem that holds up, fix it and run the tests, then do not "
     "review again; stop and tell the user the review is not settling and "
-    "what it keeps finding.")
+    "what it keeps finding. Merging a newer base after the last round gets "
+    "one more review of the result; if that one is not clean, stop and "
+    "tell the user the same way.")
 
 # The other direction: a Codex lane agent's review before its "Task done"
 # flag, and the integrator's extra pass on a batch with a Codex lane, is

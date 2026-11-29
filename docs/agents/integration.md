@@ -26,6 +26,11 @@ merge commit. It leaves that project's main checkout alone, because it is
 the user's working copy and a pull could change files under their editor
 or dev server.
 
+How an agent acts on review findings, lane or integrator, is written once,
+in `SOL_REVIEW_RULES` in `app/coordination.py`, and both prompts carry it.
+An agent whose instructions lack those rules (a card started before AI Hive
+had them) reads them from that file on main and follows them.
+
 ## Testing policy
 
 - A lane agent commits each finished task on its lane branch and runs the
@@ -189,10 +194,8 @@ batch of green lanes in separate areas can be larger.
    lane's `Task done` commit carries `Reviewed by Claude Opus 5.5`, also
    get a review from Claude Opus 5.5 at high effort, as its own command:
    `claude -p 'Review every change this branch adds since origin/main (git diff origin/main...HEAD) for correctness bugs, at high effort. Change nothing. For each finding give the file and line, a severity (important, nit or pre_existing) and a concrete failure scenario. End with the line NO FINDINGS when there is nothing to fix.' --model claude-opus-5-5 --effort high --setting-sources= --tools 'Read,Grep,Glob,Bash' --strict-mcp-config --permission-mode dontAsk --no-session-persistence --allowedTools 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)'`.
-   Its findings go by the same review rules as Sol's. Each round runs
-   both reviews on the same commit before that round's one fix commit, so
-   a round's findings are the two reviews' together and both verdicts
-   always cover the head. Merge only when both reviews are clean.
+   Its findings go by the same review rules as Sol's, which also say how
+   the two reviews share a round. Merge only when both reviews are clean.
 9. Merge only when all of these hold: the last Sol review (and, for a
    batch with a Codex lane, the last Opus review) is clean, the
    suite passed on the PR head (or the head adds only README.md on top of
