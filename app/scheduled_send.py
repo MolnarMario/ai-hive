@@ -24,12 +24,21 @@ stayed unreachable too long.
 
 Only PENDING messages are persisted (see `WorkspaceManager._agent_dict`): a sent
 message is history the transcript already records, and this is not a ledger.
+
+IN FLIGHT. Typing a message and submitting it are two writes (the Enter waits
+for Claude to draw the text, see `TerminalAgent._write_task_to_pty`), and a
+restart in between drops the Enter. So a message is marked SENT only once its
+Enter was written. Until then it stays PENDING with `in_flight` set, which
+keeps the next tick from typing it a second time. `in_flight` is never saved:
+a message caught in flight at close is saved as PENDING, and the restore rule
+above decides what happens to it.
 """
 
 import time
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import date
 
 from .limit_banner import next_wall_clock
 
@@ -71,6 +80,8 @@ class ScheduledMessage:
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
     state: str = PENDING
     attempts: int = 0
+    # typed, its Enter not written yet (see IN FLIGHT above). Transient.
+    in_flight: bool = field(default=False, compare=False)
 
     def is_pending(self) -> bool:
         return self.state == PENDING
@@ -79,7 +90,8 @@ class ScheduledMessage:
         return self.due_ts - (time.time() if now is None else now)
 
     def is_due(self, now: float | None = None) -> bool:
-        return self.is_pending() and self.seconds_left(now) <= 0
+        return (self.is_pending() and not self.in_flight
+                and self.seconds_left(now) <= 0)
 
     def to_dict(self) -> dict:
         return {"id": self.id, "text": self.text, "due_ts": self.due_ts,
@@ -185,14 +197,19 @@ def format_countdown(seconds: float) -> str:
     return f"{minutes}:{secs:02d}"
 
 
-def format_clock(due_ts: float) -> str:
+def format_clock(due_ts: float, now: float | None = None) -> str:
     """The absolute fire time, for tooltips and the dialog's confirmation line
-    ("today at 03:41" / "tomorrow at 03:41")."""
+    ("today at 03:41" / "tomorrow at 03:41" / "09 Aug at 03:41").
+
+    By local calendar date, never by hours away: at Sunday 23:00 a send for
+    Tuesday 01:00 is 26 hours off and is not "tomorrow". Dates come from
+    local time, so the night the clocks change counts right too."""
+    now = time.time() if now is None else now
+    days = (date.fromtimestamp(due_ts) - date.fromtimestamp(now)).days
     due = time.localtime(due_ts)
-    today = time.localtime()
     stamp = time.strftime("%H:%M", due)
-    if (due.tm_year, due.tm_yday) == (today.tm_year, today.tm_yday):
+    if days == 0:
         return f"today at {stamp}"
-    if due_ts - time.time() < 36 * 3600:
+    if days == 1:
         return f"tomorrow at {stamp}"
     return time.strftime("%d %b at %H:%M", due)

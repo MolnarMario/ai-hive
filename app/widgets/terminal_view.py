@@ -3445,6 +3445,13 @@ class TerminalView(QWidget):
         counts text behind a caret parked at the box's start."""
         return not self._box_is_empty()
 
+    def prompt_box_free(self) -> bool:
+        """Claude's input box is on screen and holds no typed text, so text
+        typed now would be a message of its own. False when no box can be
+        recognized: `_box_is_empty` counts that as empty, which would read
+        as safe to type."""
+        return self._has_prompt_box() and not self.input_box_has_text()
+
     def _caret_below_box(self) -> bool:
         """The caret sits alone on the blank row under Claude's box, where
         typed text that fills the box's last row to the edge leaves it

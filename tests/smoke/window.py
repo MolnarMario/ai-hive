@@ -3809,13 +3809,21 @@ def test_task_submit_waits_for_echo():
     finally:
         ta.TASK_ECHO_TIMEOUT_MS = saved
 
+    # two bodies typed before either Enter reach Claude as ONE prompt, so a
+    # second nudge waits until the first one's Enter is written
     a, writes = agent()
-    a.nudge("Continue")
-    a.nudge("Continue")
-    a._on_pty_output("", "\x1b[3A\x1b[2CContinueContinue")
+    outcomes = []
+    check("submit-echo: a second nudge while one is in flight is refused",
+          a.nudge("Continue", outcomes.append) is True
+          and a.submit_in_flight() and a.nudge("Continue") is False
+          and writes == ["Continue"], writes)
+    a._on_pty_output("", "\x1b[3A\x1b[2CContinue")
     pump(floor)
-    check("submit-echo: two deliveries in one window each get their Enter",
-          writes.count("\r") == 2, writes)
+    check("submit-echo: ...the first gets its one Enter and reports it",
+          writes == ["Continue", "\r"] and outcomes == [True]
+          and not a.submit_in_flight(), (writes, outcomes))
+    check("submit-echo: ...then the next nudge goes as its own submit",
+          a.nudge("Continue") is True and writes[-1] == "Continue", writes)
 
     a, writes = agent(AgentKind.POWERSHELL)
     a.nudge("Get-ChildItem")
@@ -3874,6 +3882,35 @@ def test_scheduled_send():
           ss.parse_clock("3pm", anchor) == ss.parse_clock("15:00", anchor))
     check("schedule: an impossible clock is rejected",
           ss.parse_clock("25:00", anchor) is None)
+    # "tomorrow" means the next calendar date, never "under 36 hours": at
+    # Sunday 23:00 a send for Tuesday 01:00 is 26 hours off. The DST nights
+    # (EU and US, 2026) must count by date too.
+    def at(*ymdhm):
+        return _time.mktime(ymdhm + (0, 0, 0, -1))
+
+    def dated(ts):
+        return _time.strftime("%d %b at %H:%M", _time.localtime(ts))
+
+    sunday = at(2026, 8, 9, 23, 0)
+    check("schedule: the confirmation names today and tomorrow by date",
+          (ss.format_clock(at(2026, 8, 9, 23, 30), sunday),
+           ss.format_clock(at(2026, 8, 10, 1, 0), sunday))
+          == ("today at 23:30", "tomorrow at 01:00"))
+    check("schedule: the second midnight within 36 hours is not tomorrow",
+          ss.format_clock(at(2026, 8, 11, 1, 0), sunday)
+          == dated(at(2026, 8, 11, 1, 0)))
+    bad_dst = []
+    for y, mo, d in ((2026, 3, 28), (2026, 10, 24), (2026, 3, 7),
+                     (2026, 10, 31)):
+        eve = at(y, mo, d, 23, 0)
+        nxt = _time.localtime(eve + 7200)   # the next date, any DST
+        tomorrow_ts = at(nxt.tm_year, nxt.tm_mon, nxt.tm_mday, 23, 30)
+        after = at(nxt.tm_year, nxt.tm_mon, nxt.tm_mday + 1, 0, 30)
+        got = (ss.format_clock(tomorrow_ts, eve), ss.format_clock(after, eve))
+        if got != ("tomorrow at 23:30", dated(after)):
+            bad_dst.append((y, mo, d, got))
+    check("schedule: tomorrow stays right across a DST change", not bad_dst,
+          bad_dst)
     check("schedule: countdowns format h:mm:ss / m:ss and clamp at zero",
           (ss.format_countdown(3862), ss.format_countdown(724),
            ss.format_countdown(9), ss.format_countdown(-5))
@@ -3953,22 +3990,49 @@ def test_scheduled_send():
     mgr = win.manager
     ws = mgr.workspaces[0]
 
-    d = mk("Deliver")
+    def seated(name, workspace=None):
+        """A Claude agent with a card showing its empty input box, as a
+        Claude message waits for one (MainWindow._schedule_hold). The
+        worker is the real one with its I/O stubbed: the card needs it."""
+        workspace = workspace or ws
+        agent = mgr.add_terminal(workspace.id, build_spec(
+            AgentKind.CLAUDE, name, cwd=SCRATCH_CWD, pty=True),
+            autostart=False)
+        w = agent.worker
+        w.is_running = lambda: True
+        w.write = lambda data: (writes.setdefault(id(w), []).append(data),
+                                True)[1]
+        w.start = lambda: None
+        agent._prompt_ready = True
+        win._card_for_agent(agent.id).terminal.feed(
+            "\x1b[2J\x1b[H\u276f\xa0")
+        return agent
+
+    def drawn(agent, text):
+        """Claude draws the typed text, and the Enter follows past the floor."""
+        from PySide6.QtCore import QEventLoop as _EL, QTimer as _QT
+        agent._on_pty_output("", text)
+        loop = _EL(); _QT.singleShot(450, loop.quit); loop.exec()
+
+    d = seated("Deliver")
     d.set_task("the original task")
     d.set_assignment(AssignmentState.COMPLETED)
     d.spec.role = "Reviewer"
     before = (d.current_task, d.assignment, d.spec.role)
     due = d.schedule_message("please continue", now - 1)
-    ws.agents.append(d)
     win._tick_schedules()
     check("schedule: a due message is typed into the agent",
           "please continue" in sent(d))
+    check("schedule: ...but is not sent until its Enter goes in",
+          d.scheduled_messages() == [due] and due.in_flight
+          and "\r" not in sent(d))
+    drawn(d, "please continue")
     check("schedule: delivery leaves task/assignment/role untouched "
           "(it is a nudge)",
           (d.current_task, d.assignment, d.spec.role) == before,
           (d.current_task, d.assignment, d.spec.role))
     check("schedule: a sent message is dropped from the queue",
-          d.scheduled_messages() == [])
+          d.scheduled_messages() == [] and sent(d).endswith("\r"))
     check("schedule: delivery does not stamp the user-input clock "
           "(the work it starts still pulses the sidebar)",
           d._last_input_ts == 0.0)
@@ -4055,11 +4119,11 @@ def test_scheduled_send():
     def pump(ms):
         loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
-    live = mk("Live")
-    ws.agents.append(live)
+    live = seated("Live")
     live.schedule_message("wake up and work", _time.time() + 0.2)
     win._sync_schedule_timer()
     pump(1600)
+    drawn(live, "wake up and work")
     check("schedule: the countdown fires on its own timer and delivers",
           "wake up and work" in sent(live) and not live.scheduled_messages(),
           sent(live))
@@ -4338,6 +4402,508 @@ def test_scheduled_send():
     row.deleteLater()
 
     win.close()
+
+
+def test_scheduled_send_delivery_rules():
+    """When a due message may be typed, and when it counts as sent.
+
+    Expiry first: a message past SCHEDULE_GIVE_UP_S goes MISSED even into a
+    ready agent (the PC slept through it). One typed submit is in flight per
+    agent, for every provider, so two messages due together never share a
+    prompt. A Claude message waits out a draft, or a screen with no input
+    box. A message is sent only once its Enter is written: a failed body
+    write or a restart before the Enter keeps it."""
+    import time as _time
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+    from app import scheduled_send as ss
+    from app import terminal_agent as ta
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets.main_window import (SCHEDULE_GIVE_UP_S,
+                                         ScheduleMessageDialog)
+    from main import create_main_window
+
+    QApplication.instance() or QApplication([])
+
+    def pump(ms):
+        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+
+    floor = ta.TASK_SUBMIT_MS + 100
+    box = "\x1b[2J\x1b[H❯\xa0"
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-sched-rules-"))
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
+    win.show()
+    mgr = win.manager
+    ws = mgr.workspaces[0]
+    audits = []
+    win._schedule_audit = audits.append
+    # every tick below is driven by hand: the window's own 1 s tick would
+    # retry between the checks
+    win._sync_schedule_timer = lambda: None
+    win._schedule_timer.stop()
+
+    def seated(name, kind=AgentKind.CLAUDE, workspace=None, screen=box):
+        agent = mgr.add_terminal((workspace or ws).id, build_spec(
+            kind, name, cwd=SCRATCH_CWD, pty=True), autostart=False)
+        w = agent.worker
+        w.writes, w.ok = [], True
+        w.is_running = lambda: True
+        w.write = lambda data: (w.writes.append(data), w.ok)[1]
+        w.start = lambda: None
+        w.restart = lambda: None
+        agent._prompt_ready = True
+        agent.notes = []
+        agent.notice = agent.notes.append
+        if screen is not None:
+            win._card_for_agent(agent.id).terminal.feed(screen)
+        return agent
+
+    # a second workspace, kept off screen: it holds the agents past the
+    # first one's cap, and shows that a hidden workspace delivers
+    other = mgr.create_workspace("Hidden one", SCRATCH_CWD)
+    win.stack.setCurrentWidget(win._pages[ws.id])
+
+    # --- #11: expiry comes first, even into a ready agent -----------------
+    woke = []
+    real_wake = win._wake_agent
+    win._wake_agent = lambda agent: (woke.append(agent.spec.name), True)[1]
+    now = _time.time()
+    exp = seated("Expired")
+    old = exp.schedule_message("from before the sleep", now - 20 * 60)
+    win._tick_schedules()
+    check("sched rules: a message 20 minutes past due goes MISSED, not sent",
+          old.state == ss.MISSED and exp.worker.writes == [],
+          (old.state, exp.worker.writes))
+    check("sched rules: ...says it expired while asleep or busy",
+          any("came due 20 minutes ago" in n for n in exp.notes), exp.notes)
+    sleepy = seated("Expired asleep")
+    sleepy.worker.is_running = lambda: False
+    sleepy.spec.session_id = "11111111-2222-3333-4444-555555555555"
+    sleepy.mark_asleep()
+    so = sleepy.schedule_message("also old", now - 20 * 60)
+    check("sched rules: (the expiry fixture really is asleep)",
+          sleepy.is_asleep())
+    win._tick_schedules()
+    check("sched rules: ...and wakes nothing", woke == []
+          and so.state == ss.MISSED and sleepy.is_asleep(), (woke, so.state))
+    win._wake_agent = real_wake
+
+    # --- #4: two messages due in one tick go as two submits ---------------
+    two = seated("Two")
+    m1 = two.schedule_message("first message", now - 2)
+    m2 = two.schedule_message("second message", now - 1)
+    win._tick_schedules()
+    check("sched rules: two due together: only the first body is typed",
+          two.worker.writes == ["first message"] and m1.in_flight
+          and m2.is_pending() and not m2.in_flight, two.worker.writes)
+    win._tick_schedules()
+    check("sched rules: ...the next tick types nothing while it is in "
+          "flight", two.worker.writes == ["first message"],
+          two.worker.writes)
+    two._on_pty_output("", "first message")
+    pump(floor)
+    check("sched rules: ...its Enter goes, and only then is it sent",
+          two.worker.writes == ["first message", "\r"]
+          and two.find_scheduled(m1.id) is None, two.worker.writes)
+    win._card_for_agent(two.id).terminal.feed(box)   # Claude empties it
+    win._tick_schedules()
+    two._on_pty_output("", "second message")
+    pump(floor)
+    check("sched rules: ...then the second goes as its own submit",
+          two.worker.writes == ["first message", "\r", "second message",
+                                "\r"] and not two.scheduled_messages(),
+          two.worker.writes)
+
+    # --- a body write that fails ------------------------------------------
+    bad = seated("Bad write")
+    bad.worker.ok = False
+    mb = bad.schedule_message("never arrives", now - 1)
+    win._tick_schedules()
+    pump(floor)
+    check("sched rules: a failed body write queues no Enter",
+          bad.worker.writes == ["never arrives"]
+          and not bad.submit_in_flight(), bad.worker.writes)
+    check("sched rules: ...and the message is kept, not marked sent",
+          mb.is_pending() and not mb.in_flight and mb.attempts == 1)
+
+    # --- a restart between the body and its Enter -------------------------
+    rs = seated("Restarted")
+    mr = rs.schedule_message("caught by a restart", now - 1)
+    win._tick_schedules()
+    rs.restart()
+    pump(floor)
+    check("sched rules: a restart before the Enter keeps the message "
+          "PENDING inside the give-up window",
+          mr.is_pending() and not mr.in_flight
+          and rs.find_scheduled(mr.id) is mr
+          and "\r" not in rs.worker.writes, (mr.state, rs.worker.writes))
+    # the child exits before the Enter: interrupted, not text left behind
+    ex = seated("Exited", workspace=other)
+    mx = ex.schedule_message("child goes away", now - 1)
+    win._tick_schedules()
+    ex.worker.is_running = lambda: False
+    pump(floor)
+    ex._on_pty_output("", "child goes away")
+    pump(floor)
+    check("sched rules: a child that exits before the Enter keeps the "
+          "message PENDING, with no text-left guard",
+          mx.is_pending() and not mx.in_flight
+          and not ex.typed_text_left(), (mx.state, ex.notes))
+
+    # the user presses Enter on the drawn text first: that is the submit
+    ue = seated("User Enter", workspace=other)
+    mu = ue.schedule_message("user beats the timer", now - 1)
+    win._tick_schedules()
+    ue._on_pty_output("", "user beats the timer")
+    ue.write("\r")                          # before the 350 ms floor
+    check("sched rules: a user Enter on the drawn text sends it",
+          ue.find_scheduled(mu.id) is None and not ue.submit_in_flight(),
+          ue.worker.writes)
+    pump(floor)
+    check("sched rules: ...and no second Enter follows into the next prompt",
+          ue.worker.writes == ["user beats the timer", "\r"],
+          ue.worker.writes)
+    # ...but before Claude drew it, that CR may be read as part of the paste
+    mu2 = ue.schedule_message("not drawn yet", now - 1)
+    win._card_for_agent(ue.id).terminal.feed(box)
+    win._tick_schedules()
+    ue.write("\r")
+    check("sched rules: a user Enter before Claude drew the text leaves "
+          "AI Hive's own Enter armed", ue.submit_in_flight()
+          and ue.find_scheduled(mu2.id) is mu2, ue.worker.writes)
+    ue._on_pty_output("", "not drawn yet")
+    pump(floor)
+    check("sched rules: ...which then goes and makes it sent",
+          ue.worker.writes[-2:] == ["\r", "\r"]
+          and ue.find_scheduled(mu2.id) is None, ue.worker.writes)
+
+    # Ship must not clear a box whose text is still waiting for its Enter
+    ue.nudge("in flight for ship")
+    real_finished = win._finished_lanes
+    win._finished_lanes = lambda _ws, agent: [(agent, None)]
+    _done, ship_busy = win._ship_state(other, ue)
+    win._finished_lanes = real_finished
+    check("sched rules: Ship refuses while a message is going in",
+          "going into the integrator" in ship_busy, ship_busy)
+    ue._on_pty_output("", "in flight for ship")
+    pump(floor)
+
+    rs2 = seated("Restarted late")
+    mr2 = rs2.schedule_message("late and caught", now - 1)
+    win._tick_schedules()
+    mr2.due_ts = _time.time() - SCHEDULE_GIVE_UP_S - 1
+    rs2.restart()
+    check("sched rules: ...and MISSED as interrupted past it",
+          mr2.state == ss.MISSED
+          and any("interrupted before it was submitted" in n
+                  for n in rs2.notes), (mr2.state, rs2.notes))
+
+    # --- the give-up deadline holds between the text and its Enter --------
+    # (a PC that suspends there must not submit it hours later on wake)
+    sl = seated("Suspended")
+    ms = sl.schedule_message("just inside the window",
+                             _time.time() - SCHEDULE_GIVE_UP_S + 0.8)
+    win._tick_schedules()
+    typed = list(sl.worker.writes)
+    pump(1000)                              # the deadline passes
+    sl._on_pty_output("", "just inside the window")
+    pump(floor)
+    check("sched rules: an Enter due past the give-up is dropped, not sent",
+          typed == ["just inside the window"]
+          and "\r" not in sl.worker.writes and ms.state == ss.MISSED,
+          (typed, sl.worker.writes, ms.state))
+    check("sched rules: ...says its text is left in the box",
+          any("left in the input box" in n for n in sl.notes), sl.notes)
+    # that text is still in the box: one more send would join it
+    win._card_for_agent(sl.id).terminal.feed(box)   # even if it looks empty
+    nxt = sl.schedule_message("next one", _time.time() - 1)
+    win._tick_schedules()
+    check("sched rules: ...and nothing more is typed in after it",
+          sl.typed_text_left() and sl.worker.writes == typed
+          and sl.nudge("auto-continue") is False and nxt.is_pending(),
+          sl.worker.writes)
+    sl.write("\x1b[D")                      # a cursor key: still there
+    win._tick_schedules()
+    check("sched rules: ...not even after a cursor key",
+          sl.typed_text_left() and sl.worker.writes == typed + ["\x1b[D"],
+          sl.worker.writes)
+    sl.write("\r")                          # the user sends the box
+    win._tick_schedules()
+    check("sched rules: ...until the user submits a line",
+          not sl.typed_text_left() and sl.worker.writes[-1] == "next one",
+          sl.worker.writes)
+    sl.restart()
+
+    # the child exits, then the deadline passes before the Enter: nothing
+    # is left in a box, so the message is interrupted, not "left"
+    gx = seated("Gone at deadline")
+    mg = gx.schedule_message("child gone too",
+                             _time.time() - SCHEDULE_GIVE_UP_S + 0.8)
+    win._tick_schedules()
+    gx.worker.is_running = lambda: False
+    pump(1000)
+    gx._on_pty_output("", "child gone too")
+    pump(floor)
+    check("sched rules: a deadline that passes after the child exited is "
+          "interrupted, with no text-left guard",
+          mg.state == ss.MISSED and not gx.typed_text_left()
+          and any("interrupted" in n for n in gx.notes)
+          and not any("left in the input box" in n for n in gx.notes),
+          gx.notes)
+
+    # --- the text went in, its Enter write failed on the same child -----
+    ew = seated("Enter fails", kind=AgentKind.POWERSHELL, workspace=other,
+                screen=None)
+    ew.worker.write = lambda data: (ew.worker.writes.append(data),
+                                    data != "\r")[1]
+    me = ew.schedule_message("Get-Process", now - 1)
+    win._tick_schedules()
+    pump(floor)
+    win._tick_schedules()
+    check("sched rules: a failed Enter types no second copy behind the "
+          "first", ew.worker.writes == ["Get-Process", "\r"]
+          and not me.in_flight and ew.typed_text_left(), ew.worker.writes)
+    check("sched rules: ...and goes MISSED, its text left in the box, so a "
+          "hand-sent copy is never followed by a retry",
+          me.state == ss.MISSED and any("left in the input box" in n
+                                        for n in ew.notes), ew.notes)
+    check("sched rules: ...and stays on the list, the only copy if the "
+          "child goes first", ew.find_scheduled(me.id) is me)
+    ew.write("\r")                          # the user's Enter fails too
+    check("sched rules: ...a user Enter that did not go in keeps the guard",
+          ew.typed_text_left())
+    real_finished = win._finished_lanes
+    win._finished_lanes = lambda _ws, agent: [(agent, None)]
+    _done, ship_why = win._ship_state(other, ew)
+    win._finished_lanes = real_finished
+    check("sched rules: ...and Ship says so before it clears any box",
+          "left its text" in ship_why, ship_why)
+    # Send now into that agent explains instead of doing nothing
+    from app.widgets import main_window as _mw
+    told = []
+    real_info = _mw.QMessageBox.information
+    _mw.QMessageBox.information = staticmethod(
+        lambda *a, **k: told.append(a[2]))
+    try:
+        stuck = ew.schedule_message("stuck behind it", now - 1)
+        ew.mark_scheduled_missed(stuck.id)
+        sdlg = ScheduleMessageDialog(ew, parent=win)
+        sdlg._send_now(stuck)
+        sdlg.done(0)
+        sdlg.deleteLater()
+    finally:
+        _mw.QMessageBox.information = real_info
+    check("sched rules: ...Send now there says how to unblock it",
+          told and "Press Enter in its card" in told[0]
+          and ew.worker.writes.count("stuck behind it") == 0, told)
+    ew.cancel_scheduled(stuck.id)
+    sf = seated("Send now fails", kind=AgentKind.POWERSHELL, workspace=other,
+                screen=None)
+    sf.worker.write = lambda data: (sf.worker.writes.append(data),
+                                    data != "\r")[1]
+    fm = sf.schedule_message("Get-Item", now - 1)
+    sf.mark_scheduled_missed(fm.id)
+    fdlg2 = ScheduleMessageDialog(sf, parent=win)
+    fdlg2._send_now(fm)
+    fdlg2.done(0)
+    fdlg2.deleteLater()
+    pump(floor)
+    check("sched rules: a Send now whose Enter fails says its text is left "
+          "and how to unblock it", fm.state == ss.MISSED
+          and sf.find_scheduled(fm.id) is fm
+          and any("Press Enter in its card" in n for n in sf.notes),
+          sf.notes)
+    ew.worker.write = lambda data: (ew.worker.writes.append(data), True)[1]
+    ew.write("\r")
+    win._tick_schedules()
+    pump(floor)
+    check("sched rules: ...one that did releases it, and nothing is resent",
+          not ew.typed_text_left()
+          and ew.worker.writes.count("Get-Process") == 1, ew.worker.writes)
+
+    # --- too close to the give-up for its Enter: nothing is typed --------
+    tc = seated("Too close", workspace=other)
+    mt = tc.schedule_message("no time left",
+                             _time.time() - SCHEDULE_GIVE_UP_S + 0.15)
+    win._tick_schedules()
+    pump(300)
+    win._tick_schedules()
+    check("sched rules: a message its Enter can't reach in time is never "
+          "typed, and goes MISSED", tc.worker.writes == []
+          and mt.state == ss.MISSED and not tc.typed_text_left(),
+          (tc.worker.writes, mt.state))
+
+    # --- expiry names no cause it did not see -----------------------------
+    gv = seated("Gave up", workspace=other)
+    mg = gv.schedule_message("held once", now - SCHEDULE_GIVE_UP_S - 5)
+    mg.attempts = 1                 # a draft held it once, then went away
+    win._tick_schedules()
+    check("sched rules: a window that passed with nothing blocking says so",
+          mg.state == ss.MISSED and any("within 15 minutes" in n
+                                        for n in gv.notes), gv.notes)
+
+    # --- an open list follows an entry into and out of flight ------------
+    lf = seated("Listed", workspace=other)
+    ml = lf.schedule_message("watched", now - 1)
+    ldlg = ScheduleMessageDialog(lf, parent=win)
+    dirty = []
+    mgr.dirty.connect(lambda: dirty.append(1))
+    from PySide6.QtWidgets import QLabel as _QL0
+
+    def row_text():
+        pump(0)
+        return [lb.text() for lb in ldlg.findChildren(_QL0)
+                if "watched" in lb.text() and lb.isVisibleTo(ldlg)]
+
+    win._tick_schedules()
+    into = row_text()
+    lf.restart()
+    out = row_text()
+    check("sched rules: an open list shows 'sending', then the countdown "
+          "again when a restart drops the Enter",
+          any(t.startswith("sending") for t in into)
+          and out and not any(t.startswith("sending") for t in out),
+          (into, out))
+    check("sched rules: ...without marking the session dirty", dirty == [],
+          len(dirty))
+    ldlg.done(0)
+    ldlg.deleteLater()
+    del ml
+
+    # --- the Enter's timers die with the agent ----------------------------
+    import shiboken6
+    from app.terminal_agent import TerminalAgent
+    gone = TerminalAgent(build_spec(AgentKind.POWERSHELL, "Gone",
+                                    cwd=SCRATCH_CWD, pty=True))
+    gone.worker = type("W", (), {
+        "is_running": lambda s: True, "write": lambda s, d: True,
+        "start": lambda s: None, "dispose": lambda s: None})()
+    gone._prompt_ready = True
+    heard = []
+    gone.nudge("bye", heard.append)
+    shiboken6.delete(gone)
+    pump(floor)
+    check("sched rules: a deleted agent's pending Enter never fires",
+          heard == [], heard)
+
+    # --- an entry in flight can't be edited or cancelled -----------------
+    ef = seated("In flight", workspace=other)
+    mf = ef.schedule_message("on its way", now - 1)
+    win._tick_schedules()
+    check("sched rules: an entry in flight refuses cancel and edit",
+          mf.in_flight and not ef.cancel_scheduled(mf.id)
+          and not ef.reschedule(mf.id, "changed", now + 600)
+          and ef.find_scheduled(mf.id) is mf and mf.text == "on its way")
+    fdlg = ScheduleMessageDialog(ef, parent=win)
+    from PySide6.QtWidgets import QLabel as _QL, QToolButton as _TB
+    tools = [b.text() for b in fdlg.findChildren(_TB)]
+    check("sched rules: ...and its row offers no edit or cancel, only "
+          "'sending'", "✏" not in tools and "✕" not in tools
+          and any(lb.text().startswith("sending")
+                  for lb in fdlg.findChildren(_QL)), tools)
+    fdlg.done(0)
+    fdlg.deleteLater()
+    ef._on_pty_output("", "on its way")
+    pump(floor)
+    check("sched rules: ...until its Enter makes it sent",
+          ef.find_scheduled(mf.id) is None)
+
+    # --- a Claude draft, or no box at all, is waited out ------------------
+    dr = seated("Draft", screen="\x1b[2J\x1b[H❯\xa0half a thought")
+    md = dr.schedule_message("scheduled text", now - 1)
+    win._tick_schedules()
+    term = win._card_for_agent(dr.id).terminal
+    check("sched rules: a draft in Claude's box defers delivery",
+          dr.worker.writes == [] and md.is_pending() and not md.in_flight,
+          dr.worker.writes)
+    check("sched rules: ...and the draft is left as it was",
+          term._input_text() == "half a thought", term._input_text())
+    term.feed("\x1b[2J\x1b[Hsome reply text with no input box")
+    win._tick_schedules()
+    check("sched rules: a screen with no recognizable box defers too",
+          dr.worker.writes == [] and md.is_pending())
+    term.feed(box)
+    win._tick_schedules()
+    check("sched rules: ...it goes once the box is drawn empty",
+          dr.worker.writes == ["scheduled text"])
+    cardless = seated("Cardless")
+    real_card_for = win._card_for_agent
+    win._card_for_agent = lambda aid: (None if aid == cardless.id
+                                       else real_card_for(aid))
+    mc = cardless.schedule_message("no card", now - 1)
+    win._tick_schedules()
+    win._card_for_agent = real_card_for
+    check("sched rules: a Claude agent with no card waits, untyped",
+          cardless.worker.writes == [] and mc.is_pending()
+          and mc.attempts == 1, cardless.worker.writes)
+
+    # a workspace that is not on screen still has its cards, so it delivers
+    hid = seated("Hidden", workspace=other)
+    mh = hid.schedule_message("to a hidden workspace", now - 1)
+    win._tick_schedules()
+    check("sched rules: a hidden workspace's agent still gets its message",
+          win.stack.currentWidget() is not win._pages[other.id]
+          and hid.worker.writes == ["to a hidden workspace"] and mh.in_flight,
+          hid.worker.writes)
+
+    # --- Send now: the same guard, sent only after the Enter --------------
+    sn = seated("Send now")
+    missed = sn.schedule_message("send me now", now - 1)
+    sn.mark_scheduled_missed(missed.id)
+    sn.nudge("busy with this")
+    dlg = ScheduleMessageDialog(sn, parent=win)
+    dlg._send_now(missed)
+    check("sched rules: Send now while a submit is in flight is refused",
+          sn.worker.writes == ["busy with this"]
+          and sn.find_scheduled(missed.id) is missed
+          and missed.state == ss.MISSED and not missed.in_flight,
+          sn.worker.writes)
+    sn._on_pty_output("", "busy with this")
+    pump(floor)
+    dlg._send_now(missed)
+    check("sched rules: ...once free it is typed, kept until its Enter",
+          sn.worker.writes[-1] == "send me now" and missed.in_flight
+          and sn.find_scheduled(missed.id) is missed, sn.worker.writes)
+    dlg._send_now(missed)
+    check("sched rules: ...and a second click types nothing more",
+          sn.worker.writes.count("send me now") == 1, sn.worker.writes)
+    sn._on_pty_output("", "send me now")
+    pump(floor)
+    check("sched rules: ...then the Enter makes it sent",
+          sn.worker.writes[-1] == "\r" and sn.find_scheduled(missed.id) is None,
+          sn.worker.writes)
+    again = sn.schedule_message("restart eats this", now - 1)
+    sn.mark_scheduled_missed(again.id)
+    dlg._send_now(again)
+    sn.restart()
+    check("sched rules: Send now whose Enter a restart drops stays MISSED",
+          sn.find_scheduled(again.id) is again and again.state == ss.MISSED
+          and not again.in_flight)
+    dlg.done(0)
+    dlg.deleteLater()
+
+    # --- every provider: one submit in flight -----------------------------
+    ps = seated("Shell", kind=AgentKind.POWERSHELL, workspace=other,
+                screen=None)   # the first workspace is at its agent cap
+    p1 = ps.schedule_message("Get-Date", now - 2)
+    ps.schedule_message("Get-Location", now - 1)
+    win._tick_schedules()
+    check("sched rules: a non-Claude agent also types one message at a time",
+          ps.worker.writes == ["Get-Date"] and p1.in_flight
+          and ps.nudge("other") is False, ps.worker.writes)
+    pump(floor)
+    win._tick_schedules()
+    pump(floor)
+    check("sched rules: ...the second goes after the first one's Enter",
+          ps.worker.writes == ["Get-Date", "\r", "Get-Location", "\r"]
+          and not ps.scheduled_messages(), ps.worker.writes)
+    check("sched rules: each send is audited only once its Enter went in",
+          sum(1 for a in audits if a.startswith("SENT agent=Shell")) == 2,
+          audits)
+
+    win.close()
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_topbar_extras_autosize():
