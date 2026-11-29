@@ -2974,10 +2974,11 @@ def clone_default_branch(remote: str, destination: str) -> str:
     folder another process made there after the dialog's check (git then
     refuses it as not empty) lost its files. Now a destination that
     appeared is reported and left alone, and a failure only removes the
-    folder this call made (checked by its identity, not just its path) and
-    only while it is empty: git clears what it wrote itself, so anything
-    left was put there by someone else and stays, and the error says
-    where. Git clones
+    folder this call made, checked by its identity, not just its path. It
+    removes all of it: git leaves a partial clone behind when the checkout
+    fails ("Clone succeeded, but checkout failed": a path too long, a
+    required filter) or when the timeout kills it, and a folder left there
+    would block every retry with the same name. Git clones
     straight to the real path, so config keyed to it (`includeIf
     "gitdir:..."`: a URL rewrite, a credential helper, an LFS filter) and
     the clone's hooks work as they always did. A staging folder renamed
@@ -3008,12 +3009,27 @@ def clone_default_branch(remote: str, destination: str) -> str:
             error += (f"\nThe folder at {destination} is not the one made "
                       f"for the clone, so it was left alone.")
         else:
-            try:
-                os.rmdir(destination)       # only while empty
-            except OSError:
-                error += (f"\nFiles that git did not write were found in "
-                          f"{destination}, so the folder was left as it is.")
+            _remove_own_tree(destination)
+            if os.path.lexists(destination):
+                error += (f"\nThe partial clone at {destination} could not "
+                          f"be removed completely. Delete it before you try "
+                          f"again.")
     return error
+
+
+def _remove_own_tree(path: str) -> None:
+    """Delete a folder this code made, read-only files too: git writes its
+    pack files read-only, and plain rmtree stops at them on Windows."""
+    def retry(func, target, _exc):
+        try:
+            os.chmod(target, 0o700)
+            func(target)
+        except OSError:
+            pass
+    try:
+        shutil.rmtree(path, onexc=retry)
+    except TypeError:                   # Python before 3.12
+        shutil.rmtree(path, onerror=retry)
 
 
 def _read_cut_offs(targets) -> list[tuple]:

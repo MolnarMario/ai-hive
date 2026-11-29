@@ -1751,7 +1751,8 @@ def _local_in_the_way(root: str, st: LaneStatus) -> list:
     copy deleted from the lane has nothing to lose, and moving one aside is
     how the user clears this, and a path the lane tracks is left to git.
     Fails closed: an unchecked listing, or a diff git can't give, returns
-    every untracked entry."""
+    LOCAL_UNCHECKED first and then every untracked entry, so the refusal
+    says the check was incomplete instead of claiming an overlap."""
     names = [p for p in st.local if not p.endswith(" (deleted)")]
     real = [n for n in names if n != LOCAL_UNCHECKED]
     if real:
@@ -1766,7 +1767,7 @@ def _local_in_the_way(root: str, st: LaneStatus) -> list:
         return []
     r = git(["diff", "--name-only", "-z", "HEAD", st.base_ref], root)
     if LOCAL_UNCHECKED in st.local or not r.ok:
-        return [n for n in names if n != LOCAL_UNCHECKED] or [LOCAL_UNCHECKED]
+        return [LOCAL_UNCHECKED] + [n for n in names if n != LOCAL_UNCHECKED]
     incoming = [p for p in _z_list(r.out) if p]
     return [n for n in names
             if any(p == n or p.startswith(n.rstrip("/") + "/")
@@ -1791,8 +1792,12 @@ def refresh_lane(lane: dict) -> str:
     if not st.behind:
         return ""
     held = _local_in_the_way(lane["root"], st)
-    if held == [LOCAL_UNCHECKED]:
-        raise LaneError("local", "local files that could not be checked")
+    if held[:1] == [LOCAL_UNCHECKED]:
+        known = held[1:]
+        raise LaneError("local", (
+            f"could not check whether {st.base_ref} changes the local files "
+            f"{refusal_examples(known)}" if known else
+            "local files that could not be checked"))
     if held:
         # the lane's own copies of .worktreeinclude files (.env, local
         # config) differ from the main checkout's and the base changes them

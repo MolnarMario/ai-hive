@@ -3056,6 +3056,31 @@ def test_lane_refresh_keeps_local_files():
           == _git(work, "rev-parse", "origin/main")
           and (root / ".env").read_text() == "SECRET=mine\n")
 
+    # a diff git can't give still holds the lane, but says the check was
+    # incomplete instead of claiming the base changes the file
+    _push_to_base(tmp, work, "a.txt", "main moved again\n")
+    lanes.fetch_base(str(work), "main")
+    real_runner = lanes.RUNNER
+
+    def no_diff(args, cwd, timeout):
+        if args[:1] == ["diff"]:
+            return lanes.GitResult(128, "", "fatal: simulated")
+        return real_runner(args, cwd, timeout)
+
+    start = _git(root, "rev-parse", "HEAD")
+    lanes.RUNNER = no_diff
+    try:
+        err = refused(lane)
+    finally:
+        lanes.RUNNER = real_runner
+    check("lanes-refresh-local: an unchecked overlap holds the lane and "
+          "says it could not check, naming the file",
+          err is not None and err.code == "local"
+          and "could not check" in str(err) and ".env" in str(err)
+          and "local files changed" not in str(err)
+          and _git(root, "rev-parse", "HEAD") == start,
+          (err.code if err else None, str(err)))
+
     # the base starts tracking a file the lane holds, ignored (build/)
     (root / "build").mkdir()
     (root / "build" / "out.txt").write_text("lane's own build\n")
