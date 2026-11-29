@@ -1796,7 +1796,9 @@ def test_cli_native_migration():
             def __call__(self, argv, timeout=0):
                 if argv[-1] == "--version":
                     self.n += 1
-                    Path(native_exe).write_text(f"native, swap {self.n}",
+                    # a new size every time: a swap inside the mtime
+                    # resolution must still read as a different file
+                    Path(native_exe).write_text("native, swap " + "x" * self.n,
                                                 encoding="utf-8")
                 return super().__call__(argv, timeout)
         path_calls = []
