@@ -2423,7 +2423,8 @@ def test_gemini_model_picker_plan_gating():
           and len(live) == 6, live)
     check("gemini picker: no model lines parse to unknown",
           providers.parse_gemini_models("Fetching available models...\n")
-          == ())
+          == () and providers.parse_gemini_models(
+              "A new version of agy is available.\n") == ())
 
     OK = providers.GEMINI_OK
     rows = providers.gemini_model_choices(live)

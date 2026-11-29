@@ -712,17 +712,18 @@ def parse_gemini_models(stdout: str) -> tuple[tuple[str, str], ...]:
     """`agy models` output as (label, --model value) pairs, "Default" first.
     Each line is "<id>\t<display name>"; the value is the display name, as
     in GEMINI_MODELS. The spinner ("Fetching available models...", redrawn
-    with CRs and a clear-line escape, on stderr today) is skipped wherever
-    it lands. () when no model line was found."""
+    with CRs and a clear-line escape, on stderr today) and any other line
+    without a tab are skipped. () when no model line was found."""
     entries: list[tuple[str, str]] = []
     seen: set[str] = set()
     # splitlines() also splits at the spinner's CRs
     for raw in _ANSI_ESCAPE.sub("", stdout or "").splitlines():
-        line = raw.strip()
-        if not line or "Fetching" in line:
+        # only "<id>\t<name>" rows: a notice agy prints (an update hint, a
+        # warning) is not a model, and a list of notices is no answer
+        parts = raw.strip().split("\t")
+        if len(parts) < 2 or not parts[0].strip():
             continue
-        parts = line.split("\t")
-        display = (parts[1] if len(parts) >= 2 else parts[0]).strip()
+        display = parts[1].strip()
         if display and display not in seen:
             seen.add(display)
             entries.append((display, display))
