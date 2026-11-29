@@ -4245,12 +4245,13 @@ class MainWindow(QMainWindow):
         if key not in USAGE_TRACKER_KEYS:
             return
         self._usage_trackers[key] = bool(on)
-        if (key == "codex_five_hour"
+        if (key == "codex_five_hour" and not on
                 and self.top_bar.codex_secondary_badge.tracker_label() is None):
             # no second window reported yet, so its tracker has no menu entry
-            # and no X: it follows the first, or switching GPT usage off would
-            # leave a hidden tracker polling and a pill appearing later
-            self._usage_trackers["codex_secondary"] = bool(on)
+            # and no X: switching GPT usage off takes it along, or a hidden
+            # tracker keeps polling and a pill appears later. Only off is
+            # carried: switching back on must not undo a saved "weekly off".
+            self._usage_trackers["codex_secondary"] = False
         self.top_bar.set_usage_trackers(self._usage_trackers)
         # a UI PREFERENCE, like sound_enabled. The READING it governs stays
         # transient and still never reaches a save.

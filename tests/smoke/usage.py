@@ -1711,6 +1711,12 @@ def test_codex_usage_tracks_reported_windows():
                   not win._usage_trackers["codex_five_hour"]
                   and not win._usage_trackers["codex_secondary"]
                   and not win._usage_pollers["codex"].wanted())
+            codex_actions()["Codex usage"].trigger()
+            check("codex usage: switching GPT usage back on leaves the second "
+                  "tracker's own choice alone",
+                  win._usage_trackers["codex_five_hour"]
+                  and not win._usage_trackers["codex_secondary"])
+            codex_actions()["Codex usage"].trigger()
             win._on_codex_usage_ready(plus)
             check("codex usage: no GPT pill appears after GPT usage was "
                   "switched off at startup",
