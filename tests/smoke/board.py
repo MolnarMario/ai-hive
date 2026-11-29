@@ -255,8 +255,8 @@ def test_board_pipe_rejects_bad_frames():
             return [json.loads(ln) for ln in self.sent.splitlines() if ln]
 
     mgr = WorkspaceManager()
-    ws_a = mgr.create_workspace("PipeA", project_path=str(tmp / "a"))
-    ws_b = mgr.create_workspace("PipeB", project_path=str(tmp / "b"))
+    ws_a = mgr.create_workspace("PipeA", project_path=_project(tmp / "a"))
+    ws_b = mgr.create_workspace("PipeB", project_path=_project(tmp / "b"))
     bridge = ob.OrchestratorBridge(mgr, str(tmp / "appdata"),
                                    active_ws=lambda: ws_a.id)
 
