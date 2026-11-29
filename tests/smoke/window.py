@@ -3449,6 +3449,37 @@ def test_session_load_recovery():
           "dropped, the agent kept",
           sched["workspaces"][0]["terminals"]
           == [{"name": "A"}, {"name": "B", "scheduled": []}], sched)
+    cwd_data = normalize_session({"workspaces": [{"terminals": [
+        {"name": "A", "cwd": [], "user_args": None},
+        {"name": "B", "cwd": "C:/x", "user_args": ["-v"]}]}]})
+    check("load-recover: an agent's non-text cwd and non-list args are "
+          "dropped, the agent kept",
+          cwd_data["workspaces"][0]["terminals"]
+          == [{"name": "A"}, {"name": "B", "cwd": "C:/x",
+                              "user_args": ["-v"]}], cwd_data)
+    sp.write_text("{broken", encoding="utf-8")
+    sp.with_suffix(".json.1").write_text(_json.dumps({
+        "version": 6, "workspaces": [{"id": "w1", "name": "One",
+                                      "project_path": str(sp.parent),
+                                      "terminals": [{"kind": "powershell",
+                                                     "name": "P", "cwd": []}]}]
+    }), encoding="utf-8")
+    cwd_got, cwd_raised = load(SessionStore(path=sp))
+    from app.workspace_manager import WorkspaceManager
+    cwd_mgr = WorkspaceManager()
+    try:
+        cwd_mgr.load_session_dict(cwd_got)
+        loaded = [a.spec.cwd for w in cwd_mgr.workspaces for a in w.agents]
+        cwd_ok = loaded == [str(sp.parent)]
+    except Exception as e:  # noqa: BLE001
+        loaded, cwd_ok = repr(e), False
+    finally:
+        for w in list(cwd_mgr.workspaces):
+            for a in list(w.agents):
+                cwd_mgr.remove_terminal(w.id, a.id)
+    check("load-recover: a restored agent whose cwd is not text loads in the "
+          "workspace folder instead of failing every launch",
+          cwd_raised is None and cwd_ok, loaded)
     check("load-recover: a wrong-typed workspaces list becomes empty",
           normalize_session({"workspaces": {"a": 1}})["workspaces"] == [])
     try:

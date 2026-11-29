@@ -67,6 +67,8 @@ def _is_number(value) -> bool:
 # workspace fields that must be text when present; a missing one takes the
 # reader's default (a new id, the home folder, the default layout)
 _WORKSPACE_TEXT_FIELDS = ("id", "name", "project_path", "layout")
+_AGENT_TEXT_FIELDS = ("name", "role", "cwd", "user_program", "model",
+                      "effort", "permission_mode", "custom_command")
 
 
 def normalize_session(data: dict, audit=None) -> dict:
@@ -126,6 +128,21 @@ def normalize_session(data: dict, audit=None) -> dict:
                     note(f"LOAD-SKIP workspace #{i}: {len(tds) - len(good)} "
                          "terminal entries are not objects")
                 for td in good:
+                    # AgentSpec.from_dict passes these through unconverted,
+                    # and os.path.isdir on a list cwd raises mid-restore; a
+                    # dropped field takes the default (cwd: the workspace)
+                    for key in _AGENT_TEXT_FIELDS:
+                        if key in td and not isinstance(td[key], str):
+                            note(f"LOAD-SKIP workspace #{i} agent "
+                                 f"{td.get('name')!r} {key} is "
+                                 f"{type(td[key]).__name__}, not text")
+                            del td[key]
+                    args = td.get("user_args")
+                    if "user_args" in td and not (isinstance(args, list) and all(
+                            isinstance(a, str) for a in args)):
+                        note(f"LOAD-SKIP workspace #{i} agent "
+                             f"{td.get('name')!r} user_args {args!r}")
+                        del td["user_args"]
                     # restore_scheduled iterates it while the window builds
                     if "scheduled" in td and not isinstance(
                             td["scheduled"], (list, type(None))):
