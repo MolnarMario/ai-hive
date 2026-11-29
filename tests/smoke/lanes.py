@@ -7148,3 +7148,55 @@ def test_codex_lanes_get_the_opus_review():
     finally:
         win.close()
         app.processEvents()
+
+
+def test_lane_menu_copies_branch_name():
+    """The lane chip's menu offers Copy branch name, which puts the lane's
+    branch on the clipboard. A laneless agent has no lane menu at all."""
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-copy-branch-"))
+    work = _make_repo(tmp)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    lane = _lane_for(work, "Agent A", "c0b7a1" + "0" * 26)
+    try:
+        with _stub_starts():
+            spec = build_spec(AgentKind.CLAUDE, "Agent A", cwd=lane["root"],
+                              pty=True)
+            spec.uid = "c0b7a1" + "0" * 26
+            spec.lane = lane
+            a = win.manager.add_terminal(ws.id, spec, autostart=False)
+            plain = win.manager.add_terminal(
+                ws.id, build_spec(AgentKind.CLAUDE, "Plain", cwd=str(work),
+                                  pty=True), autostart=False)
+            app.processEvents()
+            page = win._pages[ws.id]
+            check("copy branch: a laneless agent has no lane menu",
+                  page.card_for(plain.id)._lane_menu() is None)
+            menu = page.card_for(a.id)._lane_menu()
+            act = next((x for x in menu.actions()
+                        if x.text() == "Copy branch name"), None)
+            check("copy branch: the lane menu offers Copy branch name",
+                  act is not None, [x.text() for x in menu.actions()])
+            QGuiApplication.clipboard().setText("before")
+            if act is not None:
+                act.trigger()
+            check("copy branch: it copies the lane's branch",
+                  QGuiApplication.clipboard().text() == lane["branch"],
+                  (QGuiApplication.clipboard().text(), lane["branch"]))
+            for agent in list(ws.agents):
+                win._close_agent(ws.id, agent.id)
+            win.lane_ops.drain(60)
+    finally:
+        win.close()
+        app.processEvents()
+        if os.path.isdir(lane["root"]):
+            _drop_lane_folder(lane["root"])
+        shutil.rmtree(tmp, ignore_errors=True)
