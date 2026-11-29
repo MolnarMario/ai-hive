@@ -6467,6 +6467,62 @@ def test_lane_prompt_review_text_on_other_base_and_no_origin():
           "cd back in a command of its own first" in prompt, prompt)
 
 
+def test_sol_review_rules_one_source_and_converge():
+    """Regression: with GPT-6.2-Sol as reviewer, lanes and the integrator
+    went round after round. Each review starts cold, re-raises rejected
+    findings and picks at the last fix, and the only exit was "until Sol
+    finds nothing you accept as a real problem" (the integrator's no-doc
+    fallback just "until Sol finds nothing"). The rules now live once, in
+    coordination.SOL_REVIEW_RULES, carried word for word by the lane and
+    integrator prompts, with a bar, a rejected-stays-rejected rule and a
+    round cap; integration.md points there and restates none of it."""
+    from app import coordination
+
+    rules = coordination.SOL_REVIEW_RULES
+    n = coordination.REVIEW_MAX_ROUNDS
+    check("sol-rules: a fix bar, rejected stays rejected, one fix commit "
+          "per round and a round cap that ends in telling the user",
+          "holds up only when it names a concrete failure" in rules
+          and "Do not fix a hardening idea" in rules
+          and "stays rejected when it comes back in other words" in rules
+          and "one commit per round" in rules
+          and "add no guards for neighbouring cases" in rules
+          and f"at most {n} review rounds" in rules
+          and "tell the user the review is not settling" in rules
+          and n == 3, rules)
+    check("sol-rules: one line, no em dash (it is typed into prompts)",
+          "\n" not in rules and "\u2014" not in rules)
+
+    board = "C:/p/.aihive/board.md"
+    for base in ("main", "develop"):
+        lane = {"root": "C:/p.lanes/a-1", "branch": "hive/a-1",
+                "base": base, "repo": "C:/p"}
+        prompt = coordination.system_prompt_text("WS", "Agent 1", board,
+                                                 lane=lane, aware=True)
+        integ = coordination.system_prompt_text(
+            "WS", "Agent 2", board, lane=lane, aware=True, integrator=True)
+        check(f"sol-rules: the lane prompt on {base} carries the rules, "
+              f"flags only a clean review and names rejected findings",
+              rules in prompt and "accept as a real problem" not in prompt
+              and "Only once the review is clean" in prompt
+              and "each finding you rejected and why" in prompt
+              and "not settling gets no Task done line" in prompt, prompt)
+        check(f"sol-rules: the integrator prompt on {base} carries the same "
+              f"rules, its no-doc fallback included",
+              rules in integ and integ.count(rules) == 1
+              and "until Sol finds nothing" not in integ
+              and "by those rules until the review is clean" in integ, integ)
+
+    doc = (Path(__file__).resolve().parents[2] / "docs" / "agents"
+           / "integration.md").read_text(encoding="utf-8")
+    check("sol-rules: integration.md points at the one source for both "
+          "lanes and the integrator and restates no exit of its own",
+          doc.count("coordination.SOL_REVIEW_RULES") >= 2
+          and "accept as a real problem" not in doc
+          and "until Sol has nothing left" not in doc
+          and "fix every one that holds up" not in doc, doc[-400:])
+
+
 def test_codex_lanes_get_the_opus_review():
     """A Codex agent in a lane gets lane instructions with the review going
     the other way: Claude Opus 5.5 at high effort, read-only, as Claude

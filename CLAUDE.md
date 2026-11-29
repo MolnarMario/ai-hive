@@ -78,7 +78,9 @@ This file holds only the rules that protect user data or fail silently.
   GPT-6.2-Sol at high effort for a Claude lane
   (`session_hook.LANE_REVIEW_FLAGS`), Claude Opus 5.5 at high effort for a
   Codex lane (`coordination.opus_review_command`, read-only through
-  `--tools`, `--setting-sources=` and `dontAsk`). A Codex lane's
+  `--tools`, `--setting-sources=` and `dontAsk`). How an agent acts on a
+  Sol review (what to fix, the round cap) is written once, in
+  `coordination.SOL_REVIEW_RULES`; docs point there. A Codex lane's
   instructions reach it as one `-c developer_instructions=` argument:
   `coordination.codex_lane_text` stays one line, and a `.cmd`/`.bat` shim
   launch drops every `CMD_UNSAFE` character, since cmd.exe parses it.

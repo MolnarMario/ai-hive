@@ -33,6 +33,42 @@ from . import lanes
 REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
                 " -c model_reasoning_effort=high -c sandbox_mode=read-only")
 
+# How an agent acts on a Sol review, lane or integrator: the one place these
+# rules are written. docs/agents/integration.md points here, never restates
+# them. Each `codex review` starts cold over the whole diff, with no memory
+# of earlier rounds, and GPT-6.2-Sol at high effort digs far deeper than
+# GPT-6-Luna did. With only "until Sol finds nothing you accept as a real
+# problem" as the exit, agents went round after round: Sol raised rejected
+# findings again in new words, found edge cases in the previous round's fix,
+# and always had another hardening idea, and the agent accepted anything
+# plausible, so each fix gave the next round more to read. The bar, the
+# rejected-stays-rejected rule, the one-commit-per-round fix and the round
+# cap make it converge in about as many rounds as Luna took, while a real
+# bug still gets fixed. The cap ends in "tell the user", never in a flag or
+# a merge: a review that won't settle is for a person to look at.
+REVIEW_MAX_ROUNDS = 3
+SOL_REVIEW_RULES = (
+    "How to act on Sol's findings: read the whole review and judge every "
+    "finding before you fix any. A finding holds up only when it names a "
+    "concrete failure that can happen in real use, loses or corrupts data, "
+    "breaks a rule in the project's CLAUDE.md or AGENTS.md, or fails a "
+    "test. Sol's [P0] to [P3] tag is a hint, not the bar: check the failure "
+    "it describes against the code yourself. Do not fix a hardening idea, a "
+    "style point, a [P3], or a failure that needs someone to misuse the "
+    "code on purpose; note each with a one-line reason. Fix every finding "
+    "that holds up in one commit per round, with the smallest change that "
+    "removes the failure, and add no guards for neighbouring cases Sol did "
+    "not raise: new code is what the next round picks at. A finding you "
+    "already rejected stays rejected when it comes back in other words, and "
+    "so does one a lane's Task done commit rejected, unless your merge "
+    "changed that code: it does not count and does not start another "
+    "round. The "
+    "review is clean when nothing left holds up. Run at most "
+    f"{REVIEW_MAX_ROUNDS} review rounds: if round {REVIEW_MAX_ROUNDS} still "
+    "finds a problem that holds up, fix it and run the tests, then do not "
+    "review again; stop and tell the user the review is not settling and "
+    "what it keeps finding.")
+
 # The other direction: a Codex lane agent's review before its "Task done"
 # flag, and the integrator's extra pass on a batch with a Codex lane, is
 # Claude Opus 5.5 at high effort, headless. Read-only: the reviewer may only
@@ -154,6 +190,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     oldest flag first, keeping both lanes' intent; only two changes that
     can't both hold go back to the user, so a red lane needs no special
     handling from them.
+    Both the integrator and the lane prompt carry SOL_REVIEW_RULES word
+    for word, so every agent judges a Sol review the same way.
     Every other laned agent flags finished work with a "Task
     done" commit line (lanes.DONE_MARK). The flag only marks the work
     ready: the integrator starts when the user asks it to, never because a
@@ -204,10 +242,12 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"versions and finishes a release, but not the reviewer: "
             f"whatever model it names, every review is GPT-6.2-Sol at high "
             f"effort, run as a command of its own: `codex review --base "
-            f"origin/{base} {REVIEW_FLAGS}`. Without it, run the "
+            f"origin/{base} {REVIEW_FLAGS}`. {SOL_REVIEW_RULES} Put each "
+            f"finding and what you did about it in the pull request body. "
+            f"Without the doc, run the "
             f"project's tests, open the pull request, have GPT-6.2-Sol "
-            f"review it at high effort, fix every valid finding and review "
-            f"again until Sol finds nothing, then merge it yourself. Bump "
+            f"review it at high effort, fix and review again by those rules "
+            f"until the review is clean, then merge it yourself. Bump "
             f"a version or edit a CHANGELOG only when that doc asks for "
             f"it, and update the main checkout at {lane.get('repo', '')} "
             f"only when it says to (fast-forward only, never when it has "
@@ -281,12 +321,14 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"own first), no 2>&1 and no pipe "
             f"(Claude Code saves long output to a file you can read). "
             f"{review_approval}"
-            f"Commit "
-            f"a fix for every finding that holds up and review again, until "
-            f"Sol finds nothing you accept as a real problem. Only then "
+            f"{SOL_REVIEW_RULES} After each fix commit, rerun those tests "
+            f"and review again. Only once the review is clean, "
             f"make a commit whose message ends with a line of just "
             f"\"{lanes.DONE_MARK}\" (`git commit --allow-empty` when nothing "
-            f"is left to commit). That line marks your work ready to ship, "
+            f"is left to commit), and name in its body each finding you "
+            f"rejected and why, so nobody reopens it. A review that is not "
+            f"settling gets no {lanes.DONE_MARK} line. That line marks your "
+            f"work ready to ship, "
             f"so never put it on unfinished or unreviewed work. If {base} "
             f"has docs/agents/integration.md, read its section for lane "
             f"agents first, as it can change these commands, but not the "
