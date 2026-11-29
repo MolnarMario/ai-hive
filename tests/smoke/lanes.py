@@ -888,11 +888,17 @@ def test_lanes_window():
         dlg.kind_combo.setCurrentIndex(ps)
         check("lanes dialog: a shell gets no lane",
               not cb.isChecked() and not cb.isEnabled() and not dlg.wants_lane())
-        others = [k for k in (AgentKind.OPENAI, AgentKind.GEMINI)
-                  if dlg.kind_combo.findData(k) >= 0]
-        dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(others[0]))
-        check("lanes dialog: other providers get no lane (Claude only, Phase 1)",
-              not cb.isChecked() and not cb.isEnabled())
+        codex = dlg.kind_combo.findData(AgentKind.OPENAI)
+        if codex >= 0:
+            dlg.kind_combo.setCurrentIndex(codex)
+            check("lanes dialog: a Codex agent gets a lane too, ticked by the "
+                  "same default", cb.isChecked() and cb.isEnabled()
+                  and dlg.wants_lane())
+        gemini = dlg.kind_combo.findData(AgentKind.GEMINI)
+        if gemini >= 0:
+            dlg.kind_combo.setCurrentIndex(gemini)
+            check("lanes dialog: other providers get no lane (Claude and "
+                  "Codex only)", not cb.isChecked() and not cb.isEnabled())
         dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(AgentKind.CLAUDE))
         check("lanes dialog: back on Claude it is ticked again",
               cb.isChecked() and cb.isEnabled())
@@ -2773,11 +2779,16 @@ def test_integrator_prompt_project_neutral():
     check("integ-neutral: a clean review, passing tests on the merged head "
           "and --match-head-commit gate every merge, doc or no doc",
           "Whatever the doc says, merge only your own pull request, only "
-          "after a clean GPT-6.2-Sol review at high effort and passing "
-          "tests on the head "
-          "you merge or the commit your checklist counts as tested" in prompt
+          "after a clean GPT-6.2-Sol review at high effort" in prompt
+          and "and passing tests on the head you merge or the commit your "
+          "checklist counts as tested" in prompt
           and "--match-head-commit" in prompt
           and "If dev moved since you tested" in prompt, prompt)
+    check("integ-neutral: a batch with a Codex lane also needs a clean "
+          "Opus 5.5 review before the merge, doc or no doc",
+          coordination.opus_review_command("origin/dev") in prompt
+          and coordination.CODEX_REVIEW_MARK in prompt
+          and "written by a Codex agent" in prompt, prompt)
     check("integ-neutral: the integrator reviews with GPT-6.2-Sol at high "
           "effort through the pre-approved flags, whatever a checklist names",
           "codex review --base origin/dev " + coordination.REVIEW_FLAGS
@@ -6454,3 +6465,136 @@ def test_lane_prompt_review_text_on_other_base_and_no_origin():
           and "with plain develop in a repo with no origin" in prompt, prompt)
     check("lane-prompt: a cd back to the lane goes in its own command",
           "cd back in a command of its own first" in prompt, prompt)
+
+
+def test_codex_lanes_get_the_opus_review():
+    """A Codex agent in a lane gets lane instructions with the review going
+    the other way: Claude Opus 5.5 at high effort, read-only, as Claude
+    lanes get GPT-6.2-Sol. They reach Codex as one -c developer_instructions
+    argument, so they stay one line with nothing cmd.exe acts on (a codex.cmd
+    shim), user text included. A Codex agent without a lane gets nothing,
+    and the integrator's ship request says which lanes Codex wrote."""
+    from PySide6.QtWidgets import QApplication
+    from app import coordination, lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    lane = {"root": "C:/p.lanes/a-10", "branch": "hive/a-10", "base": "main",
+            "repo": "C:/p"}
+    hostile = coordination.system_prompt_text(
+        'W&S "x" 50%', 'Agent <10> | ^', "C:/p/.aihive/board.md", lane=lane,
+        aware=True, provider="openai")
+    cmd = coordination.opus_review_command("origin/main")
+    check("codex lane: names and paths reach a codex.exe unchanged, on one "
+          "line", 'W&S "x" 50%' in hostile and "Agent <10> | ^" in hostile
+          and "\n" not in hostile, hostile[:200])
+    shim = build_spec(AgentKind.OPENAI, "Agent 10", cwd="C:/p", pty=True)
+    shim.program = r"C:\npm\codex.cmd"
+    shim.system_prompt = hostile
+    sent = next((a for a in shim.effective_args()
+                 if a.startswith("developer_instructions=")), "")
+    check("codex lane: through a codex.cmd shim no character cmd.exe acts "
+          "on is left", sent and not any(
+              ch in sent for ch in coordination.CMD_UNSAFE)
+          and "Task done" in sent, sent[:200])
+    prompt = coordination.system_prompt_text(
+        "WS", "Agent 10", "C:/p/.aihive/board.md", lane=lane, aware=True,
+        provider="openai")
+    merge = prompt.find("merge origin/main into your")
+    review = prompt.find(cmd)
+    flag = prompt.find(f"line of just {lanes.DONE_MARK}")
+    check("codex lane: merge the newest base, then the Opus review, then the "
+          "Task done line", 0 < merge < review < flag, (merge, review, flag))
+    check("codex lane: the review is Opus 5.5 at high effort, headless and "
+          "read-only, never codex review",
+          "claude -p '" in cmd and "--model claude-opus-5-5" in cmd
+          and "--effort high" in cmd
+          and "--permission-mode dontAsk" in cmd
+          and "--no-session-persistence" in cmd
+          and "--tools 'Read,Grep,Glob,Bash'" in cmd
+          and "--setting-sources= " in cmd
+          and "--strict-mcp-config" in cmd
+          and coordination.CODEX_REVIEW_MARK in prompt
+          and "Bash(git diff:*)" in cmd and "codex review" not in prompt
+          and "keep Claude Opus 5.5" in prompt, cmd)
+    doc = (Path(__file__).resolve().parents[2] / "docs" / "agents"
+           / "integration.md").read_text(encoding="utf-8")
+    check("codex lane: the checklist's Opus pass is the exact command the "
+          "code builds", cmd in doc)
+    check("codex lane: a Codex agent without a lane gets no instructions",
+          coordination.system_prompt_text(
+              "WS", "Agent 10", "C:/p/.aihive/board.md", lane={},
+              provider="openai") == "")
+
+    spec = build_spec(AgentKind.OPENAI, "Agent 10", cwd="C:/p", pty=True)
+    spec.system_prompt = prompt
+    spec.resume, spec.session_id = True, "01a2-test"
+    args = spec.effective_args()
+    at = args.index("-c") if "-c" in args else -1
+    check("codex lane: the instructions go in as one developer_instructions "
+          "argument, before resume",
+          at >= 0 and args[at + 1] == "developer_instructions=" + prompt
+          and at < args.index("resume"), args[-6:])
+    spec.custom_command = "my-codex --profile x"
+    custom = next((a for a in spec.effective_args()
+                   if a.startswith("developer_instructions=")), "")
+    check("codex lane: a custom command still gets the lane instructions, "
+          "made safe for cmd.exe", custom and "Task done" in custom
+          and not any(ch in custom for ch in coordination.CMD_UNSAFE))
+    spec.custom_command = ""
+    spec.system_prompt = ""
+    check("codex lane: no instructions, no -c argument",
+          "-c" not in spec.effective_args())
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-codex-lane-"))
+    work = _make_repo(tmp)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    made = []
+    try:
+        with _stub_starts():
+            lane_c = _lane_for(work, "Codex A", "c0de01" + "0" * 26)
+            made.append(lane_c)
+            cs = build_spec(AgentKind.OPENAI, "Codex A", cwd=lane_c["root"],
+                            pty=True)
+            cs.uid, cs.lane = "c0de01" + "0" * 26, lane_c
+            c = win.manager.add_terminal(ws.id, cs, autostart=False)
+            plain = win.manager.add_terminal(
+                ws.id, build_spec(AgentKind.OPENAI, "Codex B", cwd=str(work),
+                                  pty=True), autostart=False)
+            app.processEvents()
+            check("codex lane: the manager gives a laned Codex agent the Opus "
+                  "lane instructions",
+                  coordination.opus_review_command("origin/main")
+                  in c.spec.system_prompt
+                  and lane_c["root"] in c.spec.system_prompt)
+            check("codex lane: a Codex agent in the workspace folder gets none",
+                  plain.spec.system_prompt == "")
+            delivered = []
+
+            class _Integrator:
+                spec = type("S", (), {"name": "Integrator"})()
+
+                @staticmethod
+                def nudge(text):
+                    delivered.append(text)
+                    return True
+            view = lanes.LaneView(uid=c.spec.uid, branch=lane_c["branch"],
+                                  root=lane_c["root"], ahead=1, done="c" * 40)
+            win._store_audit = lambda line: None
+            win._type_ship(_Integrator, [(c, view)])
+            check("codex lane: the ship request says the lane was written by "
+                  "a Codex agent",
+                  delivered and f"{lane_c['branch']} at {'c' * 12} (written "
+                  "by a Codex agent)" in delivered[0], delivered)
+            check("codex lane: the ship request itself asks for the Opus "
+                  "pass, with its command", "Claude Opus 5.5 review" in
+                  delivered[0] and coordination.opus_review_command(
+                      "origin/main") in delivered[0]
+                  and "\n" not in delivered[0], delivered)
+    finally:
+        win.close()
+        app.processEvents()

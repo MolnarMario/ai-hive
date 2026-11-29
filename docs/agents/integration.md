@@ -85,6 +85,18 @@ every other lane in the batch waits.
 If Codex is missing or keeps failing, leave the flag off and tell the user
 the work isn't reviewed.
 
+A Codex lane agent follows the same steps with the review going the other
+way. In step 4 it runs Claude Opus 5.5 at high effort, read-only, exactly
+the command its lane instructions give (`coordination.opus_review_command`),
+whatever this section says about Codex:
+`claude -p '<review prompt>' --model claude-opus-5-5 --effort high --setting-sources= --tools 'Read,Grep,Glob,Bash' --strict-mcp-config --permission-mode dontAsk --no-session-persistence --allowedTools '<read and git-read tools>'`.
+Its `Task done` commit carries the line `Reviewed by Claude Opus 5.5`.
+Codex's sandbox keeps `.git` read-only, so its git writes in the lane go
+to Codex's approval step (its auto-reviewer when `approvals_reviewer` is
+set, otherwise the user).
+If `claude` is missing or keeps failing, it leaves the flag off and tells
+the user the work isn't reviewed.
+
 Lanes don't open pull requests of their own. Two lanes that each pass on
 their own can still break each other, and with one pull request per lane,
 the second would need main merged in, a new full run and a new review after
@@ -167,7 +179,14 @@ batch of green lanes in separate areas can be larger.
    Repeat until Sol has nothing left that you accept as a real problem.
    If Codex is missing or fails, stop and tell the user. Never merge
    without a clean review.
-9. Merge only when all of these hold: the last Sol review is clean, the
+   When the ship request marks a lane "(written by a Codex agent)", or a
+   lane's `Task done` commit carries `Reviewed by Claude Opus 5.5`, also
+   get a review from Claude Opus 5.5 at high effort, as its own command:
+   `claude -p 'Review every change this branch adds since origin/main (git diff origin/main...HEAD) for correctness bugs, at high effort. Change nothing. For each finding give the file and line, a severity (important, nit or pre_existing) and a concrete failure scenario. End with the line NO FINDINGS when there is nothing to fix.' --model claude-opus-5-5 --effort high --setting-sources= --tools 'Read,Grep,Glob,Bash' --strict-mcp-config --permission-mode dontAsk --no-session-persistence --allowedTools 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)'`.
+   Its findings count like Sol's: fix every one that holds up, and merge
+   only when both reviews are clean.
+9. Merge only when all of these hold: the last Sol review (and, for a
+   batch with a Codex lane, the last Opus review) is clean, the
    suite passed on the PR head (or the head adds only README.md on top of
    the tested commit), `gh pr view` says MERGEABLE, and `origin/main` has
    not moved since you tested. If main moved, merge it in (a conflict

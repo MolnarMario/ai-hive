@@ -73,7 +73,9 @@ switching projects never pauses anything.
   each card shows commits ahead and uncommitted files, turns amber when two
   lanes touch the same file and red when they would conflict.
 - **Ship finished lanes.** A laned agent marks finished work with a
-  `Task done` commit after its own code review. When you decide there is
+  `Task done` commit after its own code review, by the other company's
+  model: a Claude agent's work is reviewed by GPT-6.2-Sol, a Codex agent's
+  by Claude Opus 5.5, both at high effort. When you decide there is
   enough to ship, one click asks the integrator agent to merge the finished
   lanes into one branch, run the tests, get a review, fix what it finds and
   merge a single pull request. Nothing ships until you click.
@@ -143,7 +145,8 @@ Optional, for the lane workflow:
 | What | Needed for | Install |
 |---|---|---|
 | **GitHub CLI**, logged in | Ship finished lanes (the integrator opens and merges a pull request) | `winget install GitHub.cli`, then `gh auth login` |
-| **Codex CLI** | The code review lane agents and the integrator run before shipping (`codex review`) | as above |
+| **Codex CLI** | The code review Claude lane agents and the integrator run before shipping (`codex review`) | as above |
+| **Claude Code** | The Opus code review Codex lane agents run before shipping (`claude -p`) | as above |
 | A GitHub remote on the project | Ship finished lanes, Sync with GitHub, the repo menu | |
 
 Claude Code installed with the native installer above updates itself. A
@@ -240,14 +243,20 @@ Keyboard shortcuts** for the full list.
 Lanes are for git projects where several agents change code at once.
 
 1. Turn on **Lanes** in the workspace header, or tick **Own lane** in the
-   New Agent dialog. Each laned agent gets a worktree next to the repo
+   New Agent dialog, for a Claude or a Codex agent. Each laned agent gets a
+   worktree next to the repo
    (`<repo>.lanes\<name>-<id>`) on branch `hive/<name>-<id>`.
 2. Pick one agent as the **integrator**: hover the card's `⋯` and click
    `⚑` **Make integrator**. It needs `Bash(git:*)` and `PowerShell(git:*)`
    allowed in Claude Code, a GitHub remote and a logged-in `gh`.
 3. The other agents work as usual. When one finishes, it merges the newest
-   `main`, gets a Codex review, fixes what it finds, and commits `Task done`.
-   Its chip gets a check mark and turns green.
+   `main`, gets a review from the other company's model (GPT-6.2-Sol for a
+   Claude agent, Claude Opus 5.5 for a Codex agent, both at high effort),
+   fixes what it finds, and commits `Task done`. Its chip gets a check mark
+   and turns green. A Codex lane gets no overlap notices, since those run
+   on Claude Code hooks, and Codex's sandbox keeps `.git` read-only, so its
+   commits and merges in the lane go through Codex's approval (answered by
+   its auto-reviewer when you set `approvals_reviewer = "auto_review"`).
 4. When you want to ship, click the integrator's chip and choose **Ship
    finished lanes**. It merges the finished lanes into one `integrate/`
    branch, tests it, opens a pull request, gets it reviewed until clean and
@@ -384,7 +393,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-5090 checks drive the real app headlessly with real child processes, in up
+5105 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
