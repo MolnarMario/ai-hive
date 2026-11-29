@@ -8092,6 +8092,8 @@ class MainWindow(QMainWindow):
         self._sync_activity_buttons()
         # agents the launch has not reached yet: the user is looking now
         self._start_queued_in(ws_id)
+        if ws is not None:
+            self._retry_folder_holds(ws)
         # an agent may have added or removed its folder's origin meanwhile
         self._probe_repo_state([ws_id])
 
@@ -9652,6 +9654,22 @@ class MainWindow(QMainWindow):
             return
         ws, agent = self._launch_queue.pop(0)
         self._start_launch_queued(ws, agent)
+
+    def _retry_folder_holds(self, ws: Workspace) -> None:
+        """Opening a workspace tries again the agents the launch meant to
+        start but held for a missing folder: a drive reconnected since then
+        starts them now. One the user left stopped stays stopped, and each
+        agent's recheck interval keeps quick switching from looking at a
+        dead share again and again."""
+        for agent in list(ws.agents):
+            if (agent.folder_missing() and agent.restore_held()
+                    and agent.autostart_on_restore
+                    and not agent.is_running()):
+                card = self._card_for_agent(agent.id)
+                if (card is not None and card.is_pty
+                        and card.terminal is not None):
+                    card.terminal.flush_resize()
+                agent.start()
 
     def _start_queued_in(self, ws_id: str) -> None:
         """The user opened a workspace whose launch restore is still queued:

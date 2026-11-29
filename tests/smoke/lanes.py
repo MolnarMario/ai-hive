@@ -860,6 +860,28 @@ def test_lane_notices_wait_while_the_board_is_away():
         check("lane-notice-away: ...and they all go out on a poll that can "
               "write", sorted(writes) == [f"f{i}|p|overlap" for i in range(3)],
               writes)
+        # the first poll after a start: the seen file waits for the board
+        # too, and what it lists is still skipped once it is read
+        svc._noticed.clear()
+        writes.clear()
+        reads = []
+        real_seen = ls.session_hook.read_seen
+        ls.session_hook.read_seen = lambda path: (
+            reads.append(path) or {"keys": ["f0|p|overlap"]})
+        try:
+            svc._index_failing.add(ls.index_path(ws))
+            svc._write_notices(snap, True)
+            check("lane-notice-away: a first poll with the board away reads "
+                  "no seen file", reads == [] and writes == [], reads)
+            svc._index_failing.discard(ls.index_path(ws))
+            svc._write_notices(snap, False)
+            check("lane-notice-away: ...the next poll that can write reads it "
+                  "once and skips what it lists",
+                  len(reads) == 1 and sorted(writes) == ["f1|p|overlap",
+                                                         "f2|p|overlap"],
+                  (reads, writes))
+        finally:
+            ls.session_hook.read_seen = real_seen
     finally:
         ls.session_hook.append_notice = real_append
         ls.lanes.describe_overlap = real_describe

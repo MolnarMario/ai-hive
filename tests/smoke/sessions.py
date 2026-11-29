@@ -388,11 +388,21 @@ def test_restore_missing_folders():
           "isdir per keystroke)", started == [] and by["Follows"].folder_missing())
     terminal_agent.FOLDER_RECHECK_S = 0.0
     try:
+        # opening the workspace again retries what the launch held
+        other = win.manager.create_workspace("Other", str(tmp))
+        win.manager.set_active(other.id); pump(50)
+        win.manager.set_active(ws.id); pump(50)
+        switched = list(started)
         by["Follows"].start()
         by["Coder"].start()
         by["Custom"].start()
     finally:
         terminal_agent.FOLDER_RECHECK_S = old_recheck
+    check("missing folder: opening the workspace again starts the held "
+          "agents whose folder is back", ("Follows", str(proj)) in switched
+          and ("Coder", str(proj)) in switched, switched)
+    check("missing folder: ...but not one the user left stopped",
+          not any(n == "Idle" for n, _c in switched), switched)
     check("missing folder: once it is back the agent starts in it",
           ("Follows", str(proj)) in started and ("Coder", str(proj)) in started,
           started)
