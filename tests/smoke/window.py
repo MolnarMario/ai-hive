@@ -64,6 +64,68 @@ def test_ai_title_summary():
     a.deleteLater()
 
 
+def test_codex_resume_title_in_terminal_header():
+    import json
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_card import TerminalCard
+    from app.workspace_manager import WorkspaceManager
+
+    app = QApplication.instance() or QApplication([])
+    sid = "11111111-2222-3333-4444-555555555555"
+    prompt = "What is a small feature you would like to implement?"
+    with tempfile.TemporaryDirectory(prefix="aihive-codex-title-") as tmp, \
+            patch.dict(os.environ, {"CODEX_HOME": tmp}):
+        home = Path(tmp)
+        sessions = home / "sessions" / "2026" / "11" / "29"
+        sessions.mkdir(parents=True)
+        rollout = sessions / f"rollout-2026-11-29T00-00-00-{sid}.jsonl"
+        rollout.write_text(json.dumps({"type": "event_msg", "payload": {
+            "type": "user_message", "message": prompt}}) + "\n", encoding="utf-8")
+        saved = {"version": 7, "workspaces": [{"project_path": SCRATCH_CWD,
+                 "terminals": [{"kind": "openai", "provider": "openai",
+                                "name": "Codex", "pty": True, "session_id": sid,
+                                "task": "Saved AI Hive task"}]}]}
+
+        mgr = WorkspaceManager()
+        mgr.load_session_dict(saved)
+        agent, = mgr.all_agents()
+        agent.is_running = lambda: True
+        card = TerminalCard(agent)
+        mgr.refresh_model_effort()
+        check("Codex header: uses the opening prompt before Codex names the thread",
+              card.task_summary.full_text() == prompt)
+
+        index = home / "session_index.jsonl"
+        index.write_text(json.dumps({"id": sid, "thread_name": "Add a header summary",
+                                     "updated_at": "2026-11-29T00:01:00Z"}) + "\n",
+                         encoding="utf-8")
+        mgr.refresh_model_effort()
+        check("Codex header: adopts the resume title without a new rollout write",
+              card.task_summary.full_text() == "Add a header summary")
+
+        with index.open("a", encoding="utf-8") as fh:
+            for thread, name in ((sid, "Show Codex\nthread titles"),
+                                 ("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Other thread")):
+                fh.write(json.dumps({"id": thread, "thread_name": name,
+                                     "updated_at": "2026-11-29T00:02:00Z"}) + "\n")
+            fh.write('{"id":')  # concurrent append has not finished
+        mgr.refresh_model_effort()
+        check("Codex header: follows the latest valid name for its own thread",
+              card.task_summary.full_text() == "Show Codex thread titles")
+
+        restored = WorkspaceManager()
+        restored.load_session_dict(saved)
+        restored_agent, = restored.all_agents()
+        restored_card = TerminalCard(restored_agent)
+        restored.refresh_ai_titles()
+        check("Codex header: a restored, stopped card shows its resume title",
+              restored_card.task_summary.full_text() == "Show Codex thread titles")
+        card.deleteLater()
+        restored_card.deleteLater()
+        app.processEvents()
+
+
 def test_live_model_effort():
     """The card header says which model, effort and permission mode the agent
     is ACTUALLY on. All three change mid-session (/model, /effort, Shift+Tab in
