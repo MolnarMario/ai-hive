@@ -8,6 +8,12 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.63.1
+
+- Agents no longer go round and round on GPT-6.2-Sol reviews. They treat
+  Sol's findings as suggestions, fix the ones that matter, and mark work
+  Task done once nothing left is worth fixing, listing what they skipped.
+
 ## 0.63.0
 
 - Codex agents can have their own lane now: tick Own lane in the New Agent
