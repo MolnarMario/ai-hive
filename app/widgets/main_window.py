@@ -2991,6 +2991,21 @@ class ScheduleMessageDialog(QDialog):
         return text, self._due_ts
 
 
+# how long an idle lane's auto-refresh, refused for local files, waits
+# before it tries again with nothing else changed
+AUTO_REFRESH_HOLD_S = 300.0
+
+
+def _folder_id(path: str):
+    """(device, file id) of a folder, None when it can't be read: tells the
+    folder this code made from one put at the same path later."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
 def clone_default_branch(remote: str, destination: str) -> str:
     """Clone `remote`'s default branch into `destination`; return git's error
     text, or "" on success. A failed clone leaves no folder behind.
@@ -2999,7 +3014,37 @@ def clone_default_branch(remote: str, destination: str) -> str:
     so `main`, `master`, `trunk` or any other default name all work. Naming
     `main` here made every repo whose default is `master` fail with "Remote
     branch main not found". `--single-branch` still fetches only that branch.
+
+    The destination is created here first, with `os.mkdir`, which fails
+    when anything is already there; git then clones into that empty
+    folder. Cleaning up a failure deleted the destination before, so a
+    folder another process made there after the dialog's check (git then
+    refuses it as not empty) lost its files. Now a destination that
+    appeared is reported and left alone, and a failure only removes the
+    folder this call made, checked by its identity, not just its path.
+    Once git has written its `.git` there (its config names `remote` as
+    origin, which git writes before it fetches, so another process's `git
+    init` is not taken for it), all of it goes: git leaves a
+    partial clone behind when the checkout fails ("Clone succeeded, but
+    checkout failed": a path too long, a required filter) or when the
+    timeout kills it, and a folder left there would block every retry with
+    the same name. Without a `.git`, git wrote nothing (it refuses a folder
+    something else wrote into first, and cleans up its own early failures),
+    so the folder goes only while empty and anything in it stays. Git clones
+    straight to the real path, so config keyed to it (`includeIf
+    "gitdir:..."`: a URL rewrite, a credential helper, an LFS filter) and
+    the clone's hooks work as they always did. A staging folder renamed
+    into place broke all of those.
     """
+    destination = os.path.abspath(destination)
+    try:
+        os.mkdir(destination)
+    except FileExistsError:
+        return (f"{destination} appeared before the clone started, so the "
+                f"repository was not cloned there.")
+    except OSError as exc:
+        return f"Could not create {destination}: {exc}"
+    made = _folder_id(destination)
     error = ""
     try:
         result = subprocess.run(
@@ -3011,9 +3056,66 @@ def clone_default_branch(remote: str, destination: str) -> str:
                      "Git could not clone the repository.").strip()
     except (OSError, subprocess.SubprocessError) as exc:
         error = str(exc)
-    if error and os.path.isdir(destination):
-        shutil.rmtree(destination, ignore_errors=True)
+    if error and os.path.lexists(destination):
+        if made is None or _folder_id(destination) != made:
+            error += (f"\nThe folder at {destination} is not the one made "
+                      f"for the clone, so it was left alone.")
+        elif _is_clone_of(destination, remote):
+            _remove_own_tree(destination)
+            if os.path.lexists(destination):
+                error += (f"\nThe partial clone at {destination} could not "
+                          f"be removed completely. Delete it before you try "
+                          f"again.")
+        else:
+            try:
+                os.rmdir(destination)       # only while empty
+            except OSError:
+                error += (f"\nFiles that git did not write were found in "
+                          f"{destination}, so the folder was left as it is.")
     return error
+
+
+def _is_clone_of(destination: str, remote: str) -> bool:
+    """Whether `destination` holds git's (partial) clone of `remote`: its
+    `.git/config` names that remote, under any name (clone.defaultRemoteName
+    can make it other than origin). A local path is stored absolute, so
+    paths compare normalized."""
+    config = os.path.join(destination, ".git", "config")
+    if not os.path.isfile(config):
+        return False
+    try:
+        result = subprocess.run(
+            ["git", "config", "--file", config, "--get-regexp",
+             r"^remote\..*\.url$"],
+            capture_output=True, text=True, timeout=30,
+            creationflags=0x08000000)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode:
+        return False
+
+    def norm(p):
+        return os.path.normcase(os.path.abspath(p))
+    for line in result.stdout.splitlines():
+        url = line.partition(" ")[2].strip()
+        if url and (url == remote or norm(url) == norm(remote)):
+            return True
+    return False
+
+
+def _remove_own_tree(path: str) -> None:
+    """Delete a folder this code made, read-only files too: git writes its
+    pack files read-only, and plain rmtree stops at them on Windows."""
+    def retry(func, target, _exc):
+        try:
+            os.chmod(target, 0o700)
+            func(target)
+        except OSError:
+            pass
+    try:
+        shutil.rmtree(path, onexc=retry)
+    except TypeError:                   # Python before 3.12
+        shutil.rmtree(path, onerror=retry)
 
 
 def _read_cut_offs(targets) -> list[tuple]:
@@ -3578,6 +3680,11 @@ class MainWindow(QMainWindow):
         self._done_seen: set = set()
         # lanes being fast-forwarded on their own (_refresh_idle_lanes)
         self._auto_refreshing: set[str] = set()
+        # lanes refresh_lane refused with "local", as {uid: ((head, base
+        # commit), until)}: not tried again every poll until the lane or
+        # base moves, or AUTO_REFRESH_HOLD_S passes (the user may have moved
+        # the blocking file aside, which no poll sees)
+        self._auto_refresh_held: dict = {}
         # providers whose CLI was STILL INSTALLING when the user skipped the
         # update splash. Their agents are held out of the autostart, because
         # launching one now could execute a half written binary. Transient by
@@ -7323,23 +7430,40 @@ class MainWindow(QMainWindow):
             view = views.get(uid) if agent.spec.lane else None
             if (view is None or not view.can_refresh()
                     or uid in self._auto_refreshing
+                    or self._refresh_held(uid, view)
                     or uid in self._lane_pending
                     or agent.is_busy() or agent.is_waiting()):
                 continue
             self._auto_refreshing.add(uid)
+            self._auto_refresh_held.pop(uid, None)
             lane = dict(agent.spec.lane)
+            seen = (view.head, view.base_head)
             self.lane_ops.submit(
                 lane["repo"], lanes.refresh_lane, lane, label="auto-refresh",
-                callback=lambda res, err, u=uid, n=agent.spec.name, ln=lane:
-                self._on_lane_auto_refreshed(ws_id, u, n, ln, res, err))
+                callback=lambda res, err, u=uid, n=agent.spec.name, ln=lane,
+                k=seen: self._on_lane_auto_refreshed(ws_id, u, n, ln, res,
+                                                     err, k))
+
+    def _refresh_held(self, uid: str, view) -> bool:
+        """The idle lane's last auto-refresh was refused for local files,
+        and neither the lane, its base nor the hold's time has moved."""
+        held = self._auto_refresh_held.get(uid)
+        return (held is not None and held[0] == (view.head, view.base_head)
+                and time.monotonic() < held[1])
 
     def _on_lane_auto_refreshed(self, ws_id, uid, name, lane, result,
-                                error) -> None:
+                                error, seen=None) -> None:
         self._auto_refreshing.discard(uid)
         where = f"agent={name!r} root={lane['root']} branch={lane['branch']}"
         if error is not None:
-            # it gained work of its own since the poll: then it stays put
-            if getattr(error, "code", "") not in ("dirty", "unmerged"):
+            if getattr(error, "code", "") == "local" and seen is not None:
+                self._auto_refresh_held[uid] = (
+                    seen, time.monotonic() + AUTO_REFRESH_HOLD_S)
+            # it gained work of its own since the poll: then it stays put.
+            # "local": its .worktreeinclude files changed, or the base would
+            # replace an ignored file; the user's Update lane says which
+            if getattr(error, "code", "") not in ("dirty", "unmerged",
+                                                  "local"):
                 self._store_audit(f"LANE-FAIL {getattr(error, 'code', 'error')}"
                                   f" auto-refresh {where}: {error}")
             return

@@ -2445,6 +2445,154 @@ def test_workspace_clone_default_branch():
         err = clone_default_branch(os.path.join(tmp, "no-such.git"), dest)
         check("clone: a bad remote returns git's error", bool(err), err)
         check("clone: a failed clone leaves no folder", not os.path.exists(dest))
+
+        # Review fix #1: a failed clone deleted the destination, even one
+        # another process made after the dialog's check. The destination is
+        # now made here (os.mkdir, exclusive) and only that folder goes.
+        from app.widgets import main_window as mw
+        real_run = mw.subprocess.run
+        ran = []
+
+        def counting(args, **kw):
+            ran.append(args)
+            return real_run(args, **kw)
+
+        dest = os.path.join(tmp, "appeared")
+        os.makedirs(dest)
+        Path(dest, "theirs.txt").write_text("theirs")
+        good = bare_repo("race", ["main"], "main")
+        mw.subprocess.run = counting
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a destination that appeared after the dialog's check "
+              "is reported, left as it was, and git never runs",
+              "appeared" in err and os.listdir(dest) == ["theirs.txt"]
+              and ran == [], (err, ran))
+
+        def writing(dest):
+            def run(args, **kw):
+                Path(dest, "theirs.txt").write_text("theirs")
+                return real_run(args, **kw)
+            return run
+
+        dest = os.path.join(tmp, "written-into")
+        mw.subprocess.run = writing(dest)
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a file another process wrote into the folder before "
+              "git started is kept, and the error says where",
+              bool(err) and dest in err and "left as it is" in err
+              and Path(dest, "theirs.txt").read_text() == "theirs", err)
+
+        def initing(dest):
+            def run(args, **kw):
+                if args[:2] == ["git", "clone"]:
+                    real_run(["git", "init", "-q", dest],
+                             capture_output=True)
+                return real_run(args, **kw)
+            return run
+
+        dest = os.path.join(tmp, "inited-into")
+        mw.subprocess.run = initing(dest)
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a repository another process made in the folder "
+              "before git started is not taken for a partial clone",
+              bool(err) and "left as it is" in err
+              and os.path.isdir(os.path.join(dest, ".git")), err)
+
+        def swapping(dest, aside):
+            def run(args, **kw):
+                os.rename(dest, aside)      # someone moves ours away
+                os.makedirs(dest)           # and puts their own there
+                Path(dest, "theirs.txt").write_text("theirs")
+                return real_run(args, **kw)
+            return run
+
+        dest, aside = (os.path.join(tmp, "swapped"),
+                       os.path.join(tmp, "swapped-aside"))
+        mw.subprocess.run = swapping(dest, aside)
+        try:
+            err = clone_default_branch(os.path.join(tmp, "no-such.git"), dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a failed clone never deletes a folder put at the "
+              "destination in place of the one it made",
+              "left alone" in err
+              and Path(dest, "theirs.txt").read_text() == "theirs", err)
+
+        # git clones straight to the real path: config keyed to it applies
+        fwork = os.path.join(tmp, "filter-work")
+        git("init", "-q", fwork)
+        Path(fwork, ".gitattributes").write_text("*.txt filter=mark\n")
+        Path(fwork, "a.txt").write_text("hello\n")
+        git("add", ".", cwd=fwork)
+        git("commit", "-q", "-m", "filtered", cwd=fwork)
+        fbare = os.path.join(tmp, "filter.git")
+        git("clone", "-q", "--bare", fwork, fbare)
+        dest = os.path.join(tmp, "filtered-clone")
+        inc, glob = Path(tmp, "inc.cfg"), Path(tmp, "global.cfg")
+        inc.write_text('[filter "mark"]\n\tsmudge = git hash-object --stdin\n')
+        fwd = os.path.realpath(dest).replace("\\", "/")
+        glob.write_text(f'[includeIf "gitdir/i:{fwd}/"]\n'
+                        f'\tpath = {str(inc).replace(chr(92), "/")}\n')
+        old_global = os.environ.get("GIT_CONFIG_GLOBAL")
+        os.environ["GIT_CONFIG_GLOBAL"] = str(glob)
+        try:
+            err = clone_default_branch(fbare, dest)
+        finally:
+            if old_global is None:
+                os.environ.pop("GIT_CONFIG_GLOBAL", None)
+            else:
+                os.environ["GIT_CONFIG_GLOBAL"] = old_global
+        text = Path(dest, "a.txt").read_text().strip() if not err else err
+        check("clone: an includeIf rule for the destination's gitdir applies "
+              "to the checked-out files (its smudge filter ran)",
+              err == "" and len(text) == 40
+              and all(c in "0123456789abcdef" for c in text), text)
+
+        # "Clone succeeded, but checkout failed" leaves git's partial clone:
+        # it is removed, so a retry with the same name works
+        dest = os.path.join(tmp, "checkout-fails")
+        bad = Path(tmp, "bad.cfg")
+        # the remote gets another name (clone.defaultRemoteName): still
+        # git's own partial clone
+        bad.write_text('[filter "mark"]\n\tsmudge = false\n\trequired = true\n'
+                       '[clone]\n\tdefaultRemoteName = upstream\n')
+        os.environ["GIT_CONFIG_GLOBAL"] = str(bad)
+        try:
+            err = clone_default_branch(fbare, dest)
+        finally:
+            if old_global is None:
+                os.environ.pop("GIT_CONFIG_GLOBAL", None)
+            else:
+                os.environ["GIT_CONFIG_GLOBAL"] = old_global
+        check("clone: a failed checkout leaves no partial clone behind",
+              bool(err) and not os.path.lexists(dest), err)
+        inc.write_text('[filter "mark"]\n\tsmudge = cat\n')
+        os.environ["GIT_CONFIG_GLOBAL"] = str(inc)
+        try:
+            again = clone_default_branch(fbare, dest)
+        finally:
+            if old_global is None:
+                os.environ.pop("GIT_CONFIG_GLOBAL", None)
+            else:
+                os.environ["GIT_CONFIG_GLOBAL"] = old_global
+        check("clone: the retry after a failed checkout clones",
+              again == "" and Path(dest, "a.txt").is_file(), again)
+
+        empty = os.path.join(tmp, "empty.git")
+        git("init", "-q", "--bare", empty)
+        dest = os.path.join(tmp, "empty-clone")
+        err = clone_default_branch(empty, dest)
+        check("clone: an empty repository still clones",
+              err == "" and os.path.isdir(os.path.join(dest, ".git")), err)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

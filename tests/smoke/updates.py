@@ -3663,6 +3663,23 @@ def test_workspace_sync_connect():
           and _sync_git(same, "rev-parse", "--abbrev-ref", "@{upstream}")
           == "origin/main", vars(r))
 
+    # a custom fetch refspec: bare --track would name the branch 'main'
+    # (from the remote's ref), not the 'vendor/main' it was told to check out
+    vendored = tmp / "vendored"
+    vendored.mkdir()
+    _sync_git(vendored, "init", "-q", "-b", "vendor/main")
+    _sync_git(vendored, "remote", "add", "origin", str(origin))
+    _sync_git(vendored, "config", "remote.origin.fetch",
+              "+refs/heads/*:refs/remotes/origin/vendor/*")
+    r = linked(vendored)
+    check("ws-connect: a custom fetch refspec checks out the branch it "
+          "named and reports it brought down",
+          r.outcome is Outcome.UPDATED and r.pulled == 2
+          and _sync_git(vendored, "symbolic-ref", "--short", "HEAD")
+          == "vendor/main"
+          and _sync_git(vendored, "rev-parse", "--abbrev-ref", "@{upstream}")
+          == "origin/vendor/main", vars(r))
+
     clash = tmp / "clash"
     clash.mkdir()
     (clash / "a.txt").write_text("my own a\n")
@@ -3852,6 +3869,197 @@ def test_workspace_sync_connect():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_workspace_sync_keeps_ignored_files_and_branch():
+    """Review fixes #2 and #13. Git's default merge and checkout silently
+    replace an IGNORED file the incoming commits start tracking (a global
+    `.vscode/` ignore, then a repo that commits .vscode/settings.json), so
+    a sync passes --no-overwrite-ignore and names the file that blocked it.
+    And a sync only moves the branch it read: a switch during the fetch
+    skips it, a switch it could not stop is reported as what it moved.
+    Real git against temp repos."""
+    from app import workspace_sync
+    from app.workspace_sync import Outcome
+
+    run = workspace_sync.sync_runner
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-wsign-"))
+    seed = tmp / "seed"
+    seed.mkdir()
+    _sync_git(seed, "init", "-q", "-b", "main")
+    (seed / "a.txt").write_text("a\n")
+    _sync_git(seed, "add", ".")
+    _sync_git(seed, "commit", "-q", "-m", "init")
+    origin = tmp / "origin.git"
+    _sync_git(tmp, "clone", "-q", "--bare", str(seed), str(origin))
+    here, other = tmp / "here", tmp / "other"
+    _sync_git(tmp, "clone", "-q", str(origin), str(here))
+    _sync_git(tmp, "clone", "-q", str(origin), str(other))
+
+    def one(folder, runner=run, link=False):
+        return workspace_sync.sync_all(runner, [("w", "W", str(folder))],
+                                       link=link)[0]
+
+    def head(repo, ref="HEAD"):
+        return _sync_git(repo, "rev-parse", ref)
+
+    # --- an ignored local file the new commits start tracking ---------------
+    with open(here / ".git" / "info" / "exclude", "a") as fh:
+        fh.write(".vscode/\n")
+    (here / ".vscode").mkdir()
+    (here / ".vscode" / "settings.json").write_text("mine\n")
+    (other / ".vscode").mkdir()
+    (other / ".vscode" / "settings.json").write_text("theirs\n")
+    _sync_git(other, "add", "-f", ".vscode/settings.json")
+    _sync_git(other, "commit", "-q", "-m", "editor settings")
+    _sync_git(other, "push", "-q", "origin", "main")
+    before = head(here)
+    r = one(here)
+    check("ws-ignored: a pull that would replace an ignored file is skipped, "
+          "naming the file",
+          r.outcome is Outcome.SKIPPED and head(here) == before
+          and ".vscode/settings.json" in r.detail
+          and "ignores" in r.detail and "Move them aside" in r.detail
+          and workspace_sync.needs_attention(r), vars(r))
+    check("ws-ignored: ...and the ignored file is unchanged",
+          (here / ".vscode" / "settings.json").read_text() == "mine\n")
+    os.remove(here / ".vscode" / "settings.json")
+    r = one(here)
+    check("ws-ignored: once it is moved aside the pull goes through",
+          r.outcome is Outcome.UPDATED
+          and (here / ".vscode" / "settings.json").read_text()
+          == "theirs\n", vars(r))
+
+    fresh = tmp / "fresh"
+    fresh.mkdir()
+    _sync_git(fresh, "init", "-q", "-b", "main")
+    _sync_git(fresh, "remote", "add", "origin", str(origin))
+    with open(fresh / ".git" / "info" / "exclude", "a") as fh:
+        fh.write(".vscode/\n")
+    (fresh / ".vscode").mkdir()
+    (fresh / ".vscode" / "settings.json").write_text("mine\n")
+    r = one(fresh, link=True)
+    check("ws-ignored: the first checkout of a connected folder never "
+          "replaces an ignored file, and names it",
+          r.outcome is Outcome.SKIPPED and "same names" in r.detail
+          and ".vscode/settings.json" in r.detail
+          and (fresh / ".vscode" / "settings.json").read_text() == "mine\n",
+          vars(r))
+
+    # one refusal can name both kinds, each with its own advice, and a
+    # directory the commits replace while it holds untracked files counts
+    both = ("error: Your local changes to the following files would be "
+            "overwritten by merge:\n\tsrc/app.py\nPlease commit your changes "
+            "or stash them before you merge.\nerror: The following untracked "
+            "working tree files would be overwritten by merge:\n\t.env\n"
+            "Please move or remove them before you merge.\nAborting")
+    text = workspace_sync._overwrite_text(both, "GitHub has 1 commit")
+    check("ws-ignored: tracked changes and untracked files in one refusal "
+          "each get their own advice",
+          "local changes here (for example src/app.py)" in text
+          and "not track or ignores (for example .env)" in text
+          and "move the other files aside" in text, text)
+    gone = ("error: Updating the following directories would lose untracked "
+            "files in them:\n\tcache\n\nAborting")
+    text = workspace_sync._overwrite_text(gone, "GitHub has 1 commit")
+    check("ws-ignored: a directory that would lose untracked files is named",
+          "(for example cache)" in text and "Move them aside" in text, text)
+    odd = ("error: The following untracked working tree files would be "
+           "overwritten by merge:\n\tlocal changes would be overwritten.txt\n"
+           "Please move or remove them before you merge.\nAborting")
+    text = workspace_sync._overwrite_text(odd, "GitHub has 1 commit")
+    check("ws-ignored: a file NAMED like git's header is still a path",
+          "(for example local changes would be overwritten.txt)" in text
+          and "Move them aside" in text, text)
+    spaced = ("error: The following untracked working tree files would be "
+              "overwritten by merge:\n\t settings.json\nAborting")
+    text = workspace_sync._overwrite_text(spaced, "GitHub has 1 commit")
+    check("ws-ignored: a name with a leading space keeps it, quoted",
+          '(for example " settings.json")' in text, text)
+
+    # a tag named like the branch: `symbolic-ref --short` says heads/main
+    tagged = tmp / "tagged.git"
+    _sync_git(tmp, "clone", "-q", "--bare", str(origin), str(tagged))
+    _sync_git(tagged, "tag", "main", "HEAD")
+    fresh2 = tmp / "fresh2"
+    fresh2.mkdir()
+    _sync_git(fresh2, "init", "-q", "-b", "main")
+    _sync_git(fresh2, "remote", "add", "origin", str(tagged))
+    r = one(fresh2, link=True)
+    check("ws-ignored: a remote with a tag named like its branch still "
+          "connects as a plain checkout of that branch",
+          r.outcome is Outcome.UPDATED and "Brought down 'main'" in r.detail,
+          vars(r))
+
+    # --- a branch switch during the sync ------------------------------------
+    _sync_git(here, "reset", "-q", "--hard", "HEAD~1")
+    _sync_git(here, "branch", "-q", "side")       # same commit as main
+    start = head(here)
+
+    def switching(on):
+        def runner(argv, timeout=None):
+            if on in argv and "checkout" not in argv:
+                if on == "merge":
+                    _sync_git(here, "checkout", "-q", "side")
+                    return run(argv, timeout)
+                rc, out = run(argv, timeout)
+                _sync_git(here, "checkout", "-q", "side")
+                return rc, out
+            return run(argv, timeout)
+        return runner
+
+    r = one(here, switching("fetch"))
+    check("ws-switch: a switch to another branch during the fetch skips the "
+          "sync, saying so",
+          r.outcome is Outcome.SKIPPED and "switched to 'side'" in r.detail
+          and r.branch == "main", vars(r))
+    check("ws-switch: ...with GitHub's commits counted, so a launch sync "
+          "still tells the user (needs_attention)",
+          r.behind == 1 and workspace_sync.needs_attention(r), vars(r))
+    check("ws-switch: ...and neither branch moved",
+          head(here, "refs/heads/main") == start
+          and head(here, "refs/heads/side") == start)
+
+    # main up to date, the switch goes to a branch that is behind: the
+    # answer must not be main's "up to date"
+    _sync_git(here, "checkout", "-q", "main")
+    _sync_git(here, "merge", "-q", "--ff-only", "origin/main")
+    r = one(here, switching("fetch"))
+    check("ws-switch: a switch during the fetch is never answered with the "
+          "left branch's up to date",
+          r.outcome is Outcome.SKIPPED and "switched to 'side'" in r.detail,
+          vars(r))
+    _sync_git(here, "checkout", "-q", "main")
+    _sync_git(here, "reset", "-q", "--hard", start)
+    r = one(here, switching("merge"))
+    check("ws-switch: a switch the check could not stop is never reported "
+          "as a pull into the branch read: it says that one did not move "
+          "and where the folder is now",
+          r.outcome is Outcome.FAILED and "now on 'side'" in r.detail
+          and "'main' did not move" in r.detail
+          and head(here, "refs/heads/main") == start
+          and head(here, "refs/heads/side") == head(here, "origin/main"),
+          vars(r))
+    _sync_git(here, "checkout", "-q", "main")
+
+    def committing(argv, timeout=None):
+        rc, out = run(argv, timeout)
+        if "merge" in argv and rc == 0:     # a post-merge hook, say
+            _sync_git(here, "commit", "-q", "--allow-empty", "-m", "hook")
+        return rc, out
+    _sync_git(here, "branch", "-q", "-f", "side", "main")
+    r = one(here, committing)
+    check("ws-switch: a commit landing on the branch right after the merge "
+          "is reported as where the branch is, not as 'did not move'",
+          r.outcome is Outcome.FAILED and "'main' changed" in r.detail
+          and "did not move" not in r.detail
+          and head(here)[:7] in r.detail, vars(r))
+    _sync_git(here, "reset", "-q", "--hard", start)
+    r = one(here)
+    check("ws-switch: back on its branch, the sync pulls as usual",
+          r.outcome is Outcome.UPDATED
+          and head(here) == head(here, "origin/main"), vars(r))
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_workspace_sync_results_dialog():
     """The window a clicked sync opens (app/widgets/sync_results.py): the
     results sorted into sections worst first, each its own color, so the
@@ -3915,8 +4123,8 @@ def test_workspace_sync_results_dialog():
     # the wording of its reason
     def fake(args, _timeout):
         sub = args[3]       # git -C <folder> <subcommand>
-        if sub == "symbolic-ref":
-            return 0, "main\n"
+        if sub == "symbolic-ref":     # sync_folder reads the full ref
+            return 0, "refs/heads/main\n"
         if sub == "config":
             return 0, "origin\n"
         if sub == "rev-parse" and "--abbrev-ref" in args:
