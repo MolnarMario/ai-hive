@@ -1066,6 +1066,13 @@ class TerminalCard(QFrame):
         self.limit_mark = QLabel("⏳", header)   # hourglass
         self.limit_mark.setObjectName("CardLimitMark")
         self.limit_mark.hide()
+        # "this agent's child runs outside its Windows Job Object": an AI
+        # Hive crash would leave its processes running, and the gear can't
+        # count them (TerminalAgent.is_job_degraded). The card notice for a
+        # pty card, whose screen belongs to the child.
+        self.job_mark = QLabel("!", header)
+        self.job_mark.setObjectName("CardJobMark")
+        self.job_mark.hide()
         # "idle, but a background command it started is still running" — same
         # transient-marker treatment as limit_mark above, but clickable: a
         # QToolButton (not a QLabel) so a click hard-kills whatever is still
@@ -1115,6 +1122,7 @@ class TerminalCard(QFrame):
         hl.addWidget(self.model_label)
         hl.addSpacing(6)
         hl.addWidget(self.limit_mark)
+        hl.addWidget(self.job_mark)
         hl.addWidget(self.bg_mark)
         hl.addWidget(self.sched_mark)
         hl.addWidget(self.lane_mark)
@@ -1221,7 +1229,10 @@ class TerminalCard(QFrame):
             # terminals, which is the thing this was supposed to prevent.
             self.overlay = QLabel(self.terminal)
             self.overlay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            # a start hold's reason names a folder: it wraps, never clips
+            self.overlay.setWordWrap(True)
             self._overlay_compact = False
+            self._overlay_held = False
             self.overlay.hide()
             # ...and a LAUNCHING terminal shows a quiet loader rather than the
             # child's half-drawn boot frame, which at app launch is drawn at
@@ -1260,6 +1271,8 @@ class TerminalCard(QFrame):
         self._on_limit_blocked(self.agent.is_limit_blocked())
         self.agent.bg_shell_changed.connect(self._on_bg_shell)
         self._on_bg_shell(self.agent.is_bg_shell_busy())
+        self.agent.job_degraded_changed.connect(self._on_job_degraded)
+        self._on_job_degraded(self.agent.is_job_degraded())
         self.bg_mark.clicked.connect(self._show_bg_shell_menu)
         self.agent.scheduled_changed.connect(self.refresh_schedule)
         self.sched_mark.clicked.connect(
@@ -1289,6 +1302,7 @@ class TerminalCard(QFrame):
             self.agent.prompt_ready_changed.connect(self._on_prompt_ready)
             self.agent.dialog_before_prompt.connect(self._end_boot_veil)
             self.agent.start_coming_changed.connect(self._on_start_coming)
+            self.agent.start_hold_changed.connect(self._refresh_overlay)
             self.agent.asleep_changed.connect(self._on_asleep)
             self.agent.summary_changed.connect(self._refresh_sleep_screen)
             self.sleep_screen.resumeRequested.connect(self._resume_from_sleep)
@@ -1399,6 +1413,7 @@ class TerminalCard(QFrame):
                  (self.agent.model_changed, self._on_model),
                  (self.agent.limit_blocked_changed, self._on_limit_blocked),
                  (self.agent.bg_shell_changed, self._on_bg_shell),
+                 (self.agent.job_degraded_changed, self._on_job_degraded),
                  (self.agent.scheduled_changed, self.refresh_schedule)]
         if self.is_pty:
             pairs.append((self.agent.pty_output, self._on_pty_output))
@@ -1408,6 +1423,8 @@ class TerminalCard(QFrame):
                           self._end_boot_veil))
             pairs.append((self.agent.start_coming_changed,
                           self._on_start_coming))
+            pairs.append((self.agent.start_hold_changed,
+                          self._refresh_overlay))
             pairs.append((self.agent.asleep_changed, self._on_asleep))
             pairs.append((self.agent.summary_changed,
                           self._refresh_sleep_screen))
@@ -1537,6 +1554,10 @@ class TerminalCard(QFrame):
         """empty_input_then would erase something."""
         return self.is_pty and self.terminal.input_box_has_text()
 
+    def prompt_box_free(self) -> bool:
+        """Claude's input box is drawn and empty (TerminalView.prompt_box_free)."""
+        return self.is_pty and self.terminal.prompt_box_free()
+
     def _resume_from_sleep(self) -> None:
         """A click on the sleep screen, or a key on a sleeping card. The
         child the sleep stopped may still be exiting (PtyWorker.stop's
@@ -1598,6 +1619,17 @@ class TerminalCard(QFrame):
             self.bg_mark.setToolTip(
                 "Idle, but a background command it started is still "
                 "running. Click to choose what to stop")
+
+    def _on_job_degraded(self, degraded: bool) -> None:
+        """Show/hide the 'outside its Job Object' warning mark."""
+        self.job_mark.setVisible(bool(degraded))
+        if degraded:
+            self.job_mark.setToolTip(
+                "Windows would not put this agent in a job object. "
+                "Processes it started may keep running after it stops or "
+                "if AI Hive crashes, and background processes are not "
+                "counted, so check for leftovers by hand. Restart the "
+                "agent to try again")
 
     def _show_bg_shell_menu(self) -> None:
         """List each process behind the gear badge so the user can kill one
@@ -2164,15 +2196,22 @@ class TerminalCard(QFrame):
             return
         compact = bool(self.terminal.screen_text().strip())
         self._overlay_compact = compact
+        # a held start says why it is held (a missing folder, a lane that
+        # could not be restored): notices never reach a terminal card
+        held = self.agent.start_hold().strip().strip("[]")
+        self._overlay_held = bool(held)
+        self.overlay.setToolTip(held)
         if compact:
-            self.overlay.setText("not running · press any key to resume")
+            self.overlay.setText(f"not running · {held}" if held else
+                                 "not running · press any key to resume")
             self.overlay.setStyleSheet(
                 "QLabel { background: rgba(10, 10, 12, 225);"
                 f" color: {Palette.ACCENT_ORANGE}; font-size: 12px;"
                 " font-style: italic; border-top: 1px dashed #6b5b28;"
                 " padding: 4px; }")
         else:
-            self.overlay.setText("terminal not running\n"
+            self.overlay.setText(f"terminal not running\n{held}" if held
+                                 else "terminal not running\n"
                                  "press any key to start")
             self.overlay.setStyleSheet(
                 "QLabel { background: rgba(10, 10, 12, 200);"
@@ -2998,13 +3037,20 @@ class TerminalCard(QFrame):
         self.scroll_bar.setGeometry(max(0, self.terminal.width() - sb_w), 0,
                                     sb_w, self.terminal.height())
         self.find_bar.place()
+        held = getattr(self, "_overlay_held", False)
         if self._overlay_compact:  # a full-width strip along the bottom edge,
             h = 24                 # so the conversation above stays readable
+            if held:               # ...as tall as a hold's reason needs
+                h = max(h, self.overlay.heightForWidth(self.terminal.width()))
+            h = min(h, self.terminal.height())
             self.overlay.setGeometry(0, max(0, self.terminal.height() - h),
                                      self.terminal.width(), h)
             return
-        w = min(320, max(220, self.terminal.width() - 40))
+        w = min(480 if held else 320, max(220, self.terminal.width() - 40))
         h = 64
+        if held:
+            h = min(max(h, self.overlay.heightForWidth(w) + 8),
+                    max(64, self.terminal.height() - 16))
         self.overlay.setGeometry((self.terminal.width() - w) // 2,
                                  (self.terminal.height() - h) // 2, w, h)
 

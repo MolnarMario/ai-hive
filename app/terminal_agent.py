@@ -6,12 +6,14 @@ hidden workspaces keep executing and collecting logs: destroying or
 rebuilding a view can never touch the process.
 """
 
+import os
 import re
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
+from typing import Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -25,6 +27,10 @@ from .process_worker import (AgentSpec, ProcessWorker, WorkerState,
 from .pty_worker import PtyWorker
 
 LOG_CAP = 4000  # retained (stream, text) segments per agent
+# a start held for a missing folder looks for it again at most this often:
+# every keystroke on a stopped card is a start, and `isdir` on a network
+# share that is offline can block the GUI thread for seconds
+FOLDER_RECHECK_S = 3.0
 
 # The providers whose CLI resumes a pinned conversation id, so an agent of
 # theirs can be stopped to save memory and brought back exactly (see
@@ -364,6 +370,9 @@ _BOOT_DIALOG_HINTS_DESPACED = tuple(_despace(h)
 # in an earlier read, and never goes sooner than TASK_SUBMIT_MS. If the echo
 # matcher misses, the Enter goes after TASK_ECHO_TIMEOUT_MS anyway, which is
 # the old fixed-beat behavior. Other TUIs keep the plain beat.
+# One typed submit is in flight at a time, for every provider (`nudge`
+# refuses meanwhile): two bodies typed before either Enter reach the child as
+# ONE prompt, which is how two scheduled sends due together used to combine.
 TASK_SUBMIT_MS = 350
 TASK_ECHO_TIMEOUT_MS = 5000
 # How much of the task's first line must show up. Short, so an input box that
@@ -394,6 +403,15 @@ class _PendingSubmit:
     tail: str = ""    # escape-stripped output since it was typed
     echoed: bool = False
     floor: bool = False   # TASK_SUBMIT_MS has passed
+    # Claude only: the Enter also waits for the echo. Other TUIs submit at
+    # the floor.
+    wait_echo: bool = True
+    # told once whether the Enter was written (True) or dropped (False)
+    on_done: "Callable[[bool], None] | None" = None
+    # walltime after which the Enter is dropped instead of written (0: none).
+    # A PC that suspends between the text and its Enter must not submit it
+    # hours later on wake.
+    deadline: float = 0.0
 
 # --- "this agent was cut off by the plan limit" detection ---
 # WHICH agents to resume when the window reopens. The plan-usage reading
@@ -547,6 +565,9 @@ class TerminalAgent(QObject):
     # idle (not streaming output) but a background command it started is
     # still running -- see poll_bg_shell(). Transient, like activity/waiting.
     bg_shell_changed = Signal(bool)
+    # the running child is outside its Windows Job Object (assign failed):
+    # no crash cleanup of its tree, no gear count. Transient, never dirty.
+    job_degraded_changed = Signal(bool)
     # the child TUI's input prompt went interactive (or was re-armed by a
     # (re)start). Purely a VIEW signal — the card uses it to lift its boot
     # veil — and, like activity/waiting, it must never mark the session dirty.
@@ -564,6 +585,10 @@ class TerminalAgent(QObject):
     # countdown tick: this list IS persisted, so the manager wires this to a
     # save, and a per-second tick on that would rewrite session.json all day.
     scheduled_changed = Signal()
+    # a queued message went into or out of flight (ScheduledMessage.in_flight).
+    # Transient, so it never reaches the manager's save: only an open list
+    # listens.
+    scheduled_flight_changed = Signal()
     # a prompt milestone was added or the set was cleared. TRANSIENT like
     # activity_changed: milestones are never persisted (the transcript is the
     # durable record of a conversation, and a stored marker list would go stale
@@ -600,6 +625,13 @@ class TerminalAgent(QObject):
     # started it again (False). The save reads is_asleep() through the
     # status change that comes with it, so this one is view only.
     asleep_changed = Signal(bool)
+    # a start or restart got past every hold and is about to build the
+    # child's command line: the manager gives the agent the workspace board
+    # it could not have while the workspace folder was away
+    starting = Signal()
+    # the start hold's reason changed or the hold went: a terminal card
+    # shows it on its stopped banner, since a notice reaches only line mode
+    start_hold_changed = Signal()
 
     def __init__(self, spec: AgentSpec, parent: QObject | None = None):
         super().__init__(parent)
@@ -650,7 +682,9 @@ class TerminalAgent(QObject):
         # start, disarmed once sent. A resume replays the conversation before
         # its prompt, and text in it can read like a dialog.
         self._dialog_watch = False
-        # typed tasks still waiting for their Enter (see TASK_SUBMIT_MS)
+        # typed tasks still waiting for their Enter (see TASK_SUBMIT_MS).
+        # At most one, since `nudge` refuses while one is in flight; a list
+        # only so the echo watch and the reflow gate read it the same way.
         self._pending_submits: list[_PendingSubmit] = []
         self._resume_attempt = False  # last start() launched with --continue
         self._resume_fallback_done = False  # already retried fresh once
@@ -666,12 +700,38 @@ class TerminalAgent(QObject):
         # resolves sibling agents' pinned ids in this cwd (set by the manager),
         # so recovery never lands on a peer's conversation
         self._sibling_sessions = None
+        # resolves the OTHER agents of this provider in this folder (set by
+        # the manager). A resume that opens the folder's newest conversation
+        # (Grok's --continue, an unpinned Gemini) asks it, so two cards never
+        # reopen one conversation.
+        self._folder_mates = None
+        # a child of this agent reached RUNNING during this run of AI Hive.
+        # A Grok folder-mate that has may have resumed or rewritten the
+        # folder's latest conversation, so a second Grok resume would open
+        # the same one.
+        self._started_this_run = False
+        # walltimes this agent's current child reached STARTING and ended.
+        # Unlike _session_started (stamped before Restart kills the old
+        # child) the window holds only this child, and a Gemini card's pin
+        # keeps being reconciled for a while after it ends, so a switch just
+        # before Stop is not lost.
+        self._run_started_at = 0.0
+        self._run_ended_at = 0.0
+        self._launch_cwd = ""          # spec.cwd when the child started
         self._disposing = False       # teardown in progress (suppress retry)
         # why this agent may not start yet: its lane (git worktree) is being
         # created or repaired, or could not be restored. "" = free to start.
         # Transient, never persisted. See hold_start.
         self._start_hold = ""
         self._start_deferred = False  # a start was asked for while held
+        # the hold is for a missing cwd (hold_for_missing_folder): every
+        # start looks for the folder again and goes ahead once it is back.
+        # `_folder_checked` is (cwd, monotonic time) of the last look
+        self._hold_folder = False
+        self._folder_checked = ("", 0.0)
+        # held by the session restore (hold_at_restore) and not started
+        # since: a save keeps an autostart intent it could not act on yet
+        self._held_since_restore = False
         # the hold is a short wait for a start that WILL happen (a new lane's
         # worktree being made), not a stop: the card shows its loader, never
         # the "terminal not running" banner, for the whole wait
@@ -724,6 +784,13 @@ class TerminalAgent(QObject):
         # of the box (TerminalCard.empty_input_then) stops when one comes in,
         # or its next round would Backspace that text
         self._typed_tasks = 0
+        # an Enter was dropped on a live child (_submit_pending: the give-up
+        # deadline passed, or the write failed), so text AI Hive typed is
+        # still in the box. No nudge until the user submits a line or the
+        # child restarts: one more would join that text and submit both. A
+        # cursor key or a clear doesn't count, since AI Hive can't see the
+        # box of every TUI.
+        self._typed_left = False
         # "a line has been submitted to this child since it launched", and the
         # mark that turn owns. See _note_submit / _on_idle_timeout: a settle is
         # only a REPLY when something was asked, and nothing else may stamp a
@@ -765,6 +832,7 @@ class TerminalAgent(QObject):
         # optional hook (set by WorkspaceManager._wire_agent): a line into
         # session.log. None is a no-op.
         self.audit = None
+        self._job_degraded = False   # see is_job_degraded
         # optional hook (set by WorkspaceManager._wire_agent): save a render
         # dump, callable(agent, payload) -> path or "" (see note_render_dup).
         # None is a no-op.
@@ -889,6 +957,8 @@ class TerminalAgent(QObject):
         self.worker.state_changed.connect(self._on_worker_state)
         self.worker.finished.connect(self._on_finished)
         self.worker.failed.connect(self._on_failed)
+        self.worker.job_assign_failed.connect(self._on_job_assign_failed)
+        self.worker.state_changed.connect(self._reset_job_degraded)
 
     # ------------------------------------------------------------ control ---
 
@@ -903,13 +973,54 @@ class TerminalAgent(QObject):
         instead of the stopped banner. A hold that may stay (a lane that could
         not be restored) leaves it False."""
         self._start_hold = reason or "[waiting for this agent's folder]"
+        self._hold_folder = False
         self._set_start_coming(coming)
+        self.start_hold_changed.emit()
+
+    def hold_at_restore(self, reason: str) -> None:
+        """`hold_start` for the session restore, which may not start
+        anything itself. Until the agent starts, `restore_held` is True, and
+        a save keeps the agent's "running" (its autostart) instead of
+        dropping it: one save while a drive is away would otherwise lose it
+        for good."""
+        self.hold_start(reason)
+        self._held_since_restore = True
+
+    def hold_for_missing_folder(self) -> None:
+        """The restore found this agent's folder missing (a drive not
+        mounted yet, a folder renamed or moved). The configured folder is
+        kept, never swapped for another one, and every start looks for it
+        again: once it is back the start goes ahead (`_held`). The restore
+        just looked, so that look counts as the last one: the launch's
+        autostart, moments later, doesn't stat a dead share again per card."""
+        self.hold_at_restore(self._folder_reason())
+        self._hold_folder = True        # hold_start clears it
+        self._folder_checked = (self.spec.cwd, time.monotonic())
+
+    def _folder_reason(self) -> str:
+        # a line-mode card types into its input box, and a key there never
+        # starts the agent: its retry is the card's Restart
+        retry = "press a key" if self.is_pty else "press Restart"
+        return (f"[folder not found: {self.spec.cwd}. Reconnect the drive or "
+                f"put the folder back, then {retry} to try again]")
+
+    def restore_held(self) -> bool:
+        """Held since the session restore, never started since."""
+        return self._held_since_restore and bool(self._start_hold)
+
+    def folder_missing(self) -> bool:
+        """Held because the agent's folder was missing when last looked."""
+        return self._hold_folder and bool(self._start_hold)
 
     def release_start(self, run: bool = False) -> None:
         """Lift the hold. Starts the agent when `run`, or when a start was
         asked for while it was held."""
         deferred = self._start_deferred
+        had = bool(self._start_hold)
         self._start_hold = ""
+        self._hold_folder = False
+        if had:
+            self.start_hold_changed.emit()
         self._start_deferred = False
         try:
             if (run or deferred) and not self._disposing                     and not self.is_running():
@@ -959,14 +1070,48 @@ class TerminalAgent(QObject):
     def _held(self) -> bool:
         if not self._start_hold:
             return False
+        if self._hold_folder:
+            return self._folder_still_missing()
         if not self._start_deferred:
             self.notice(self._start_hold)
         self._start_deferred = True
         return True
 
+    def _folder_still_missing(self) -> bool:
+        """The start check of a folder hold: look for the folder again, at
+        most every FOLDER_RECHECK_S (sooner when the cwd changed, as Change
+        folder does). Back: the hold goes and the start proceeds. Still
+        missing: the reason again, so a retry is never silent."""
+        cwd = self.spec.cwd
+        now = time.monotonic()
+        last_cwd, last_at = self._folder_checked
+        self._start_deferred = True
+        if cwd == last_cwd and now - last_at < FOLDER_RECHECK_S:
+            return True
+        back = bool(cwd) and os.path.isdir(cwd)
+        # timed from the look's end: on a dead share the look itself can
+        # outlast the interval, and keys queued meanwhile must not each
+        # look again
+        self._folder_checked = (cwd, time.monotonic())
+        if back:
+            self._start_hold = ""
+            self._hold_folder = False
+            self._start_deferred = False
+            self.notice(f"[folder found: {cwd}]")
+            self.start_hold_changed.emit()
+            return False
+        self._start_hold = self._folder_reason()
+        self.notice(self._start_hold)
+        self.start_hold_changed.emit()
+        return True
+
     def start(self) -> None:
         if self._held():
+            # a sleep screen would cover the banner that says why
+            self._wake()
             return
+        self._held_since_restore = False
+        self.starting.emit()
         self._wake()
         # The one place every start passes through (autostart, a wake, Resume
         # all, the limit recovery, a released hold, the fresh fallback), so
@@ -985,9 +1130,12 @@ class TerminalAgent(QObject):
         self.clear_limit_block()
         self._forget_limit_echo()      # a new screen: nothing is an echo yet
         self._submit_gen += 1  # invalidate any pending task-submit Enter
-        self._pending_submits.clear()
+        self._drop_pending_submits()
         self._cancel_reflow()
-        # first, because it can turn this launch into a fresh one
+        # first, because it can turn this launch into a fresh one. Grok's is
+        # not gated on the restore flag: every Grok resume is folder-wide.
+        if self.spec.provider == "grok" and self.spec.resume:
+            self._guard_grok_folder_resume()
         if (self.spec.provider in ("claude", "gemini") and self.spec.resume
                 and self._verify_resume_target):
             self._recover_missing_resume_target()
@@ -1029,9 +1177,12 @@ class TerminalAgent(QObject):
         agent somebody else's chat, possibly one a claude outside AI Hive was
         still writing.
 
-        Gemini resumes the most recent conversation in this folder instead,
-        excluding sibling agents' conversations so two agents sharing a
-        folder never resume the same transcript (that once truncated one)."""
+        Gemini resumes the most recent conversation attributed to this
+        folder instead, excluding sibling agents' conversations so two agents
+        sharing a folder never resume the same transcript (that once
+        truncated one). With no pin and nothing attributed, a Gemini agent
+        alone in its folder falls back to `--continue`; one with a
+        folder-mate starts fresh."""
         from . import session_sync
         if self.spec.provider == "gemini":
             if session_sync.gemini_transcript_exists(self.spec.cwd, self.spec.session_id):
@@ -1043,6 +1194,15 @@ class TerminalAgent(QObject):
                 self.notice("[pinned conversation missing; recovering the most "
                             "recent one in this folder]")
                 self.spec.session_id = candidate
+                return
+            if not self.spec.session_id and self._mates():
+                # effective_args would fall back to `--continue`, the folder's
+                # newest conversation, which may be the folder-mate's. Alone in
+                # the folder `--continue` is fine: the CLI scopes it there.
+                self.notice("[this agent has no conversation of its own to "
+                            "resume; starting fresh]")
+                self.spec.resume = False  # start() mints the new pin
+                self.begin_fresh_screen()
             return
 
         if not self.spec.session_id:
@@ -1065,6 +1225,41 @@ class TerminalAgent(QObject):
                     "starting fresh]")
         self.spec.resume = False  # start() mints the new pin
         # the restored snapshot is the never-used TUI: the new one replaces it
+        self.begin_fresh_screen()
+
+    def _mates(self) -> list:
+        """Other agents of this provider in this folder, [] when unwired."""
+        if self._folder_mates is None:
+            return []
+        try:
+            return list(self._folder_mates())
+        except Exception:
+            return []
+
+    def _guard_grok_folder_resume(self) -> None:
+        """Grok has no per-card pin: `--continue` opens the folder's most
+        recent conversation, so two Grok cards in one folder would both
+        reopen it (two agents on one conversation once truncated a Claude
+        transcript). Only the first Grok card of a folder to start during
+        this run resumes; a later one, or one whose folder-mate is running,
+        starts fresh."""
+        mates = self._mates()
+        if not mates:
+            return
+        taken = [m for m in mates
+                 if m.is_running() or getattr(m, "_started_this_run", False)]
+        if self.audit is not None:
+            try:
+                self.audit(f"GROK-SHARED-FOLDER agent={self.spec.name!r} "
+                           f"mates={len(mates)} "
+                           f"{'fresh' if taken else 'resume'}")
+            except Exception:
+                pass
+        if not taken:
+            return
+        self.notice("[another Grok card in this folder already resumed the "
+                    "folder's latest conversation; starting fresh]")
+        self.spec.resume = False
         self.begin_fresh_screen()
 
     def stop(self) -> None:
@@ -1238,6 +1433,8 @@ class TerminalAgent(QObject):
     def restart(self) -> None:
         if self._held():
             return
+        self._held_since_restore = False
+        self.starting.emit()
         self._wake()
         self._set_prompt_ready(False)
         self._ready_tail = ""
@@ -1249,9 +1446,14 @@ class TerminalAgent(QObject):
         self.clear_limit_block()
         self._forget_limit_echo()      # a new screen: nothing is an echo yet
         self._submit_gen += 1  # invalidate any pending task-submit Enter
-        self._pending_submits.clear()
+        self._drop_pending_submits()
         self._cancel_reflow()
         self._reset_to_launch_defaults()
+        # a restart is a fresh session, so a restore's pending resume goes:
+        # left armed, a Grok card ran `--continue` into a folder-mate's chat
+        # and a Claude one `--resume` of the id minted below
+        self.spec.resume = False
+        self._verify_resume_target = False
         if self.spec.provider in ("claude", "gemini"):  # deliberate fresh session
             self.spec.session_id = str(uuid.uuid4())
         elif self.spec.provider == "openai":
@@ -1312,6 +1514,17 @@ class TerminalAgent(QObject):
         if submit:
             self._note_submit()
         ok = self.worker.write(data)
+        if submit and ok:
+            self._typed_left = False   # the user sent what was in the box
+            # ...including text AI Hive typed and had not submitted yet:
+            # that Enter was the submit, so none follows it into the next
+            # prompt, and its sender hears it went in. Not for Claude text
+            # it has not drawn yet: Claude may read this CR as part of the
+            # paste (TASK_SUBMIT_MS), so AI Hive's own Enter still goes.
+            for pending in [p for p in self._pending_submits
+                            if p.echoed or not p.wait_echo]:
+                self._pending_submits.remove(pending)
+                self._finish_submit(pending, True)
         if submit and not ok:
             # nothing reached a child, so no reply will come to settle it
             self._close_awaited_turn()
@@ -2261,9 +2474,23 @@ class TerminalAgent(QObject):
                                    if len(files) > 3 else shown)
         return row
 
-    def nudge(self, text: str) -> bool:
+    def nudge(self, text: str,
+              on_done: "Callable[[bool], None] | None" = None,
+              deadline: float = 0.0) -> bool:
         """Type `text` at the agent's prompt and submit it, WITHOUT touching any
-        persisted metadata. Returns False when the agent can't take it.
+        persisted metadata. Returns False when the agent can't take it: not
+        ready, another typed submit still in flight (`submit_in_flight`), or
+        the text could not be written.
+
+        True means the text was typed, not that it was submitted. The Enter
+        follows later (`_write_task_to_pty`) and a restart can drop it.
+        `on_done` hears which, once, after this returns: True when the Enter
+        was written, False when it was dropped. A `deadline` (walltime) drops
+        an Enter that would go after it; the text stays in the box. Closer
+        to its deadline than the Enter may take, nothing is typed at all:
+        TASK_SUBMIT_MS, or for Claude TASK_ECHO_TIMEOUT_MS, since its Enter
+        waits for the echo and an Enter dropped there leaves the text in
+        the box, blocking every later nudge.
 
         A nudge is a message inside work the agent already has (the
         auto-continue after a plan-limit reset, a scheduled send), so it never
@@ -2278,8 +2505,22 @@ class TerminalAgent(QObject):
             return False
         if not (self._prompt_ready and self.worker.is_running()):
             return False
-        self._write_task_to_pty(text)
-        return True
+        if self._pending_submits or self._typed_left:
+            return False
+        reach_ms = (TASK_ECHO_TIMEOUT_MS if self.spec.provider == "claude"
+                    else TASK_SUBMIT_MS)
+        if deadline and time.time() + reach_ms / 1000 >= deadline:
+            return False    # its Enter might not go out in time: type nothing
+        return self._write_task_to_pty(text, on_done, deadline)
+
+    def submit_in_flight(self) -> bool:
+        """A typed task or nudge is still waiting for its Enter. Typing
+        another now would join it into one prompt."""
+        return bool(self._pending_submits)
+
+    def typed_text_left(self) -> bool:
+        """A dropped Enter left typed text in the box (`_typed_left`)."""
+        return self._typed_left
 
     # ------------------------------------------------- deferred messages ---
     # A scheduled message is a submit the user deferred: they typed it now and
@@ -2325,7 +2566,9 @@ class TerminalAgent(QObject):
         """Drop a message entirely (the user cancelled it, or dismissed a
         missed one). Removes rather than marks so it stops being persisted."""
         msg = self.find_scheduled(mid)
-        if msg is None:
+        if msg is None or msg.in_flight:
+            # in flight: its text is already typed and its Enter will follow,
+            # so dropping the entry would only hide a message that still runs
             return False
         self._scheduled.remove(msg)
         self.scheduled_changed.emit()
@@ -2339,7 +2582,7 @@ class TerminalAgent(QObject):
         dead end."""
         msg = self.find_scheduled(mid)
         text = sanitize_text(text or "").strip()
-        if msg is None or not text:
+        if msg is None or msg.in_flight or not text:
             return False
         msg.text = text
         msg.due_ts = float(due_ts)
@@ -2370,6 +2613,15 @@ class TerminalAgent(QObject):
         msg.state = MISSED
         self.scheduled_changed.emit()
         return True
+
+    def set_scheduled_in_flight(self, mid: str, flag: bool) -> None:
+        """Mark a message typed and waiting for its Enter, or not any more.
+        Emits `scheduled_flight_changed`, never `scheduled_changed`: nothing
+        persisted changes."""
+        msg = self.find_scheduled(mid)
+        if msg is not None and msg.in_flight != bool(flag):
+            msg.in_flight = bool(flag)
+            self.scheduled_flight_changed.emit()
 
     def note_scheduled_attempt(self, mid: str) -> None:
         """Record a delivery attempt that the agent refused (its TUI is not
@@ -2412,17 +2664,24 @@ class TerminalAgent(QObject):
         if self._scheduled:
             self.scheduled_changed.emit()
 
-    def _write_task_to_pty(self, text: str) -> None:
+    def _write_task_to_pty(self, text: str,
+                           on_done: "Callable[[bool], None] | None" = None,
+                           deadline: float = 0.0) -> bool:
+        """Type `text`, then queue its Enter. False when the text itself
+        could not be written: then no Enter is queued, because it would
+        submit whatever draft sat in the box."""
         # A reflow's reprint of the whole conversation can hold the same
         # words, and the echo watch would read them as the task drawn and
         # release the Enter early. The child gets the card's rows back first.
         self._end_reflow()
+        # counted even when the write fails: part of it may have gone in, and
+        # Ship's emptying must not Backspace over that (`typed_tasks`)
         self._typed_tasks += 1
         body = text.replace("\r\n", "\r").replace("\n", "\r")
         if "\r" in body:  # multi-line: bracketed paste, then submit
-            self.worker.write("\x1b[200~" + body + "\x1b[201~")
-        else:
-            self.worker.write(body)
+            body = "\x1b[200~" + body + "\x1b[201~"
+        if not self.worker.write(body):
+            return False
         # submit AFTER a beat, and for Claude only once it has drawn the text:
         # a CR it reads in the same chunk as the text counts as part of a paste
         # (see TASK_SUBMIT_MS). Guard on the submit generation so a restart
@@ -2431,27 +2690,37 @@ class TerminalAgent(QObject):
         # _prompt_ready: in the normal path it is always True here, and adding
         # it only risks suppressing a legitimate submit on this timing-
         # sensitive path. The generation check alone covers the restart race.
-        gen = self._submit_gen
-        if self.spec.provider != "claude":
-            QTimer.singleShot(TASK_SUBMIT_MS, lambda: self._submit_typed(gen))
-            return
-        pending = _PendingSubmit(gen, _echo_needle(text))
+        # Every provider's Enter is tracked the same way, so `nudge` can see
+        # it in flight and a restart can tell `on_done` it was dropped.
+        claude = self.spec.provider == "claude"
+        pending = _PendingSubmit(self._submit_gen,
+                                 _echo_needle(text) if claude else "",
+                                 wait_echo=claude, on_done=on_done,
+                                 deadline=deadline)
         self._pending_submits.append(pending)
-        QTimer.singleShot(TASK_SUBMIT_MS, lambda: self._submit_floor(pending))
-        QTimer.singleShot(TASK_ECHO_TIMEOUT_MS,
-                          lambda: self._submit_pending(pending))
+        # bound to self: a card closed meanwhile deletes the agent, and its
+        # timers go with it
+        QTimer.singleShot(TASK_SUBMIT_MS, self,
+                          lambda: self._submit_floor(pending))
+        if claude:
+            QTimer.singleShot(TASK_ECHO_TIMEOUT_MS, self,
+                              lambda: self._submit_pending(pending))
+        return True
 
-    def _submit_typed(self, gen: int) -> None:
-        """The Enter that submits a typed task, unless a restart came first."""
+    def _submit_typed(self, gen: int) -> bool:
+        """The Enter that submits a typed task, unless a restart came first.
+        True when it was written."""
         if (self._submit_gen == gen and self.worker.is_running()
                 and self.worker.write("\r")):
             # a delivered task and an auto-continue nudge are submits like
             # any other: their replies get a stamp
             self._note_submit()
+            return True
+        return False
 
     def _submit_floor(self, pending: _PendingSubmit) -> None:
         pending.floor = True
-        if pending.echoed:
+        if pending.echoed or not pending.wait_echo:
             self._submit_pending(pending)
 
     def _submit_pending(self, pending: _PendingSubmit) -> None:
@@ -2461,14 +2730,35 @@ class TerminalAgent(QObject):
         if pending not in self._pending_submits:
             return
         self._pending_submits.remove(pending)
-        self._submit_typed(pending.gen)
+        if pending.deadline and time.time() >= pending.deadline:
+            ok = False
+        else:
+            ok = self._submit_typed(pending.gen)
+        if (not ok and pending.gen == self._submit_gen
+                and self.worker.is_running()):
+            self._typed_left = True     # same child: the text is still there
+        self._finish_submit(pending, ok)
+
+    def _drop_pending_submits(self) -> None:
+        """A (re)start: no queued Enter may reach the fresh child, and each
+        one's sender hears it was dropped."""
+        dropped, self._pending_submits = self._pending_submits, []
+        self._typed_left = False      # a fresh child has an empty box
+        for pending in dropped:
+            self._finish_submit(pending, False)
+
+    @staticmethod
+    def _finish_submit(pending: _PendingSubmit, ok: bool) -> None:
+        done, pending.on_done = pending.on_done, None
+        if done is not None:
+            done(ok)
 
     def _watch_task_echo(self, stripped: str) -> None:
         """Mark typed tasks whose text Claude has now drawn. Only output that
         arrived AFTER the text was typed counts, so a screen that already
         showed the same words can't release the Enter early."""
         for pending in list(self._pending_submits):
-            if pending.echoed:
+            if pending.echoed or not pending.wait_echo:
                 continue
             pending.tail = (pending.tail + stripped)[-2000:]
             low = _despace(pending.tail)
@@ -2582,6 +2872,21 @@ class TerminalAgent(QObject):
         background command it started is still running -- see
         poll_bg_shell()."""
         return self._bg_shell
+
+    def is_job_degraded(self) -> bool:
+        """True while the running child sits outside its Job Object (see
+        _on_job_assign_failed). The card's warning mark follows it."""
+        return self._job_degraded
+
+    def _set_job_degraded(self, degraded: bool) -> None:
+        if degraded != self._job_degraded:
+            self._job_degraded = degraded
+            self.job_degraded_changed.emit(degraded)
+
+    def _reset_job_degraded(self, state: WorkerState) -> None:
+        """A new child gets a new job, and its own assign decides afresh."""
+        if state is WorkerState.STARTING:
+            self._set_job_degraded(False)
 
     def is_waiting(self) -> bool:
         """True when the agent needs the user: it has settled on a numbered
@@ -3795,14 +4100,27 @@ class TerminalAgent(QObject):
                 # cursor was.
                 self._fresh_screen = False
                 self.screen_reset.emit()
+            # this child's run window (Gemini live sync, run end)
+            self._run_started_at = time.time()
             self._set_status(AgentStatus.STARTING)
         elif state is WorkerState.RUNNING:
+            # a child really runs: from here it may have opened or rewritten
+            # its folder's latest conversation (a failed spawn never gets
+            # here, so it never costs a Grok folder-mate its resume), in
+            # this folder, which a later workspace move doesn't change
+            self._started_this_run = True
+            self._launch_cwd = self.spec.cwd
             self._set_status(AgentStatus.RUNNING)
         elif state is WorkerState.STOPPING:
             self._set_status(AgentStatus.STOPPING)
         elif state is WorkerState.IDLE:
             self._set_status(AgentStatus.IDLE)
         # DEAD is refined by _on_finished/_on_failed
+        if (state in (WorkerState.IDLE, WorkerState.DEAD)
+                and self._run_ended_at < self._run_started_at):
+            # when this run ended, so live sync can reconcile its pin one
+            # last time (WorkspaceManager.sync_live_sessions)
+            self._run_ended_at = time.time()
         if self._fresh_screen and state in (WorkerState.IDLE,
                                             WorkerState.DEAD):
             # the old child is gone; its successor starts in this same call
@@ -3853,3 +4171,23 @@ class TerminalAgent(QObject):
     def _on_failed(self, msg: str) -> None:
         self._emit(STREAM_SYSTEM, f"[{msg}]\n")
         self._set_status(AgentStatus.FAILED)
+
+    def _on_job_assign_failed(self, pid: int, error: int,
+                              exited: bool = False) -> None:
+        """The child started outside its Job Object (WinJob.assign failed).
+        It keeps running, but the gear can't count its background processes
+        and an AI Hive crash leaves its tree alive. Rare on Windows 8+, so
+        it gets a session.log line to diagnose from and a card notice: the
+        line in a line-mode card, a header mark in a pty one, whose screen
+        belongs to the child."""
+        self._set_job_degraded(True)
+        if self.audit is not None:
+            try:
+                self.audit(f"JOB-ASSIGN-FAIL agent={self.spec.name!r} "
+                           f"pid={pid} error={error} exited={int(exited)}")
+            except Exception:
+                pass
+        self.notice("[could not put this agent in a Windows job object: "
+                    "processes it started may keep running after it stops "
+                    "or if AI Hive crashes, and background processes are "
+                    "not counted]")

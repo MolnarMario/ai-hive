@@ -33,6 +33,7 @@ Qt-free and best-effort throughout, mirroring `transcripts.py`.
 import json
 import os
 import re
+import urllib.parse
 from collections import defaultdict, namedtuple
 
 from . import transcripts
@@ -156,14 +157,39 @@ def gemini_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".gemini", "antigravity-cli")
 
 
+def _gemini_folder_last(norm_cwd: str) -> str | None:
+    """The conversation Gemini's last_conversations.json records for this
+    folder (the normalized, lower-cased path), or None. Never raises."""
+    last_path = os.path.join(gemini_dir(), "cache", "last_conversations.json")
+    try:
+        with open(last_path, "r", encoding="utf-8") as fh:
+            last_map = json.load(fh)
+        for k, v in last_map.items():
+            if os.path.normpath(k).lower() == norm_cwd and is_session_id(v):
+                return v
+    except Exception:
+        pass
+    return None
+
+
 def list_gemini_transcripts(cwd: str) -> dict:
     """{session_id: mtime} for every conversation Gemini (Antigravity CLI) has
-    recorded for `cwd`. Never raises."""
+    recorded for `cwd`. Never raises.
+
+    Only a conversation positively attributed to the folder counts: one whose
+    metadata lists the folder among its WorkspaceURIs, or the folder's own
+    entry in last_conversations.json, unless that conversation's metadata
+    names other folders only (conflicting evidence). A conversation without
+    metadata
+    belongs to no folder: counting it as every folder's pinned cards to
+    conversations from other folders. Gemini can write the metadata of a
+    brand-new conversation late; live sync then pins it on a later tick."""
     base = gemini_dir()
     meta_path = os.path.join(base, "cache", "conversation_metadata.json")
     conv_dir = os.path.join(base, "conversations")
-    pres_dir = os.path.join(base, "presence")
     norm_cwd = os.path.normpath(cwd).lower() if cwd else ""
+    if not norm_cwd:
+        return {}
 
     out: dict = {}
     if os.path.isdir(conv_dir):
@@ -185,29 +211,41 @@ def list_gemini_transcripts(cwd: str) -> dict:
             with open(meta_path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             meta_map = data.get("conversations", {})
+            if not isinstance(meta_map, dict):
+                meta_map = {}
         except Exception:
             pass
 
+    folder_last = _gemini_folder_last(norm_cwd)
     filtered = {}
     for sid, mtime in out.items():
-        info = meta_map.get(sid, {})
-        summary = info.get("summary") or {}
-        uris = summary.get("WorkspaceURIs") or []
-        match = False
-        if uris:
-            for u in uris:
-                if u.startswith("file:///"):
-                    path = u[8:]
-                    if os.path.normpath(path).lower() == norm_cwd:
-                        match = True
-                        break
-        else:
-            match = True
-
-        if match:
+        info = meta_map.get(sid)
+        # the folder's cache entry counts unless the conversation's own
+        # metadata names other folders only: conflicting evidence is none
+        if _gemini_uris_match(info, norm_cwd) or (
+                sid == folder_last and not _gemini_uris(info)):
             filtered[sid] = mtime
-
     return filtered
+
+
+def _gemini_uris(info) -> list:
+    """The WorkspaceURIs a conversation's metadata lists, [] for none."""
+    if not isinstance(info, dict):
+        return []
+    summary = info.get("summary")
+    uris = summary.get("WorkspaceURIs") if isinstance(summary, dict) else None
+    return [u for u in uris if isinstance(u, str)] if isinstance(uris, list)         else []
+
+
+def _gemini_uris_match(info, norm_cwd: str) -> bool:
+    """True when a conversation's metadata lists the folder in its
+    WorkspaceURIs."""
+    for u in _gemini_uris(info):
+        if isinstance(u, str) and u.startswith("file:///"):
+            path = urllib.parse.unquote(u[8:])
+            if os.path.normpath(path).lower() == norm_cwd:
+                return True
+    return False
 
 
 def gemini_transcript_exists(cwd: str, session_id: str) -> bool:
@@ -227,39 +265,57 @@ def best_gemini_recovery_id(cwd: str, exclude=()) -> str | None:
     return cands[-1][1]
 
 
-def get_gemini_live_session(cwd: str, exclude=()) -> str | None:
-    """Read the active Gemini session id for `cwd` from last_conversations.json
-    or the newest transcript for `cwd`, skipping any session_id in `exclude`."""
+def get_gemini_live_session(cwd: str, exclude=(), since: float = 0.0,
+                            until: float = 0.0) -> str | None:
+    """`gemini_live_candidate`'s id alone."""
+    return gemini_live_candidate(cwd, exclude, since, until)[0]
+
+
+def gemini_live_candidate(cwd: str, exclude=(), since: float = 0.0,
+                          until: float = 0.0) -> tuple:
+    """(id, mtime) of the active Gemini session; (None, 0.0) for none.
+
+    Read the active Gemini session id for `cwd` from last_conversations.json
+    or the newest conversation attributed to `cwd`, skipping any session_id
+    in `exclude`. None when nothing is attributed to the folder: the caller
+    then keeps the pin it has.
+
+    `since` (the card's child reached STARTING, before it spawned) and
+    `until` (it ended) keep only conversations whose file was written during
+    that run, with no slack: nothing the child wrote can fall outside them,
+    and anything just outside is another process, such as the child a
+    Restart replaced. Without the window, a brand-new chat whose metadata
+    Gemini has not written yet drops out and an OLDER attributed chat would
+    win; a card closed in that window would save it.
+
+    A change of the folder's cache entry alone is no evidence: another
+    Gemini in the same folder writes the same cache, so a switch to an
+    existing chat counts once that chat's file is written. Ambiguous
+    evidence keeps the pin."""
     norm_cwd = os.path.normpath(cwd).lower() if cwd else ""
     if not norm_cwd:
-        return None
+        return None, 0.0
     ex = set(exclude or ())
     trans = {sid: mt for sid, mt in list_gemini_transcripts(cwd).items()
-             if sid not in ex}
-    last_path = os.path.join(gemini_dir(), "cache", "last_conversations.json")
-    last_sid = None
-    if os.path.isfile(last_path):
-        try:
-            with open(last_path, "r", encoding="utf-8") as fh:
-                last_map = json.load(fh)
-                for k, v in last_map.items():
-                    if (os.path.normpath(k).lower() == norm_cwd
-                            and is_session_id(v) and v not in ex):
-                        last_sid = v
-                        break
-        except Exception:
-            pass
+             if sid not in ex
+             and (not since or mt >= since)
+             and (not until or mt <= until)}
+    last_sid = _gemini_folder_last(norm_cwd)
+    if last_sid in ex:
+        last_sid = None
 
     if last_sid and last_sid in trans:
         last_mt = trans[last_sid]
         newer = [sid for sid, mt in trans.items() if mt > last_mt + 1.0]
         if not newer:
-            return last_sid
+            return last_sid, last_mt
 
     if trans:
-        cands = sorted(trans.items(), key=lambda x: x[1])
-        return cands[-1][0]
-    return last_sid if (last_sid and last_sid not in ex) else None
+        sid, mt = max(trans.items(), key=lambda x: x[1])
+        return sid, mt
+    # a folder entry with no conversation file to date it is evidence only
+    # when the caller asked for no run window
+    return (None, 0.0) if (since or until) else (last_sid, 0.0)
 
 
 def transcript_exists(cwd: str, session_id: str) -> bool:

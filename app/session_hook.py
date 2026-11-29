@@ -434,8 +434,33 @@ def _append_record(mapping_path: str, payload: dict) -> None:
 # below READ them, so the file formats live here, in one place, next to
 # their reader. Everything is best-effort: a hook problem prints nothing.
 
-def _write_json_atomic(path: str, data) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+def _make_folder(folder: str, levels: int) -> None:
+    """`os.makedirs` for at most the last `levels` parts of `folder`, so a
+    file under a workspace's `.aihive` never brings a missing workspace
+    folder back as an empty one (a renamed or unmounted project would then
+    pass for itself, see WorkspaceBoard.ensure). Raises FileNotFoundError,
+    an OSError, when more than that is missing."""
+    missing = []
+    cur = folder
+    while cur and not os.path.isdir(cur):
+        if len(missing) == levels:
+            raise FileNotFoundError(f"folder not found: {cur}")
+        missing.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    for part in reversed(missing):
+        try:
+            os.mkdir(part)
+        except FileExistsError:
+            pass
+
+
+def _write_json_atomic(path: str, data, levels: int = 2) -> None:
+    """`levels`: how many trailing folders above `path` may be created
+    (_make_folder). Every caller writes under `<workspace>/.aihive`."""
+    _make_folder(os.path.dirname(path), levels)
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh)
@@ -456,7 +481,7 @@ def write_lanes_index(path: str, data: dict) -> None:
     files: {repo path: [{uid, agent, branch, state}]}}. `enabled` False
     (the switch went off) silences every lane hook at once, mid-run, and so
     does a `ts` older than LANES_STALE_S."""
-    _write_json_atomic(path, data)
+    _write_json_atomic(path, data, levels=1)       # <workspace>/.aihive
 
 
 def lanes_index_live(index, now: float = 0.0) -> bool:
@@ -493,7 +518,7 @@ def read_lanes_index(path: str):
 def append_notice(path: str, key: str, text: str, ts: float = 0.0) -> None:
     """One lane notice for one agent, injected on its next prompt. `key`
     dedupes against overlap warnings the agent already got (see _seen)."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _make_folder(os.path.dirname(path), 2)  # .aihive/notices, never above
     line = json.dumps({"ts": ts or time.time(), "key": key, "text": text})
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(line + "\n")

@@ -260,6 +260,427 @@ def test_persistence_resume():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_restore_missing_folders():
+    """A workspace and agents whose folders are missing at launch (a drive
+    that mounts late, a folder renamed or moved) are never redirected: the
+    configured paths survive a save, the launch restore starts nothing, the
+    hold names the folder, nothing recreates the folder, and the saved file
+    keeps "running" so the autostart is not lost. Once the folder is back a
+    start runs in it, and Change folder points a held agent at a new one. A
+    record whose path was never set still defaults to ~."""
+    import json as _json
+    import time
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from app import terminal_agent
+    from app.session_store import SessionStore
+    from app.workspace_manager import WorkspaceManager
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+
+    def pump(ms):
+        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-missing-"))
+    proj = tmp / "drive" / "proj"          # its parent stays, it goes
+    custom = tmp / "custom"
+    term = {"kind": "cmd", "role": "", "user_program": "", "user_args": [],
+            "pty": False, "running": True}
+    store = SessionStore(path=tmp / "s.json")
+    store.save({"version": 7, "active": "w", "workspaces": [{
+        "id": "w", "name": "Away", "project_path": str(proj),
+        "layout": "auto", "terminals": [
+            {**term, "name": "Follows", "cwd": str(proj)},
+            {**term, "name": "Custom", "cwd": str(custom)},
+            {**term, "name": "Idle", "cwd": str(proj), "running": False},
+            {"kind": "claude", "name": "Coder", "provider": "claude",
+             "pty": True, "cwd": str(proj), "running": True}]}]})
+    proj.parent.mkdir(parents=True)
+
+    win = create_main_window(store)
+    win.show(); pump(120)
+    ws = win.manager.workspaces[0]
+    by = {a.spec.name: a for a in ws.agents}
+    started = []
+    for a in ws.agents:
+        a.worker.start = (lambda a=a: started.append((a.spec.name,
+                                                      a.spec.cwd)))
+    looks = []
+    real_ta_isdir = terminal_agent.os.path.isdir
+
+    def ta_isdir(p):
+        looks.append(p)
+        return real_ta_isdir(p)
+    terminal_agent.os.path.isdir = ta_isdir
+    try:
+        win.autostart_active_workspace()
+    finally:
+        terminal_agent.os.path.isdir = real_ta_isdir
+    pump(150)
+    check("missing folder: the autostart right after the restore does not "
+          "look for each held folder again", looks == [], looks)
+    check("missing folder: the workspace keeps its configured folder",
+          ws.project_path == str(proj), ws.project_path)
+    check("missing folder: each agent keeps its own folder",
+          by["Follows"].spec.cwd == str(proj)
+          and by["Custom"].spec.cwd == str(custom)
+          and by["Coder"].spec.cwd == str(proj),
+          [a.spec.cwd for a in ws.agents])
+    check("missing folder: the launch restore starts nothing", started == [],
+          started)
+    check("missing folder: every agent is held for its folder",
+          all(a.folder_missing() for a in ws.agents),
+          [a.start_hold() for a in ws.agents])
+    held = by["Custom"].start_hold()
+    check("missing folder: the hold names the folder and what to do (a "
+          "line-mode card retries with Restart)",
+          str(custom) in held and "press Restart" in held, held)
+    check("missing folder: ...a terminal card with a key",
+          "press a key" in by["Coder"].start_hold(), by["Coder"].start_hold())
+    card = win._pages[ws.id].card_for(by["Coder"].id)
+    banner = card.overlay.text() if card is not None else ""
+    check("missing folder: a terminal card's stopped banner names the folder "
+          "(notices never reach it)", f"folder not found: {proj}" in banner,
+          banner)
+    check("missing folder: ...wrapped, with the whole reason as its tooltip",
+          card is not None and card.overlay.wordWrap()
+          and f"folder not found: {proj}" in card.overlay.toolTip())
+    by["Coder"].mark_asleep()
+    by["Coder"].start()
+    check("missing folder: a held start never stays under a sleep screen",
+          not by["Coder"].is_asleep() and started == [])
+    shown = "".join(t for _s, t in by["Follows"].log)
+    check("missing folder: the hold is shown on the card",
+          f"folder not found: {proj}" in shown, shown[-300:])
+    check("missing folder: ...once, though the autostart tried it too",
+          shown.count(f"folder not found: {proj}") == 1, shown[-300:])
+    check("missing folder: nothing recreated the project folder",
+          not proj.exists() and not custom.exists())
+    check("missing folder: the restore is audited",
+          "RESTORE-HOLD folder" in _session_log_text(store), "")
+
+    win._save_now()
+    saved = _json.loads((tmp / "s.json").read_text(encoding="utf-8"))
+    sw = saved["workspaces"][0]
+    st = {t["name"]: t for t in sw["terminals"]}
+    check("missing folder: a save keeps the configured paths",
+          sw["project_path"] == str(proj)
+          and st["Follows"]["cwd"] == str(proj)
+          and st["Custom"]["cwd"] == str(custom), sw)
+    check("missing folder: ...and keeps the held agents running",
+          st["Follows"]["running"] is True and st["Custom"]["running"] is True
+          and st["Coder"]["running"] is True, st)
+    check("missing folder: ...but not one that was stopped",
+          st["Idle"]["running"] is False, st["Idle"])
+    idle_log = "".join(t for _s, t in by["Idle"].log)
+    check("missing folder: a stopped line-mode card says why at restore "
+          "(no autostart tries it)", f"folder not found: {proj}" in idle_log
+          and "press Restart" in idle_log, idle_log[-300:])
+
+    # a switch while the folder is still away looks for it once on the GUI
+    # thread, not once per held agent in it (isdir on an offline share
+    # blocks the GUI)
+    looks = []
+    real_isdir = os.path.isdir
+    old_recheck = terminal_agent.FOLDER_RECHECK_S
+    terminal_agent.FOLDER_RECHECK_S = 0.0
+    import threading as _th
+    # GUI-thread looks only: the repo-state probe runs on its own thread
+    os.path.isdir = lambda p: ((looks.append(str(p))
+                                if _th.current_thread() is _th.main_thread()
+                                else None), real_isdir(p))[1]
+    try:
+        away = win.manager.create_workspace("Away", str(tmp))
+        win.manager.set_active(away.id); pump(50)
+        looks.clear()
+        win.manager.set_active(ws.id); pump(50)
+    finally:
+        os.path.isdir = real_isdir
+        terminal_agent.FOLDER_RECHECK_S = old_recheck
+    check("missing folder: opening the workspace looks for a missing folder "
+          "once, whatever the agents held in it",
+          looks.count(str(proj)) == 1 and started == []
+          and by["Follows"].folder_missing()
+          and by["Coder"].folder_missing(), looks)
+    win.manager.remove_workspace(away.id)
+
+    # the drive comes back: the next start runs, in the configured folder
+    proj.mkdir()
+    old_recheck = terminal_agent.FOLDER_RECHECK_S
+    by["Follows"].start()
+    check("missing folder: a retry right away does not look again (no "
+          "isdir per keystroke)", started == [] and by["Follows"].folder_missing())
+    terminal_agent.FOLDER_RECHECK_S = 0.0
+    try:
+        # opening the workspace again retries what the launch held
+        other = win.manager.create_workspace("Other", str(tmp))
+        # a Claude CLI still installing (the update splash was skipped):
+        # folder recovery keeps the launch restore's install guard
+        win._update_installing = ("claude",)
+        win.manager.set_active(other.id); pump(50)
+        win.manager.set_active(ws.id); pump(50)
+        installing = list(started)
+        coder_log = "".join(t for _s, t in by["Coder"].log)
+        win._update_installing = ()
+        win.manager.set_active(other.id); pump(50)
+        win.manager.set_active(ws.id); pump(50)
+        switched = list(started)
+        by["Follows"].start()
+        by["Coder"].start()
+        by["Custom"].start()
+    finally:
+        terminal_agent.FOLDER_RECHECK_S = old_recheck
+    check("missing folder: opening the workspace again starts the held "
+          "agents whose folder is back", ("Follows", str(proj)) in switched
+          and ("Coder", str(proj)) in switched, switched)
+    check("missing folder: ...but not one the user left stopped",
+          not any(n == "Idle" for n, _c in switched), switched)
+    check("missing folder: a recovered agent whose CLI is still installing "
+          "is not started", not any(n == "Coder" for n, _c in installing)
+          and ("Follows", str(proj)) in installing, installing)
+    check("missing folder: ...and its card says why",
+          "a CLI update is still installing" in coder_log, coder_log[-300:])
+    check("missing folder: once it is back the agent starts in it",
+          ("Follows", str(proj)) in started and ("Coder", str(proj)) in started,
+          started)
+    check("missing folder: ...and its hold is gone",
+          not by["Follows"].start_hold() and not by["Follows"].restore_held())
+    check("missing folder: a Claude agent gets the board once its folder is "
+          "back", any(".aihive" in d for d in by["Coder"].spec.extra_dirs),
+          by["Coder"].spec.extra_dirs)
+    check("missing folder: an agent whose folder is still away stays held",
+          not any(n == "Custom" for n, _c in started)
+          and by["Custom"].folder_missing())
+
+    # Change folder: an agent following the workspace moves with it, and
+    # its next start looks in the new folder at once
+    proj2 = tmp / "proj2"
+    proj2.mkdir()
+    shutil.rmtree(proj)
+    by["Idle"].spec.cwd = str(proj).replace(os.sep, "/").upper()
+    win.manager.set_workspace_path(ws.id, str(proj2))
+    by["Idle"].start()
+    check("missing folder: Change folder releases a held agent into the new "
+          "folder, whatever spelling its saved path has",
+          ("Idle", str(proj2)) in started, started)
+    win.close(); pump(150)
+
+    # a sleeping agent: one held for a lane repair keeps its sleep at
+    # launch (the repair's release then starts nothing), and one held for
+    # its folder is awake to show why but saves as asleep
+    lane_root = tmp / "lanes" / "a-1"
+    store2 = SessionStore(path=tmp / "s2.json")
+    store2.save({"version": 7, "active": "z", "workspaces": [{
+        "id": "z", "name": "Sleepy", "project_path": str(tmp),
+        "layout": "auto", "terminals": [
+            {"kind": "claude", "name": "LaneSleeper", "provider": "claude", "session_id": "11111111-1111-4111-8111-111111111111",
+             "pty": True, "cwd": str(lane_root), "running": True,
+             "asleep": True, "lane": {"root": str(lane_root),
+                                      "branch": "hive/a-1", "base": "main",
+                                      "repo": str(tmp / "norepo")}},
+            {"kind": "claude", "name": "FolderSleeper", "provider": "claude", "session_id": "22222222-2222-4222-8222-222222222222",
+             "pty": True, "cwd": str(tmp / "away2"), "running": True,
+             "asleep": True}]}]})
+    win = create_main_window(store2)
+    win.show(); pump(120)
+    win._sleep_idle = win._sleep_at_startup = True
+    zs = {a.spec.name: a for a in win.manager.workspaces[0].agents}
+    for a in zs.values():
+        a.worker.start = lambda: None
+    win.autostart_active_workspace()
+    pump(100)
+    check("missing folder: an agent held for its lane repair keeps its sleep",
+          zs["LaneSleeper"].is_asleep(), zs["LaneSleeper"].start_hold())
+    check("missing folder: one held for its folder is awake to show why",
+          not zs["FolderSleeper"].is_asleep()
+          and zs["FolderSleeper"].folder_missing())
+    win._save_now()
+    z = {t["name"]: t for t in _json.loads(
+        (tmp / "s2.json").read_text(encoding="utf-8"))["workspaces"][0][
+            "terminals"]}
+    check("missing folder: ...and still saves as asleep and running",
+          z["FolderSleeper"]["asleep"] is True
+          and z["FolderSleeper"]["running"] is True, z["FolderSleeper"])
+    check("missing folder: waking a held sleeper to type into it reports "
+          "that nothing started", win._wake_agent(zs["LaneSleeper"]) is False
+          and zs["LaneSleeper"].start_hold(), zs["LaneSleeper"].start_hold())
+    win.close(); pump(150)
+
+    # one look at a missing workspace folder per workspace, not per agent
+    import app.workspace_manager as wm_mod
+    gone_ws = tmp / "offline-share"
+    looks = []
+    real_isdir = os.path.isdir
+
+    def counting_isdir(p):
+        if (os.path.normcase(os.path.normpath(str(p)))
+                == os.path.normcase(str(gone_ws))):
+            looks.append(p)
+        return real_isdir(p)
+    # any file look inside it is a look at the share too (the board file)
+    under = []
+    real_isfile = os.path.isfile
+
+    def counting_isfile(p):
+        if os.path.normcase(os.path.normpath(str(p))).startswith(
+                os.path.normcase(str(gone_ws)) + os.sep):
+            under.append(p)
+        return real_isfile(p)
+    wm_mod.os.path.isdir = counting_isdir
+    wm_mod.os.path.isfile = counting_isfile
+    try:
+        mgr = WorkspaceManager()
+        mgr.load_session_dict({"version": 7, "workspaces": [{
+            "id": "o", "name": "Offline", "project_path": str(gone_ws),
+            "terminals": [{"kind": "claude", "name": f"C{i}",
+                           "provider": "claude", "pty": True,
+                           "cwd": str(gone_ws), "running": True}
+                          for i in range(4)] + [
+                {"kind": "openai", "name": f"X{i}", "provider": "openai",
+                 "pty": True, "cwd": str(tmp / f"xl{i}"), "running": True,
+                 "lane": {"root": str(tmp / f"xl{i}"), "branch": f"hive/x{i}",
+                          "base": "main", "repo": str(gone_ws)}}
+                for i in range(3)]}]})
+    finally:
+        wm_mod.os.path.isdir = real_isdir
+        wm_mod.os.path.isfile = real_isfile
+    check("missing folder: seven agents (three Codex lanes) in an offline "
+          "workspace cost a few looks, not one or more each",
+          len(looks) <= 2, len(looks))
+    check("missing folder: ...and the load writes no roster into it (no "
+          "look for its board file)", under == [], under)
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # a record whose path was never set keeps today's default
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "e", "name": "Empty", "project_path": "", "terminals": [
+            {**term, "name": "NoCwd", "cwd": ""}]}]})
+    home = os.path.expanduser("~")
+    e = mgr.workspaces[0]
+    check("missing folder: a workspace with no path still defaults to ~",
+          e.project_path == home and e.agents[0].spec.cwd == home
+          and not e.agents[0].start_hold(),
+          (e.project_path, e.agents[0].spec.cwd))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # the workspace folder is away but a Claude agent's own folder is not:
+    # it starts, and it gets the board once the workspace is back
+    away = tmp / "away"
+    mine = tmp / "mine"
+    mine.mkdir()
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "a", "name": "Away", "project_path": str(away), "terminals": [
+            {"kind": "claude", "name": "Mine", "provider": "claude",
+             "pty": True, "cwd": str(mine), "running": True},
+            {"kind": "claude", "name": "Laner", "provider": "claude",
+             "pty": True, "cwd": str(tmp / "lanes" / "b-1"),
+             "lane": {"root": str(tmp / "lanes" / "b-1"),
+                      "branch": "hive/b-1", "base": "main",
+                      "repo": str(away)}}]}]})
+    laner = mgr.workspaces[0].agents[1]
+    check("missing folder: a laned Claude agent keeps its lane rules while "
+          "the workspace folder is away (the board waits)",
+          "Task done" in laner.spec.system_prompt
+          and not laner.spec.extra_dirs, laner.spec.system_prompt[:200])
+    own = mgr.workspaces[0].agents[0]
+    own.worker.start = lambda: None
+    check("missing folder: an agent whose own folder is there is not held, "
+          "and has no board yet", not own.start_hold()
+          and not own.spec.extra_dirs and not away.exists())
+    away.mkdir()
+    own.start()
+    check("missing folder: ...its next start gives it the board",
+          own.spec.extra_dirs == [str(away / ".aihive")], own.spec.extra_dirs)
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # agents with folders of their own starting in a row while the
+    # workspace folder is away: one look at it, not one per start
+    away3 = tmp / "away3"
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "r", "name": "Row", "project_path": str(away3), "terminals": [
+            {"kind": "claude", "name": f"R{i}", "provider": "claude",
+             "pty": True, "cwd": str(mine), "running": True}
+            for i in range(3)]}]})
+    row = mgr.workspaces[0].agents
+    for a in row:
+        a.worker.start = lambda: None
+    board_looks = []
+    real_isdir = os.path.isdir
+
+    def away3_isdir(p):
+        if (os.path.normcase(os.path.normpath(str(p)))
+                == os.path.normcase(str(away3))):
+            board_looks.append(p)
+        return real_isdir(p)
+    wm_mod.os.path.isdir = away3_isdir
+    try:
+        for a in row:
+            a.start()
+    finally:
+        wm_mod.os.path.isdir = real_isdir
+    check("missing folder: three starts in a row look for the away "
+          "workspace folder once", len(board_looks) == 1, len(board_looks))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # a look that outlasts the recheck interval (a dead share): the
+    # interval runs from its end, so keys queued meanwhile don't each look
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "s", "name": "Slow", "project_path": str(tmp), "terminals": [
+            {**term, "name": "Slow", "cwd": str(tmp / "slow-share")}]}]})
+    slow = mgr.workspaces[0].agents[0]
+    clock = [time.monotonic() + 100.0]
+    slow_looks = []
+
+    def slow_isdir(p):
+        slow_looks.append(p)
+        clock[0] += 2 * terminal_agent.FOLDER_RECHECK_S
+        return False
+
+    class _Clock:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def monotonic():
+            return clock[0]
+    real_time = terminal_agent.time
+    terminal_agent.time = _Clock()
+    terminal_agent.os.path.isdir = slow_isdir
+    try:
+        slow.start()
+        slow.start()
+    finally:
+        terminal_agent.os.path.isdir = real_isdir
+        terminal_agent.time = real_time
+    check("missing folder: a slow look starts the recheck interval when it "
+          "ends", len(slow_looks) == 1, len(slow_looks))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+    app.processEvents()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _session_log_text(store) -> str:
+    """The store's audit log (its path with .log), or "" when there is
+    none."""
+    try:
+        return Path(store.path).with_suffix(".log").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def test_transcript_backups():
     """AI Hive snapshots each pinned agent's Claude transcript on app start
     and close. The high-water copy (<id>.max.jsonl) is never replaced by
@@ -3307,6 +3728,461 @@ def test_multi_agent_session_isolation():
           agent1.spec.session_id != agent2.spec.session_id)
 
 
+def _recording(agent, seen: dict, notices: list):
+    """Stub `agent`'s worker: a start records the argv it would launch and
+    looks RUNNING, and every notice is kept. Nothing is spawned."""
+    from app.process_worker import WorkerState
+
+    def start():
+        seen[agent.spec.name] = agent.spec.effective_args()
+        agent.worker._set_state(WorkerState.STARTING)
+    agent.worker.start = start
+    real_notice = agent.notice
+
+    def notice(text):
+        notices.append((agent.spec.name, text))
+        real_notice(text)
+    agent.notice = notice
+
+
+def test_grok_one_resume_per_folder():
+    """Grok has no per-card pin: `--continue` opens the folder's most recent
+    conversation. Two restored Grok cards in one folder both got it, and two
+    agents on one conversation once truncated a Claude transcript (review
+    finding #10). Only the first to start resumes."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, WorkerState, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    other = Path(tempfile.mkdtemp(prefix="ai-hive-grok-"))
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Grok", SCRATCH_CWD)
+    audits = []
+    mgr._audit = audits.append
+    seen, notices = {}, []
+    # the same folder spelled differently is still the same folder
+    cwds = {"G1": SCRATCH_CWD, "G2": SCRATCH_CWD.upper() + os.sep,
+            "Solo": str(other)}
+    agents = {}
+    for name, cwd in cwds.items():
+        a = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, name, cwd=cwd,
+                                               pty=True), autostart=False)
+        a.spec.resume = True               # armed the way main.py restores
+        a._verify_resume_target = True
+        a.audit = audits.append
+        _recording(a, seen, notices)
+        agents[name] = a
+    for a in agents.values():
+        a.start()
+    check("grok-folder: the first Grok card in the folder resumes",
+          "--continue" in seen["G1"], seen)
+    check("grok-folder: its folder-mate starts fresh",
+          "--continue" not in seen["G2"], seen)
+    check("grok-folder: ...and says why on its card",
+          any(n == "G2" and "another Grok card in this folder" in t
+              for n, t in notices), notices)
+    check("grok-folder: a Grok card alone in its folder still resumes",
+          "--continue" in seen["Solo"]
+          and not any(n == "Solo" for n, _ in notices), (seen, notices))
+    check("grok-folder: the shared folder is audited",
+          any("GROK-SHARED-FOLDER" in a and "'G2'" in a and "fresh" in a
+              for a in audits), audits)
+
+    # a later wake (sleep, a keypress) is guarded the same way: G1 stops and
+    # sleeps, G2 is running, so G1's resume would open G2's conversation
+    agents["G1"].worker._set_state(WorkerState.DEAD)
+    agents["G1"].spec.resume = True
+    seen.clear()
+    agents["G1"].start()
+    check("grok-folder: a wake whose folder-mate is running starts fresh",
+          "--continue" not in seen["G1"], seen)
+
+    # a folder-mate whose child ran and ended still took the conversation
+    agents["G2"].worker._set_state(WorkerState.RUNNING)
+    agents["G2"].worker._set_state(WorkerState.DEAD)
+    agents["G1"].worker._set_state(WorkerState.DEAD)
+    agents["G1"].spec.resume = True
+    seen.clear()
+    agents["G1"].start()
+    check("grok-folder: a folder-mate that ran during this launch, now "
+          "stopped, still makes a resume start fresh",
+          "--continue" not in seen["G1"], seen)
+
+    # ...but a spawn that failed (STARTING, then DEAD, never RUNNING) opened
+    # nothing, so it must not cost a folder-mate its resume
+    third = Path(tempfile.mkdtemp(prefix="ai-hive-grok-"))
+    pair = []
+    for name in ("Broken", "Works"):
+        a = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, name,
+                                               cwd=str(third), pty=True),
+                             autostart=False)
+        a.spec.resume, a._verify_resume_target = True, True
+        _recording(a, seen, notices)
+        pair.append(a)
+    pair[0].start()
+    pair[0].worker._set_state(WorkerState.DEAD)
+    pair[1].start()
+    check("grok-folder: a folder-mate whose spawn failed leaves the resume "
+          "to the next card", "--continue" in seen["Works"], seen)
+
+    # Restart is a fresh session: a restore's armed resume must not ride
+    # along into worker.restart(), which skips start()'s guard
+    pair[0].spec.resume, pair[0]._verify_resume_target = True, True
+    restarted = []
+    pair[0].worker.restart = (
+        lambda a=pair[0]: restarted.append(a.spec.effective_args()))
+    pair[0].restart()
+    check("grok-folder: Restart drops a pending resume, so it never runs "
+          "--continue into the folder-mate's chat",
+          restarted and "--continue" not in restarted[0]
+          and pair[0].spec.resume is False, restarted)
+
+    # the folder is the one the CLI works in: a --cwd in the card's args
+    a1 = mgr.add_terminal(ws.id, build_spec(
+        AgentKind.GROK, "CwdA", cwd=SCRATCH_CWD, pty=True,
+        args=["--cwd", str(third)]), autostart=False)
+    a2 = mgr.add_terminal(ws.id, build_spec(
+        AgentKind.GROK, "CwdB", cwd=str(other), pty=True,
+        args=[f"--cwd={third}"]), autostart=False)
+    # a child keeps the folder it launched in when its workspace moves
+    agents["G2"]._launch_cwd = SCRATCH_CWD
+    agents["G2"].spec.cwd = str(third)
+    check("grok-folder: a card whose workspace moved still holds the folder "
+          "its child launched in",
+          agents["G2"] in mgr.folder_mates(agents["G1"]),
+          [m.spec.name for m in mgr.folder_mates(agents["G1"])])
+    check("grok-folder: ...and does not claim the folder it moved to",
+          agents["G2"] not in mgr.folder_mates(pair[1]),
+          [m.spec.name for m in mgr.folder_mates(pair[1])])
+    agents["G2"].worker._set_state(WorkerState.DEAD)
+    agents["G2"].worker._set_state(WorkerState.STARTING)   # spawn in the
+    agents["G2"].worker._set_state(WorkerState.DEAD)       # new folder fails
+    check("grok-folder: ...not even after a spawn there that failed",
+          agents["G2"] not in mgr.folder_mates(pair[1]),
+          [m.spec.name for m in mgr.folder_mates(pair[1])])
+    agents["G2"].spec.cwd = SCRATCH_CWD
+    check("grok-folder: cards whose --cwd names one folder are folder-mates",
+          a2 in mgr.folder_mates(a1) and pair[0] in mgr.folder_mates(a1)
+          and agents["G1"] not in mgr.folder_mates(a1),
+          [m.spec.name for m in mgr.folder_mates(a1)])
+    shutil.rmtree(other, ignore_errors=True)
+    shutil.rmtree(third, ignore_errors=True)
+
+
+def _gemini_fixture(base: Path, convs: dict, last: dict):
+    """A fake Antigravity CLI store. `convs` maps a session id to
+    (mtime, [workspace folders] or None for no metadata)."""
+    import json as _json
+    (base / "conversations").mkdir(parents=True, exist_ok=True)
+    (base / "cache").mkdir(parents=True, exist_ok=True)
+    meta = {}
+    for sid, (mtime, folders) in convs.items():
+        db = base / "conversations" / f"{sid}.db"
+        db.write_bytes(b"x")
+        os.utime(db, (mtime, mtime))
+        if folders is not None:
+            meta[sid] = {"summary": {"ID": sid, "WorkspaceURIs": [
+                "file:///" + f.replace("\\", "/") for f in folders]}}
+    (base / "cache" / "conversation_metadata.json").write_text(
+        _json.dumps({"conversations": meta}), encoding="utf-8")
+    (base / "cache" / "last_conversations.json").write_text(
+        _json.dumps(last), encoding="utf-8")
+
+
+def test_gemini_pin_attribution():
+    """Live sync repinned STOPPED Gemini cards, and both it and the
+    missing-pin recovery took a conversation without metadata as every
+    folder's, so a card could be pinned to another folder's chat (review
+    finding #9)."""
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    from app import session_sync
+    from app.process_worker import AgentKind, WorkerState, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-gempin-"))
+    store = tmp / "agy"
+    folder = tmp / "proj"
+    elsewhere = tmp / "elsewhere"
+    folder.mkdir()
+    elsewhere.mkdir()
+    s_old = "aaaaaaaa-0000-4000-8000-000000000001"
+    s_new = "aaaaaaaa-0000-4000-8000-000000000002"
+    s_bare = "aaaaaaaa-0000-4000-8000-000000000003"
+    s_gone = "aaaaaaaa-0000-4000-8000-000000000009"
+    now = _time.time()
+    real_dir = session_sync.gemini_dir
+    session_sync.gemini_dir = lambda: str(store)
+    try:
+        _gemini_fixture(store, {s_old: (now - 300, [str(folder)])}, {})
+        mgr = WorkspaceManager()
+        ws = mgr.create_workspace("Gem", str(folder))
+        a = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Gem",
+                                               cwd=str(folder), pty=True),
+                             autostart=False)
+        a.spec.session_id = s_old
+        # a Gemini outside AI Hive opens a newer conversation in the folder
+        _gemini_fixture(store, {s_old: (now - 300, [str(folder)]),
+                                s_new: (now - 10, [str(folder)])},
+                        {str(folder): s_new})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a stopped card's pin survives a newer "
+              "conversation in its folder", a.spec.session_id == s_old,
+              a.spec.session_id)
+        a.worker._set_state(WorkerState.RUNNING)
+        mgr.sync_live_sessions()
+        check("gemini-attr: a running card adopts the attributed "
+              "conversation", a.spec.session_id == s_new, a.spec.session_id)
+
+        # a newer conversation with no metadata is nobody's
+        _gemini_fixture(store, {s_new: (now - 10, [str(folder)]),
+                                s_bare: (now, None)}, {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: live sync never adopts a conversation without "
+              "metadata", a.spec.session_id == s_new, a.spec.session_id)
+        check("gemini-attr: ...nor does another folder's lookup",
+              session_sync.get_gemini_live_session(str(elsewhere)) is None
+              and session_sync.best_gemini_recovery_id(str(elsewhere))
+              is None)
+        # the folder's cache entry names a conversation whose metadata lists
+        # only another folder: conflicting evidence is no attribution. With
+        # no metadata yet (Gemini writes it late) the entry still counts
+        s_theirs = "aaaaaaaa-0000-4000-8000-000000000004"
+        _gemini_fixture(store, {s_new: (now - 10, [str(folder)]),
+                                s_theirs: (now, [str(elsewhere)])},
+                        {str(folder): s_theirs})
+        check("gemini-attr: a cache entry contradicted by the "
+              "conversation's own folders is not the folder's",
+              set(session_sync.list_gemini_transcripts(str(folder)))
+              == {s_new}
+              and s_theirs in session_sync.list_gemini_transcripts(
+                  str(elsewhere)),
+              session_sync.list_gemini_transcripts(str(folder)))
+        _gemini_fixture(store, {s_new: (now - 10, [str(folder)]),
+                                s_theirs: (now, None)},
+                        {str(folder): s_theirs})
+        check("gemini-attr: ...one with no metadata yet still is",
+              s_theirs in session_sync.list_gemini_transcripts(str(folder)),
+              session_sync.list_gemini_transcripts(str(folder)))
+        a.worker._set_state(WorkerState.DEAD)
+
+        # only conversations written during the card's run are candidates: a
+        # brand-new chat still waiting for its metadata must not hand the pin
+        # to an older attributed one
+        win = tmp / "win"
+        win.mkdir()
+        w_old = "bbbbbbbb-0000-4000-8000-000000000001"
+        w_new = "bbbbbbbb-0000-4000-8000-000000000002"
+        w_switch = "bbbbbbbb-0000-4000-8000-000000000003"
+        w_out = "bbbbbbbb-0000-4000-8000-000000000004"
+        minted = "bbbbbbbb-0000-4000-8000-0000000000ff"
+        w = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Win",
+                                               cwd=str(win), pty=True),
+                             autostart=False)
+        w.spec.session_id = minted
+        w._run_started_at = now - 60
+        w.worker._set_state(WorkerState.RUNNING)
+        _gemini_fixture(store, {w_old: (now - 300, [str(win)]),
+                                w_new: (now - 5, None)}, {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a chat awaiting metadata keeps the pin off an "
+              "older attributed chat", w.spec.session_id == minted,
+              w.spec.session_id)
+        _gemini_fixture(store, {w_old: (now - 300, [str(win)]),
+                                w_new: (now - 5, [str(win)])}, {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: ...and adopts it once the metadata lands",
+              w.spec.session_id == w_new, w.spec.session_id)
+        # the user switches conversation and stops before the next tick
+        _gemini_fixture(store, {w_new: (now - 5, [str(win)]),
+                                w_switch: (now - 1, [str(win)])}, {})
+        w.worker._set_state(WorkerState.DEAD)
+        mgr.sync_live_sessions()
+        check("gemini-attr: a switch just before Stop is still captured by "
+              "the pass after the run ends", w.spec.session_id == w_switch,
+              w.spec.session_id)
+        _gemini_fixture(store, {w_switch: (now - 1, [str(win)]),
+                                w_out: (now + 60, [str(win)])},
+                        {str(win): w_out})
+        mgr.sync_live_sessions()
+        check("gemini-attr: ...and later outside activity leaves the "
+              "stopped card's pin alone", w.spec.session_id == w_switch,
+              w.spec.session_id)
+
+        def ended_card(name, pin, ran_for=30.0):
+            """A Gemini card in its own folder whose run just ended."""
+            d = tmp / name
+            d.mkdir()
+            c = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, name,
+                                                   cwd=str(d), pty=True),
+                                 autostart=False)
+            c.spec.session_id = pin
+            c._run_started_at = _time.time() - ran_for
+            c.worker._set_state(WorkerState.RUNNING)
+            return c, d
+
+        # metadata Gemini writes after the first post-exit pass still counts
+        l_new = "cccccccc-0000-4000-8000-000000000001"
+        late, late_dir = ended_card("late", minted)
+        _gemini_fixture(store, {l_new: (_time.time() - 2, None)}, {})
+        late.worker._set_state(WorkerState.DEAD)
+        mgr.sync_live_sessions()
+        _gemini_fixture(store, {l_new: (_time.time() - 2, [str(late_dir)])},
+                        {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: metadata that lands after the card exits is "
+              "still reconciled", late.spec.session_id == l_new,
+              late.spec.session_id)
+
+        # an outside Gemini writing just after the exit never wins
+        e_old = "cccccccc-0000-4000-8000-000000000002"
+        e_ext = "cccccccc-0000-4000-8000-000000000003"
+        ex_card, ex_dir = ended_card("exited", e_old)
+        _gemini_fixture(store, {e_old: (_time.time() - 20, [str(ex_dir)])}, {})
+        ex_card.worker._set_state(WorkerState.DEAD)
+        _gemini_fixture(store, {
+            e_old: (_time.time() - 20, [str(ex_dir)]),
+            e_ext: (ex_card._run_ended_at + 1.5, [str(ex_dir)])}, {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a conversation written just after the exit is "
+              "not the card's", ex_card.spec.session_id == e_old,
+              ex_card.spec.session_id)
+
+        # the folder's cache entry is shared by every Gemini in the folder:
+        # a change to it alone (another client opening an older chat) is
+        # ambiguous and keeps the pin; the chat's own write decides
+        c_a = "cccccccc-0000-4000-8000-000000000004"
+        c_b = "cccccccc-0000-4000-8000-000000000005"
+        cs_dir = tmp / "cache-switch"
+        cs_dir.mkdir()
+        cs = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Cache",
+                                                cwd=str(cs_dir), pty=True),
+                              autostart=False)
+        cs._run_started_at = _time.time() - 5
+        cs.worker._set_state(WorkerState.RUNNING)
+        a_files = {c_a: (_time.time() - 2, [str(cs_dir)]),
+                   c_b: (now - 400, [str(cs_dir)])}
+        _gemini_fixture(store, a_files, {str(cs_dir): c_a})
+        cs.spec.session_id = c_a
+        mgr.sync_live_sessions()
+        _gemini_fixture(store, a_files, {str(cs_dir): c_b})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a cache-only change never moves a running card "
+              "off the chat it is writing", cs.spec.session_id == c_a,
+              cs.spec.session_id)
+        _gemini_fixture(store, {c_a: a_files[c_a][0:1] + ([str(cs_dir)],),
+                                c_b: (_time.time() - 0.5, [str(cs_dir)])},
+                        {str(cs_dir): c_b})
+        mgr.sync_live_sessions()
+        check("gemini-attr: ...the switched-to chat counts once its file is "
+              "written", cs.spec.session_id == c_b, cs.spec.session_id)
+        cs.worker._set_state(WorkerState.DEAD)
+
+        # Stop pressed, child not gone yet: it is still writing, so a switch
+        # in those seconds is still picked up
+        st_new = "cccccccc-0000-4000-8000-000000000007"
+        st, st_dir = ended_card("stopping", minted)
+        st.worker._set_state(WorkerState.STOPPING)
+        _gemini_fixture(store, {st_new: (_time.time() - 0.5, [str(st_dir)])},
+                        {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a card whose Stop is still pending is reconciled",
+              st.spec.session_id == st_new, st.spec.session_id)
+        st.worker._set_state(WorkerState.DEAD)
+
+        # Restart mints the fresh pin while the outgoing child still stops:
+        # that child's writes must not take it back
+        rp_old = "cccccccc-0000-4000-8000-000000000008"
+        rp, rp_dir = ended_card("replacing", rp_old)
+        _gemini_fixture(store, {rp_old: (_time.time() - 1, [str(rp_dir)])}, {})
+        rp._session_started = _time.time()      # what restart() stamps
+        rp.spec.session_id = minted             # ...and the pin it mints
+        rp.worker._set_state(WorkerState.STOPPING)
+        mgr.sync_live_sessions()
+        check("gemini-attr: a restart's outgoing child never takes back the "
+              "fresh pin", rp.spec.session_id == minted, rp.spec.session_id)
+        rp.worker._set_state(WorkerState.DEAD)
+        mgr.sync_live_sessions()
+        check("gemini-attr: ...nor after it exits, before the new child "
+              "starts", rp.spec.session_id == minted, rp.spec.session_id)
+
+        # after the exit, another client writing the pinned chat drops it out
+        # of the window: that must not hand the pin back to an older chat
+        f_a = "cccccccc-0000-4000-8000-000000000009"
+        f_b = "cccccccc-0000-4000-8000-00000000000a"
+        fb, fb_dir = ended_card("fallback", minted)
+        run_files = {f_a: (_time.time() - 20, [str(fb_dir)]),
+                     f_b: (_time.time() - 5, [str(fb_dir)])}
+        _gemini_fixture(store, run_files, {})
+        mgr.sync_live_sessions()
+        fb.worker._set_state(WorkerState.DEAD)
+        _gemini_fixture(store, {f_a: run_files[f_a],
+                                f_b: (fb._run_ended_at + 5, [str(fb_dir)])},
+                        {})
+        mgr.sync_live_sessions()
+        check("gemini-attr: a later outside write to the pinned chat never "
+              "repins a stopped card to an older one",
+              fb.spec.session_id == f_b, fb.spec.session_id)
+
+        # Restart: the old child's last writes, just before the new child
+        # starts, are not the new run's
+        r_old = "cccccccc-0000-4000-8000-000000000006"
+        rs, rs_dir = ended_card("restarted", minted)
+        _gemini_fixture(store, {r_old: (_time.time() - 0.5, [str(rs_dir)])},
+                        {})
+        rs.worker._set_state(WorkerState.STARTING)   # the replacement child
+        rs.worker._set_state(WorkerState.RUNNING)
+        mgr.sync_live_sessions()
+        check("gemini-attr: after a restart the replaced child's writes "
+              "never take the fresh pin", rs.spec.session_id == minted,
+              rs.spec.session_id)
+        rs.worker._set_state(WorkerState.DEAD)
+
+        # missing-pin recovery: the pin is gone, only the bare one is left
+        _gemini_fixture(store, {s_bare: (now, None)}, {})
+        seen, notices = {}, []
+        b = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Lost",
+                                               cwd=str(elsewhere), pty=True),
+                             autostart=False)
+        b.spec.session_id = s_gone
+        b.spec.resume, b._verify_resume_target = True, True
+        _recording(b, seen, notices)
+        b.start()
+        check("gemini-attr: missing-pin recovery never adopts a conversation "
+              "without metadata", s_bare not in seen["Lost"], seen)
+
+        # no pin and nothing attributed: --continue alone, fresh with a mate
+        c = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Alone",
+                                               cwd=str(elsewhere / "x"),
+                                               pty=True), autostart=False)
+        (elsewhere / "x").mkdir()
+        c.spec.session_id = ""
+        c.spec.resume, c._verify_resume_target = True, True
+        _recording(c, seen, notices)
+        c.start()
+        check("gemini-attr: an unpinned card alone in its folder still "
+              "resumes with --continue", "--continue" in seen["Alone"], seen)
+        b.worker._set_state(WorkerState.DEAD)
+        b.spec.session_id = ""
+        b.spec.resume, b._verify_resume_target = True, True
+        d = mgr.add_terminal(ws.id, build_spec(AgentKind.GEMINI, "Mate",
+                                               cwd=str(elsewhere), pty=True),
+                             autostart=False)
+        d.spec.session_id = "aaaaaaaa-0000-4000-8000-00000000000d"
+        b.start()
+        check("gemini-attr: an unpinned card with a folder-mate starts fresh "
+              "instead of --continue",
+              "--continue" not in seen["Lost"]
+              and "--conversation" not in seen["Lost"]
+              and any(n == "Lost" and "starting fresh" in t
+                      for n, t in notices), (seen, notices))
+    finally:
+        session_sync.gemini_dir = real_dir
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _sleepy_claude(mgr, ws_id, name, cwd, sid="5ee9a6e7-0000-4000-8000-00000000000a"):
     """A pty Claude agent whose worker is stubbed to look RUNNING at its
     prompt, so the sleep rules can be driven without a real child. Records
@@ -4536,9 +5412,15 @@ def test_scheduled_message_wakes_sleeping_agent():
         agent._verify_resume_target = False
         agent.mark_asleep()
         sent[name] = []
-        agent.nudge = lambda text: (
-            agent._prompt_ready and live["on"]
-            and (sent[name].append(text) or True))
+
+        def nudge(text, on_done=None, deadline=0.0):
+            if not (agent._prompt_ready and live["on"]):
+                return False
+            sent[name].append(text)
+            if on_done is not None:     # the Enter goes in after the return
+                QTimer.singleShot(0, lambda: on_done(True))
+            return True
+        agent.nudge = nudge
         return agent, calls, live
 
     now = time.time()
@@ -4571,7 +5453,9 @@ def test_scheduled_message_wakes_sleeping_agent():
     flive["on"] = True
     first._set_status(AgentStatus.RUNNING)
     first._prompt_ready = True
+    win._card_for_agent(first.id).terminal.feed("\x1b[2J\x1b[H\u276f\xa0")
     win._tick_schedules()
+    pump(20)            # the Enter's outcome comes after the tick
     check("sched wake: the next tick delivers into the woken agent",
           sent["Due first"] == ["carry on"]
           and not first.pending_scheduled(), sent["Due first"])

@@ -11,12 +11,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
 
-from .harness import check, resume_list_loaded
+from .harness import check, outside_git, resume_list_loaded
 
 _NO_WINDOW = 0x08000000
 
@@ -253,6 +254,7 @@ def test_agent_lanes_switch():
     app.processEvents()
 
 
+@outside_git()
 def test_new_workspace_lanes_box():
     """New Workspace's Lanes box starts the workspace with its Lanes toggle
     on, so its first Claude agent opens with Own lane ticked and can be made
@@ -445,6 +447,7 @@ def test_new_workspace_lanes_box():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@outside_git()
 def test_lanes_core():
     """app/lanes.py on real temp repos: identity, creation, collisions,
     junctions, status, safe removal, repair at the same path."""
@@ -462,6 +465,71 @@ def test_lanes_core():
     plain.mkdir()
     check("lanes: a folder outside any repo has no root",
           lanes.find_repo_root(str(plain)) == "")
+    # GIT_CEILING_DIRECTORIES: find_repo_root finds a repo exactly when git
+    # does, for each way git reads the variable
+    old_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+    real_work = os.path.realpath(str(work))
+    sub = str(work / "sub")
+    cases = [("a ceiling stops the walk below it",
+              os.pathsep.join(["relative", str(work)]), sub, False),
+             ("a ceiling still finds the repo it holds", str(work),
+              str(work), True),
+             ("an entry after an empty one is compared in git's own "
+              "forward-slash form", os.pathsep + real_work.replace("\\", "/"),
+              sub, False),
+             ("...and only in that form", os.pathsep + real_work, sub, True),
+             ("...give or take one trailing forward slash",
+              os.pathsep + real_work.replace("\\", "/") + "/", sub, False)]
+    if sys.platform == "win32":
+        import _winapi
+        link = tmp / "work-link"
+        _winapi.CreateJunction(str(work), str(link))
+        # a junction inside another checkout that targets a subfolder, as a
+        # lane's .venv targets the main checkout's
+        inner = local / "inner-link"
+        _winapi.CreateJunction(str(work / "sub"), str(inner))
+        cases += [("a ceiling named through a junction is resolved",
+                   str(link), sub, False),
+                  ("...unless an empty entry comes before it",
+                   os.pathsep + str(link), sub, True),
+                  ("a folder opened through a junction walks its target",
+                   str(work), str(link / "sub"), False),
+                  ("a junction into a subfolder follows its target's "
+                   "ancestry, not the checkout it sits in", str(work),
+                   str(inner), False),
+                  ("an extended-length ceiling names the same folder",
+                   "\\\\?\\" + real_work, sub, False),
+                  ("a ceiling that starts with one slash is on the drive "
+                   "being searched", os.path.splitdrive(real_work)[1], sub,
+                   False)]
+    try:
+        for what, ceiling, start, found in cases:
+            os.environ["GIT_CEILING_DIRECTORIES"] = ceiling
+            git_found = subprocess.run(
+                ["git", "-C", start, "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True).returncode == 0
+            ours = lanes.find_repo_root(start)
+            check(f"lanes ceiling: {what}, as git says",
+                  bool(ours) == found == git_found
+                  and (not found or lanes.same_path(ours, str(work))),
+                  (ceiling, start, ours, git_found))
+        if sys.platform == "win32":
+            # a ceiling elsewhere leaves the walk as it always was: the
+            # root comes back in the caller's (junction) form, which the
+            # lane cwd mapping compares with the workspace folder
+            os.environ["GIT_CEILING_DIRECTORIES"] = str(plain)
+            ours = lanes.find_repo_root(str(link / "sub"))
+            check("lanes ceiling: a root found through a junction keeps the "
+                  "junction's form",
+                  os.path.normcase(ours) == os.path.normcase(str(link)), ours)
+    finally:
+        if sys.platform == "win32":
+            os.rmdir(link)   # the junctions only, never their targets
+            os.rmdir(inner)
+        if old_ceiling is None:
+            os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+        else:
+            os.environ["GIT_CEILING_DIRECTORIES"] = old_ceiling
     check("lanes: the base is what origin/HEAD names",
           lanes.default_base(str(work)) == "main")
     check("lanes: a lane starts from origin/<base> when the remote has it",
@@ -724,10 +792,13 @@ def test_lanes_persistence():
 
     app = QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-persist-"))
-    proj = tmp / "proj"
+    # a real lane: the restore checks that the folder at the lane path is a
+    # checkout of the lane's repository (lanes.lane_folder_matches)
+    proj = _make_repo(tmp, "proj", remote=False)
     lane_root = tmp / "proj.lanes" / "agent-1-abcdef"
-    (proj).mkdir()
-    lane_root.mkdir(parents=True)
+    lane_root.parent.mkdir()
+    _git(proj, "worktree", "add", "-q", "-b", "hive/agent-1-abcdef",
+         str(lane_root))
     lane = {"root": str(lane_root), "branch": "hive/agent-1-abcdef",
             "base": "main", "repo": str(proj)}
 
@@ -791,15 +862,211 @@ def test_lanes_persistence():
     check("persist: releasing runs the start that was asked for",
           started == [a3.spec.cwd])
 
+    # a laned record with no cwd defaults to its lane, never the checkout
+    nocwd = json.loads(json.dumps(data))
+    nocwd["workspaces"][0]["terminals"][-1]["cwd"] = ""
+    fifth = WorkspaceManager()
+    fifth.load_session_dict(nocwd)
+    a5 = fifth.workspaces[0].agents[-1]
+    check("persist: a laned agent with no cwd defaults to its lane root",
+          lanes_same(a5.spec.cwd, str(lane_root)), a5.spec.cwd)
+
     old = json.loads(json.dumps(data))
     old["version"] = 4
     fourth = WorkspaceManager()
     fourth.load_session_dict(old)
     a4 = fourth.workspaces[0].agents[-1]
+    # its folder is gone, and a folder is never swapped for another one:
+    # the agent keeps it and holds its start (test_restore_missing_folders)
     check("persist: a v4 session loads with no lanes",
           a4.spec.lane == {} and fourth.take_lane_repairs() == []
-          and lanes_same(a4.spec.cwd, str(proj)), (a4.spec.lane, a4.spec.cwd))
-    for m in (mgr, again, third, fourth):
+          and lanes_same(a4.spec.cwd, str(lane_root)) and a4.folder_missing(),
+          (a4.spec.lane, a4.spec.cwd))
+    for m in (mgr, again, third, fourth, fifth):
+        for w in list(m.workspaces):
+            m.remove_workspace(w.id)
+    app.processEvents()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_lane_notices_wait_while_the_board_is_away():
+    """A workspace whose board folder failed this poll's index write gets
+    no notice writes in that poll: each one would look at the dead share
+    again on the GUI thread. They stay pending and go out once a poll can
+    write."""
+    from types import SimpleNamespace
+
+    from app import lane_service as ls
+    from app.lane_ops import LaneOps
+    from app.process_worker import AgentKind, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-notice-away-"))
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Away", str(tmp))
+    spec = build_spec(AgentKind.CLAUDE, "N", cwd=str(tmp))
+    spec.uid = "n" * 32
+    mgr.add_terminal(ws.id, spec, autostart=False)
+    svc = ls.LaneService(mgr, LaneOps())
+    svc._workspaces_of = lambda snap: [ws]
+    snap = SimpleNamespace(
+        lanes=[SimpleNamespace(uid=spec.uid, ws_id=ws.id)],
+        overlaps={spec.uid: [SimpleNamespace(key=f"f{i}|p|overlap")
+                             for i in range(3)]})
+    writes = []
+    real_append, real_describe = (ls.session_hook.append_notice,
+                                  ls.lanes.describe_overlap)
+    ls.session_hook.append_notice = lambda path, key, text: writes.append(key)
+    ls.lanes.describe_overlap = lambda o: "overlap"
+    try:
+        svc._index_failing.add(ls.index_path(ws))
+        svc._write_notices(snap, False)
+        check("lane-notice-away: a workspace whose index write failed this "
+              "poll writes no notices", writes == [], writes)
+        svc._index_failing.discard(ls.index_path(ws))
+        svc._write_notices(snap, False)
+        check("lane-notice-away: ...and they all go out on a poll that can "
+              "write", sorted(writes) == [f"f{i}|p|overlap" for i in range(3)],
+              writes)
+        # the first poll after a start: the seen file waits for the board
+        # too, and what it lists is still skipped once it is read
+        svc._noticed.clear()
+        writes.clear()
+        reads = []
+        real_seen = ls.session_hook.read_seen
+        ls.session_hook.read_seen = lambda path: (
+            reads.append(path) or {"keys": ["f0|p|overlap"]})
+        try:
+            svc._index_failing.add(ls.index_path(ws))
+            svc._write_notices(snap, True)
+            check("lane-notice-away: a first poll with the board away reads "
+                  "no seen file", reads == [] and writes == [], reads)
+            svc._index_failing.discard(ls.index_path(ws))
+            svc._write_notices(snap, False)
+            check("lane-notice-away: ...the next poll that can write reads it "
+                  "once and skips what it lists",
+                  len(reads) == 1 and sorted(writes) == ["f1|p|overlap",
+                                                         "f2|p|overlap"],
+                  (reads, writes))
+        finally:
+            ls.session_hook.read_seen = real_seen
+    finally:
+        ls.session_hook.append_notice = real_append
+        ls.lanes.describe_overlap = real_describe
+        mgr.remove_workspace(ws.id)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_lane_foreign_repo_at_lane_path():
+    """A folder at a lane's path that is a checkout of ANOTHER repository
+    (the main repo was re-cloned and the kept lane folder made a standalone
+    repo) is not the lane: the identity check rejects it, the restore holds
+    the agent and queues a repair, the repair refuses without touching the
+    folder, and status reads it as no lane. A real lane passes, reached
+    through a junction too."""
+    from PySide6.QtWidgets import QApplication
+    from app import lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-foreign-"))
+    proj = _make_repo(tmp, "proj", remote=False)
+    branch = "hive/agent-1-f00f00"
+    lane_root = tmp / "proj.lanes" / "agent-1-f00f00"
+    lane_root.parent.mkdir()
+    _git(proj, "worktree", "add", "-q", "-b", branch, str(lane_root))
+    lane = {"root": str(lane_root), "branch": branch, "base": "main",
+            "repo": str(proj)}
+    check("foreign lane: a real lane passes the identity check",
+          lanes._is_worktree(str(lane_root), str(proj))
+          and lanes.lane_folder_matches(lane))
+    real_probe = lanes._is_worktree
+    lanes._is_worktree = lambda root, repo: False   # git timed out, say
+    try:
+        try:
+            lanes.lane_status(lane)
+            perr = None
+        except lanes.LaneError as exc:
+            perr = exc
+    finally:
+        lanes._is_worktree = real_probe
+    check("foreign lane: a lane git could not read is unknown, never "
+          "missing", perr is not None and perr.code == "git", perr)
+    link = tmp / "via-junction"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(proj)],
+                   capture_output=True, creationflags=_NO_WINDOW)
+    if link.is_dir():
+        check("foreign lane: ...and so does its repo named through a "
+              "junction", lanes._is_worktree(str(lane_root), str(link))
+              and lanes.lane_folder_matches({**lane, "repo": str(link)}))
+        os.rmdir(link)
+
+    # the lane's worktree goes, and a standalone repo takes its exact path
+    _git(proj, "worktree", "remove", str(lane_root))
+    lane_root.mkdir()
+    _git(lane_root, "init", "-q", "-b", "main")
+    (lane_root / "salvaged.txt").write_text("keep me")
+    before = sorted(os.listdir(lane_root))
+    check("foreign lane: a standalone repo at the lane path fails the "
+          "identity check", not lanes._is_worktree(str(lane_root), str(proj))
+          and not lanes.lane_folder_matches(lane))
+    check("foreign lane: ...though its shape passes the old one",
+          lanes_same(_git(lane_root, "rev-parse", "--show-toplevel"),
+                     str(lane_root)))
+
+    spec = build_spec(AgentKind.CLAUDE, "Agent 1", cwd=str(lane_root))
+    spec.lane = dict(lane)
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Repo", str(proj))
+    mgr.add_terminal(ws.id, spec, autostart=False)
+    data = mgr.to_session_dict()
+    data["workspaces"][0]["terminals"][-1]["running"] = True
+    again = WorkspaceManager()
+    audits = []
+    again.audit = audits.append
+    again.load_session_dict(data)
+    agent = again.workspaces[0].agents[-1]
+    check("foreign lane: restore keeps the lane path and holds the start",
+          lanes_same(agent.spec.cwd, str(lane_root))
+          and bool(agent.start_hold()), agent.start_hold())
+    check("foreign lane: ...queues it for repair, audited",
+          again.take_lane_repairs() == [(again.workspaces[0].id, agent.id)]
+          and any("RESTORE-HOLD lane-foreign" in a for a in audits), audits)
+    started = []
+    agent.worker.start = lambda: started.append(agent.spec.cwd)
+    agent.start()
+    check("foreign lane: a start while held launches nothing", started == [])
+    check("foreign lane: ...and a save keeps it running",
+          again.to_session_dict()["workspaces"][0]["terminals"][-1]["running"]
+          is True)
+
+    try:
+        lanes.repair_lane(lane)
+        err = None
+    except lanes.LaneError as exc:
+        err = exc
+    check("foreign lane: repair refuses with LaneError exists",
+          err is not None and err.code == "exists", err)
+    check("foreign lane: ...saying the folder belongs to another repository",
+          err is not None and "another repository" in str(err), err)
+    check("foreign lane: ...and leaves the folder exactly as it was",
+          sorted(os.listdir(lane_root)) == before
+          and (lane_root / ".git").is_dir()
+          and not (lane_root / ".venv").exists())
+    try:
+        lanes.lane_status(lane)
+        serr = None
+    except lanes.LaneError as exc:
+        serr = exc
+    check("foreign lane: status refuses it rather than call the lane "
+          "missing (it may only have moved)",
+          serr is not None and serr.code == "exists", serr)
+    res = lanes.retire_lane(lane, wait_s=0)
+    check("foreign lane: ...so closing the card retires nothing",
+          not res.removed and sorted(os.listdir(lane_root)) == before
+          and _git(proj, "rev-parse", "--verify", branch), res)
+    for m in (mgr, again):
         for w in list(m.workspaces):
             m.remove_workspace(w.id)
     app.processEvents()
@@ -2362,6 +2629,7 @@ def _service_rig(tmp: Path, names=("Agent A", "Agent B")):
     return work, mgr, ws, ops, svc, agents
 
 
+@outside_git()
 def test_lane_stop_nudge():
     """A laned agent that ends a turn with
     uncommitted lane changes is kept going once (the Stop hook's
@@ -2666,6 +2934,7 @@ def test_lane_roster_file():
     from app import coordination
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-roster-"))
+    (tmp / "ws").mkdir()        # ensure() never creates the project folder
     board = coordination.WorkspaceBoard(str(tmp / "ws"))
     lane = {"root": str(tmp / "ws.lanes" / "a-1"), "branch": "hive/a-1",
             "base": "main", "repo": str(tmp / "ws")}
@@ -3004,6 +3273,187 @@ def test_lane_include_deletions():
     ok, res = removed(many)
     check("lanes-incdel: ...and at the normal cap the same lane goes",
           ok, res)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_lane_refresh_keeps_local_files():
+    """Review fix #2: a lane refresh fast-forwarded over the lane's own
+    ignored files. Git's default merge silently replaces an ignored file
+    the base starts tracking, and a changed `.worktreeinclude` copy (which
+    removal refuses on) was not looked at. Both now refuse with "local",
+    which the auto-refresh takes quietly. A changed copy the incoming
+    commits leave alone does not hold the lane: it differs as soon as the
+    main checkout's source changes, untouched in the lane."""
+    from app import lanes
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-refresh-local-"))
+    work = _make_repo(tmp)
+    with open(work / ".gitignore", "a") as fh:
+        fh.write(".env\n")
+    (work / ".worktreeinclude").write_text(".env\n")
+    _git(work, "add", ".gitignore", ".worktreeinclude")
+    _git(work, "commit", "-q", "-m", "ignore .env")
+    _git(work, "push", "-q", "origin", "main")
+    (work / ".env").write_text("SECRET=1\n")
+    lane = _lane_for(work, "Fresh", "f4e54f" + "0" * 26)
+    root = Path(lane["root"])
+    other = tmp / "other-force"
+    _git(tmp, "clone", "-q", str(tmp / "proj-origin.git"), str(other))
+
+    def refused(ln):
+        try:
+            lanes.refresh_lane(ln)
+            return None
+        except lanes.LaneError as exc:
+            return exc
+
+    def force_push(path, text, msg):
+        _git(other, "pull", "-q", "--ff-only")
+        (other / path).parent.mkdir(parents=True, exist_ok=True)
+        (other / path).write_text(text)
+        _git(other, "add", "-f", path)
+        _git(other, "commit", "-q", "-m", msg)
+        _git(other, "push", "-q", "origin", "main")
+        lanes.fetch_base(str(work), "main")
+
+    _push_to_base(tmp, work, "a.txt", "main moved\n")
+    lanes.fetch_base(str(work), "main")
+    (root / ".env").write_text("SECRET=mine\n")
+    check("lanes-refresh-local: a changed .worktreeinclude copy the base "
+          "leaves alone does not hold the lane, and is kept",
+          refused(lane) is None and _git(root, "rev-parse", "HEAD")
+          == _git(work, "rev-parse", "origin/main")
+          and (root / ".env").read_text() == "SECRET=mine\n")
+
+    # a diff git can't give still holds the lane, but says the check was
+    # incomplete instead of claiming the base changes the file
+    _push_to_base(tmp, work, "a.txt", "main moved again\n")
+    lanes.fetch_base(str(work), "main")
+    real_runner = lanes.RUNNER
+
+    def no_diff(args, cwd, timeout):
+        if args[:1] == ["diff"]:
+            return lanes.GitResult(128, "", "fatal: simulated")
+        return real_runner(args, cwd, timeout)
+
+    start = _git(root, "rev-parse", "HEAD")
+    lanes.RUNNER = no_diff
+    try:
+        err = refused(lane)
+    finally:
+        lanes.RUNNER = real_runner
+    check("lanes-refresh-local: an unchecked overlap holds the lane and "
+          "says it could not check, naming the file",
+          err is not None and err.code == "local"
+          and "could not check" in str(err) and ".env" in str(err)
+          and "local files changed" not in str(err)
+          and _git(root, "rev-parse", "HEAD") == start,
+          (err.code if err else None, str(err)))
+
+    # the base starts tracking a file the lane holds, ignored (build/)
+    (root / "build").mkdir()
+    (root / "build" / "out.txt").write_text("lane's own build\n")
+    force_push("build/out.txt", "committed build\n", "track a build file")
+    start = _git(root, "rev-parse", "HEAD")
+    err = refused(lane)
+    check("lanes-refresh-local: a base commit tracking a file the lane "
+          "ignores refuses the refresh, naming the file",
+          err is not None and err.code == "local"
+          and "build/out.txt" in str(err)
+          and _git(root, "rev-parse", "HEAD") == start
+          and (root / "build" / "out.txt").read_text()
+          == "lane's own build\n", (err.code if err else None, str(err)))
+    os.remove(root / "build" / "out.txt")
+
+    # the base changes the very .worktreeinclude file the lane changed
+    force_push(".env", "SECRET=committed\n", "track .env")
+    start = _git(root, "rev-parse", "HEAD")
+    err = refused(lane)
+    check("lanes-refresh-local: a changed .worktreeinclude copy the base "
+          "changes refuses the refresh, naming it",
+          err is not None and err.code == "local" and ".env" in str(err)
+          and "local files changed" in str(err)
+          and _git(root, "rev-parse", "HEAD") == start
+          and (root / ".env").read_text() == "SECRET=mine\n",
+          (err.code if err else None, str(err)))
+    os.rename(root / ".env", tmp / "env-backup")
+    check("lanes-refresh-local: moving the lane's copy aside clears it, "
+          "with the main checkout's copy still there",
+          refused(lane) is None and (root / ".env").read_text()
+          == "SECRET=committed\n" and (work / ".env").exists())
+    force_push(".env", "SECRET=v2\n", "edit the tracked .env")
+    err = refused(lane)
+    check("lanes-refresh-local: once the lane tracks the former include "
+          "file, a clean copy follows the base's next edit",
+          err is None and (root / ".env").read_text() == "SECRET=v2\n",
+          (err.code if err else None, str(err)))
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_lane_link_scan_fails_closed():
+    """Review fix #8: `directory_links` swallowed an unreadable folder and
+    reported "no links", and both lane removals took that as clearance to
+    run `git worktree remove`, which follows a junction and empties its
+    target. An incomplete scan now keeps the lane and names the path."""
+    from app import lanes
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-linkscan-"))
+    work = _make_repo(tmp)
+    lane = _lane_for(work, "Scan", "5ca115" + "0" * 26)
+    root = Path(lane["root"])
+    target = tmp / "precious"
+    target.mkdir()
+    (target / "keep.txt").write_text("keep me\n")
+    hidden = root / "build" / "inner"           # build/ is ignored: clean
+    hidden.mkdir(parents=True)
+    link = hidden / "link"
+    lanes._make_junction(str(target), str(link))
+
+    orig_scandir, orig_runner = os.scandir, lanes.RUNNER
+    removes = []
+
+    def scandir(path="."):
+        if lanes.same_path(os.fspath(path), str(hidden)):
+            raise PermissionError(13, "Access is denied", os.fspath(path))
+        return orig_scandir(path)
+
+    def runner(args, cwd, timeout):
+        if args[:2] == ["worktree", "remove"]:
+            removes.append(args)
+        return orig_runner(args, cwd, timeout)
+
+    os.scandir, lanes.RUNNER = scandir, runner
+    try:
+        try:
+            lanes.directory_links(str(root))
+            scan_err = None
+        except lanes.LaneError as exc:
+            scan_err = exc
+        try:
+            lanes.remove_lane(lane)
+            remove_err = None
+        except lanes.LaneError as exc:
+            remove_err = exc
+        kept = lanes._discard_fresh_lane(str(root), lane["branch"],
+                                         lane["repo"])
+    finally:
+        os.scandir, lanes.RUNNER = orig_scandir, orig_runner
+    check("lanes-linkscan: a folder the scan can't read raises, naming it",
+          scan_err is not None and scan_err.code == "links"
+          and str(hidden) in str(scan_err), str(scan_err))
+    check("lanes-linkscan: remove_lane keeps the lane and names the path",
+          remove_err is not None and remove_err.code == "links"
+          and "could not inspect" in str(remove_err)
+          and str(hidden) in str(remove_err), str(remove_err))
+    check("lanes-linkscan: _discard_fresh_lane keeps the lane and says why",
+          "could not inspect" in kept and str(hidden) in kept, kept)
+    check("lanes-linkscan: ...and git worktree remove never ran",
+          removes == [], removes)
+    check("lanes-linkscan: the lane folder and the junction target are "
+          "intact", root.is_dir() and (root / "a.txt").is_file()
+          and lanes.is_junction(str(link))
+          and (target / "keep.txt").read_text() == "keep me\n")
+    os.rmdir(link)
     shutil.rmtree(tmp, ignore_errors=True)
 
 def test_lane_include_walk():
@@ -3438,6 +3888,7 @@ def test_lane_scopes_model():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+@outside_git()
 def test_lane_scopes_window():
     """Lane scopes through the real window, stubbed workers: the header
     toggle (hidden outside git, persisted, forced on and locked by the
@@ -5638,6 +6089,54 @@ def test_ship_wakes_only_the_asleep_integrator():
         check("ship wake: an asleep lane agent's idle lane still "
               "fast-forwards", submitted == ["auto-refresh"] and a.is_asleep(),
               submitted)
+
+        # review fix #2: a "local" refusal (changed .worktreeinclude files)
+        # is quiet, and not retried every poll until the lane or base moves
+        fails = sum(ln.startswith("LANE-FAIL") for ln in audit)
+        win._on_lane_auto_refreshed(
+            ws.id, a.spec.uid, a.spec.name, dict(a.spec.lane), None,
+            lanes.LaneError("local", "local files changed: .env"),
+            ("", "b1" * 20))
+
+        def idle_poll(base_head):
+            got = []
+            win.lane_ops.submit = lambda repo, fn, *args, **kw: got.append(
+                kw.get("label"))
+            try:
+                win._refresh_idle_lanes(ws.id, {a.spec.uid: lanes.LaneView(
+                    uid=a.spec.uid, branch=a.spec.lane["branch"],
+                    root=a.spec.lane["root"], behind=1,
+                    base_ref="origin/main", base_head=base_head)})
+            finally:
+                win.lane_ops.submit = real_submit
+                win._auto_refreshing.discard(a.spec.uid)
+            return got
+        check("auto-refresh: a local-files refusal is not audited, and the "
+              "same lane is not tried again on the next poll",
+              sum(ln.startswith("LANE-FAIL") for ln in audit) == fails
+              and idle_poll("b1" * 20) == [], audit[-2:])
+        check("auto-refresh: ...until its base names another commit, even "
+              "at the same distance (a force-push)",
+              idle_poll("b2" * 20) == ["auto-refresh"])
+        win._auto_refresh_held[a.spec.uid] = (("", "b1" * 20), 0.0)
+        check("auto-refresh: ...or the hold's time runs out (the blocking "
+              "file may have been moved aside)",
+              idle_poll("b1" * 20) == ["auto-refresh"])
+        # the user's own Update lane names the blocking file where they can
+        # see it: a PTY card never shows a notice
+        told_now = []
+        real_message = win._lane_message
+        win._lane_message = lambda title, text: told_now.append(text)
+        try:
+            win._on_lane_refreshed(
+                ws.id, a.id, a.spec.uid, a.spec.name, dict(a.spec.lane), None,
+                lanes.LaneError("local", "origin/main would replace files in "
+                                         "the lane: .vscode/settings.json"))
+        finally:
+            win._lane_message = real_message
+        check("update lane: a local-files refusal opens a message naming "
+              "the file", len(told_now) == 1
+              and ".vscode/settings.json" in told_now[0], told_now)
         snap = types.SimpleNamespace(error="", exists=True, ahead=0,
                                      dirty=[], landed="a" * 40,
                                      read_at=time.time())

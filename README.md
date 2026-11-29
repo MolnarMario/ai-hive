@@ -56,6 +56,8 @@ switching projects never pauses anything.
 - **Each card is pinned to its own conversation** and resumes it with
   `--resume <id>` at launch, following `/clear`, `/resume` and compaction.
   Two agents in one folder never swap or overwrite each other's chats.
+  Grok has no per-card pin: it resumes the folder's latest conversation,
+  so only one Grok card per folder resumes and the others start fresh.
 - **Everything that was running comes back.** Agents that were stopped come
   back showing their last screen, and start again on the first keypress.
 - **Saves are atomic, with a backup**, and the session file is never
@@ -393,7 +395,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-5112 checks drive the real app headlessly with real child processes, in up
+5389 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

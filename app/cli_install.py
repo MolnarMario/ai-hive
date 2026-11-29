@@ -742,16 +742,48 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
     providers.forget_claude()
     _emit(on_event, "output", text or "")
 
-    vrc, vtext = runner([launcher, "--version"], cli_update.CHECK_TIMEOUT_S)
-    after = cli_update.parse_version(vtext) if vrc == 0 else ""
-    if not after:
+    # the verdict is recorded against the file that was probed: a file the
+    # native updater replaces mid-probe is probed again (a few times)
+    stable = False
+    for _attempt in range(3):
+        probed = providers.native_claude_fingerprint(launcher)
+        vrc, vtext = runner([launcher, "--version"], cli_update.CHECK_TIMEOUT_S)
+        if providers.native_claude_fingerprint(launcher) == probed:
+            stable = True
+            break
+    if not stable:
+        # no answer belongs to the file now on disk: verify nothing, keep any
+        # earlier refusal and leave PATH alone
         return Result(False, "migrate", before=before,
-                      detail=_install_failure(rc, text, launcher))
+                      detail="the native launcher kept changing while AI Hive "
+                             "checked its version, so it was not adopted. Try "
+                             "again in a minute.")
+    after = cli_update.parse_version(vtext) if vrc == 0 else ""
+    # A refused build stays on disk (the native installer owns that file),
+    # and resolve_claude picks the native launcher first. Recording it keeps
+    # the install the user had selected until a native build verifies.
+    if not after:
+        detail = _install_failure(rc, text, launcher)
+        if (os.path.isfile(launcher)
+                and not providers.reject_native_claude(launcher,
+                                                       probed=probed)):
+            detail += _UNSAVED_REFUSAL
+        return Result(False, "migrate", before=before, detail=detail)
     if before and cli_update.version_tuple(after) < \
             cli_update.version_tuple(before):
+        detail = (f"the native install is {after}, older than the {before} "
+                  f"you already had, so it was not adopted")
+        if (os.path.isfile(launcher)
+                and not providers.reject_native_claude(launcher, after,
+                                                       probed=probed)):
+            detail += _UNSAVED_REFUSAL
         return Result(False, "migrate", before=before, after=after,
-                      detail=f"the native install is {after}, older than the "
-                             f"{before} you already had, so it was not adopted")
+                      detail=detail)
+    verified_note = ""
+    if not providers.clear_rejected_native_claude(launcher, probed=probed):
+        verified_note = ("AI Hive could not remove its earlier refusal of "
+                         "this build, so after a restart it may launch the "
+                         "install you had")
     path_added = False
     if path_updater is not None:
         try:
@@ -759,7 +791,13 @@ def migrate(runner, on_event=None, timeout: float = cli_update.INSTALL_TIMEOUT_S
         except Exception:  # noqa: BLE001 - a PATH nicety must never fail the migration
             path_added = False
     return Result(True, "migrate", before=before, after=after,
-                  path_added=path_added)
+                  detail=verified_note, path_added=path_added)
+
+
+# appended when the refusal could not be saved for later launches: this
+# session keeps the old install, but a restart could pick the native file
+_UNSAVED_REFUSAL = (" (AI Hive could not save this refusal, so after a "
+                    "restart it may launch the native build)")
 
 
 def _install_failure(rc: int, text, launcher: str) -> str:
@@ -920,6 +958,8 @@ def audit_lines(result: Result) -> list:
             if result.path_added:
                 lines.append("CLI-MIGRATE-PATH added .local\\bin to the User "
                              "PATH")
+            if detail:
+                lines.append(f"CLI-MIGRATE-NOTE {detail}")
             return lines
         return [f"CLI-MIGRATE-FAIL {detail}"]
     if action == "pause":

@@ -271,13 +271,20 @@ def resolve_claude() -> str:
     Only the PATH lookup is cached (`_claude_on_path`). The native check runs
     every time, so a migration is seen on the next call even before the
     install path calls `forget_claude()`.
+
+    A native file a migration refused (older than the install it replaced,
+    or no readable version) is skipped while it is unchanged
+    (`reject_native_claude`), so AI Hive keeps launching the install it had
+    instead of the build the panel said it did not adopt.
     """
-    native = os.path.join(os.environ.get("USERPROFILE")
-                          or os.path.expanduser("~"),
-                          ".local", "bin", "claude.exe")
-    if os.path.isfile(native):
+    native = native_claude_path()
+    rejected = os.path.isfile(native) and native_claude_rejected(native)
+    if os.path.isfile(native) and not rejected:
         return native
     found = _claude_on_path()
+    if found and rejected and _same_file_path(found, native):
+        # .local\bin can come first on PATH: look past it
+        found = _claude_on_path_except(native)
     if found:
         return found
     guess = os.path.join(
@@ -285,7 +292,137 @@ def resolve_claude() -> str:
         r"Microsoft\WinGet\Packages"
         r"\Anthropic.ClaudeCode_Microsoft.Winget.Source_8wekyb3d8bbwe"
         r"\claude.exe")
-    return guess if os.path.isfile(guess) else "claude.exe"
+    if os.path.isfile(guess):
+        return guess
+    # The refused build is the only Claude Code there is. Name it rather
+    # than a bare "claude.exe", which would find the same file through PATH.
+    return native if rejected else "claude.exe"
+
+
+def native_claude_path() -> str:
+    """Where Anthropic's native installer puts the Claude Code launcher."""
+    return os.path.join(os.environ.get("USERPROFILE")
+                        or os.path.expanduser("~"),
+                        ".local", "bin", "claude.exe")
+
+
+def _same_file_path(a: str, b: str) -> bool:
+    """One file, however it is spelled or reached (a junction or symlink on
+    PATH leads to the same file)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return (os.path.normcase(os.path.abspath(a))
+                == os.path.normcase(os.path.abspath(b)))
+
+
+def _rejected_native_record_path() -> str:
+    """AI Hive's own record of the native build a migration refused. Kept
+    in AI Hive's folder, never next to the binary: the native installer and
+    its updater own `.local\\bin`. "" when there is no LOCALAPPDATA."""
+    base = os.environ.get("LOCALAPPDATA", "")
+    return os.path.join(base, "AIHive", "rejected_native_claude.json") if base else ""
+
+
+def _file_fingerprint(path: str) -> dict | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return {"path": os.path.normcase(os.path.abspath(path)),
+            "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+# the refusal this process made, so it holds even when the record file
+# could not be written (that only costs the next launch), and the build a
+# migration verified, which overrides a record that could not be deleted
+_REJECTED_NATIVE: dict | None = None
+_VERIFIED_NATIVE: dict | None = None
+
+
+def _same_fingerprint(rec, fp: dict) -> bool:
+    return (isinstance(rec, dict) and rec.get("path") == fp["path"]
+            and rec.get("size") == fp["size"]
+            and rec.get("mtime_ns") == fp["mtime_ns"])
+
+
+def native_claude_fingerprint(path: str) -> dict | None:
+    """The file identity a refusal or verification is recorded against.
+    Taken BEFORE the version probe, so a file replaced meanwhile is not
+    judged by the build that was probed."""
+    return _file_fingerprint(path)
+
+
+def reject_native_claude(path: str, version: str = "",
+                         probed: dict | None = None) -> bool:
+    """Record `path` as a native build a migration refused, so
+    `resolve_claude` skips it until the file changes or a later migration
+    verifies. This process skips it either way; False when the record for
+    later launches could not be written. With `probed` (the fingerprint
+    taken before the probe), a file replaced since is left alone: it is not
+    the build that was refused."""
+    global _REJECTED_NATIVE, _VERIFIED_NATIVE
+    record = _rejected_native_record_path()
+    fp = _file_fingerprint(path)
+    if fp is None:
+        return False
+    if probed is not None and not _same_fingerprint(probed, fp):
+        return True
+    fp["version"] = version or ""
+    _REJECTED_NATIVE = dict(fp)
+    _VERIFIED_NATIVE = None
+    if not record:
+        return False
+    tmp = record + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(record), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(fp, fh)
+        os.replace(tmp, record)
+    except OSError:
+        return False
+    return True
+
+
+def clear_rejected_native_claude(path: str = "",
+                                 probed: dict | None = None) -> bool:
+    """A migration verified the native build at `path`: stop skipping it.
+    This process stops either way; False when the saved refusal could not
+    be removed, so a later launch may still skip the file. With `probed`,
+    only the build that was probed counts as verified."""
+    global _REJECTED_NATIVE, _VERIFIED_NATIVE
+    _REJECTED_NATIVE = None
+    fp = _file_fingerprint(path) if path else None
+    if fp is not None and probed is not None and not _same_fingerprint(probed, fp):
+        fp = None
+    _VERIFIED_NATIVE = fp
+    record = _rejected_native_record_path()
+    if record:
+        try:
+            os.remove(record)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+    return True
+
+
+def native_claude_rejected(path: str) -> bool:
+    """True when `path` is, byte for byte as far as size and mtime tell,
+    the native build a migration refused. A file the native updater has
+    replaced since is a new candidate."""
+    fp = _file_fingerprint(path)
+    if fp is None or _same_fingerprint(_VERIFIED_NATIVE, fp):
+        return False
+    records = [_REJECTED_NATIVE]
+    record = _rejected_native_record_path()
+    if record:
+        try:
+            with open(record, "r", encoding="utf-8") as fh:
+                records.append(json.load(fh))
+        except (OSError, ValueError):
+            pass
+    return any(_same_fingerprint(rec, fp) for rec in records)
 
 
 def _claude_on_path() -> str:
@@ -299,6 +436,24 @@ def _claude_on_path() -> str:
     found = shutil.which("claude") or ""
     _CLAUDE_ON_PATH = (searched, found)
     return found
+
+
+def _claude_on_path_except(avoid: str) -> str:
+    """The first claude on PATH that is not `avoid`, "" when there is none.
+    Every PATHEXT extension in a folder is tried, so a claude.cmd beside the
+    avoided claude.exe is found. Uncached: only a refused native build that
+    PATH lists first needs it."""
+    exts = [e for e in os.environ.get("PATHEXT", ".EXE;.CMD;.BAT").split(";")
+            if e]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        d = d.strip().strip('"')
+        if not d:
+            continue
+        for ext in exts:
+            hit = os.path.join(d, "claude" + ext.lower())
+            if os.path.isfile(hit) and not _same_file_path(hit, avoid):
+                return hit
+    return ""
 
 
 def forget_claude() -> None:

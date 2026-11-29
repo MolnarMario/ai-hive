@@ -126,6 +126,129 @@ def test_winjob_process_ids_and_kill():
         job.close()
 
 
+def test_winjob_assign_failure_is_reported():
+    """A child that Windows won't put in its Job Object still runs (the
+    degraded start is kept), but the failure is audited as JOB-ASSIGN-FAIL
+    with the pid and GetLastError, and the card says crash cleanup is off:
+    a system line in a line-mode card, a header mark in a pty one. Both
+    worker types. A child that already exited is reported too (it may have
+    left descendants outside the job), marked exited=1. Windows-only."""
+    if sys.platform != "win32":
+        skip('winjob assign fail', 'non-Windows: job objects are Windows-only')
+        return
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+    from app import process_worker
+    from app.process_worker import (CREATE_NO_WINDOW, AgentKind, AgentSpec,
+                                    WinJob, job_assign_failed_matters)
+    from app.pty_worker import HAS_CONPTY
+    from app.terminal_agent import TerminalAgent
+    from app.widgets.terminal_card import TerminalCard
+
+    app = QApplication.instance() or QApplication([])
+
+    def wait_until(pred, timeout_ms=15000):
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline and not pred():
+            loop = QEventLoop()
+            QTimer.singleShot(50, loop.quit)
+            loop.exec()
+        return pred()
+
+    # the real primitive first: a child that already ended fails the assign,
+    # says it exited, and is still reported
+    p = subprocess.Popen([sys.executable, "-c", "pass"],
+                         creationflags=CREATE_NO_WINDOW)
+    p.wait(timeout=10)
+    job = WinJob()
+    try:
+        check("job assign fail: an exited child can't join the job",
+              not job.assign(p.pid))
+        check("job assign fail: ...says it exited, and is still reported",
+              job.child_exited and job_assign_failed_matters(job),
+              (job.child_exited, job.last_error))
+    finally:
+        job.close()
+    # ...even one whose exit code, 259, is STILL_ACTIVE's
+    p = subprocess.Popen([sys.executable, "-c", "raise SystemExit(259)"],
+                         creationflags=CREATE_NO_WINDOW)
+    p.wait(timeout=10)
+    job = WinJob()
+    try:
+        check("job assign fail: a child that exited with code 259 reads "
+              "as exited, not as STILL_ACTIVE",
+              p.returncode == 259 and not job.assign(p.pid)
+              and job.child_exited, (p.returncode, job.child_exited))
+    finally:
+        job.close()
+
+    real_assign = WinJob.assign
+
+    def failing_assign(self, pid):
+        self.last_error = 5    # ERROR_ACCESS_DENIED
+        self.child_exited = False
+        return False
+
+    WinJob.assign = failing_assign
+    try:
+        for pty in (False, True):
+            label = "pty" if pty else "piped"
+            if pty and not HAS_CONPTY:
+                skip(f"job assign fail: {label}", "pywinpty not installed")
+                continue
+            spec = AgentSpec(kind=AgentKind.CUSTOM, name=f"JobFail{label}",
+                             program=sys.executable,
+                             args=["-c", "import time; time.sleep(30)"],
+                             cwd=SCRATCH_CWD, pty=pty)
+            agent = TerminalAgent(spec)
+            lines = []
+            agent.audit = lines.append
+            card = TerminalCard(agent)
+            card.show()
+            try:
+                agent.start()
+                check(f"job assign fail: the {label} agent still runs",
+                      wait_until(agent.is_running), agent.worker.state)
+                pid = agent.worker.pid()
+                check(f"job assign fail: {label} writes the audit line",
+                      wait_until(lambda: any(
+                          ln.startswith("JOB-ASSIGN-FAIL")
+                          and f"pid={pid}" in ln and "error=5" in ln
+                          and "exited=0" in ln
+                          and spec.name in ln for ln in lines), 5000), lines)
+                check(f"job assign fail: {label} logs a card notice",
+                      any("job object" in text for _s, text in agent.log),
+                      list(agent.log)[-3:])
+                check(f"job assign fail: {label} card shows the warning mark",
+                      agent.is_job_degraded() and card.job_mark.isVisible()
+                      and "crashes" in card.job_mark.toolTip())
+                # Stop still ends it: the taskkill fallback, never terminate()
+                agent.worker.kill()
+                check(f"job assign fail: {label} kill still ends the child",
+                      wait_until(lambda: not agent.is_running(), 10000))
+                WinJob.assign = real_assign
+                agent.start()
+                check(f"job assign fail: a {label} restart that joins its "
+                      "job clears the mark",
+                      wait_until(agent.is_running)
+                      and wait_until(lambda: not card.job_mark.isVisible(),
+                                     5000)
+                      and not agent.is_job_degraded())
+                WinJob.assign = failing_assign
+            finally:
+                WinJob.assign = failing_assign
+                agent.dispose()
+                wait_until(lambda: not agent.is_running(), 5000)
+                card.detach()
+                card.deleteLater()
+                agent.deleteLater()
+    finally:
+        WinJob.assign = real_assign
+    app.processEvents()
+    check("job assign fail: the patch is undone",
+          process_worker.WinJob.assign is real_assign)
+
+
 def test_bg_shell_workspace_stats():
     """poll_bg_shell()/workspace_stats()'s bg_shell count must: debounce a
     transient process blip (git/rg-style, never flags), never flag a BUSY
@@ -694,6 +817,25 @@ def test_bg_shell_extra_pids_and_kill_pid():
         process_worker_mod.process_image_path = orig_image
         agent.worker.pid = orig_pid
         agent.worker.kill_pid = orig_kill_pid
+
+
+def test_sandbox_drops_codex_home():
+    """The suite runs without the caller's CODEX_HOME. Set by whoever runs
+    the suite (a Codex card does), it pointed the app's Codex paths away
+    from the sandbox's ~/.codex that the fixtures write, and 8 checks
+    failed. real_profile() still hands it back for the e2e test."""
+    from . import harness
+    from app.transcripts import codex_home
+
+    check("sandbox: CODEX_HOME is one of the profile variables that "
+          "real_profile restores", "CODEX_HOME" in harness._PROFILE_VARS)
+    check("sandbox: the sandbox profile clears CODEX_HOME",
+          "CODEX_HOME" in harness._SANDBOX_PROFILE
+          and harness._SANDBOX_PROFILE["CODEX_HOME"] is None)
+    check("sandbox: Codex's folder resolves inside the sandbox home",
+          "CODEX_HOME" not in os.environ
+          and os.path.normcase(codex_home()) == os.path.normcase(
+              str(harness.SANDBOX_HOME / ".codex")), codex_home())
 
 
 def test_cli_tooling_classifier():
@@ -2002,3 +2144,36 @@ def test_windowless_console():
           same == "True", out)
     check("console: a second call leaves the console alone",
           again == "existing", out)
+
+
+def test_piped_worker_missing_cwd_fails():
+    """A piped (line-mode) spec whose folder is set but missing fails its
+    start with a message naming the folder. It used to start anyway with
+    no working directory, so the child ran in AI Hive's own folder."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import (AgentKind, ProcessWorker, WorkerState,
+                                    build_spec)
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-piped-cwd-"))
+    gone = tmp / "gone"
+    spec = build_spec(AgentKind.CMD, "Piped", cwd=str(gone), pty=False)
+    worker = ProcessWorker(spec)
+    worker._queued_lines.append("typed during a restart")
+    failures, started = [], []
+    worker.failed.connect(failures.append)
+    worker.started.connect(started.append)
+    worker.start()
+    app.processEvents()
+    check("piped-cwd: a missing folder fails the start",
+          worker.state is WorkerState.DEAD and len(failures) == 1, failures)
+    check("piped-cwd: ...naming the folder",
+          bool(failures) and str(gone) in failures[0], failures)
+    check("piped-cwd: lines queued for the failed start are dropped",
+          worker._queued_lines == [], worker._queued_lines)
+    check("piped-cwd: ...and no child ran anywhere",
+          started == [] and worker.process() is None and worker.pid() is None)
+    worker.dispose()
+    worker.deleteLater()
+    app.processEvents()
+    shutil.rmtree(tmp, ignore_errors=True)

@@ -20,12 +20,15 @@ from . import lanes
 from . import providers
 from . import session_hook
 from . import session_sync
+from . import terminal_agent
 from . import transcripts
 from .process_worker import AgentSpec
 from .pty_worker import HAS_CONPTY
 from .terminal_agent import AgentStatus, AssignmentState, TerminalAgent
 
 MAX_AGENTS_PER_WORKSPACE = 12
+# audit lines kept while no `audit` is wired yet (WorkspaceManager._audit)
+AUDIT_BACKLOG_CAP = 200
 # v7: the integration queue is gone, a workspace keeps only its integrator
 # (a v6 file's integration_queue and base_branch are dropped on load);
 # v6: the integration queue; v5: agent lanes (AgentSpec.lane); v4: sidebar
@@ -74,6 +77,48 @@ def _event_ts(rec: dict) -> float:
     it, and a reply stamp should read the hook's moment, not the poll's."""
     ts = rec.get("ts")
     return float(ts) if isinstance(ts, (int, float)) and ts > 0 else time.time()
+
+
+def _cli_folder(spec, cwd: str | None = None) -> str:
+    """The folder the agent's CLI works in: its cwd (`cwd` overrides the
+    spec's), or for Grok the last `--cwd` among its arguments (custom command
+    and extra args included), taken relative to the cwd."""
+    base = spec.cwd if cwd is None else cwd
+    folder = base
+    if spec.provider == "grok":
+        args = list(spec.args or [])
+        for i, arg in enumerate(args):
+            if arg == "--cwd" and i + 1 < len(args):
+                folder = os.path.join(base or "", args[i + 1])
+            elif arg.startswith("--cwd="):
+                folder = os.path.join(base or "", arg[len("--cwd="):])
+    return folder
+
+
+def _mate_folders(agent) -> set:
+    """Folder keys `agent` holds a conversation in. Once a child of it has
+    run this launch, that is the folder the child launched in, even if the
+    card's workspace moved since; otherwise where its spec points."""
+    launched = getattr(agent, "_launch_cwd", "")
+    if launched and (agent.is_running()
+                     or getattr(agent, "_started_this_run", False)):
+        key = _folder_key(_cli_folder(agent.spec, launched))
+    else:
+        key = _folder_key(_cli_folder(agent.spec))
+    return {key} if key else set()
+
+
+# How long after a Gemini card's child exits live sync keeps reconciling its
+# pin (only against conversations written before the exit).
+GEMINI_FINAL_SYNC_S = 60.0
+
+
+def _folder_key(cwd: str) -> str:
+    """`cwd` compared as a Windows folder: case, separators and a trailing
+    slash don't make it a different one. "" for no folder."""
+    if not cwd:
+        return ""
+    return os.path.normcase(os.path.normpath(os.path.abspath(cwd)))
 
 
 @dataclass
@@ -133,6 +178,13 @@ class WorkspaceManager(QObject):
         # `arm_agent`, and unset is a no-op so a bare manager (the tests build
         # many) never depends on it.
         self.audit = None
+        self._audit_backlog: list[str] = []     # lines from before `audit`
+        # agents whose board setup was skipped because the workspace folder
+        # was missing (_apply_coordination): retried when they start
+        self._coordination_pending: set[str] = set()
+        # ws id -> monotonic end of the last start-time board retry that
+        # found the folder away: agents starting in a row look once
+        self._board_missed: dict[str, float] = {}
         # optional (set by MainWindow): the folder render dumps go under
         # (app/render_dump.py). "" writes none, so a bare manager never does.
         self.render_dump_dir = ""
@@ -268,13 +320,17 @@ class WorkspaceManager(QObject):
             return
         old_path = ws.project_path
         ws.project_path = path
+        self._board_missed.pop(ws_id, None)     # a new folder: look at once
         ws.board = coordination.WorkspaceBoard(path)  # new folder, new board
         # keep existing agents pointed at the new folder + board: update the
         # cwd of agents that still followed the workspace (preserve custom
         # cwds), and re-inject coordination so Claude flags/system-prompt track
         # the new board. Takes effect on the next (re)start of each agent.
         for agent in ws.agents:
-            if agent.spec.cwd == old_path:
+            # the restore takes D:\Proj and d:/proj for one folder, so Change
+            # folder must too, or a held agent stays on the moved one
+            if not agent.spec.lane and lanes.same_path(agent.spec.cwd,
+                                                       old_path):
                 agent.spec.cwd = path
             self._apply_coordination(ws, agent)
         self.workspacePathChanged.emit(ws_id, path)
@@ -582,6 +638,8 @@ class WorkspaceManager(QObject):
         # nothing mutates it any more, so there is no signal to listen to.
         wid = ws.id
         agent.status_changed.connect(lambda *_: self._touch(wid))
+        agent.starting.connect(
+            lambda a=agent: self._coordinate_before_start(wid, a))
         agent.task_changed.connect(lambda *_: self._touch(wid))
         agent.assignment_changed.connect(lambda *_: self._touch(wid))
         agent.name_changed.connect(lambda *_: self._touch(wid))
@@ -591,6 +649,9 @@ class WorkspaceManager(QObject):
         # recovery (verify-before-resume) must never land on a peer's
         # conversation, so give the agent a live view of its folder-mates' pins
         agent._sibling_sessions = lambda a=agent: self.sibling_session_ids(a)
+        # ...and of the folder-mates themselves, for the resumes that open the
+        # folder's newest conversation (Grok's --continue, an unpinned Gemini)
+        agent._folder_mates = lambda a=agent: self.folder_mates(a)
         # so the agent can record WHY a limit banner on its screen did not
         # latch (see TerminalAgent._note_limit_skip). Routed through the
         # manager's own hook, so it is a no-op until MainWindow sets one.
@@ -830,6 +891,19 @@ class WorkspaceManager(QObject):
                 out.add(a.spec.session_id)
         return out
 
+    def folder_mates(self, agent: TerminalAgent) -> list:
+        """OTHER agents of this agent's provider whose cwd is the same
+        folder, across every workspace (a conversation on disk belongs to a
+        folder, not to a workspace). The folder is the one the CLI works
+        in, so a Grok `--cwd` in the card's arguments counts, and so does
+        the folder a child launched in before its workspace moved."""
+        key = _folder_key(_cli_folder(agent.spec))
+        if not key:
+            return []
+        return [a for a in self.all_agents()
+                if a is not agent and a.spec.provider == agent.spec.provider
+                and key in _mate_folders(a)]
+
     def refresh_ai_titles(self) -> None:
         """Pull each running Claude/Gemini agent's latest AI conversation title
         AND its context-window occupancy from the live transcript and adopt both
@@ -926,7 +1000,13 @@ class WorkspaceManager(QObject):
         changed = []
 
         # Gemini session sync (only for single-agent folders; multi-agent folders
-        # leave pinned IDs alone because filesystem correlation is ambiguous)
+        # leave pinned IDs alone because filesystem correlation is ambiguous).
+        # The folder count includes stopped cards, but only a RUNNING card is
+        # repinned (plus one last pass right after its run ends): a stopped
+        # card writes nothing, so a newer conversation in its folder is a
+        # Gemini outside AI Hive and its pin must survive. Candidates are
+        # conversations attributed to the folder (never one without metadata)
+        # and written during the card's run.
         gemini_agents = [a for a in self.all_agents() if a.spec.provider == "gemini"]
         g_groups = defaultdict(list)
         for a in gemini_agents:
@@ -936,8 +1016,41 @@ class WorkspaceManager(QObject):
             if len(g_group) != 1:
                 continue  # multi-agent folder: correlation is unsafe
             a = g_group[0]
+            # Restart stamps _session_started after the outgoing child began
+            # and has minted the fresh pin: that child's writes must not
+            # take it back while it stops (or if the new spawn fails)
+            replaced = a._session_started > a._run_started_at
+            ended = False
+            if a.is_running():
+                until = 0.0
+            elif replaced:
+                continue
+            elif a.status is AgentStatus.STOPPING:
+                # a child asked to stop is still writing: no cutoff yet
+                until = 0.0
+            elif (a._run_ended_at >= a._run_started_at > 0
+                  and time.time() - a._run_ended_at <= GEMINI_FINAL_SYNC_S):
+                # a while longer after the run ends, covering a conversation
+                # switch between the last tick and Stop and metadata Gemini
+                # writes late. The window still ends at the exit, so nothing
+                # written after it can win.
+                until = a._run_ended_at
+                ended = True
+            else:
+                continue
             exclude = self.sibling_session_ids(a)
-            live_sid = session_sync.get_gemini_live_session(a.spec.cwd, exclude=exclude)
+            live_sid, live_mt = session_sync.gemini_live_candidate(
+                a.spec.cwd, exclude=exclude, since=a._run_started_at,
+                until=until)
+            # the newest write this run already pinned: after the exit only
+            # something newer may move the pin, so another client touching
+            # the pinned chat later can't hand it back to an older one
+            pinned_mt = getattr(a, "_gemini_pin_mt", (0.0, 0.0))
+            pinned_mt = pinned_mt[1] if pinned_mt[0] == a._run_started_at else 0.0
+            if ended and live_sid and live_mt <= pinned_mt:
+                continue
+            if live_sid:
+                a._gemini_pin_mt = (a._run_started_at, max(live_mt, pinned_mt))
             if live_sid and live_sid != a.spec.session_id:
                 changed.append((a.id, a.spec.session_id, live_sid))
                 a.spec.session_id = live_sid
@@ -1031,7 +1144,8 @@ class WorkspaceManager(QObject):
             return False
         return True
 
-    def _apply_coordination(self, ws: Workspace, agent: TerminalAgent) -> None:
+    def _apply_coordination(self, ws: Workspace, agent: TerminalAgent,
+                            folder_ok: bool = True) -> None:
         """Give AI agents access to the shared workspace board (peer
         awareness) via --add-dir; Claude additionally gets the board etiquette
         appended to its system prompt (agy has no system-prompt flag — Gemini
@@ -1044,15 +1158,32 @@ class WorkspaceManager(QObject):
             if agent.spec.lane and ws.board is not None:
                 # the text only names the roster's path, so a board folder
                 # that can't be created now must not cost the lane its rules
-                ws.board.ensure()
+                # (and one the restore found away is not probed again)
+                if folder_ok:
+                    ws.board.ensure()
                 agent.spec.system_prompt = coordination.system_prompt_text(
                     ws.name, agent.spec.name, ws.board.path,
                     lane=agent.spec.lane, aware=True, provider="openai")
             return
         if agent.spec.provider not in ("claude", "gemini") or ws.board is None:
             return
-        if not ws.board.ensure():  # project dir missing / read-only
+        # project folder missing or read-only: ensure() never creates it, or
+        # a renamed or unmounted folder would come back empty and pass for it
+        # `folder_ok` False: the restore already found the folder missing,
+        # and asking again per agent costs a timeout each on a dead share
+        if not folder_ok or not ws.board.ensure():
+            self._coordination_pending.add(agent.id)    # retried at start
+            if agent.spec.provider == "claude" and agent.spec.lane:
+                # the lane's rules (review, "Task done") only name the
+                # roster's path: a lane whose workspace folder is away must
+                # not start without them. The board itself waits.
+                agent.spec.system_prompt = coordination.system_prompt_text(
+                    ws.name, agent.spec.name, ws.board.path,
+                    lane=agent.spec.lane, aware=True,
+                    integrator=bool(ws.integrator_uid
+                                    and ws.integrator_uid == agent.spec.uid))
             return
+        self._coordination_pending.discard(agent.id)
         agent.spec.extra_dirs = [ws.board.dir]
         if agent.spec.provider == "claude":
             # every Claude agent gets the peer-etiquette prompt: read the board
@@ -1066,7 +1197,27 @@ class WorkspaceManager(QObject):
                 integrator=bool(ws.integrator_uid
                                 and ws.integrator_uid == agent.spec.uid))
 
-    def _recompute(self, ws_id: str) -> None:
+    def _coordinate_before_start(self, ws_id: str,
+                                 agent: TerminalAgent) -> None:
+        """An agent is starting: give it the board `_apply_coordination`
+        skipped while the workspace folder was away (ws.board.ensure() fails
+        on a missing project folder). Its own folder may never have been."""
+        if agent.id not in self._coordination_pending:
+            return
+        ws = self.workspace(ws_id)
+        if ws is None or agent not in ws.agents:
+            return
+        missed = self._board_missed.get(ws_id)
+        if (missed is not None and time.monotonic() - missed
+                < terminal_agent.FOLDER_RECHECK_S):
+            return
+        self._apply_coordination(ws, agent)
+        if agent.id in self._coordination_pending:
+            self._board_missed[ws_id] = time.monotonic()
+        else:
+            self._board_missed.pop(ws_id, None)
+
+    def _recompute(self, ws_id: str, folder_ok: bool = True) -> None:
         ws = self.workspace(ws_id)
         if ws is None:
             return
@@ -1075,8 +1226,11 @@ class WorkspaceManager(QObject):
         # Best-effort by definition: NO board problem (encoding, locks,
         # permissions) may ever propagate — _recompute runs during session
         # load, and an exception here once killed the app at startup.
+        # `folder_ok` False: the restore already found the project folder
+        # missing, and each look at an offline share can block for seconds
+        # before the window is up; the next recompute writes the roster.
         board = ws.board
-        if board is not None and (
+        if board is not None and folder_ok and (
                 os.path.isfile(board.path)
                 or any(a.spec.provider in ("claude", "gemini")
                        for a in ws.agents)):
@@ -1094,10 +1248,14 @@ class WorkspaceManager(QObject):
         # User-created agents persist their live running state as before. One
         # the launch queue has not started yet was running, and still is. So
         # is one asleep: the next launch decides whether it stays asleep
-        # (MainWindow.autostart_active_workspace).
+        # (MainWindow.autostart_active_workspace). So is one the restore
+        # held (its folder missing, its lane being repaired) and that has not
+        # started since: a save while a drive is away must not turn its
+        # autostart off for good.
         return {**a.spec.to_dict(),
                 "running": (a.is_running() or a.start_queued()
                             or a.is_asleep()
+                            or (a.autostart_on_restore and a.restore_held())
                             or (a.auto_created and a.autostart_on_restore)),
                 # both additive and read with a default, like "lanes": a
                 # file without them only means no agent sleeps at the next
@@ -1105,7 +1263,10 @@ class WorkspaceManager(QObject):
                 # (_wire_agent), and the minute rounding keeps a working
                 # agent from rewriting the file on every heartbeat.
                 "last_active": a.last_active_at() // 60 * 60,
-                "asleep": a.is_asleep(),
+                # a restore hold wakes the card to show why it is held, but
+                # an agent that was asleep stays asleep for the next launch
+                "asleep": a.is_asleep() or (a.restore_held()
+                                            and a.restored_asleep),
                 "task": a.current_task,
                 "assignment": a.assignment.value,
                 # messages the user deferred (app/scheduled_send). Only the
@@ -1209,12 +1370,22 @@ class WorkspaceManager(QObject):
 
     def _audit(self, message: str) -> None:
         """Best-effort line into session.log; forensics must never break the
-        save they observe (the same rule `MainWindow._limit_audit` follows)."""
+        save they observe (the same rule `MainWindow._limit_audit` follows).
+        A line from before the window wired `audit` (the session restore runs
+        first) waits in a short backlog for `flush_audit`."""
         try:
             if self.audit is not None:
                 self.audit(message)
+            elif len(self._audit_backlog) < AUDIT_BACKLOG_CAP:
+                self._audit_backlog.append(message)
         except Exception:
             pass
+
+    def flush_audit(self) -> None:
+        """Write the lines `_audit` kept while no `audit` was wired."""
+        backlog, self._audit_backlog = self._audit_backlog, []
+        for message in backlog:
+            self._audit(message)
 
     def _render_dump(self, agent, payload: dict) -> str:
         """Save one render dump for `agent` (app/render_dump.py). The path,
@@ -1263,9 +1434,21 @@ class WorkspaceManager(QObject):
         # ...and the integrator in v6
         with_integrator = data.get("version", 1) >= INTEGRATOR_SESSION_VERSION
         for wd in data.get("workspaces", []):
+            # a configured folder is kept even when it is missing right now
+            # (a drive that mounts late, a folder renamed or moved): swapping
+            # it for ~ was saved on the next save and redirected the
+            # workspace for good. Only a path never set gets the default.
             path = wd.get("project_path", "")
-            if not path or not os.path.isdir(path):
+            if not isinstance(path, str) or not path:
                 path = os.path.expanduser("~")
+            # ONE look per workspace: on an offline network share each look
+            # can take seconds, and the window is not up yet. Agents in the
+            # workspace folder and their board setup reuse it.
+            here = os.path.isdir(path)
+
+            def present(folder, path=path, here=here):
+                return (here if lanes.same_path(folder, path)
+                        else os.path.isdir(folder))
             ws = Workspace(id=wd.get("id") or uuid.uuid4().hex,
                            name=wd.get("name", "Workspace"),
                            project_path=path,
@@ -1283,17 +1466,36 @@ class WorkspaceManager(QObject):
                     continue
                 if not with_lanes:
                     spec.lane = {}
-                # a laned agent's folder is never swapped for the workspace
-                # folder: its conversation and its work belong to the lane.
-                # A missing lane is repaired at the same path before it starts.
-                lane_missing = bool(spec.lane) and not os.path.isdir(spec.cwd)
-                if not lane_missing:
-                    spec.cwd = (spec.cwd if os.path.isdir(spec.cwd)
-                                else ws.project_path)
+                if not spec.cwd:
+                    # a laned agent's default is its lane, never the
+                    # workspace checkout
+                    spec.cwd = spec.lane.get("root") or ws.project_path
+                # No folder is ever swapped for another one. A laned agent's
+                # conversation and work belong to its lane: a missing lane,
+                # or a folder at the lane path that is not a checkout of the
+                # lane's repository, is repaired at the same path before it
+                # starts (repair refuses a foreign one). Any other missing
+                # folder holds the start until it is back. The check reads
+                # files only (no git on the GUI thread).
+                hold = ""
+                if spec.lane and not present(spec.cwd):
+                    hold = "lane-missing"
+                elif spec.lane and not lanes.lane_folder_matches(spec.lane):
+                    hold = "lane-foreign"
+                elif not spec.lane and not present(spec.cwd):
+                    hold = "folder"
                 agent = TerminalAgent(spec, parent=self)
-                if lane_missing:
-                    agent.hold_start("[restoring this agent's lane folder...]")
+                if hold == "folder":
+                    agent.hold_for_missing_folder()
+                elif hold:
+                    agent.hold_at_restore(
+                        "[restoring this agent's lane folder...]"
+                        if hold == "lane-missing"
+                        else "[checking this agent's lane folder...]")
                     self._lane_repairs.append((ws.id, agent.id))
+                if hold:
+                    self._audit(f"RESTORE-HOLD {hold} agent={spec.name!r} "
+                                f"cwd={spec.cwd}")
                 agent.current_task = td.get("task", "")
                 agent.restore_scheduled(td.get("scheduled") or [])
                 agent.auto_created = bool(td.get("auto_created", False))
@@ -1302,6 +1504,11 @@ class WorkspaceManager(QObject):
                 # sit on the card for good: every agent restores IDLE
                 agent.assignment = AssignmentState.IDLE
                 agent.autostart_on_restore = bool(td.get("running", False))
+                if hold == "folder":
+                    # a line-mode card has no banner, and the autostart's
+                    # start, inside the recheck interval, adds no line: the
+                    # reason goes on the card now
+                    agent.notice(agent.start_hold())
                 agent.restore_last_active(td.get("last_active"))
                 agent.restored_asleep = td.get("asleep") is True
                 # Codex owns its transcript and thread id. Restore the saved
@@ -1323,12 +1530,12 @@ class WorkspaceManager(QObject):
                         spec.resume = True
                 ws.agents.append(agent)
                 self._wire_agent(ws, agent)
-                self._apply_coordination(ws, agent)
+                self._apply_coordination(ws, agent, folder_ok=here)
                 self.terminalAdded.emit(ws.id, agent)
             if with_integrator:
                 self._restore_integrator(ws, wd)
             self.terminalCountChanged.emit(ws.id, len(ws.agents))
-            self._recompute(ws.id)
+            self._recompute(ws.id, folder_ok=here)
         # restore the sidebar layout (order + categories); absent on <v4 -> all
         # workspaces stay uncategorized in load order (normalize appends them)
         sidebar = data.get("sidebar")

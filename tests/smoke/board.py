@@ -10,6 +10,13 @@ from pathlib import Path
 from .harness import SCRATCH_CWD, check
 
 
+def _project(folder) -> str:
+    """A project folder for a board: WorkspaceBoard.ensure() never creates
+    the project folder itself, only `.aihive` inside it."""
+    os.makedirs(folder, exist_ok=True)
+    return str(folder)
+
+
 def _entries(path) -> list[str]:
     """The top-level log entries in a board or archive file, decoded strictly
     so a file that isn't valid UTF-8 fails the test."""
@@ -51,7 +58,7 @@ def test_board_rotation():
         return f"note {i:03d}"
 
     # --- fills up, then rotates one entry per append ---
-    board = co.WorkspaceBoard(str(tmp / "ws"))
+    board = co.WorkspaceBoard(_project(tmp / "ws"))
     board.append_activity("A1", "mojibake \udc81 survives the archive")
     for i in range(1, keep):
         board.append_activity("A1", note(i))
@@ -106,7 +113,7 @@ def test_board_rotation():
           == [note(total - 2), note(total - 1)], board.read_log_tail(2))
 
     # --- a board from before rotation: cut down on its next append ---
-    legacy = co.WorkspaceBoard(str(tmp / "legacy"))
+    legacy = co.WorkspaceBoard(_project(tmp / "legacy"))
     os.makedirs(legacy.dir)
     old = (["- [Agent 2] 2026-07-06 11:42 old 000",
             "  written by hand, continued on a second line",
@@ -141,14 +148,14 @@ def test_board_rotation():
           == lines + 1 + 1 + header_lines,   # the entry, the note, the header
           (_line_count(legacy.path, legacy.archive_path), lines))
 
-    scaffolded = co.WorkspaceBoard(str(tmp / "scaffold"))
+    scaffolded = co.WorkspaceBoard(_project(tmp / "scaffold"))
     scaffolded.ensure()
     check("board-rotate: a new board says to read the archive only if needed",
           "only if you need history"
           in Path(scaffolded.path).read_text(encoding="utf-8"))
 
     # --- an archive that can't be written skips the rotation, not the note ---
-    blocked = co.WorkspaceBoard(str(tmp / "blocked"))
+    blocked = co.WorkspaceBoard(_project(tmp / "blocked"))
     for i in range(keep):
         blocked.append_activity("A1", note(i))
     os.makedirs(blocked.archive_path)   # a folder where the file should go
@@ -159,7 +166,7 @@ def test_board_rotation():
           and _message(on_board[-1]) == "still logged", (ok, len(on_board)))
 
     # --- a board write that fails after the archive append rolls it back ---
-    rb = co.WorkspaceBoard(str(tmp / "rollback"))
+    rb = co.WorkspaceBoard(_project(tmp / "rollback"))
     for i in range(keep):
         rb.append_activity("A1", note(i))
     board_bytes = Path(rb.path).read_bytes()
@@ -186,7 +193,7 @@ def test_board_rotation():
 
     # --- the log_activity tool rotates through the same serialized append ---
     mgr = WorkspaceManager()
-    ws = mgr.create_workspace("Rotate", project_path=str(tmp / "bridge"))
+    ws = mgr.create_workspace("Rotate", project_path=_project(tmp / "bridge"))
     bridge = OrchestratorBridge(mgr, str(tmp / "appdata"),
                                 active_ws=lambda: ws.id)
     for i in range(keep + 2):
@@ -200,6 +207,144 @@ def test_board_rotation():
           os.path.dirname(ws.board.archive_path) == ws.board.dir)
     mgr.remove_workspace(ws.id)
 
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_board_pipe_rejects_bad_frames():
+    """The board pipe runs on the GUI thread, so a line over
+    _MAX_REQUEST_BYTES is dropped unread (never handed to json.loads) and
+    its connection aborted, the same as an oversized fragment. Valid JSON in
+    the wrong shape (not an object, a non-string op or ws, non-object args)
+    gets a `bad_args` reply instead of an exception in the slot. A normal
+    log_activity still lands on its own workspace's board."""
+    import json
+    from PySide6.QtWidgets import QApplication
+    from app import orchestrator_bridge as ob
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-pipe-"))
+
+    class _Bytes:
+        def __init__(self, data):
+            self._data = data
+
+        def data(self):
+            return self._data
+
+    class FakeSock:
+        def __init__(self):
+            self.inbox = b""
+            self.sent = b""
+            self.aborted = False
+
+        def readAll(self):
+            data, self.inbox = self.inbox, b""
+            return _Bytes(data)
+
+        def write(self, data):
+            self.sent += data
+
+        def flush(self):
+            pass
+
+        def abort(self):
+            self.aborted = True
+
+        def replies(self):
+            return [json.loads(ln) for ln in self.sent.splitlines() if ln]
+
+    mgr = WorkspaceManager()
+    ws_a = mgr.create_workspace("PipeA", project_path=_project(tmp / "a"))
+    ws_b = mgr.create_workspace("PipeB", project_path=_project(tmp / "b"))
+    bridge = ob.OrchestratorBridge(mgr, str(tmp / "appdata"),
+                                   active_ws=lambda: ws_a.id)
+
+    def feed(raw: bytes) -> FakeSock:
+        sock = FakeSock()
+        bridge._buffers[sock] = bytearray()
+        sock.inbox = raw
+        bridge._on_ready(sock)
+        return sock
+
+    decoded = []
+    real_loads = ob.json.loads
+
+    def counting_loads(s, *a, **kw):
+        decoded.append(len(s))
+        return real_loads(s, *a, **kw)
+
+    ob.json.loads = counting_loads
+    try:
+        big = (b'{"id": 1, "op": "log_activity", "args": {"message": "'
+               + b"x" * (ob._MAX_REQUEST_BYTES + 10) + b'"}}\n'
+               + b'{"id": 2, "op": "nope"}\n')
+        sock = feed(big)
+        check("board pipe: an oversized complete line is never decoded",
+              decoded == [], decoded)
+        check("board pipe: ...its connection is aborted and forgotten, "
+              "with no reply and nothing after it handled",
+              sock.aborted and sock not in bridge._buffers
+              and sock.sent == b"", (sock.aborted, sock.sent[:80]))
+
+        sock = feed(b"x" * (ob._MAX_REQUEST_BYTES + 10))
+        check("board pipe: an oversized fragment is still dropped unread",
+              sock.aborted and decoded == [], decoded)
+    finally:
+        ob.json.loads = real_loads
+
+    for raw, what in ((b'[]', "a JSON array"), (b'"x"', "a JSON string"),
+                      (b'1', "a JSON number"),
+                      (b'{"id": 7, "op": "log_activity", "args": "hi"}',
+                       "string args"),
+                      (b'{"id": 8, "op": "log_activity", "args": []}',
+                       "array args"),
+                      (b'{"id": 9, "op": 3}', "a non-string op"),
+                      (b'{"id": 10, "op": "log_activity", "ws": ["a"], '
+                       b'"args": {"message": "m"}}', "a non-string ws"),
+                      (b'{"id": 11, "op": "log_activity", '
+                       b'"args": {"message": 5}}', "a non-string message"),
+                      (b'{"id": 12, "op": "log_activity", "ws": null, '
+                       b'"args": {"message": "m"}}',
+                       "a null ws (never the active board)"),
+                      (b'{"id": 13, "op": "log_activity", "args": null}',
+                       "null args"),
+                      (b'{"id": 14, "op": "log_activity", '
+                       b'"args": {"agent": false, "message": "m"}}',
+                       "a false agent name (never the default name)"),
+                      (b'{"id": 15, "op": "log_activity", '
+                       b'"args": {"name": 0, "message": "m"}}',
+                       "a zero legacy name")):
+        sock = feed(raw + b"\n")
+        rs = sock.replies()
+        check(f"board pipe: {what} gets a bad_args reply",
+              len(rs) == 1 and rs[0].get("ok") is False
+              and rs[0]["error"]["code"] == "bad_args"
+              and not sock.aborted, rs)
+    check("board pipe: a reply keeps the request id when there is one",
+          feed(b'{"id": 7, "op": "log_activity", "args": "hi"}\n')
+          .replies()[0].get("id") == 7)
+    check("board pipe: nothing malformed reached a board",
+          not any("m" == _message(e) for e in _entries(ws_a.board.path)))
+
+    sock = feed(json.dumps({"id": 3, "op": "log_activity", "ws": ws_b.id,
+                            "args": {"agent": "P1", "message": "to b"}})
+                .encode() + b"\n"
+                + json.dumps({"id": 4, "op": "log_activity",
+                              "args": {"agent": "P1", "message": "to a"}})
+                .encode() + b"\n")
+    rs = sock.replies()
+    check("board pipe: well-formed log_activity calls are answered ok",
+          [(r["id"], r["ok"]) for r in rs] == [(3, True), (4, True)], rs)
+    check("board pipe: a note lands on its bound workspace's board",
+          [_message(e) for e in _entries(ws_b.board.path)] == ["to b"],
+          _entries(ws_b.board.path))
+    check("board pipe: a legacy note (no ws) lands on the active board",
+          [_message(e) for e in _entries(ws_a.board.path)] == ["to a"],
+          _entries(ws_a.board.path))
+
+    mgr.remove_workspace(ws_a.id)
+    mgr.remove_workspace(ws_b.id)
     shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -345,7 +490,7 @@ def test_board_survives_hand_edits():
              "status": "idle", "task": "roster is back"}]
 
     # --- roster markers removed, five entries in the log ---
-    board = co.WorkspaceBoard(str(tmp / "nomarkers"))
+    board = co.WorkspaceBoard(_project(tmp / "nomarkers"))
     os.makedirs(board.dir)
     entries = [f"- [Agent 2] 2026-10-01 10:0{i} kept entry {i}"
                for i in range(5)]
@@ -368,7 +513,7 @@ def test_board_survives_hand_edits():
           and _message(_entries(board.path)[-1]) == "after the repair")
 
     # --- a lone marker left behind does not pair with the new roster ---
-    lone = co.WorkspaceBoard(str(tmp / "lone"))
+    lone = co.WorkspaceBoard(_project(tmp / "lone"))
     os.makedirs(lone.dir)
     Path(lone.path).write_text(
         f"{title}\n\n## Activity log\n\n{entries[0]}\n{co.ROSTER_END}\n"
@@ -382,7 +527,7 @@ def test_board_survives_hand_edits():
           and body.index(co.ROSTER_END) < body.index(co.LOG_HEADER), body)
 
     # --- the log heading removed: a fresh one goes at the end ---
-    nohead = co.WorkspaceBoard(str(tmp / "noheading"))
+    nohead = co.WorkspaceBoard(_project(tmp / "noheading"))
     os.makedirs(nohead.dir)
     original = (f"{title}\n\n{co.ROSTER_BEGIN}\n## Agents\n{co.ROSTER_END}\n\n"
                 "notes an agent wrote by hand\n"
@@ -397,4 +542,62 @@ def test_board_survives_hand_edits():
           tail.startswith("\n" + co.LOG_HEADER + "\n- [A1] ")
           and tail.rstrip("\n").endswith("after the heading was lost"), tail)
 
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_board_never_creates_the_project_folder():
+    """ensure() on a missing project folder returns False and creates
+    nothing: a makedirs there brought a renamed or unmounted folder back as
+    an empty one, and agents started in it. A present folder gets only its
+    `.aihive`, and the lane index and notices never create the folder
+    either."""
+    from app import coordination as co
+    from app import session_hook
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-board-missing-"))
+    gone = tmp / "renamed-away"
+    board = co.WorkspaceBoard(str(gone))
+    check("board-missing: ensure() on a missing project folder is False",
+          board.ensure() is False)
+    check("board-missing: ...and creates nothing", not gone.exists())
+    check("board-missing: the roster write fails rather than recreate it",
+          board.update_roster([]) is False and not gone.exists())
+    check("board-missing: so does an activity line",
+          not board.append_activity("A1", "hello") and not gone.exists())
+    for what, write in (
+            ("lanes index", lambda: session_hook.write_lanes_index(
+                os.path.join(board.dir, "lanes.json"), {"enabled": True})),
+            ("lane notice", lambda: session_hook.append_notice(
+                os.path.join(board.dir, "notices", "u.jsonl"), "k", "t"))):
+        try:
+            write()
+            raised = False
+        except OSError:
+            raised = True
+        check(f"board-missing: a {what} write raises OSError and creates "
+              f"nothing", raised and not gone.exists())
+    gone.mkdir()
+    Path(board.dir).write_text("not a folder")
+    check("board-missing: a file where .aihive goes fails ensure()",
+          board.ensure() is False)
+    os.remove(board.dir)
+    check("board-missing: once the folder is back ensure() makes .aihive",
+          board.ensure() and os.path.isfile(board.path))
+    session_hook.append_notice(os.path.join(board.dir, "notices", "u.jsonl"),
+                               "k", "t")
+    check("board-missing: ...and a notice gets its folder inside it",
+          os.path.isfile(os.path.join(board.dir, "notices", "u.jsonl")))
+    # a project folder that denies creating entries: mkdir raises
+    # PermissionError there even when .aihive already exists
+    real_mkdir = co.os.mkdir
+
+    def denied(*_a, **_k):
+        raise PermissionError(13, "Access is denied")
+    co.os.mkdir = denied
+    try:
+        reused = board.ensure()
+    finally:
+        co.os.mkdir = real_mkdir
+    check("board-missing: an existing .aihive is reused where the project "
+          "folder denies creating entries", reused is True)
     shutil.rmtree(tmp, ignore_errors=True)

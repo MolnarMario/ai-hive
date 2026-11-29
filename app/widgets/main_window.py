@@ -2710,6 +2710,24 @@ class AddTerminalDialog(QDialog):
         return specs
 
 
+# what unblocks an agent whose dropped Enter left typed text in its box
+# (TerminalAgent.typed_text_left): nudge refuses until a line is submitted
+LEFT_TEXT_HELP = ("Press Enter in its card to send that text, or clear it "
+                  "and press Enter.")
+
+
+def _sent_now(agent, mid: str, ok: bool) -> None:
+    """Send now's outcome. A module function, not a dialog method: the
+    dialog may be closed before the Enter goes."""
+    agent.set_scheduled_in_flight(mid, False)
+    if ok:
+        agent.mark_scheduled_sent(mid)
+    elif agent.typed_text_left():
+        agent.notice(f"[scheduled message NOT sent: its Enter could not go "
+                     f"in, so its text is left in the input box. "
+                     f"{LEFT_TEXT_HELP}]")
+
+
 class ScheduleMessageDialog(QDialog):
     """Compose a message now, choose when it is typed in.
 
@@ -2797,6 +2815,21 @@ class ScheduleMessageDialog(QDialog):
         self.clock_edit.textEdited.connect(lambda *_: self._on_time_edited(False))
         self._set_preset(self.PRESETS[0][1])
         self.refresh_pending()
+        # the list follows the queue while open: a Send now is done only
+        # when its Enter goes in, after the click (_sent_now)
+        agent.scheduled_changed.connect(self.refresh_pending)
+        agent.scheduled_flight_changed.connect(self.refresh_pending)
+
+    def done(self, r: int) -> None:
+        # the dialog outlives exec() (parented to the window), so a live
+        # connection would rebuild a hidden list on every queue change
+        for signal in (self.agent.scheduled_changed,
+                       self.agent.scheduled_flight_changed):
+            try:
+                signal.disconnect(self.refresh_pending)
+            except (RuntimeError, TypeError):
+                pass
+        super().done(r)
 
     # ------------------------------------------------------------ helpers ---
 
@@ -2868,12 +2901,16 @@ class ScheduleMessageDialog(QDialog):
 
     def _pending_row(self, msg):
         row = QHBoxLayout()
-        missed = msg.state == scheduled_send.MISSED
-        when = ("missed" if missed
+        missed = msg.state == scheduled_send.MISSED and not msg.in_flight
+        when = ("sending" if msg.in_flight else "missed" if missed
                 else scheduled_send.format_countdown(msg.seconds_left()))
         label = QLabel(f"{when}  {_snippet(msg.text, 60)}", self)
         label.setToolTip(f"{scheduled_send.format_clock(msg.due_ts)}\n{msg.text}")
         row.addWidget(label, 1)
+        if msg.in_flight:
+            # typed already, its Enter on the way: nothing left to edit or
+            # cancel (TerminalAgent.cancel_scheduled refuses it too)
+            return row
         edit = QToolButton(self)
         edit.setText("✏")
         edit.setToolTip("Edit this message or its time")
@@ -2928,10 +2965,20 @@ class ScheduleMessageDialog(QDialog):
         """Deliver a missed message immediately, on the user's say-so.
 
         Goes through `nudge` exactly as the timed path does, so this can never
-        become an assignment. A refusal (the agent is stopped) leaves the entry
-        alone so it is still there to try again."""
-        if self.agent.nudge(msg.text):
-            self.agent.mark_scheduled_sent(msg.id)
+        become an assignment. A refusal (the agent is stopped, or another
+        message is still going in) leaves the entry alone so it is still
+        there to try again. So does an Enter a restart dropped: the entry
+        goes only once its Enter was written (`_sent_now`)."""
+        agent, mid = self.agent, msg.id
+        if not msg.in_flight and agent.nudge(
+                msg.text, lambda ok: _sent_now(agent, mid, ok)):
+            agent.set_scheduled_in_flight(mid, True)
+        elif agent.typed_text_left():
+            QMessageBox.information(
+                self, "Not sent",
+                f"An earlier message's text is still in "
+                f"{agent.spec.name}'s input box, and nothing more is typed "
+                f"in after it. {LEFT_TEXT_HELP}")
         self.refresh_pending()
 
     # -------------------------------------------------------------- result ---
@@ -2944,6 +2991,21 @@ class ScheduleMessageDialog(QDialog):
         return text, self._due_ts
 
 
+# how long an idle lane's auto-refresh, refused for local files, waits
+# before it tries again with nothing else changed
+AUTO_REFRESH_HOLD_S = 300.0
+
+
+def _folder_id(path: str):
+    """(device, file id) of a folder, None when it can't be read: tells the
+    folder this code made from one put at the same path later."""
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
 def clone_default_branch(remote: str, destination: str) -> str:
     """Clone `remote`'s default branch into `destination`; return git's error
     text, or "" on success. A failed clone leaves no folder behind.
@@ -2952,21 +3014,113 @@ def clone_default_branch(remote: str, destination: str) -> str:
     so `main`, `master`, `trunk` or any other default name all work. Naming
     `main` here made every repo whose default is `master` fail with "Remote
     branch main not found". `--single-branch` still fetches only that branch.
+
+    The destination is created here first, with `os.mkdir`, which fails
+    when anything is already there; git then clones into that empty
+    folder. Cleaning up a failure deleted the destination before, so a
+    folder another process made there after the dialog's check (git then
+    refuses it as not empty) lost its files. Now a destination that
+    appeared is reported and left alone, and a failure only removes the
+    folder this call made, checked by its identity, not just its path.
+    Once git has written its `.git` there (its config names `remote` as
+    origin, which git writes before it fetches, so another process's `git
+    init` is not taken for it), all of it goes: git leaves a
+    partial clone behind when the checkout fails ("Clone succeeded, but
+    checkout failed": a path too long, a required filter) or when the
+    timeout kills it, and a folder left there would block every retry with
+    the same name. Without a `.git`, git wrote nothing (it refuses a folder
+    something else wrote into first, and cleans up its own early failures),
+    so the folder goes only while empty and anything in it stays. Git clones
+    straight to the real path, so config keyed to it (`includeIf
+    "gitdir:..."`: a URL rewrite, a credential helper, an LFS filter) and
+    the clone's hooks work as they always did. A staging folder renamed
+    into place broke all of those.
     """
+    destination = os.path.abspath(destination)
+    try:
+        os.mkdir(destination)
+    except FileExistsError:
+        return (f"{destination} appeared before the clone started, so the "
+                f"repository was not cloned there.")
+    except OSError as exc:
+        return f"Could not create {destination}: {exc}"
+    made = _folder_id(destination)
     error = ""
     try:
         result = subprocess.run(
             ["git", "clone", "--single-branch", remote, destination],
             capture_output=True, text=True, timeout=900,
+            # git writes UTF-8: the locale code page can fail to decode a
+            # non-ASCII path, and that error would end the clone thread
+            # with its progress dialog still open
+            encoding="utf-8", errors="replace",
             creationflags=0x08000000)
         if result.returncode:
             error = (result.stderr or result.stdout or
                      "Git could not clone the repository.").strip()
     except (OSError, subprocess.SubprocessError) as exc:
         error = str(exc)
-    if error and os.path.isdir(destination):
-        shutil.rmtree(destination, ignore_errors=True)
+    if error and os.path.lexists(destination):
+        if made is None or _folder_id(destination) != made:
+            error += (f"\nThe folder at {destination} is not the one made "
+                      f"for the clone, so it was left alone.")
+        elif _is_clone_of(destination, remote):
+            _remove_own_tree(destination)
+            if os.path.lexists(destination):
+                error += (f"\nThe partial clone at {destination} could not "
+                          f"be removed completely. Delete it before you try "
+                          f"again.")
+        else:
+            try:
+                os.rmdir(destination)       # only while empty
+            except OSError:
+                error += (f"\nFiles that git did not write were found in "
+                          f"{destination}, so the folder was left as it is.")
     return error
+
+
+def _is_clone_of(destination: str, remote: str) -> bool:
+    """Whether `destination` holds git's (partial) clone of `remote`: its
+    `.git/config` names that remote, under any name (clone.defaultRemoteName
+    can make it other than origin). A local path is stored absolute, so
+    paths compare normalized."""
+    config = os.path.join(destination, ".git", "config")
+    if not os.path.isfile(config):
+        return False
+    try:
+        result = subprocess.run(
+            ["git", "config", "--file", config, "--get-regexp",
+             r"^remote\..*\.url$"],
+            capture_output=True, text=True, timeout=30,
+            encoding="utf-8", errors="replace",     # see clone_default_branch
+            creationflags=0x08000000)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode:
+        return False
+
+    def norm(p):
+        return os.path.normcase(os.path.abspath(p))
+    for line in result.stdout.splitlines():
+        url = line.partition(" ")[2].strip()
+        if url and (url == remote or norm(url) == norm(remote)):
+            return True
+    return False
+
+
+def _remove_own_tree(path: str) -> None:
+    """Delete a folder this code made, read-only files too: git writes its
+    pack files read-only, and plain rmtree stops at them on Windows."""
+    def retry(func, target, _exc):
+        try:
+            os.chmod(target, 0o700)
+            func(target)
+        except OSError:
+            pass
+    try:
+        shutil.rmtree(path, onexc=retry)
+    except TypeError:                   # Python before 3.12
+        shutil.rmtree(path, onerror=retry)
 
 
 def _read_cut_offs(targets) -> list[tuple]:
@@ -3531,6 +3685,11 @@ class MainWindow(QMainWindow):
         self._done_seen: set = set()
         # lanes being fast-forwarded on their own (_refresh_idle_lanes)
         self._auto_refreshing: set[str] = set()
+        # lanes refresh_lane refused with "local", as {uid: ((head, base
+        # commit), until)}: not tried again every poll until the lane or
+        # base moves, or AUTO_REFRESH_HOLD_S passes (the user may have moved
+        # the blocking file aside, which no poll sees)
+        self._auto_refresh_held: dict = {}
         # providers whose CLI was STILL INSTALLING when the user skipped the
         # update splash. Their agents are held out of the autostart, because
         # launching one now could execute a half written binary. Transient by
@@ -3669,6 +3828,7 @@ class MainWindow(QMainWindow):
         self.manager.prompt_events_path = self._prompt_events_path
         manager.arm_agent = self._arm_agent_mcp  # arm new agents before they start
         manager.audit = self._store_audit   # so a degraded save leaves a trace
+        manager.flush_audit()               # ...and the restore's holds too
         # doubled rows in a card's scrollback save their stream next to it
         manager.render_dump_dir = str(self.store.path.parent)
         self._rearm_agent_configs()  # restored claude agents re-acquire MCP tools
@@ -5147,14 +5307,31 @@ class MainWindow(QMainWindow):
                 self._app_esc_at[agent.id] = time.time()
                 agent.write("\x1b")
 
+        def entered(ok: bool) -> None:
+            # its Enter failed on a live child: the text is left in the box
+            # and nudge refuses until a line is submitted, so every retry
+            # would skip in silence. Say so on the card.
+            if not ok and agent.typed_text_left():
+                self._limit_audit(f"NUDGE-LEFT agent={agent.spec.name} "
+                                  f"(Enter not written, text left in box)")
+                agent.notice(f"[auto-continue NOT submitted: its Enter could "
+                             f"not go in, so its text is left in the input "
+                             f"box. {LEFT_TEXT_HELP}]")
+
         def send():
             if self._closing or not agent.is_running():
                 self._resume_pending.discard(agent.id)
                 return
-            if not agent.nudge(AUTO_CONTINUE_TEXT):
+            if not agent.nudge(AUTO_CONTINUE_TEXT, entered):
+                # not an attempt: note_limit_attempt only counts a nudge
+                # that went in
                 self._resume_pending.discard(agent.id)
+                why = ("another message still going in"
+                       if agent.submit_in_flight()
+                       else "earlier text left in the input box"
+                       if agent.typed_text_left() else "prompt not ready")
                 self._limit_audit(f"NUDGE-SKIP agent={agent.spec.name} "
-                                  f"(prompt not ready)")
+                                  f"({why})")
                 return
             agent.note_limit_attempt()
             # released only now: from here the attempt counter is what keeps a
@@ -5358,49 +5535,123 @@ class MainWindow(QMainWindow):
     def _deliver_scheduled(self, agent, msg, now: float) -> None:
         """Type one due message into its agent, or decide it can't be.
 
+        Expiry comes FIRST. A message more than `SCHEDULE_GIVE_UP_S` past
+        its time goes MISSED without waking or typing anything, even when
+        the agent is ready: a laptop that slept from 02:55 to 09:00 must not
+        fire the 03:00 message six hours late into a conversation that has
+        moved on (the rule `TerminalAgent.restore_scheduled` applies on
+        load). MISSED, not dropped: the user chose a moment and it did not
+        happen, which they need to be able to see.
+
         Delivery is `nudge`: the user pressed a deferred Enter, they did not
         assign a task, so `current_task` must be left exactly as it is.
-        `nudge` also
-        does not stamp `_last_input_ts`, so the work it kicks off still pulses
-        the sidebar rather than reading as the user's own typing.
+        `nudge` also does not stamp `_last_input_ts`, so the work it kicks
+        off still pulses the sidebar rather than reading as the user's own
+        typing. The message counts as sent only once its Enter is written
+        (`_scheduled_done`); until then it is in flight and no tick types it
+        again.
 
-        A refusal is not a failure. The usual reasons are temporary (the agent
-        is stopped, its TUI is still booting, or it is parked on a plan-limit
-        menu where the text would land in the menu instead of the prompt), so
-        the message stays queued and is retried on the next tick. Only after
-        `SCHEDULE_GIVE_UP_S` is it given up on - and even then it is kept,
-        MISSED, rather than dropped: the user chose a moment and it did not
-        happen, which they need to be able to see.
+        A hold is not a failure (`_schedule_hold`). The usual reasons are
+        temporary, so the message stays queued and is retried on the next
+        tick until it expires.
 
         An agent asleep to free memory is woken for its message, one per
         tick, and the retries deliver it once its prompt is up. A sleep
         never stops an agent that holds a message (`sleep_due`), but a
         launch can keep one asleep and the sidebar's clock schedules onto a
-        sleeping card. Not for a message already past the give-up: that one
-        would go MISSED before the boot finished.
+        sleeping card.
         """
-        blocked = agent.is_limit_blocked()
-        if not blocked and agent.nudge(msg.text):
-            agent.mark_scheduled_sent(msg.id)
+        late = now - msg.due_ts
+        if late >= SCHEDULE_GIVE_UP_S:
+            # tried and held every tick until now: the hold says why. Never
+            # tried: the tick itself did not run (sleep, a stalled loop)
+            why = ((self._schedule_hold(agent)
+                    or f"it could not go in within "
+                       f"{SCHEDULE_GIVE_UP_S // 60} minutes of its time")
+                   if msg.attempts
+                   else f"it came due {int(late // 60)} minutes ago, while "
+                        f"the computer was asleep or AI Hive was busy")
+            self._miss_scheduled(agent, msg, why)
+            return
+        mid = msg.id
+        if not self._schedule_hold(agent) and agent.nudge(
+                msg.text, lambda ok: self._scheduled_done(agent, mid, ok),
+                deadline=msg.due_ts + SCHEDULE_GIVE_UP_S):
+            agent.set_scheduled_in_flight(mid, True)
+            return
+        if (agent.is_asleep() and not self._schedule_woke
+                and self._wake_agent(agent)):
+            self._schedule_woke = True
+            self._schedule_audit(f"WAKE agent={agent.spec.name} "
+                                 f"late={int(late)}s")
+        agent.note_scheduled_attempt(msg.id)
+
+    def _schedule_hold(self, agent) -> str:
+        """Why a due message can't be typed into `agent` right now, or "".
+
+        For Claude the input box must be on screen and empty. Typed into a
+        user's half-written draft, the message would join it and submit
+        both. A screen with no recognizable box is not "empty", it is
+        unknown (TerminalCard.prompt_box_free). Every agent has a card,
+        hidden workspaces included (each workspace's page is built at load
+        and kept), so no card means something unusual: also wait."""
+        if not agent.is_running():
+            return "the agent is stopped"
+        if agent.is_limit_blocked():
+            return "the plan limit has it parked"
+        if not agent.prompt_ready():
+            return "its prompt never became ready"
+        if agent.submit_in_flight():
+            return "another message was still going in"
+        if agent.typed_text_left():
+            return "an earlier message's text is still in its input box"
+        if agent.spec.provider == "claude":
+            card = self._card_for_agent(agent.id)
+            if card is None or not card.prompt_box_free():
+                return ("a draft was left in its input box"
+                        if card is not None and card.input_box_has_text()
+                        else "its input box could not be read")
+        return ""
+
+    def _scheduled_done(self, agent, mid: str, ok: bool) -> None:
+        """A scheduled message's Enter was written (`ok`) or dropped. Only a
+        written Enter makes it sent. One a restart dropped is kept: PENDING
+        again while inside the give-up window, MISSED after it. One dropped
+        on the same child (its deadline passed, or the write failed) left
+        its text in the box, so it goes MISSED at once: the user may send
+        that text by hand, and a retry would send it twice."""
+        msg = agent.find_scheduled(mid)
+        if msg is None:
+            return      # cancelled while it went in
+        agent.set_scheduled_in_flight(mid, False)
+        late = time.time() - msg.due_ts
+        if ok:
+            agent.mark_scheduled_sent(mid)
             agent.notice("[scheduled message sent]")
             if self.event_hub is not None:
                 self.event_hub.scheduled(agent, True, msg.text)
             self._schedule_audit(f"SENT agent={agent.spec.name} "
-                                 f"late={int(now - msg.due_ts)}s")
+                                 f"late={int(late)}s")
             return
-        if (agent.is_asleep() and not self._schedule_woke
-                and now - msg.due_ts < SCHEDULE_GIVE_UP_S
-                and self._wake_agent(agent)):
-            self._schedule_woke = True
-            self._schedule_audit(f"WAKE agent={agent.spec.name} "
-                                 f"late={int(now - msg.due_ts)}s")
-        agent.note_scheduled_attempt(msg.id)
-        if now - msg.due_ts < SCHEDULE_GIVE_UP_S:
+        agent.note_scheduled_attempt(mid)
+        if agent.typed_text_left():
+            self._miss_scheduled(
+                agent, msg,
+                f"its Enter could not go in (the computer slept, or the write "
+                f"failed), so its text is left in the input box. "
+                f"{LEFT_TEXT_HELP}")
+            # kept on the list as MISSED (interrupted stays visible): if the
+            # child goes before the user acts, that entry is the only copy
             return
+        if late < SCHEDULE_GIVE_UP_S:
+            self._schedule_audit(f"DROPPED agent={agent.spec.name} "
+                                 f"(Enter not written, retrying)")
+            return
+        self._miss_scheduled(agent, msg,
+                             "it was interrupted before it was submitted")
+
+    def _miss_scheduled(self, agent, msg, why: str) -> None:
         if agent.mark_scheduled_missed(msg.id):
-            why = ("the agent is stopped" if not agent.is_running()
-                   else "the plan limit has it parked" if blocked
-                   else "its prompt never became ready")
             agent.notice(f"[scheduled message NOT sent: {why}]")
             if self.event_hub is not None:
                 self.event_hub.scheduled(agent, False, msg.text, why)
@@ -5849,7 +6100,9 @@ class MainWindow(QMainWindow):
         if card is not None and card.is_pty and card.terminal is not None:
             card.terminal.flush_resize()
         agent.start()
-        return not agent.is_asleep()
+        # a held start (a lane repair that failed, a folder still missing)
+        # wakes the card so its banner says why, yet starts no child
+        return not agent.is_asleep() and not agent.start_hold()
 
     def _keeps_asleep_at_launch(self, agent, now: float) -> bool:
         """Should the launch restore leave this saved-running agent asleep?
@@ -6461,6 +6714,13 @@ class MainWindow(QMainWindow):
                               f"refresh {where}: {error}")
             if agent is not None:
                 agent.notice(f"[lane not updated: {error}]")
+            if getattr(error, "code", "") == "local":
+                # the file to move aside, where the user sees it: a PTY card
+                # shows no notice, and automatic refreshes stay quiet about
+                # this refusal because this is where it gets named
+                self._lane_message("Lane not updated",
+                                   f"The lane of {name} was not updated:\n"
+                                   f"{error}")
             return
         self._store_audit(f"LANE-REFRESH {where} to={result or 'unchanged'}")
         ws = self.manager.workspace(ws_id)
@@ -6559,6 +6819,17 @@ class MainWindow(QMainWindow):
             why = ""
         elif not agent.is_running():
             why = "The integrator is stopped. Restart it first."
+        elif agent.submit_in_flight():
+            # clearing the box now would Backspace over that text before
+            # its Enter, and the Enter would then report it sent
+            why = ("A message is going into the integrator right now. Ship "
+                   "again in a moment.")
+        elif agent.typed_text_left():
+            # nudge refuses until the user submits a line, and clearing the
+            # box first would erase text the user has not seen go anywhere
+            why = (f"A scheduled message that could not be submitted left "
+                   f"its text in the integrator's input box. "
+                   f"{LEFT_TEXT_HELP} Then ship again.")
         elif agent.is_busy() or agent.is_waiting():
             why = "Wait until the integrator has finished its turn."
         elif not agent.prompt_ready():
@@ -7173,23 +7444,40 @@ class MainWindow(QMainWindow):
             view = views.get(uid) if agent.spec.lane else None
             if (view is None or not view.can_refresh()
                     or uid in self._auto_refreshing
+                    or self._refresh_held(uid, view)
                     or uid in self._lane_pending
                     or agent.is_busy() or agent.is_waiting()):
                 continue
             self._auto_refreshing.add(uid)
+            self._auto_refresh_held.pop(uid, None)
             lane = dict(agent.spec.lane)
+            seen = (view.head, view.base_head)
             self.lane_ops.submit(
                 lane["repo"], lanes.refresh_lane, lane, label="auto-refresh",
-                callback=lambda res, err, u=uid, n=agent.spec.name, ln=lane:
-                self._on_lane_auto_refreshed(ws_id, u, n, ln, res, err))
+                callback=lambda res, err, u=uid, n=agent.spec.name, ln=lane,
+                k=seen: self._on_lane_auto_refreshed(ws_id, u, n, ln, res,
+                                                     err, k))
+
+    def _refresh_held(self, uid: str, view) -> bool:
+        """The idle lane's last auto-refresh was refused for local files,
+        and neither the lane, its base nor the hold's time has moved."""
+        held = self._auto_refresh_held.get(uid)
+        return (held is not None and held[0] == (view.head, view.base_head)
+                and time.monotonic() < held[1])
 
     def _on_lane_auto_refreshed(self, ws_id, uid, name, lane, result,
-                                error) -> None:
+                                error, seen=None) -> None:
         self._auto_refreshing.discard(uid)
         where = f"agent={name!r} root={lane['root']} branch={lane['branch']}"
         if error is not None:
-            # it gained work of its own since the poll: then it stays put
-            if getattr(error, "code", "") not in ("dirty", "unmerged"):
+            if getattr(error, "code", "") == "local" and seen is not None:
+                self._auto_refresh_held[uid] = (
+                    seen, time.monotonic() + AUTO_REFRESH_HOLD_S)
+            # it gained work of its own since the poll: then it stays put.
+            # "local": its .worktreeinclude files changed, or the base would
+            # replace an ignored file; the user's Update lane says which
+            if getattr(error, "code", "") not in ("dirty", "unmerged",
+                                                  "local"):
                 self._store_audit(f"LANE-FAIL {getattr(error, 'code', 'error')}"
                                   f" auto-refresh {where}: {error}")
             return
@@ -8089,6 +8377,8 @@ class MainWindow(QMainWindow):
         self._sync_activity_buttons()
         # agents the launch has not reached yet: the user is looking now
         self._start_queued_in(ws_id)
+        if ws is not None:
+            self._retry_folder_holds(ws)
         # an agent may have added or removed its folder's origin meanwhile
         self._probe_repo_state([ws_id])
 
@@ -9546,7 +9836,12 @@ class MainWindow(QMainWindow):
             page = self._pages.get(ws.id)
             for agent in ws.agents:
                 if agent.autostart_on_restore and not agent.is_running():
-                    if self._keeps_asleep_at_launch(agent, now):
+                    # an agent held for its missing folder shows why on its
+                    # stopped banner, never under a sleep screen. One held
+                    # for a lane repair keeps its sleep: the repair's release
+                    # then has no start to run
+                    if (not agent.folder_missing()
+                            and self._keeps_asleep_at_launch(agent, now)):
                         # Options > Free up RAM: idle long enough at close
                         # to stay asleep. Its card keeps last session's
                         # screen under the sleep screen, and a click
@@ -9565,7 +9860,10 @@ class MainWindow(QMainWindow):
                     # within seconds, and a snapshot wrapped for the width that
                     # card had yesterday can never be reflowed to today's
                     card = page.card_for(agent.id) if page is not None else None
-                    if card is not None:
+                    # ...but a held one (its folder missing) starts no child
+                    # to paint over it: it keeps its screen like any stopped
+                    # card, and a later start is a wake
+                    if card is not None and not agent.start_hold():
                         card.drop_restored_screen()
                     if ws.id == active:
                         starting.append((ws, agent))
@@ -9641,6 +9939,39 @@ class MainWindow(QMainWindow):
             return
         ws, agent = self._launch_queue.pop(0)
         self._start_launch_queued(ws, agent)
+
+    def _retry_folder_holds(self, ws: Workspace) -> None:
+        """Opening a workspace tries again the agents the launch meant to
+        start but held for a missing folder: a drive reconnected since then
+        starts them now. One the user left stopped stays stopped, and each
+        agent's recheck interval keeps quick switching from looking at a
+        dead share again and again. One whose CLI is still installing waits,
+        as at launch (`autostart_active_workspace`): a half-written
+        executable must not be started.
+
+        A folder found still missing in this pass is not looked at again for
+        the other agents in it: `isdir` on an offline share can block the GUI
+        thread for seconds, once per look."""
+        still_missing: set[str] = set()
+        for agent in list(ws.agents):
+            if (agent.folder_missing() and agent.restore_held()
+                    and agent.autostart_on_restore
+                    and not agent.is_running()):
+                if agent.spec.provider in self._update_installing:
+                    agent.notice("[not started: a CLI update is still "
+                                 "installing]")
+                    continue
+                folder = os.path.normcase(os.path.normpath(
+                    agent.spec.cwd or "."))
+                if folder in still_missing:
+                    continue
+                card = self._card_for_agent(agent.id)
+                if (card is not None and card.is_pty
+                        and card.terminal is not None):
+                    card.terminal.flush_resize()
+                agent.start()
+                if agent.folder_missing():
+                    still_missing.add(folder)
 
     def _start_queued_in(self, ws_id: str) -> None:
         """The user opened a workspace whose launch restore is still queued:

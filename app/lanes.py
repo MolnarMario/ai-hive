@@ -27,7 +27,8 @@ Step 0 findings, measured here on 2026-10-02 (git 2.51.2, Claude Code
   worktree and deletes everything in its target. A lane with a `.venv`
   junction emptied the real `.venv` of the main checkout. So `remove_lane`
   unlinks its own junctions first (`os.rmdir` removes only the link) and then
-  refuses while ANY directory link is left anywhere in the lane.
+  refuses while ANY directory link is left anywhere in the lane, or while
+  any folder in it could not be read (`directory_links` fails closed).
 * `git worktree add` took about 70 ms on a small repo.
 * `claude --resume <id>` finds a conversation from ANY folder and keeps
   appending to its original transcript file, with the new cwd on the new
@@ -119,8 +120,8 @@ REFLOG_SCAN = 500
 
 class LaneError(Exception):
     """A lane operation that did not happen. `code` says why, for the audit
-    line: exists, base, git, dirty, unmerged, links, missing, location,
-    moved."""
+    line: exists, base, git, dirty, local, unmerged, links, missing,
+    location, moved."""
 
     def __init__(self, code: str, message: str = ""):
         super().__init__(message or code)
@@ -179,20 +180,94 @@ def find_repo_root(path: str) -> str:
     in a main checkout, a file in a worktree or submodule), WITHOUT running
     git. The New Agent dialog and the workspace header ask this to decide
     whether to offer a lane, and with no lane anywhere AI Hive must start no
-    git process at all."""
+    git process at all. Like git, the walk never goes up into a folder named
+    in GIT_CEILING_DIRECTORIES: a folder git calls no repository is none
+    here either. With ceilings set, the walk follows the RESOLVED path, as
+    Git for Windows resolves its cwd through junctions, and the root found
+    comes back in the caller's spelling when one of `path`'s own parents
+    resolves to it (lane cwd mapping compares the two forms)."""
     try:
         cur = os.path.abspath(path)
     except (TypeError, ValueError):
         return ""
     if not os.path.isdir(cur):
         return ""
+    if not os.environ.get("GIT_CEILING_DIRECTORIES"):
+        return _walk_up(cur, None)
+    real = _real(cur)
+    ceilings = _ceiling_dirs(os.path.splitdrive(real)[0])
+    root = _walk_up(real, ceilings)
+    if not root:
+        return ""
+    key = os.path.normcase(root)
+    alias = cur
+    while True:     # the caller's spelling of the same folder, if it has one
+        if os.path.normcase(_real(alias)) == key:
+            return alias
+        parent = os.path.dirname(alias)
+        if parent == alias:
+            return root
+        alias = parent
+
+
+def _walk_up(cur: str, ceilings) -> str:
+    """The first folder from `cur` up holding a `.git` entry, never going up
+    into a ceiling (`ceilings` = (resolved, literal) from _ceiling_dirs)."""
+    resolved, literal = ceilings or (set(), set())
     while True:
         if os.path.exists(os.path.join(cur, ".git")):
             return cur
         parent = os.path.dirname(cur)
-        if parent == cur:
+        if (parent == cur or os.path.normcase(parent) in resolved
+                or parent.replace("\\", "/") in literal):
             return ""
         cur = parent
+
+
+def _real(path: str) -> str:
+    """`path` resolved through junctions and symlinks, in the plain form
+    (no extended-length prefix) so two spellings of one folder compare
+    equal."""
+    try:
+        path = os.path.realpath(path)
+    except (OSError, ValueError):
+        pass
+    if path.startswith(_EXTENDED_UNC):
+        return "\\\\" + path[len(_EXTENDED_UNC):]
+    if path.startswith(_EXTENDED):
+        return path[len(_EXTENDED):]
+    return path
+
+
+_EXTENDED = "\\\\?\\"            # the extended-length prefix
+_EXTENDED_UNC = _EXTENDED + "UNC\\"
+
+
+def _ceiling_dirs(drive: str) -> tuple:
+    """GIT_CEILING_DIRECTORIES read the way git reads it, as (resolved,
+    literal). Entries before the first empty entry are resolved through
+    junctions and symlinks, and one that starts with a single slash names
+    a folder on `drive`, the drive being searched. Entries after an empty
+    entry are compared verbatim with the walk's path in git's forward-slash
+    form, as git compares them, give or take one trailing forward slash.
+    Relative entries are ignored."""
+    raw = os.environ.get("GIT_CEILING_DIRECTORIES", "")
+    resolved, literal, resolve = set(), set(), True
+    for p in raw.split(os.pathsep):
+        if not p:
+            resolve = False
+            continue
+        if not resolve:
+            literal.add(p)
+            if p.endswith("/"):
+                literal.add(p[:-1])
+            continue
+        if p[:1] in ("\\", "/") and p[1:2] not in ("\\", "/"):
+            p = drive + p
+        if not os.path.isabs(p):
+            continue
+        resolved.add(os.path.normcase(_real(p)))
+    return resolved, literal
 
 
 repo_root = find_repo_root
@@ -399,27 +474,42 @@ def unlink_junctions(root: str) -> list:
     return gone
 
 
+def _entry_is_junction(entry) -> bool:
+    """`DirEntry.is_junction()` (3.12+), else the reparse attribute from an
+    `lstat` that RAISES on error: `is_junction` maps an error to False, and
+    the scan below must not read an unreadable entry as "no link"."""
+    if hasattr(entry, "is_junction"):
+        return entry.is_junction()
+    st = os.lstat(entry.path)
+    return bool(getattr(st, "st_file_attributes", 0) & 0x400) \
+        and not entry.is_symlink()
+
+
 def directory_links(root: str, limit: int = 20) -> list:
     """Every junction or directory symlink inside `root`, not followed.
-    `git worktree remove` descends into these and deletes their targets."""
+    `git worktree remove` descends into these and deletes their targets.
+
+    Fails closed: a folder or entry it can't inspect raises
+    LaneError("links") naming the path, since an unread subtree may hold a
+    link. Stopping at `limit` is fine, any link found already refuses."""
     found, stack = [], [root]
     while stack and len(found) < limit:
+        folder = stack.pop()
         try:
-            entries = list(os.scandir(stack.pop()))
-        except OSError:
-            continue
+            entries = list(os.scandir(folder))
+        except OSError as exc:
+            raise LaneError("links", f"could not inspect {folder}: {exc}")
         for entry in entries:
             try:
-                junction = (entry.is_junction()
-                            if hasattr(entry, "is_junction")
-                            else is_junction(entry.path))
+                junction = _entry_is_junction(entry)
                 link = junction or (entry.is_symlink() and entry.is_dir())
                 if link:
                     found.append(entry.path)
                 elif entry.is_dir(follow_symlinks=False):
                     stack.append(entry.path)
-            except OSError:
-                continue
+            except OSError as exc:
+                raise LaneError("links",
+                                f"could not inspect {entry.path}: {exc}")
     return found
 
 
@@ -452,6 +542,45 @@ def ensure_exclude(repo: str) -> bool:
 
 # ------------------------------------------------------------ mutations ---
 
+# git's headers over the files a merge or checkout refused to touch
+_REFUSAL_HEADERS = ("would be overwritten", "would be removed by",
+                    "would lose untracked files")
+
+
+def overwrite_refusal(text: str) -> dict:
+    """The files git refused to overwrite in a merge or checkout, by kind:
+    {"local": [...], "untracked": [...]}, holding only the kinds it named,
+    empty when it did not refuse. "local" is uncommitted changes to tracked
+    files; "untracked" is files git does not track, ignored ones included:
+    with `--no-overwrite-ignore` git lists those too, instead of silently
+    replacing them, which is its default for ignored files a merge or
+    checkout starts tracking. A directory the new commits replace while it
+    holds untracked files is "untracked" too. One refusal can name both
+    kinds. The paths are the tab-indented lines under each header."""
+    found: dict = {}
+    kind = ""
+    for line in (text or "").splitlines():
+        if line[:1] == "\t":
+            # a path first: a file may be NAMED like a header. Only git's
+            # indent goes: spaces at a name's ends are part of the name
+            if kind and line[1:].strip():
+                found[kind].append(line[1:])
+        elif any(h in line for h in _REFUSAL_HEADERS):
+            kind = "local" if "local changes" in line else "untracked"
+            found.setdefault(kind, [])
+        else:
+            kind = ""
+    return found
+
+
+def refusal_examples(paths: list) -> str:
+    """"a and b" or "a and b and others" for a user's sentence. A name with
+    spaces at an end is quoted, so it reads as the file it is."""
+    shown = [f'"{p}"' if p != p.strip() else p for p in paths[:2]]
+    more = " and others" if len(paths) > 2 else ""
+    return f"{' and '.join(shown)}{more}"
+
+
 def _git_or_fail(args: list, cwd: str, timeout: float = WRITE_TIMEOUT) -> str:
     r = git(args, cwd, timeout)
     if not r.ok:
@@ -460,11 +589,63 @@ def _git_or_fail(args: list, cwd: str, timeout: float = WRITE_TIMEOUT) -> str:
     return r.out
 
 
-def _is_worktree(root: str) -> bool:
+def _same_dir(a: str, b: str) -> bool:
+    """Two spellings of one folder: equal once normalized, or the same
+    file on disk (a junction, a subst drive or a short name in one of them).
+    Without the second test a lane reached through a junction would read as
+    another repository's and never be repaired or started again."""
+    if not a or not b:
+        return False
+    if _norm(a) == _norm(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _is_worktree(root: str, repo: str) -> bool:
+    """`root` is a checkout of `repo`: its own top folder, with `repo`'s
+    git common dir. The shape alone (a `.git` and a matching toplevel) also
+    passed a standalone repository made at a kept lane path, and the old
+    agent then resumed its lane conversation inside it while repair linked
+    the shared junctions there. Repair, status, removal and the poll all go
+    through here. One git call: the common dir comes with the toplevel, and
+    `repo`'s is read from its files, with git asked only on a mismatch."""
     if not os.path.isdir(root) or not os.path.exists(os.path.join(root, ".git")):
         return False
-    r = git(["rev-parse", "--show-toplevel"], root)
-    return r.ok and same_path(r.out, root)
+    r = git(["rev-parse", "--path-format=absolute", "--show-toplevel",
+             "--git-common-dir"], root)
+    # git's own delimiter only: splitlines() also splits on U+2028 and the
+    # like, which a Windows folder name may hold
+    lines = [ln.rstrip("\r") for ln in r.out.split("\n")] if r.ok else []
+    if len(lines) < 2 or not same_path(lines[0], root):
+        return False
+    mine = lines[1]
+    return (_same_dir(mine, read_common_dir(repo))
+            or _same_dir(mine, common_dir(repo)))
+
+
+def _foreign_checkout(root: str, repo: str) -> bool:
+    """`root` is a git checkout whose git dir exists and is not `repo`'s
+    (a standalone repository made at the lane path), as opposed to a broken
+    or pruned worktree of `repo` itself."""
+    if not os.path.exists(os.path.join(root, ".git")):
+        return False
+    mine = read_common_dir(root)
+    return os.path.isdir(mine) and not _same_dir(mine, read_common_dir(repo))
+
+
+def lane_folder_matches(lane: dict) -> bool:
+    """The restore's identity check, on the GUI thread, so without git
+    (`read_common_dir`): the folder at the lane's root is a checkout of the
+    lane's repository. False when it has no `.git`, when either common dir
+    can't be read, or when they differ. False only costs a repair on the
+    lane queue, where `_is_worktree` asks git and passes an intact lane."""
+    root, repo = lane.get("root") or "", lane.get("repo") or ""
+    if not root or not os.path.exists(os.path.join(root, ".git")):
+        return False
+    return _same_dir(read_common_dir(root), read_common_dir(repo))
 
 
 def create_lane(lane: dict, cwd: str = "") -> dict:
@@ -506,33 +687,38 @@ def create_lane(lane: dict, cwd: str = "") -> dict:
     _git_or_fail(["worktree", "add", "--no-track", "-b", branch, root, start],
                  repo)
     if cwd and not os.path.isdir(cwd):
-        _discard_fresh_lane(root, branch, repo)
+        kept = _discard_fresh_lane(root, branch, repo)
         raise LaneError("location", f"{os.path.relpath(cwd, root)} is not "
                                     f"tracked in the repository, so a lane "
-                                    f"would not contain it")
+                                    f"would not contain it"
+                                    + (f" (the new lane {root} was kept: "
+                                       f"{kept})" if kept else ""))
     link_junctions(repo, root)
     copy_worktree_includes(repo, root)
     ensure_exclude(repo)
     return {**clean_lane(lane), "base": base}
 
 
-def _discard_fresh_lane(root: str, branch: str, repo: str) -> None:
+def _discard_fresh_lane(root: str, branch: str, repo: str) -> str:
     """Undo a create that turned out unusable. The lane is moments old and
     holds nothing, but the removal rules still apply: links first, no
-    `--force`, and the branch only by compare-and-delete."""
+    `--force`, and the branch only by compare-and-delete. Returns why the
+    lane was kept, "" when git was asked to remove it."""
     head = git(["rev-parse", "HEAD"], root)
     try:
         unlink_junctions(root)
-    except LaneError:
-        return
-    if directory_links(root):
-        return
+        links = directory_links(root)   # raises when the scan is incomplete
+    except LaneError as exc:
+        return str(exc)
+    if links:
+        return f"it contains links git would follow: {', '.join(links[:3])}"
     if git(["worktree", "remove", root], repo, WRITE_TIMEOUT).ok and head.ok:
         git(["update-ref", "-d", f"refs/heads/{branch}", head.out], repo)
     try:
         os.rmdir(os.path.dirname(root))     # only if it is now empty
     except OSError:
         pass
+    return ""
 
 
 def _drop_base_upstream(repo: str, branch: str, base: str) -> None:
@@ -556,7 +742,7 @@ def repair_lane(lane: dict) -> tuple:
         raise LaneError("missing", f"the repository {repo} is gone")
     git(["worktree", "prune"], repo, WRITE_TIMEOUT)
     base = lane.get("base") or default_base(repo)
-    if _is_worktree(root):
+    if _is_worktree(root, repo):
         _drop_base_upstream(repo, branch, base)
         link_junctions(repo, root)
         ensure_exclude(repo)
@@ -564,6 +750,11 @@ def repair_lane(lane: dict) -> tuple:
     if os.path.lexists(root):
         if os.path.isdir(root) and not os.listdir(root):
             os.rmdir(root)
+        elif _foreign_checkout(root, repo):
+            # left exactly as it is, and the agent stays held
+            raise LaneError("exists",
+                            f"the folder at {root} belongs to another "
+                            f"repository, so it was left alone")
         else:
             raise LaneError("exists",
                             f"{root} exists but is not this lane's worktree")
@@ -656,7 +847,18 @@ def lane_status(lane: dict) -> LaneStatus:
     root, branch, repo = lane["root"], lane["branch"], lane["repo"]
     base = lane.get("base") or default_base(repo)
     base_ref = start_ref(repo, base)
-    if not _is_worktree(root):
+    present = _is_worktree(root, repo)      # once: both decisions read it
+    if not present and _foreign_checkout(root, repo):
+        # another repository at the lane path: the lane may only have moved
+        # (`git worktree move`), so it is not "missing" and nothing may
+        # retire it, or the branch it has checked out would be deleted
+        raise LaneError("exists", f"the folder at {root} belongs to another "
+                                  f"repository")
+    if not present and lane_folder_matches(lane):
+        # this lane's own checkout by its files, but git could not read it
+        # (a timeout, a lock, a move in progress): unknown, never "missing"
+        raise LaneError("git", f"could not read the lane at {root}")
+    if not present:
         r = git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
                 repo)
         head = r.out if r.ok else ""
@@ -1069,6 +1271,7 @@ class LaneSnap:
     root: str
     base: str = ""
     base_ref: str = ""
+    base_head: str = ""     # the commit base_ref named at this poll
     exists: bool = True
     head: str = ""
     ahead: int = 0
@@ -1147,6 +1350,7 @@ class LaneView:
     root: str
     base: str = ""
     base_ref: str = ""
+    base_head: str = ""
     exists: bool = True
     ahead: int = 0
     behind: int = 0
@@ -1208,7 +1412,8 @@ class RepoSnapshot:
         ovs = (self.ship_overlaps[uid] if uid in self.ship_overlaps
                else self.overlaps.get(uid, []))
         return LaneView(uid=s.uid, branch=s.branch, root=s.root, base=s.base,
-                        base_ref=s.base_ref, exists=s.exists, ahead=s.ahead,
+                        base_ref=s.base_ref, base_head=s.base_head,
+                        exists=s.exists, ahead=s.ahead,
                         behind=s.behind, dirty=list(s.dirty),
                         committed=list(s.committed),
                         overlaps=list(ovs),
@@ -1247,7 +1452,7 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
                     root=root, base=lane.get("base") or "",
                     role=entry.get("role", ""), read_at=time.time())
     try:
-        if not _is_worktree(root):
+        if not _is_worktree(root, repo):
             snap.exists = False
             return snap
         snap.base = snap.base or default_base(repo)
@@ -1269,7 +1474,9 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
                 snap.committed = committed_paths(root, snap.base_ref)
             if snap.behind:
                 snap.base_changed = base_paths(root, snap.base_ref)
-            snap.fork = _fork(root, snap.head, snap.base_ref, cache)
+            r = git(["rev-parse", snap.base_ref], root)
+            snap.base_head = r.out if r.ok else ""
+            snap.fork = _fork(root, snap.head, snap.base_head, cache)
             if snap.ahead and snap.role != INTEGRATOR_ROLE:
                 snap.done = _done_commit(root, snap.head, snap.base_ref,
                                          cache, snap.branch)
@@ -1286,16 +1493,15 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
     return snap
 
 
-def _fork(root: str, head: str, base_ref: str, cache) -> str:
-    """`git merge-base <head> <base_ref>`, cached by (head, base sha): both
-    are commits, so the answer never changes for that pair."""
-    r = git(["rev-parse", base_ref], root)
-    if not r.ok:
+def _fork(root: str, head: str, base_sha: str, cache) -> str:
+    """`git merge-base <head> <base_sha>`, cached by that pair: both are
+    commits, so the answer never changes for it."""
+    if not base_sha:
         return ""
-    key = ("fork", head, r.out)
+    key = ("fork", head, base_sha)
     if cache is not None and key in cache:
         return cache[key]
-    m = git(["merge-base", head, r.out], root)
+    m = git(["merge-base", head, base_sha], root)
     fork = m.out if m.ok else ""
     if cache is not None:
         cache[key] = fork
@@ -1679,6 +1885,41 @@ def fetch_base(repo: str, base: str) -> bool:
                FETCH_TIMEOUT).ok
 
 
+def _local_in_the_way(root: str, st: LaneStatus) -> list:
+    """The lane's changed `.worktreeinclude` files (`st.local`) that the
+    commits a refresh brings in touch: the same path, a folder above it or
+    a path inside it. A copy differs too when only the main checkout's
+    source changed, so one the base leaves alone must not hold the lane. A
+    copy deleted from the lane has nothing to lose, and moving one aside is
+    how the user clears this, and a path the lane tracks is left to git.
+    Fails closed: an unchecked listing, or a diff git can't give, returns
+    LOCAL_UNCHECKED first and then every untracked entry, so the refusal
+    says the check was incomplete instead of claiming an overlap."""
+    names = [p for p in st.local if not p.endswith(" (deleted)")]
+    real = [n for n in names if n != LOCAL_UNCHECKED]
+    if real:
+        # a path the lane TRACKS (the base started tracking a former
+        # include file) is git's own business: its fast-forward refuses a
+        # tracked edit by itself, and a clean one must not be held
+        # in chunks, like _include_candidates: one call with every long
+        # path can pass the Windows command-line limit
+        tracked = set()
+        for i in range(0, len(real), 50):
+            t = git(["ls-files", "-z", "--", *real[i:i + 50]], root)
+            if t.ok:
+                tracked |= {p.rstrip("/") for p in _z_list(t.out) if p}
+        names = [n for n in names if n.rstrip("/") not in tracked]
+    if not names:
+        return []
+    r = git(["diff", "--name-only", "-z", "HEAD", st.base_ref], root)
+    if LOCAL_UNCHECKED in st.local or not r.ok:
+        return [LOCAL_UNCHECKED] + [n for n in names if n != LOCAL_UNCHECKED]
+    incoming = [p for p in _z_list(r.out) if p]
+    return [n for n in names
+            if any(p == n or p.startswith(n.rstrip("/") + "/")
+                   or n.startswith(p + "/") for p in incoming)]
+
+
 def refresh_lane(lane: dict) -> str:
     """Fast-forward a lane that holds nothing of its own to its base, so the
     agent starts its next task from the current base. Refuses a dirty lane
@@ -1696,7 +1937,33 @@ def refresh_lane(lane: dict) -> str:
         raise LaneError("base", "the lane has no base branch to follow")
     if not st.behind:
         return ""
-    _git_or_fail(["merge", "--ff-only", "--quiet", st.base_ref], lane["root"])
+    held = _local_in_the_way(lane["root"], st)
+    if held[:1] == [LOCAL_UNCHECKED]:
+        known = held[1:]
+        raise LaneError("local", (
+            f"could not check whether {st.base_ref} changes the local files "
+            f"{refusal_examples(known)}" if known else
+            "local files that could not be checked"))
+    if held:
+        # the lane's own copies of .worktreeinclude files (.env, local
+        # config) differ from the main checkout's and the base changes them
+        raise LaneError("local", f"local files changed: "
+                                 f"{refusal_examples(held)}, and "
+                                 f"{st.base_ref} changes them")
+    # --no-overwrite-ignore: git's default replaces an ignored file the base
+    # starts tracking without a word
+    r = git(["merge", "--ff-only", "--quiet", "--no-overwrite-ignore",
+             st.base_ref], lane["root"], WRITE_TIMEOUT)
+    if not r.ok:
+        text = "\n".join(t for t in (r.err, r.out) if t)
+        found = overwrite_refusal(text)
+        if found:
+            paths = [p for ps in found.values() for p in ps]
+            raise LaneError("local", f"{st.base_ref} would replace files in "
+                                     f"the lane that git does not track, "
+                                     f"ignores or that have local changes: "
+                                     f"{refusal_examples(paths) or '?'}")
+        raise LaneError("git", f"git merge --ff-only: {text or r.rc}")
     return st.base_ref
 
 

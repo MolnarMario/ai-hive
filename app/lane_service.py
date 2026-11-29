@@ -113,6 +113,9 @@ class LaneService(QObject):
         self._noticed: set[tuple] = set()        # (uid, key) appended
         self._events: set[tuple] = set()         # (a, b, level) logged
         self._seeded: set[str] = set()           # repo keys past 1st poll
+        # lane uids whose seen file the first poll still owes a read: put
+        # off while their board folder is away
+        self._unseeded: set[str] = set()
         self._failed: set[str] = set()           # repo keys whose poll failed
         self._polled.connect(self._on_polled, Qt.ConnectionType.QueuedConnection)
 
@@ -154,6 +157,7 @@ class LaneService(QObject):
         self._disable_timer.stop()
         self._disable_pending.clear()
         self._seeded.clear()
+        self._unseeded.clear()
         self._poll_timer.start()
         self._fetch_timer.start()
         self._first_fetch.start()
@@ -390,7 +394,11 @@ class LaneService(QObject):
             # written on every poll, changed or not: the fresh `ts` is what
             # keeps the hooks listening (session_hook.lanes_index_live)
             try:
-                ws.board.ensure()
+                # never makedirs a missing workspace folder back into being
+                # (write_lanes_index would): it fails here, logged once
+                if not ws.board.ensure():
+                    raise OSError(f"the workspace folder {ws.project_path} "
+                                  f"is missing or read-only")
                 session_hook.write_lanes_index(path, {**data,
                                                       "ts": time.time()})
                 self._written[path] = body
@@ -419,15 +427,26 @@ class LaneService(QObject):
                        for a in ws.agents):
                 continue
             if first:
+                self._unseeded.add(s.uid)
+            # its board folder failed this poll's index write: its seen file
+            # and notices wait for a poll that can write (one look per
+            # workspace, not one per lane or pending overlap on a dead share)
+            if index_path(ws) in self._index_failing:
+                continue
+            if s.uid in self._unseeded:
+                self._unseeded.discard(s.uid)
                 known = session_hook.read_seen(seen_path(ws, s.uid))["keys"]
                 self._noticed.update((s.uid, k) for k in known)
             for o in snap.overlaps.get(s.uid, []):
                 if (s.uid, o.key) in self._noticed:
                     continue
-                self._noticed.add((s.uid, o.key))
+                # noticed only once written: a write that fails (append_notice
+                # never recreates a missing workspace folder) goes again on
+                # the next poll
                 try:
                     session_hook.append_notice(notices_path(ws, s.uid), o.key,
                                                lanes.describe_overlap(o))
+                    self._noticed.add((s.uid, o.key))
                 except OSError:
                     pass
 

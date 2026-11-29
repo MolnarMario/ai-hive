@@ -474,9 +474,24 @@ class WorkspaceBoard:
 
     def ensure(self) -> bool:
         """Create the board scaffold if missing. Returns False on failure
-        (e.g. read-only or non-existent project dir)."""
+        (e.g. read-only or non-existent project dir).
+
+        Never creates the project folder itself, only `.aihive` inside it.
+        A `makedirs` here brought a renamed, moved or unmounted project
+        folder back as an empty one whenever its parent existed, and agents
+        then started in it as if nothing had happened."""
+        if not os.path.isdir(self.project_path):
+            return False
         try:
-            os.makedirs(self.dir, exist_ok=True)
+            # an existing .aihive needs no mkdir: in a project folder that
+            # denies creating entries, mkdir fails with PermissionError even
+            # though the board folder is already there and writable
+            if not os.path.isdir(self.dir):
+                try:
+                    os.mkdir(self.dir)
+                except FileExistsError:
+                    if not os.path.isdir(self.dir):     # a file in its place
+                        return False
             if not os.path.isfile(self.path):
                 self._write(self._scaffold())
             return True
