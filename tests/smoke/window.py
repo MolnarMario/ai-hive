@@ -4602,15 +4602,37 @@ def test_scheduled_send_delivery_rules():
                   for n in rs2.notes), (mr2.state, rs2.notes))
 
     # --- the give-up deadline holds between the text and its Enter --------
-    # (a PC that suspends there must not submit it hours later on wake)
+    # (a PC that suspends there must not submit it hours later on wake).
+    # The message has more than the Claude echo wait left when it is typed
+    # (`nudge` types nothing closer), then the agent's clock jumps an hour.
+    import contextlib
+    import types as _types
+
+    from app.widgets import main_window as _mw
+
+    @contextlib.contextmanager
+    def suspended(hours=1.0):
+        # both clocks the Enter's fate reads: the agent's deadline check and
+        # the window's give-up check
+        real = _time
+        jumped = _types.SimpleNamespace(
+            **{k: getattr(real, k) for k in dir(real) if not k.startswith("__")})
+        jumped.time = lambda: real.time() + hours * 3600
+        ta.time = _mw.time = jumped
+        try:
+            yield
+        finally:
+            ta.time = _mw.time = real
+
+    left = ta.TASK_ECHO_TIMEOUT_MS / 1000 + 2
     sl = seated("Suspended")
     ms = sl.schedule_message("just inside the window",
-                             _time.time() - SCHEDULE_GIVE_UP_S + 0.8)
+                             _time.time() - SCHEDULE_GIVE_UP_S + left)
     win._tick_schedules()
     typed = list(sl.worker.writes)
-    pump(1000)                              # the deadline passes
-    sl._on_pty_output("", "just inside the window")
-    pump(floor)
+    with suspended():                       # the deadline passes
+        sl._on_pty_output("", "just inside the window")
+        pump(floor)
     check("sched rules: an Enter due past the give-up is dropped, not sent",
           typed == ["just inside the window"]
           and "\r" not in sl.worker.writes and ms.state == ss.MISSED,
@@ -4641,12 +4663,12 @@ def test_scheduled_send_delivery_rules():
     # is left in a box, so the message is interrupted, not "left"
     gx = seated("Gone at deadline")
     mg = gx.schedule_message("child gone too",
-                             _time.time() - SCHEDULE_GIVE_UP_S + 0.8)
+                             _time.time() - SCHEDULE_GIVE_UP_S + left)
     win._tick_schedules()
     gx.worker.is_running = lambda: False
-    pump(1000)
-    gx._on_pty_output("", "child gone too")
-    pump(floor)
+    with suspended():
+        gx._on_pty_output("", "child gone too")
+        pump(floor)
     check("sched rules: a deadline that passes after the child exited is "
           "interrupted, with no text-left guard",
           mg.state == ss.MISSED and not gx.typed_text_left()
@@ -4735,6 +4757,19 @@ def test_scheduled_send_delivery_rules():
           "typed, and goes MISSED", tc.worker.writes == []
           and mt.state == ss.MISSED and not tc.typed_text_left(),
           (tc.worker.writes, mt.state))
+    # a Claude Enter waits for the echo, up to TASK_ECHO_TIMEOUT_MS: a
+    # message with less than that left is never typed either, or its Enter
+    # could be dropped with the text left in the box
+    te = seated("Echo too close", workspace=other)
+    me = te.schedule_message("echo would come late",
+                             _time.time() - SCHEDULE_GIVE_UP_S
+                             + ta.TASK_ECHO_TIMEOUT_MS / 1000 / 2)
+    win._tick_schedules()
+    check("sched rules: a Claude message with less time left than its echo "
+          "wait is never typed", te.worker.writes == []
+          and not me.in_flight and not te.typed_text_left(),
+          (te.worker.writes, me.state))
+    te.cancel_scheduled(me.id)
 
     # --- expiry names no cause it did not see -----------------------------
     gv = seated("Gave up", workspace=other)

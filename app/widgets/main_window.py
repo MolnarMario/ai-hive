@@ -5322,7 +5322,9 @@ class MainWindow(QMainWindow):
                 # that went in
                 self._resume_pending.discard(agent.id)
                 why = ("another message still going in"
-                       if agent.submit_in_flight() else "prompt not ready")
+                       if agent.submit_in_flight()
+                       else "earlier text left in the input box"
+                       if agent.typed_text_left() else "prompt not ready")
                 self._limit_audit(f"NUDGE-SKIP agent={agent.spec.name} "
                                   f"({why})")
                 return
