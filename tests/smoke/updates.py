@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import ROOT, check
+from .harness import ROOT, check, outside_git
 
 
 def test_self_update():
@@ -2954,6 +2954,7 @@ def _sync_git(cwd, *args) -> str:
     return r.stdout.strip()
 
 
+@outside_git()
 def test_workspace_sync():
     """The sidebar's sync button (app/workspace_sync.py): every workspace's
     folder is fetched and fast-forwarded from the branch it tracks, and
@@ -3429,6 +3430,7 @@ def test_workspace_sync():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+@outside_git()
 def test_workspace_sync_connect():
     """The sidebar sync checks only the workspaces connected to a
     repository; the results window connects the others (Connect to repo)

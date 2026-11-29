@@ -203,6 +203,144 @@ def test_board_rotation():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_board_pipe_rejects_bad_frames():
+    """The board pipe runs on the GUI thread, so a line over
+    _MAX_REQUEST_BYTES is dropped unread (never handed to json.loads) and
+    its connection aborted, the same as an oversized fragment. Valid JSON in
+    the wrong shape (not an object, a non-string op or ws, non-object args)
+    gets a `bad_args` reply instead of an exception in the slot. A normal
+    log_activity still lands on its own workspace's board."""
+    import json
+    from PySide6.QtWidgets import QApplication
+    from app import orchestrator_bridge as ob
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-pipe-"))
+
+    class _Bytes:
+        def __init__(self, data):
+            self._data = data
+
+        def data(self):
+            return self._data
+
+    class FakeSock:
+        def __init__(self):
+            self.inbox = b""
+            self.sent = b""
+            self.aborted = False
+
+        def readAll(self):
+            data, self.inbox = self.inbox, b""
+            return _Bytes(data)
+
+        def write(self, data):
+            self.sent += data
+
+        def flush(self):
+            pass
+
+        def abort(self):
+            self.aborted = True
+
+        def replies(self):
+            return [json.loads(ln) for ln in self.sent.splitlines() if ln]
+
+    mgr = WorkspaceManager()
+    ws_a = mgr.create_workspace("PipeA", project_path=str(tmp / "a"))
+    ws_b = mgr.create_workspace("PipeB", project_path=str(tmp / "b"))
+    bridge = ob.OrchestratorBridge(mgr, str(tmp / "appdata"),
+                                   active_ws=lambda: ws_a.id)
+
+    def feed(raw: bytes) -> FakeSock:
+        sock = FakeSock()
+        bridge._buffers[sock] = bytearray()
+        sock.inbox = raw
+        bridge._on_ready(sock)
+        return sock
+
+    decoded = []
+    real_loads = ob.json.loads
+
+    def counting_loads(s, *a, **kw):
+        decoded.append(len(s))
+        return real_loads(s, *a, **kw)
+
+    ob.json.loads = counting_loads
+    try:
+        big = (b'{"id": 1, "op": "log_activity", "args": {"message": "'
+               + b"x" * (ob._MAX_REQUEST_BYTES + 10) + b'"}}\n'
+               + b'{"id": 2, "op": "nope"}\n')
+        sock = feed(big)
+        check("board pipe: an oversized complete line is never decoded",
+              decoded == [], decoded)
+        check("board pipe: ...its connection is aborted and forgotten, "
+              "with no reply and nothing after it handled",
+              sock.aborted and sock not in bridge._buffers
+              and sock.sent == b"", (sock.aborted, sock.sent[:80]))
+
+        sock = feed(b"x" * (ob._MAX_REQUEST_BYTES + 10))
+        check("board pipe: an oversized fragment is still dropped unread",
+              sock.aborted and decoded == [], decoded)
+    finally:
+        ob.json.loads = real_loads
+
+    for raw, what in ((b'[]', "a JSON array"), (b'"x"', "a JSON string"),
+                      (b'1', "a JSON number"),
+                      (b'{"id": 7, "op": "log_activity", "args": "hi"}',
+                       "string args"),
+                      (b'{"id": 8, "op": "log_activity", "args": []}',
+                       "array args"),
+                      (b'{"id": 9, "op": 3}', "a non-string op"),
+                      (b'{"id": 10, "op": "log_activity", "ws": ["a"], '
+                       b'"args": {"message": "m"}}', "a non-string ws"),
+                      (b'{"id": 11, "op": "log_activity", '
+                       b'"args": {"message": 5}}', "a non-string message"),
+                      (b'{"id": 12, "op": "log_activity", "ws": null, '
+                       b'"args": {"message": "m"}}',
+                       "a null ws (never the active board)"),
+                      (b'{"id": 13, "op": "log_activity", "args": null}',
+                       "null args"),
+                      (b'{"id": 14, "op": "log_activity", '
+                       b'"args": {"agent": false, "message": "m"}}',
+                       "a false agent name (never the default name)"),
+                      (b'{"id": 15, "op": "log_activity", '
+                       b'"args": {"name": 0, "message": "m"}}',
+                       "a zero legacy name")):
+        sock = feed(raw + b"\n")
+        rs = sock.replies()
+        check(f"board pipe: {what} gets a bad_args reply",
+              len(rs) == 1 and rs[0].get("ok") is False
+              and rs[0]["error"]["code"] == "bad_args"
+              and not sock.aborted, rs)
+    check("board pipe: a reply keeps the request id when there is one",
+          feed(b'{"id": 7, "op": "log_activity", "args": "hi"}\n')
+          .replies()[0].get("id") == 7)
+    check("board pipe: nothing malformed reached a board",
+          not any("m" == _message(e) for e in _entries(ws_a.board.path)))
+
+    sock = feed(json.dumps({"id": 3, "op": "log_activity", "ws": ws_b.id,
+                            "args": {"agent": "P1", "message": "to b"}})
+                .encode() + b"\n"
+                + json.dumps({"id": 4, "op": "log_activity",
+                              "args": {"agent": "P1", "message": "to a"}})
+                .encode() + b"\n")
+    rs = sock.replies()
+    check("board pipe: well-formed log_activity calls are answered ok",
+          [(r["id"], r["ok"]) for r in rs] == [(3, True), (4, True)], rs)
+    check("board pipe: a note lands on its bound workspace's board",
+          [_message(e) for e in _entries(ws_b.board.path)] == ["to b"],
+          _entries(ws_b.board.path))
+    check("board pipe: a legacy note (no ws) lands on the active board",
+          [_message(e) for e in _entries(ws_a.board.path)] == ["to a"],
+          _entries(ws_a.board.path))
+
+    mgr.remove_workspace(ws_a.id)
+    mgr.remove_workspace(ws_b.id)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_board_roster_task():
     """The roster's task column shows what the card header shows: the live AI
     title, else the assigned task (it read "-" for almost every agent). A

@@ -547,6 +547,9 @@ class TerminalAgent(QObject):
     # idle (not streaming output) but a background command it started is
     # still running -- see poll_bg_shell(). Transient, like activity/waiting.
     bg_shell_changed = Signal(bool)
+    # the running child is outside its Windows Job Object (assign failed):
+    # no crash cleanup of its tree, no gear count. Transient, never dirty.
+    job_degraded_changed = Signal(bool)
     # the child TUI's input prompt went interactive (or was re-armed by a
     # (re)start). Purely a VIEW signal — the card uses it to lift its boot
     # veil — and, like activity/waiting, it must never mark the session dirty.
@@ -765,6 +768,7 @@ class TerminalAgent(QObject):
         # optional hook (set by WorkspaceManager._wire_agent): a line into
         # session.log. None is a no-op.
         self.audit = None
+        self._job_degraded = False   # see is_job_degraded
         # optional hook (set by WorkspaceManager._wire_agent): save a render
         # dump, callable(agent, payload) -> path or "" (see note_render_dup).
         # None is a no-op.
@@ -889,6 +893,8 @@ class TerminalAgent(QObject):
         self.worker.state_changed.connect(self._on_worker_state)
         self.worker.finished.connect(self._on_finished)
         self.worker.failed.connect(self._on_failed)
+        self.worker.job_assign_failed.connect(self._on_job_assign_failed)
+        self.worker.state_changed.connect(self._reset_job_degraded)
 
     # ------------------------------------------------------------ control ---
 
@@ -2583,6 +2589,21 @@ class TerminalAgent(QObject):
         poll_bg_shell()."""
         return self._bg_shell
 
+    def is_job_degraded(self) -> bool:
+        """True while the running child sits outside its Job Object (see
+        _on_job_assign_failed). The card's warning mark follows it."""
+        return self._job_degraded
+
+    def _set_job_degraded(self, degraded: bool) -> None:
+        if degraded != self._job_degraded:
+            self._job_degraded = degraded
+            self.job_degraded_changed.emit(degraded)
+
+    def _reset_job_degraded(self, state: WorkerState) -> None:
+        """A new child gets a new job, and its own assign decides afresh."""
+        if state is WorkerState.STARTING:
+            self._set_job_degraded(False)
+
     def is_waiting(self) -> bool:
         """True when the agent needs the user: it has settled on a numbered
         prompt, an interactive AskUserQuestion/ExitPlanMode prompt is open,
@@ -3853,3 +3874,23 @@ class TerminalAgent(QObject):
     def _on_failed(self, msg: str) -> None:
         self._emit(STREAM_SYSTEM, f"[{msg}]\n")
         self._set_status(AgentStatus.FAILED)
+
+    def _on_job_assign_failed(self, pid: int, error: int,
+                              exited: bool = False) -> None:
+        """The child started outside its Job Object (WinJob.assign failed).
+        It keeps running, but the gear can't count its background processes
+        and an AI Hive crash leaves its tree alive. Rare on Windows 8+, so
+        it gets a session.log line to diagnose from and a card notice: the
+        line in a line-mode card, a header mark in a pty one, whose screen
+        belongs to the child."""
+        self._set_job_degraded(True)
+        if self.audit is not None:
+            try:
+                self.audit(f"JOB-ASSIGN-FAIL agent={self.spec.name!r} "
+                           f"pid={pid} error={error} exited={int(exited)}")
+            except Exception:
+                pass
+        self.notice("[could not put this agent in a Windows job object: "
+                    "processes it started may keep running after it stops "
+                    "or if AI Hive crashes, and background processes are "
+                    "not counted]")

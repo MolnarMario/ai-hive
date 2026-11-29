@@ -1066,6 +1066,13 @@ class TerminalCard(QFrame):
         self.limit_mark = QLabel("⏳", header)   # hourglass
         self.limit_mark.setObjectName("CardLimitMark")
         self.limit_mark.hide()
+        # "this agent's child runs outside its Windows Job Object": an AI
+        # Hive crash would leave its processes running, and the gear can't
+        # count them (TerminalAgent.is_job_degraded). The card notice for a
+        # pty card, whose screen belongs to the child.
+        self.job_mark = QLabel("!", header)
+        self.job_mark.setObjectName("CardJobMark")
+        self.job_mark.hide()
         # "idle, but a background command it started is still running" — same
         # transient-marker treatment as limit_mark above, but clickable: a
         # QToolButton (not a QLabel) so a click hard-kills whatever is still
@@ -1115,6 +1122,7 @@ class TerminalCard(QFrame):
         hl.addWidget(self.model_label)
         hl.addSpacing(6)
         hl.addWidget(self.limit_mark)
+        hl.addWidget(self.job_mark)
         hl.addWidget(self.bg_mark)
         hl.addWidget(self.sched_mark)
         hl.addWidget(self.lane_mark)
@@ -1260,6 +1268,8 @@ class TerminalCard(QFrame):
         self._on_limit_blocked(self.agent.is_limit_blocked())
         self.agent.bg_shell_changed.connect(self._on_bg_shell)
         self._on_bg_shell(self.agent.is_bg_shell_busy())
+        self.agent.job_degraded_changed.connect(self._on_job_degraded)
+        self._on_job_degraded(self.agent.is_job_degraded())
         self.bg_mark.clicked.connect(self._show_bg_shell_menu)
         self.agent.scheduled_changed.connect(self.refresh_schedule)
         self.sched_mark.clicked.connect(
@@ -1399,6 +1409,7 @@ class TerminalCard(QFrame):
                  (self.agent.model_changed, self._on_model),
                  (self.agent.limit_blocked_changed, self._on_limit_blocked),
                  (self.agent.bg_shell_changed, self._on_bg_shell),
+                 (self.agent.job_degraded_changed, self._on_job_degraded),
                  (self.agent.scheduled_changed, self.refresh_schedule)]
         if self.is_pty:
             pairs.append((self.agent.pty_output, self._on_pty_output))
@@ -1598,6 +1609,17 @@ class TerminalCard(QFrame):
             self.bg_mark.setToolTip(
                 "Idle, but a background command it started is still "
                 "running. Click to choose what to stop")
+
+    def _on_job_degraded(self, degraded: bool) -> None:
+        """Show/hide the 'outside its Job Object' warning mark."""
+        self.job_mark.setVisible(bool(degraded))
+        if degraded:
+            self.job_mark.setToolTip(
+                "Windows would not put this agent in a job object. "
+                "Processes it started may keep running after it stops or "
+                "if AI Hive crashes, and background processes are not "
+                "counted, so check for leftovers by hand. Restart the "
+                "agent to try again")
 
     def _show_bg_shell_menu(self) -> None:
         """List each process behind the gear badge so the user can kill one

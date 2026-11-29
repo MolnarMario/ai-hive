@@ -560,6 +560,9 @@ if sys.platform == "win32":
         ctypes.POINTER(wintypes.DWORD)]
     _k32.QueryInformationJobObject.restype = wintypes.BOOL
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _ERROR_INVALID_PARAMETER = 87
+    _SYNCHRONIZE = 0x00100000
+    _WAIT_OBJECT_0 = 0
     # same explicit-prototype discipline as QueryInformationJobObject above:
     # this one hands back a HANDLE-adjacent BOOL too, and it's only ever used
     # to label a pid for a human (describe_pid), so a truncation here should
@@ -604,6 +607,33 @@ if sys.platform == "win32":
     _CTRL_BREAK_EVENT = 1
 
 
+def _has_exited(pid: int) -> bool:
+    """True when `pid` names a process that has already ended (for the
+    JOB-ASSIGN-FAIL audit line). False when it is alive or can't be asked.
+    A zero-timeout wait, not GetExitCodeProcess: a process that exited with
+    code 259 would read as STILL_ACTIVE."""
+    if sys.platform != "win32":
+        return False
+    handle = _k32.OpenProcess(_SYNCHRONIZE, False, int(pid))
+    if not handle:
+        return ctypes.get_last_error() == _ERROR_INVALID_PARAMETER
+    try:
+        return _k32.WaitForSingleObject(handle, 0) == _WAIT_OBJECT_0
+    finally:
+        _k32.CloseHandle(handle)
+
+
+def job_assign_failed_matters(job: "WinJob") -> bool:
+    """Whether a False from `job.assign` deserves the agent's audit line and
+    notice (TerminalAgent._on_job_assign_failed). The start goes on either
+    way: the agent runs, outside any job, with an explicit Stop still
+    falling back to taskkill. Off Windows there are no jobs at all. A child
+    that already exited is reported too: a launcher that quit at once may
+    have left descendants running outside the job (`child_exited` is in
+    the audit line)."""
+    return sys.platform == "win32"
+
+
 class WinJob:
     """One Job Object per worker: tree kill + crash-safe reaping.
 
@@ -631,10 +661,16 @@ class WinJob:
     def __init__(self, breakaway: bool = False):
         self._handle = None
         self._assigned = False
+        # why the last assign() failed: GetLastError() of the failing call,
+        # and whether the child had already exited. Read by the workers'
+        # job_assign_failed, for the audit line.
+        self.last_error = 0
+        self.child_exited = False
         if sys.platform != "win32":
             return
         handle = _k32.CreateJobObjectW(None, None)
         if not handle:
+            self.last_error = ctypes.get_last_error()
             return
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         info.BasicLimitInformation.LimitFlags = (
@@ -644,21 +680,38 @@ class WinJob:
             handle, _JobObjectExtendedLimitInformation,
             ctypes.byref(info), ctypes.sizeof(info))
         if not ok:
+            self.last_error = ctypes.get_last_error()
             _k32.CloseHandle(handle)
             return
         self._handle = handle
 
     def assign(self, pid: int) -> bool:
-        if not self._handle or not pid:
+        """Put `pid` in this job. False leaves the child running outside
+        any job: no gear count, and an AI Hive crash no longer takes its
+        tree down. `last_error` and `child_exited` then say why."""
+        if not pid:
             return False
+        if not self._handle:
+            return False  # last_error is the creation failure's, if any
+        self.last_error = 0
+        self.child_exited = False
+        # only the rights the assignment needs: asking for more could fail
+        # the open, and with it an assignment that would have worked
         proc = _k32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE,
                                 False, int(pid))
         if not proc:
+            self.last_error = ctypes.get_last_error()
+            # ERROR_INVALID_PARAMETER: no such pid, the child already ended
+            self.child_exited = self.last_error == _ERROR_INVALID_PARAMETER
             return False
         try:
             self._assigned = bool(_k32.AssignProcessToJobObject(self._handle, proc))
+            if not self._assigned:
+                self.last_error = ctypes.get_last_error()
         finally:
             _k32.CloseHandle(proc)
+        if not self._assigned:
+            self.child_exited = _has_exited(pid)
         return self._assigned
 
     @property
@@ -1021,6 +1074,7 @@ class ProcessWorker(QObject):
     finished = Signal(int, bool)     # exit code, crashed
     failed = Signal(str)             # FailedToStart message
     state_changed = Signal(object)   # WorkerState
+    job_assign_failed = Signal(int, int, bool)  # pid, GetLastError, exited
 
     def __init__(self, spec: AgentSpec, parent: QObject | None = None):
         super().__init__(parent)
@@ -1196,7 +1250,10 @@ class ProcessWorker(QObject):
 
     def _on_started(self) -> None:
         self._job = WinJob(job_allows_breakaway(self.spec))
-        self._job.assign(self._proc.processId())
+        pid = self._proc.processId()
+        if not self._job.assign(pid) and job_assign_failed_matters(self._job):
+            self.job_assign_failed.emit(int(pid or 0), int(self._job.last_error),
+                                        bool(self._job.child_exited))
         for line in self.spec.init_lines:
             data = (line + self.spec.line_ending).encode(self.spec.encoding_in,
                                                          "replace")

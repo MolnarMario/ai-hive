@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import ROOT, SCRATCH_CWD, SHOTS, check
+from .harness import ROOT, SCRATCH_CWD, SHOTS, check, outside_git
 
 
 def test_ai_title_summary():
@@ -1037,6 +1037,7 @@ def test_repo_activity_cache():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+@outside_git()
 def test_repo_connect():
     """A folder with no origin remote gets Connect to repo with the ▾
     greyed; Connect checks the repository can be reached (a private one the
@@ -2601,6 +2602,7 @@ def test_providers_grid_and_workspace():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+@outside_git()
 def test_v2_review_fixes():
     """Regressions for the confirmed v2 review findings."""
     from PySide6.QtCore import QEventLoop, QTimer
@@ -5025,6 +5027,7 @@ def test_topbar_extras_grow_with_window():
     host.deleteLater()
 
 
+@outside_git()
 def test_fullscreen_f11():
     """F11 leaves only the agent grid. Resting the cursor on the top edge
     floats the top bar and the active workspace header over the grid,

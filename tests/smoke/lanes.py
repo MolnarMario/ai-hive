@@ -11,12 +11,13 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
 
-from .harness import check, resume_list_loaded
+from .harness import check, outside_git, resume_list_loaded
 
 _NO_WINDOW = 0x08000000
 
@@ -253,6 +254,7 @@ def test_agent_lanes_switch():
     app.processEvents()
 
 
+@outside_git()
 def test_new_workspace_lanes_box():
     """New Workspace's Lanes box starts the workspace with its Lanes toggle
     on, so its first Claude agent opens with Own lane ticked and can be made
@@ -445,6 +447,7 @@ def test_new_workspace_lanes_box():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+@outside_git()
 def test_lanes_core():
     """app/lanes.py on real temp repos: identity, creation, collisions,
     junctions, status, safe removal, repair at the same path."""
@@ -462,6 +465,71 @@ def test_lanes_core():
     plain.mkdir()
     check("lanes: a folder outside any repo has no root",
           lanes.find_repo_root(str(plain)) == "")
+    # GIT_CEILING_DIRECTORIES: find_repo_root finds a repo exactly when git
+    # does, for each way git reads the variable
+    old_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+    real_work = os.path.realpath(str(work))
+    sub = str(work / "sub")
+    cases = [("a ceiling stops the walk below it",
+              os.pathsep.join(["relative", str(work)]), sub, False),
+             ("a ceiling still finds the repo it holds", str(work),
+              str(work), True),
+             ("an entry after an empty one is compared in git's own "
+              "forward-slash form", os.pathsep + real_work.replace("\\", "/"),
+              sub, False),
+             ("...and only in that form", os.pathsep + real_work, sub, True),
+             ("...give or take one trailing forward slash",
+              os.pathsep + real_work.replace("\\", "/") + "/", sub, False)]
+    if sys.platform == "win32":
+        import _winapi
+        link = tmp / "work-link"
+        _winapi.CreateJunction(str(work), str(link))
+        # a junction inside another checkout that targets a subfolder, as a
+        # lane's .venv targets the main checkout's
+        inner = local / "inner-link"
+        _winapi.CreateJunction(str(work / "sub"), str(inner))
+        cases += [("a ceiling named through a junction is resolved",
+                   str(link), sub, False),
+                  ("...unless an empty entry comes before it",
+                   os.pathsep + str(link), sub, True),
+                  ("a folder opened through a junction walks its target",
+                   str(work), str(link / "sub"), False),
+                  ("a junction into a subfolder follows its target's "
+                   "ancestry, not the checkout it sits in", str(work),
+                   str(inner), False),
+                  ("an extended-length ceiling names the same folder",
+                   "\\\\?\\" + real_work, sub, False),
+                  ("a ceiling that starts with one slash is on the drive "
+                   "being searched", os.path.splitdrive(real_work)[1], sub,
+                   False)]
+    try:
+        for what, ceiling, start, found in cases:
+            os.environ["GIT_CEILING_DIRECTORIES"] = ceiling
+            git_found = subprocess.run(
+                ["git", "-C", start, "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True).returncode == 0
+            ours = lanes.find_repo_root(start)
+            check(f"lanes ceiling: {what}, as git says",
+                  bool(ours) == found == git_found
+                  and (not found or lanes.same_path(ours, str(work))),
+                  (ceiling, start, ours, git_found))
+        if sys.platform == "win32":
+            # a ceiling elsewhere leaves the walk as it always was: the
+            # root comes back in the caller's (junction) form, which the
+            # lane cwd mapping compares with the workspace folder
+            os.environ["GIT_CEILING_DIRECTORIES"] = str(plain)
+            ours = lanes.find_repo_root(str(link / "sub"))
+            check("lanes ceiling: a root found through a junction keeps the "
+                  "junction's form",
+                  os.path.normcase(ours) == os.path.normcase(str(link)), ours)
+    finally:
+        if sys.platform == "win32":
+            os.rmdir(link)   # the junctions only, never their targets
+            os.rmdir(inner)
+        if old_ceiling is None:
+            os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+        else:
+            os.environ["GIT_CEILING_DIRECTORIES"] = old_ceiling
     check("lanes: the base is what origin/HEAD names",
           lanes.default_base(str(work)) == "main")
     check("lanes: a lane starts from origin/<base> when the remote has it",
@@ -2362,6 +2430,7 @@ def _service_rig(tmp: Path, names=("Agent A", "Agent B")):
     return work, mgr, ws, ops, svc, agents
 
 
+@outside_git()
 def test_lane_stop_nudge():
     """A laned agent that ends a turn with
     uncommitted lane changes is kept going once (the Stop hook's
@@ -3438,6 +3507,7 @@ def test_lane_scopes_model():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+@outside_git()
 def test_lane_scopes_window():
     """Lane scopes through the real window, stubbed workers: the header
     toggle (hidden outside git, persisted, forced on and locked by the
