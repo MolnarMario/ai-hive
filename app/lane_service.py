@@ -425,6 +425,11 @@ class LaneService(QObject):
             if first:
                 known = session_hook.read_seen(seen_path(ws, s.uid))["keys"]
                 self._noticed.update((s.uid, k) for k in known)
+            # its board folder failed this poll's index write: its notices
+            # wait for a poll that can write (one look per workspace, not
+            # one per pending overlap on a dead share)
+            if index_path(ws) in self._index_failing:
+                continue
             for o in snap.overlaps.get(s.uid, []):
                 if (s.uid, o.key) in self._noticed:
                     continue

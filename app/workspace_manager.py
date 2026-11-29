@@ -20,6 +20,7 @@ from . import lanes
 from . import providers
 from . import session_hook
 from . import session_sync
+from . import terminal_agent
 from . import transcripts
 from .process_worker import AgentSpec
 from .pty_worker import HAS_CONPTY
@@ -139,6 +140,9 @@ class WorkspaceManager(QObject):
         # agents whose board setup was skipped because the workspace folder
         # was missing (_apply_coordination): retried when they start
         self._coordination_pending: set[str] = set()
+        # ws id -> monotonic end of the last start-time board retry that
+        # found the folder away: agents starting in a row look once
+        self._board_missed: dict[str, float] = {}
         # optional (set by MainWindow): the folder render dumps go under
         # (app/render_dump.py). "" writes none, so a bare manager never does.
         self.render_dump_dir = ""
@@ -274,6 +278,7 @@ class WorkspaceManager(QObject):
             return
         old_path = ws.project_path
         ws.project_path = path
+        self._board_missed.pop(ws_id, None)     # a new folder: look at once
         ws.board = coordination.WorkspaceBoard(path)  # new folder, new board
         # keep existing agents pointed at the new folder + board: update the
         # cwd of agents that still followed the workspace (preserve custom
@@ -1103,8 +1108,17 @@ class WorkspaceManager(QObject):
         if agent.id not in self._coordination_pending:
             return
         ws = self.workspace(ws_id)
-        if ws is not None and agent in ws.agents:
-            self._apply_coordination(ws, agent)
+        if ws is None or agent not in ws.agents:
+            return
+        missed = self._board_missed.get(ws_id)
+        if (missed is not None and time.monotonic() - missed
+                < terminal_agent.FOLDER_RECHECK_S):
+            return
+        self._apply_coordination(ws, agent)
+        if agent.id in self._coordination_pending:
+            self._board_missed[ws_id] = time.monotonic()
+        else:
+            self._board_missed.pop(ws_id, None)
 
     def _recompute(self, ws_id: str) -> None:
         ws = self.workspace(ws_id)

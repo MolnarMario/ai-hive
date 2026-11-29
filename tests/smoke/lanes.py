@@ -821,6 +821,52 @@ def test_lanes_persistence():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_lane_notices_wait_while_the_board_is_away():
+    """A workspace whose board folder failed this poll's index write gets
+    no notice writes in that poll: each one would look at the dead share
+    again on the GUI thread. They stay pending and go out once a poll can
+    write."""
+    from types import SimpleNamespace
+
+    from app import lane_service as ls
+    from app.lane_ops import LaneOps
+    from app.process_worker import AgentKind, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-notice-away-"))
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Away", str(tmp))
+    spec = build_spec(AgentKind.CLAUDE, "N", cwd=str(tmp))
+    spec.uid = "n" * 32
+    mgr.add_terminal(ws.id, spec, autostart=False)
+    svc = ls.LaneService(mgr, LaneOps())
+    svc._workspaces_of = lambda snap: [ws]
+    snap = SimpleNamespace(
+        lanes=[SimpleNamespace(uid=spec.uid, ws_id=ws.id)],
+        overlaps={spec.uid: [SimpleNamespace(key=f"f{i}|p|overlap")
+                             for i in range(3)]})
+    writes = []
+    real_append, real_describe = (ls.session_hook.append_notice,
+                                  ls.lanes.describe_overlap)
+    ls.session_hook.append_notice = lambda path, key, text: writes.append(key)
+    ls.lanes.describe_overlap = lambda o: "overlap"
+    try:
+        svc._index_failing.add(ls.index_path(ws))
+        svc._write_notices(snap, False)
+        check("lane-notice-away: a workspace whose index write failed this "
+              "poll writes no notices", writes == [], writes)
+        svc._index_failing.discard(ls.index_path(ws))
+        svc._write_notices(snap, False)
+        check("lane-notice-away: ...and they all go out on a poll that can "
+              "write", sorted(writes) == [f"f{i}|p|overlap" for i in range(3)],
+              writes)
+    finally:
+        ls.session_hook.append_notice = real_append
+        ls.lanes.describe_overlap = real_describe
+        mgr.remove_workspace(ws.id)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_lane_foreign_repo_at_lane_path():
     """A folder at a lane's path that is a checkout of ANOTHER repository
     (the main repo was re-cloned and the kept lane folder made a standalone

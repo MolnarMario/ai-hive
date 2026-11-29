@@ -269,6 +269,7 @@ def test_restore_missing_folders():
     start runs in it, and Change folder points a held agent at a new one. A
     record whose path was never set still defaults to ~."""
     import json as _json
+    import time
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
@@ -534,6 +535,73 @@ def test_restore_missing_folders():
     own.start()
     check("missing folder: ...its next start gives it the board",
           own.spec.extra_dirs == [str(away / ".aihive")], own.spec.extra_dirs)
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # agents with folders of their own starting in a row while the
+    # workspace folder is away: one look at it, not one per start
+    away3 = tmp / "away3"
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "r", "name": "Row", "project_path": str(away3), "terminals": [
+            {"kind": "claude", "name": f"R{i}", "provider": "claude",
+             "pty": True, "cwd": str(mine), "running": True}
+            for i in range(3)]}]})
+    row = mgr.workspaces[0].agents
+    for a in row:
+        a.worker.start = lambda: None
+    board_looks = []
+    real_isdir = os.path.isdir
+
+    def away3_isdir(p):
+        if (os.path.normcase(os.path.normpath(str(p)))
+                == os.path.normcase(str(away3))):
+            board_looks.append(p)
+        return real_isdir(p)
+    wm_mod.os.path.isdir = away3_isdir
+    try:
+        for a in row:
+            a.start()
+    finally:
+        wm_mod.os.path.isdir = real_isdir
+    check("missing folder: three starts in a row look for the away "
+          "workspace folder once", len(board_looks) == 1, len(board_looks))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # a look that outlasts the recheck interval (a dead share): the
+    # interval runs from its end, so keys queued meanwhile don't each look
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "s", "name": "Slow", "project_path": str(tmp), "terminals": [
+            {**term, "name": "Slow", "cwd": str(tmp / "slow-share")}]}]})
+    slow = mgr.workspaces[0].agents[0]
+    clock = [time.monotonic() + 100.0]
+    slow_looks = []
+
+    def slow_isdir(p):
+        slow_looks.append(p)
+        clock[0] += 2 * terminal_agent.FOLDER_RECHECK_S
+        return False
+
+    class _Clock:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def monotonic():
+            return clock[0]
+    real_time = terminal_agent.time
+    terminal_agent.time = _Clock()
+    terminal_agent.os.path.isdir = slow_isdir
+    try:
+        slow.start()
+        slow.start()
+    finally:
+        terminal_agent.os.path.isdir = real_isdir
+        terminal_agent.time = real_time
+    check("missing folder: a slow look starts the recheck interval when it "
+          "ends", len(slow_looks) == 1, len(slow_looks))
     for w in list(mgr.workspaces):
         mgr.remove_workspace(w.id)
     app.processEvents()

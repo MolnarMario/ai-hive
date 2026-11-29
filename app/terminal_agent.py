@@ -1038,8 +1038,12 @@ class TerminalAgent(QObject):
         self._start_deferred = True
         if cwd == last_cwd and now - last_at < FOLDER_RECHECK_S:
             return True
-        self._folder_checked = (cwd, now)
-        if cwd and os.path.isdir(cwd):
+        back = bool(cwd) and os.path.isdir(cwd)
+        # timed from the look's end: on a dead share the look itself can
+        # outlast the interval, and keys queued meanwhile must not each
+        # look again
+        self._folder_checked = (cwd, time.monotonic())
+        if back:
             self._start_hold = ""
             self._hold_folder = False
             self._start_deferred = False
