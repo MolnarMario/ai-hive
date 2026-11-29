@@ -25,6 +25,9 @@ class CodexUsageBadge(UsagePillBadge):
         """Offer the primary picker entry while discovering account limits."""
         if self._limit is not None:
             _, period = self._limit.window_labels()
+            other = self._usage.limit if self._secondary and self._usage else None
+            if other is not None and other.window_labels()[1] == period:
+                period = ""     # two windows of one length: keep them apart
             if period:
                 return f"Codex {period} usage"
             return "Codex secondary usage" if self._secondary else "Codex usage"

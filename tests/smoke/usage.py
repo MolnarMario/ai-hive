@@ -1702,6 +1702,21 @@ def test_codex_usage_tracks_reported_windows():
             check("codex usage: startup shows one generic GPT placeholder",
                   first.isVisible() and not second.isVisible()
                   and list(codex_actions()) == ["Codex usage"])
+            # Opus review: the second tracker has no entry or X until its
+            # window is reported, so switching the first off must take it
+            # along, or the poller keeps running and a pill appears later
+            codex_actions()["Codex usage"].trigger()
+            check("codex usage: switching GPT usage off before any reading "
+                  "turns the unseen second tracker off too",
+                  not win._usage_trackers["codex_five_hour"]
+                  and not win._usage_trackers["codex_secondary"]
+                  and not win._usage_pollers["codex"].wanted())
+            win._on_codex_usage_ready(plus)
+            check("codex usage: no GPT pill appears after GPT usage was "
+                  "switched off at startup",
+                  not first.isVisible() and not second.isVisible())
+            codex_actions()["Codex 5-hour usage"].trigger()
+            codex_actions()["Codex weekly usage"].trigger()
             win._on_codex_usage_ready(go)
             check("codex usage: a monthly account has one monthly pill and option",
                   first.isVisible() and not second.isVisible()
@@ -1734,6 +1749,16 @@ def test_codex_usage_tracks_reported_windows():
             check("codex usage: a return to one window removes the weekly option",
                   first.isVisible() and not second.isVisible()
                   and list(codex_actions()) == ["Codex monthly usage"])
+
+            same = xu.parse_usage({
+                "plan_type": "pro",
+                "rate_limit": {"primary_window": window(7 * 86400, 1, 86400),
+                               "secondary_window": window(7 * 86400, 2, 86400)},
+            }, now)
+            win._on_codex_usage_ready(same)
+            check("codex usage: two windows of one length get distinct options",
+                  list(codex_actions()) == ["Codex weekly usage",
+                                            "Codex secondary usage"])
 
             win._restore_ui_state({"ui": {"usage_trackers": {"codex_five_hour": False}}})
             win._on_codex_usage_ready(plus)
