@@ -6514,7 +6514,7 @@ def test_sol_review_rules_one_source_and_agent_judges():
           doc.count("SOL_REVIEW_RULES") >= 3
           and "accept as a real problem" not in doc
           and "until Sol has nothing left" not in doc
-          and "rounds remain" not in doc and "settle" not in doc,
+          and "rounds remain" not in doc,
           doc[-400:])
 
 

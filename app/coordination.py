@@ -41,9 +41,7 @@ REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
 # pick at, which is the tedium the switch from Luna was not meant to add.
 SOL_REVIEW_RULES = (
     "Sol's findings are suggestions for you to judge, not orders. Fix the "
-    "ones that matter and review again. A finding you already turned down "
-    "needs no new answer when it comes back with nothing new. When nothing "
-    "left is worth "
+    "ones that matter and review again. When nothing left is worth "
     "fixing, the review is clean, even if Sol still lists findings: write "
     "down each one you skipped and why.")
 
