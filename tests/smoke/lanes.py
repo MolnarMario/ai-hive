@@ -6489,7 +6489,9 @@ def test_sol_review_rules_one_source_and_converge():
           and "add no guards for neighbouring cases" in rules
           and f"at most {n} review rounds" in rules
           and "tell the user the review is not settling" in rules
-          and "a later fix or merge that changed it reopens" in rules
+          and "a later fix or merge that changed the code" in rules
+          and "a concrete path the reason missed" in rules
+          and "[P3]," not in rules
           and n == 3, rules)
     check("sol-rules: one line, no em dash (it is typed into prompts)",
           "\n" not in rules and "\u2014" not in rules)
@@ -6529,7 +6531,8 @@ def test_sol_review_rules_one_source_and_converge():
           and "fix every one that holds up" not in doc
           and doc.count("review again while rounds remain") == 2
           and doc.count("run the review again while rounds remain") == 1
-          and "not by the Sol review rules" in doc, doc[-400:])
+          and "not by the Sol review rules" in doc
+          and "both reviews on the same commit" in doc, doc[-400:])
 
 
 def test_codex_lanes_get_the_opus_review():
