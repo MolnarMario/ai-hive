@@ -3050,6 +3050,10 @@ def clone_default_branch(remote: str, destination: str) -> str:
         result = subprocess.run(
             ["git", "clone", "--single-branch", remote, destination],
             capture_output=True, text=True, timeout=900,
+            # git writes UTF-8: the locale code page can fail to decode a
+            # non-ASCII path, and that error would end the clone thread
+            # with its progress dialog still open
+            encoding="utf-8", errors="replace",
             creationflags=0x08000000)
         if result.returncode:
             error = (result.stderr or result.stdout or
@@ -3088,6 +3092,7 @@ def _is_clone_of(destination: str, remote: str) -> bool:
             ["git", "config", "--file", config, "--get-regexp",
              r"^remote\..*\.url$"],
             capture_output=True, text=True, timeout=30,
+            encoding="utf-8", errors="replace",     # see clone_default_branch
             creationflags=0x08000000)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -6709,6 +6714,13 @@ class MainWindow(QMainWindow):
                               f"refresh {where}: {error}")
             if agent is not None:
                 agent.notice(f"[lane not updated: {error}]")
+            if getattr(error, "code", "") == "local":
+                # the file to move aside, where the user sees it: a PTY card
+                # shows no notice, and automatic refreshes stay quiet about
+                # this refusal because this is where it gets named
+                self._lane_message("Lane not updated",
+                                   f"The lane of {name} was not updated:\n"
+                                   f"{error}")
             return
         self._store_audit(f"LANE-REFRESH {where} to={result or 'unchanged'}")
         ws = self.manager.workspace(ws_id)

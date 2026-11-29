@@ -2557,6 +2557,27 @@ def test_workspace_clone_default_branch():
               err == "" and len(text) == 40
               and all(c in "0123456789abcdef" for c in text), text)
 
+        # git's output is UTF-8: decoded with the locale code page, a
+        # non-ASCII remote path could raise past the clone's error handling
+        # and leave its progress dialog open
+        kwargs = []
+
+        def recording(args, **kw):
+            kwargs.append((args[:3], kw.get("encoding"), kw.get("errors")))
+            return real_run(args, **kw)
+
+        dest = os.path.join(tmp, "decoded")
+        mw.subprocess.run = recording
+        try:
+            err = clone_default_branch(os.path.join(tmp, "no-such.git"), dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: every git call decodes its output as UTF-8, never "
+              "raising on a byte the code page lacks",
+              len(kwargs) >= 1
+              and all(enc == "utf-8" and errs == "replace"
+                      for _a, enc, errs in kwargs), kwargs)
+
         # "Clone succeeded, but checkout failed" leaves git's partial clone:
         # it is removed, so a retry with the same name works
         dest = os.path.join(tmp, "checkout-fails")

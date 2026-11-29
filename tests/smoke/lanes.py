@@ -6122,6 +6122,21 @@ def test_ship_wakes_only_the_asleep_integrator():
         check("auto-refresh: ...or the hold's time runs out (the blocking "
               "file may have been moved aside)",
               idle_poll("b1" * 20) == ["auto-refresh"])
+        # the user's own Update lane names the blocking file where they can
+        # see it: a PTY card never shows a notice
+        told_now = []
+        real_message = win._lane_message
+        win._lane_message = lambda title, text: told_now.append(text)
+        try:
+            win._on_lane_refreshed(
+                ws.id, a.id, a.spec.uid, a.spec.name, dict(a.spec.lane), None,
+                lanes.LaneError("local", "origin/main would replace files in "
+                                         "the lane: .vscode/settings.json"))
+        finally:
+            win._lane_message = real_message
+        check("update lane: a local-files refusal opens a message naming "
+              "the file", len(told_now) == 1
+              and ".vscode/settings.json" in told_now[0], told_now)
         snap = types.SimpleNamespace(error="", exists=True, ahead=0,
                                      dirty=[], landed="a" * 40,
                                      read_at=time.time())
