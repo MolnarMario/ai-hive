@@ -77,8 +77,8 @@ every other lane in the batch waits.
 5. Act on the findings by the review rules in your lane instructions.
    They are written in one place, `coordination.SOL_REVIEW_RULES`, and
    nothing in this file changes them. After each fix commit, rerun the
-   area tests and review again. If main moved meanwhile, merge it in again
-   first.
+   area tests, and review again while rounds remain. If main moved
+   meanwhile, merge it in again first.
 6. Once the review is clean, flag the work with a commit whose last line
    is just `Task done`, `git commit --allow-empty` when nothing is left to
    commit. Name in its body each finding you rejected and why, so the
@@ -91,7 +91,8 @@ the work isn't reviewed.
 A Codex lane agent follows the same steps with the review going the other
 way. In step 4 it runs Claude Opus 5.5 at high effort, read-only, exactly
 the command its lane instructions give (`coordination.opus_review_command`),
-whatever this section says about Codex:
+whatever this section says about Codex, and in steps 5 and 6 it acts on
+Opus's findings as its lane instructions say, not by the Sol review rules:
 `claude -p '<review prompt>' --model claude-opus-5-5 --effort high --setting-sources= --tools 'Read,Grep,Glob,Bash' --strict-mcp-config --permission-mode dontAsk --no-session-persistence --allowedTools '<read and git-read tools>'`.
 Its `Task done` commit carries the line `Reviewed by Claude Opus 5.5`.
 Codex's sandbox keeps `.git` read-only, so its git writes in the lane go
@@ -181,7 +182,7 @@ batch of green lanes in separate areas can be larger.
    instructions (`coordination.SOL_REVIEW_RULES`, the same rules the lanes
    follow; nothing in this file changes them). After each fix commit,
    rerun the suite, push, update the PR body (each finding and what you
-   did about it) and run the review again.
+   did about it), and run the review again while rounds remain.
    If Codex is missing or fails, stop and tell the user. Never merge
    without a clean review, and never after one that didn't settle.
    When the ship request marks a lane "(written by a Codex agent)", or a

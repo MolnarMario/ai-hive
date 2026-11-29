@@ -6489,6 +6489,7 @@ def test_sol_review_rules_one_source_and_converge():
           and "add no guards for neighbouring cases" in rules
           and f"at most {n} review rounds" in rules
           and "tell the user the review is not settling" in rules
+          and "a later fix or merge that changed it reopens" in rules
           and n == 3, rules)
     check("sol-rules: one line, no em dash (it is typed into prompts)",
           "\n" not in rules and "\u2014" not in rules)
@@ -6506,12 +6507,17 @@ def test_sol_review_rules_one_source_and_converge():
               rules in prompt and "accept as a real problem" not in prompt
               and "Only once the review is clean" in prompt
               and "each finding you rejected and why" in prompt
-              and "not settling gets no Task done line" in prompt, prompt)
+              and "not settling gets no Task done line" in prompt
+              and "review again while rounds remain" in prompt
+              and "not the reviewer or the rules above" in prompt, prompt)
         check(f"sol-rules: the integrator prompt on {base} carries the same "
-              f"rules, its no-doc fallback included",
+              f"rules, its no-doc fallback included, and no checklist "
+              f"overrides them",
               rules in integ and integ.count(rules) == 1
               and "until Sol finds nothing" not in integ
-              and "by those rules until the review is clean" in integ, integ)
+              and "by those rules until the review is clean" in integ
+              and "not the reviewer or how you act on its findings"
+              in integ, integ)
 
     doc = (Path(__file__).resolve().parents[2] / "docs" / "agents"
            / "integration.md").read_text(encoding="utf-8")
@@ -6520,7 +6526,10 @@ def test_sol_review_rules_one_source_and_converge():
           doc.count("coordination.SOL_REVIEW_RULES") >= 2
           and "accept as a real problem" not in doc
           and "until Sol has nothing left" not in doc
-          and "fix every one that holds up" not in doc, doc[-400:])
+          and "fix every one that holds up" not in doc
+          and doc.count("review again while rounds remain") == 2
+          and doc.count("run the review again while rounds remain") == 1
+          and "not by the Sol review rules" in doc, doc[-400:])
 
 
 def test_codex_lanes_get_the_opus_review():
