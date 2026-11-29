@@ -2723,12 +2723,9 @@ def _sent_now(agent, mid: str, ok: bool) -> None:
     if ok:
         agent.mark_scheduled_sent(mid)
     elif agent.typed_text_left():
-        # off the list: its text lives in the box now, and a Send now on a
-        # list entry after the user's own Enter would send it twice
-        agent.cancel_scheduled(mid)
         agent.notice(f"[scheduled message NOT sent: its Enter could not go "
-                     f"in, so its text is left in the input box and taken "
-                     f"off the list. {LEFT_TEXT_HELP}]")
+                     f"in, so its text is left in the input box. "
+                     f"{LEFT_TEXT_HELP}]")
 
 
 class ScheduleMessageDialog(QDialog):
@@ -5526,11 +5523,10 @@ class MainWindow(QMainWindow):
             self._miss_scheduled(
                 agent, msg,
                 f"its Enter could not go in (the computer slept, or the write "
-                f"failed), so its text is left in the input box and taken off "
-                f"the list. {LEFT_TEXT_HELP}")
-            # its text lives in the box now: a Send now on the list entry
-            # after the user's own Enter would send it twice
-            agent.cancel_scheduled(mid)
+                f"failed), so its text is left in the input box. "
+                f"{LEFT_TEXT_HELP}")
+            # kept on the list as MISSED (interrupted stays visible): if the
+            # child goes before the user acts, that entry is the only copy
             return
         if late < SCHEDULE_GIVE_UP_S:
             self._schedule_audit(f"DROPPED agent={agent.spec.name} "

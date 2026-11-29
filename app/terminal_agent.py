@@ -2550,10 +2550,9 @@ class TerminalAgent(QObject):
             return
         self._pending_submits.remove(pending)
         if pending.deadline and time.time() >= pending.deadline:
-            self._typed_left = True
-            self._finish_submit(pending, False)
-            return
-        ok = self._submit_typed(pending.gen)
+            ok = False
+        else:
+            ok = self._submit_typed(pending.gen)
         if (not ok and pending.gen == self._submit_gen
                 and self.worker.is_running()):
             self._typed_left = True     # same child: the text is still there

@@ -4633,6 +4633,23 @@ def test_scheduled_send_delivery_rules():
           sl.worker.writes)
     sl.restart()
 
+    # the child exits, then the deadline passes before the Enter: nothing
+    # is left in a box, so the message is interrupted, not "left"
+    gx = seated("Gone at deadline")
+    mg = gx.schedule_message("child gone too",
+                             _time.time() - SCHEDULE_GIVE_UP_S + 0.8)
+    win._tick_schedules()
+    gx.worker.is_running = lambda: False
+    pump(1000)
+    gx._on_pty_output("", "child gone too")
+    pump(floor)
+    check("sched rules: a deadline that passes after the child exited is "
+          "interrupted, with no text-left guard",
+          mg.state == ss.MISSED and not gx.typed_text_left()
+          and any("interrupted" in n for n in gx.notes)
+          and not any("left in the input box" in n for n in gx.notes),
+          gx.notes)
+
     # --- the text went in, its Enter write failed on the same child -----
     ew = seated("Enter fails", kind=AgentKind.POWERSHELL, workspace=other,
                 screen=None)
@@ -4649,8 +4666,8 @@ def test_scheduled_send_delivery_rules():
           "hand-sent copy is never followed by a retry",
           me.state == ss.MISSED and any("left in the input box" in n
                                         for n in ew.notes), ew.notes)
-    check("sched rules: ...and off the list, so no Send now can follow the "
-          "user's own Enter", ew.find_scheduled(me.id) is None)
+    check("sched rules: ...and stays on the list, the only copy if the "
+          "child goes first", ew.find_scheduled(me.id) is me)
     ew.write("\r")                          # the user's Enter fails too
     check("sched rules: ...a user Enter that did not go in keeps the guard",
           ew.typed_text_left())
@@ -4692,7 +4709,7 @@ def test_scheduled_send_delivery_rules():
     pump(floor)
     check("sched rules: a Send now whose Enter fails says its text is left "
           "and how to unblock it", fm.state == ss.MISSED
-          and sf.find_scheduled(fm.id) is None
+          and sf.find_scheduled(fm.id) is fm
           and any("Press Enter in its card" in n for n in sf.notes),
           sf.notes)
     ew.worker.write = lambda data: (ew.worker.writes.append(data), True)[1]
