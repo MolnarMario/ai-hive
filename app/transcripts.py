@@ -1138,6 +1138,10 @@ def _read_gemini_db_token_usage(path: str) -> tuple[int, int]:
 
 
 _GEMINI_MODEL_MAP = {
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-4-argon": "Gemini 4 Argon",
+    "gemini-4-neon": "Gemini 4 Neon",
     "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-3.7-flash-control": "Gemini 3.7 Flash",
     "gemini-3.7-flash": "Gemini 3.7 Flash",
@@ -1154,6 +1158,7 @@ def parse_gemini_model_effort(raw: str) -> tuple[str, str]:
     """Split a raw Gemini model string into (model_display, effort).
     'Gemini 3.8 Flash (High)' -> ('Gemini 3.8 Flash', 'high')
     'gemini-3.8-flash-high' -> ('Gemini 3.8 Flash', 'high')
+    'gemini-4-hydrogen-xhigh' -> ('Gemini 4 Hydrogen', 'xhigh')
     'gemini-3.7-flash-control' -> ('Gemini 3.7 Flash', '')
     'Claude Sonnet 4.6 (Thinking)' -> ('Claude Sonnet 4.6', 'thinking')
     """
@@ -1161,12 +1166,13 @@ def parse_gemini_model_effort(raw: str) -> tuple[str, str]:
     if not raw:
         return ("", "")
     eff = ""
-    m_eff = re.search(r"\((High|Medium|Low|Thinking)\)", raw, re.IGNORECASE)
+    m_eff = re.search(r"\((XHigh|High|Medium|Low|Thinking)\)", raw,
+                      re.IGNORECASE)
     if m_eff:
         eff = m_eff.group(1).lower()
         core = raw[:m_eff.start()].strip()
     else:
-        m_slug = re.search(r"-(high|medium|low|thinking)$", raw, re.IGNORECASE)
+        m_slug = re.search(r"-(xhigh|high|medium|low|thinking)$", raw, re.IGNORECASE)
         if m_slug:
             eff = m_slug.group(1).lower()
             core = raw[:m_slug.start()].strip()

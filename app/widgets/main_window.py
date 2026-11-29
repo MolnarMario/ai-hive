@@ -2429,40 +2429,53 @@ class AddTerminalDialog(QDialog):
     def _populate_gemini_models(self) -> None:
         """Gemini rows: what the plan includes, then a separator and the
         catalog models it lacks, greyed out and unselectable, each saying
-        why. While `agy models` is still being asked with nothing cached, a
-        faint last row says the list may still change."""
+        why. With nothing known about the plan, the plan-only families stay
+        greyed without a verdict: while `agy models` is being asked a faint
+        row above them says so, after a failed ask they say it wasn't
+        checked."""
         combo = self.model_combo
         model = combo.model()
         faint = QColor(ui_theme.Palette.TEXT_FAINT)
 
-        def grey_last(tip: str) -> None:
+        def add_grey(text: str, tip: str) -> None:
+            combo.addItem(text, None)
             item = model.item(combo.count() - 1)
             item.setEnabled(False)
             item.setForeground(faint)
             item.setToolTip(tip)
 
-        choices = providers.gemini_model_choices()
+        checking = self._gemini_check == "running"
         separated = False
-        for label, value, available in choices:
-            if available:
+        for label, value, state in providers.gemini_model_choices():
+            if state == providers.GEMINI_OK:
                 combo.addItem(label, value)
                 continue
             if not separated:
                 combo.insertSeparator(combo.count())
                 separated = True
-            combo.addItem(f"{label} ({providers.GEMINI_UNAVAILABLE_NOTE})",
-                          None)
-            grey_last(f"{label} is in Gemini CLI's model list, but the "
-                      "Google account agy is signed in with doesn't include "
-                      "it (`agy models` leaves it out). Upgrade the plan or "
-                      "sign in with another account to use it.")
-        if (self._gemini_check == "running"
-                and providers._GEMINI_MODELS_CACHE is None):
-            combo.insertSeparator(combo.count())
-            combo.addItem("Checking which models your subscription "
-                          "includes…", None)
-            grey_last("Asking `agy models`. Models your plan doesn't "
-                      "include will be greyed out in a moment.")
+                if state == providers.GEMINI_UNKNOWN and checking:
+                    add_grey("Checking which models your subscription "
+                             "includes…",
+                             "Asking `agy models`. Models your plan "
+                             "doesn't include will be greyed out in a "
+                             "moment.")
+            if state == providers.GEMINI_UNAVAILABLE:
+                add_grey(f"{label} ({providers.GEMINI_UNAVAILABLE_NOTE})",
+                         f"{label} is in Gemini CLI's model list, but the "
+                         "Google account agy is signed in with doesn't "
+                         "include it (`agy models` leaves it out). Upgrade "
+                         "the plan or sign in with another account to use "
+                         "it.")
+            elif checking:
+                add_grey(label, "Waiting for `agy models` to say whether "
+                         "your plan includes it.")
+            else:
+                add_grey(f"{label} (subscription not checked)",
+                         "AI Hive couldn't ask `agy models` which models "
+                         "your subscription includes, and this model's "
+                         "launch name comes from that list. Check that "
+                         "agy is installed and signed in, then open New "
+                         "Agent again.")
 
     def _populate_efforts(self, prov) -> None:
         self.effort_combo.clear()

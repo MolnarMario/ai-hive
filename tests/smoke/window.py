@@ -2425,18 +2425,49 @@ def test_gemini_model_picker_plan_gating():
           providers.parse_gemini_models("Fetching available models...\n")
           == ())
 
+    OK = providers.GEMINI_OK
     rows = providers.gemini_model_choices(live)
-    off = [label for label, _v, ok in rows if not ok]
+    off = [label for label, v, state in rows
+           if state == providers.GEMINI_UNAVAILABLE and v == ""]
     check("gemini picker: catalog models the plan lacks are unavailable, "
           "a plan's effort variant counts as having the model",
           "Gemini 4 Carbon" in off and "Gemini 4 Argon" in off
           and "Gemini 4 Neon" not in off
           and "Gemini 4 Hydrogen (Medium)" in off
-          and all(ok for _l, _v, ok in rows[:len(live)]), off)
-    check("gemini picker: with no live list every catalog model is offered",
-          all(ok for _l, _v, ok in providers.gemini_model_choices(()))
-          and len(providers.gemini_model_choices(()))
-          == len(providers.GEMINI_MODELS))
+          and all(s == OK for _l, _v, s in rows[:len(live)])
+          and len(rows) == len(live) + len(off), off)
+    unknown = providers.gemini_model_choices(())
+    check("gemini picker: with no live list every launchable model is "
+          "offered and the plan-only families never launch",
+          [(l, v) for l, v, s in unknown if s == OK]
+          == list(providers.GEMINI_MODELS)
+          and [(l, v) for l, v, s in unknown if s != OK]
+          == [(n, "") for n in providers.GEMINI_PLAN_FAMILIES]
+          and all(" (" not in n for n in providers.GEMINI_PLAN_FAMILIES),
+          unknown)
+
+    from app import transcripts
+    check("gemini picker: XHigh is read as an effort, label and slug",
+          transcripts.parse_gemini_model_effort("Gemini 4 Hydrogen (XHigh)")
+          == ("Gemini 4 Hydrogen", "xhigh")
+          and transcripts.parse_gemini_model_effort("gemini-4-hydrogen-xhigh")
+          == ("Gemini 4 Hydrogen", "xhigh"))
+
+    class FailedRun:
+        returncode, stdout = 1, ""
+
+    saved = providers._GEMINI_MODELS_CACHE
+    providers._GEMINI_MODELS_CACHE = live
+    try:
+        with patch.object(providers, "resolve_program", lambda key: "agy"), \
+                patch.object(providers, "detected", lambda key: True), \
+                patch("subprocess.run", lambda *a, **k: FailedRun()):
+            got = providers.fetch_gemini_models()
+        check("gemini picker: a failed agy ask forgets the last answer "
+              "(it may be another account's plan)",
+              got == () and providers._GEMINI_MODELS_CACHE is None)
+    finally:
+        providers._GEMINI_MODELS_CACHE = saved
 
     # held until the first draw is checked: real agy takes about a second
     release = threading.Event()
@@ -2464,10 +2495,12 @@ def test_gemini_model_picker_plan_gating():
                     dlg.kind_combo.findData(AgentKind.GEMINI))
                 combo = dlg.model_combo
                 texts = [combo.itemText(i) for i in range(combo.count())]
+                fam = combo.findText("Gemini 4 Carbon")
                 check("gemini picker: while agy is asked, a faint row says "
-                      "the list may change",
+                      "the list may change and the families wait, greyed",
                       any(t.startswith("Checking which models") for t in texts)
-                      and dlg._gemini_check == "running", texts)
+                      and dlg._gemini_check == "running" and fam > 0
+                      and not combo.model().item(fam).isEnabled(), texts)
                 combo.setCurrentIndex(
                     combo.findText("Gemini 3.8 Flash (High)"))
                 release.set()
