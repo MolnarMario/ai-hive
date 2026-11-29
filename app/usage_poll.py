@@ -128,8 +128,8 @@ ABSENT_ERRORS = frozenset({"no-auth"})
 
 
 def limits_of(reading) -> tuple:
-    """Every limit a reading carries, for either reading shape: `.limits` (a
-    tuple, Claude and Gemini) or `.limit` (one, GPT). Each has `.percent` and
+    """Every limit a reading carries, as a `.limits` tuple or a single
+    `.limit`. Each has `.percent` and
     `.resets_at`. An empty tuple means the reading has no number in it."""
     if reading is None:
         return ()
