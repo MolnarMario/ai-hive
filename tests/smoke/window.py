@@ -2329,6 +2329,67 @@ def test_app():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_codex_model_picker():
+    """New Codex terminals use the CLI catalog's exact model IDs."""
+    import json
+    from unittest.mock import patch
+
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind
+    from app.widgets.main_window import AddTerminalDialog
+
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ, {"CODEX_HOME": folder}):
+        cache = Path(folder) / "models_cache.json"
+        dlg = AddTerminalDialog("Agent 1")
+        try:
+            codex_idx = dlg.kind_combo.findData(AgentKind.OPENAI)
+            shell_idx = dlg.kind_combo.findData(AgentKind.POWERSHELL)
+            dlg.kind_combo.setCurrentIndex(codex_idx)
+
+            combo = dlg.model_combo
+            check("codex picker: Default delegates model choice to Codex",
+                  combo.currentText() == "Default" and "--model" not in
+                  dlg.result_spec(SCRATCH_CWD).effective_args())
+            for label, slug in (("GPT-6.2-Sol", "gpt-6.2-sol"),
+                                ("GPT-6.2-Astra", "gpt-6.2-astra"),
+                                ("GPT-6.1 Terra", "gpt-6.1-terra"),
+                                ("GPT-6-Luna", "gpt-6-luna"),
+                                ("GPT-5.6-Sol", "gpt-5.6-sol")):
+                index = combo.findText(label)
+                combo.setCurrentIndex(index)
+                spec = dlg.result_spec(SCRATCH_CWD)
+                check(f"codex picker: fallback {label} launches its exact ID",
+                      index > 0 and spec.model == slug
+                      and spec.effective_args()[-2:] == ["--model", slug])
+
+            cache.write_text(json.dumps({"models": [
+                {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna",
+                 "visibility": "list", "priority": 20},
+                {"slug": "gpt-reserve", "display_name": "GPT-Reserve",
+                 "visibility": "hide", "priority": 1},
+                {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra",
+                 "visibility": "list", "priority": 10},
+            ]}), encoding="utf-8")
+            dlg.kind_combo.setCurrentIndex(shell_idx)
+            dlg.kind_combo.setCurrentIndex(codex_idx)
+            rows = [(combo.itemText(i), combo.itemData(i))
+                    for i in range(combo.count())]
+            check("codex picker: uses only visible cached models in CLI order",
+                  rows == [("Default", ""), ("GPT-6.2-Astra", "gpt-6.2-astra"),
+                           ("GPT-6-Luna", "gpt-6-luna")], rows)
+            combo.setCurrentIndex(combo.findText("GPT-6.2-Astra"))
+            check("codex picker: launches a cached entry with its exact ID",
+                  dlg.result_spec(SCRATCH_CWD).effective_args()[-2:]
+                  == ["--model", "gpt-6.2-astra"])
+        finally:
+            dlg.done(0)
+            dlg.deleteLater()
+            app.processEvents()
+
+
 def test_providers_grid_and_workspace():
     """Provider argv building, explicit grids, per-workspace numbering, stats,
     folder changes and shared-board awareness, the last through the real
@@ -2363,8 +2424,9 @@ def test_providers_grid_and_workspace():
           and "--model" in spec.effective_args() and "max" in spec.effective_args())
     # template expansion must not depend on whether the CLI is installed on
     # this machine (Codex may legitimately exist here)
-    check("v2 providers: current openai model template expands",
-          "gpt-5.6" in providers.build_invocation("openai", model="gpt-5.6")[1])
+    check("v2 providers: saved openai model alias still expands",
+          providers.build_invocation("openai", model="gpt-5.6")[1]
+          == ["--model", "gpt-5.6"])
     prog, args = providers.build_invocation(
         "openai", custom_command='"C:\\Program Files\\OpenAI\\codex.exe" --full-auto')
     check("v2 providers: quoted Windows path unwrapped for launch",
@@ -3324,6 +3386,193 @@ def test_review_fixes():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_session_load_recovery():
+    """A session.json AI Hive cannot use never stops the launch (review
+    finding #6): it is renamed to .bak, session.json.1 is restored with a
+    notice and kept aside where no save rotates it, and a malformed shape is
+    normalized before any startup reader sees it."""
+    import json as _json
+    from PySide6.QtWidgets import QApplication
+
+    from app.session_store import SessionStore, normalize_session
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-loadfix-"))
+
+    def load(store):
+        try:
+            return store.load(), None
+        except Exception as e:  # noqa: BLE001 - the check is that it can't
+            return None, e
+
+    def log_of(sp):
+        try:
+            return sp.with_suffix(".log").read_text(encoding="utf-8")
+        except OSError:
+            return ""
+
+    # --- cp1252 (what PowerShell 5.1 Set-Content writes), .json.1 is good ---
+    d = tmp / "cp1252"
+    d.mkdir()
+    sp = d / "session.json"
+    good = {"version": 6, "workspaces": [{"name": "Good", "terminals": []}]}
+    prev = sp.with_suffix(".json.1")
+    prev.write_text(_json.dumps(good), encoding="utf-8")
+    sp.write_bytes('{"workspaces": [{"name": "caf…"}]}'.encode("cp1252"))
+    store = SessionStore(path=sp)
+    got, raised = load(store)
+    keep = d / "session.json.1.keep"
+    check("load-recover: a cp1252 session.json does not raise",
+          raised is None, repr(raised))
+    check("load-recover: ...it is renamed to .bak with a LOAD-FAIL line",
+          sp.with_suffix(".json.bak").is_file() and not sp.exists()
+          and "LOAD-FAIL UnicodeDecodeError" in log_of(sp), log_of(sp))
+    check("load-recover: ...and the valid session.json.1 is restored",
+          got == good and "LOAD-RECOVER from session.json.1" in log_of(sp),
+          (got, log_of(sp)))
+    check("load-recover: ...kept aside under a name no save rotates",
+          keep.is_file()
+          and _json.loads(keep.read_text(encoding="utf-8")) == good)
+    check("load-recover: ...and the user gets a notice that says so",
+          "session.json.1" in store.load_notice
+          and "session.json.bak" in store.load_notice
+          and "session.json.1.keep" in store.load_notice
+          and "—" not in store.load_notice, store.load_notice)
+
+    kept_bytes = keep.read_bytes()
+    store.save({"version": 6, "gen": 1, "workspaces": []})
+    store.save({"version": 6, "gen": 2, "workspaces": []})
+    store.save({"version": 6, "gen": 3, "workspaces": []})
+    check("load-recover: saves after a failed load rotate session.json.1 as "
+          "usual, but the kept copy survives unchanged",
+          keep.read_bytes() == kept_bytes
+          and _json.loads(prev.read_text(encoding="utf-8")).get("gen") == 2,
+          prev.read_text(encoding="utf-8")[:80])
+
+    # a second failed load never overwrites the first kept copy
+    sp.write_text("{truncated", encoding="utf-8")
+    got2, raised = load(SessionStore(path=sp))
+    keeps = sorted(p.name for p in d.iterdir() if ".keep" in p.name)
+    check("load-recover: a later failed load keeps the first copy and adds "
+          "a timestamped one",
+          raised is None and got2.get("gen") == 2 and len(keeps) == 2
+          and keep.read_bytes() == kept_bytes, keeps)
+
+    # --- a [] root ---------------------------------------------------------
+    d = tmp / "list-root"
+    d.mkdir()
+    sp = d / "session.json"
+    sp.write_text("[]", encoding="utf-8")
+    store = SessionStore(path=sp)
+    got, raised = load(store)
+    check("load-recover: a [] root is a failed load: renamed to .bak, "
+          "audited, and an empty session",
+          raised is None and got == {}
+          and sp.with_suffix(".json.bak").read_text(encoding="utf-8") == "[]"
+          and "LOAD-FAIL root is list" in log_of(sp), (got, log_of(sp)))
+    check("load-recover: ...with a notice that nothing could be restored",
+          "no earlier copy" in store.load_notice, store.load_notice)
+    store.save({"version": 6, "workspaces": []})
+    store.save({"version": 6, "workspaces": []})
+    check("load-recover: ...and the [] file never becomes session.json.1",
+          _json.loads(sp.with_suffix(".json.1").read_text(
+              encoding="utf-8")) == {"version": 6, "workspaces": []})
+    sp.write_text('"x"', encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: a string root is refused the same way",
+          raised is None and got.get("version") == 6
+          and "LOAD-FAIL root is str" in log_of(sp), log_of(sp))
+
+    # --- malformed fields: the ticket's normalization -----------------------
+    d = tmp / "fields"
+    d.mkdir()
+    sp = d / "session.json"
+    sp.write_text(_json.dumps({
+        "version": 6, "ui": None,
+        "workspaces": [1, "x", None,
+                       {"name": "Kept", "terminals": [None, 3, {}]},
+                       {"name": "Odd", "terminals": "x"}]}),
+        encoding="utf-8")
+    store = SessionStore(path=sp)
+    got, raised = load(store)
+    check("load-recover: \"ui\": null becomes {} and non-object workspace "
+          "and terminal entries are dropped, with audit lines",
+          raised is None and got["ui"] == {}
+          and [w["name"] for w in got["workspaces"]] == ["Kept", "Odd"]
+          and got["workspaces"][0]["terminals"] == [{}]
+          and got["workspaces"][1]["terminals"] == []
+          and "LOAD-SKIP" in log_of(sp) and sp.is_file(), (got, log_of(sp)))
+    check("load-recover: a wrong-typed workspaces list becomes empty",
+          normalize_session({"workspaces": {"a": 1}})["workspaces"] == [])
+    try:
+        setup_application(app, got.get("ui"))
+        win = create_main_window(store, got)
+        ok, why = True, ""
+    except Exception as e:  # noqa: BLE001
+        win, ok, why = None, False, repr(e)
+    check("load-recover: the startup readers survive what load() returned",
+          ok and win is not None
+          and [w.name for w in win.manager.workspaces] == ["Kept", "Odd"], why)
+    if win is not None:
+        win.close()
+        app.processEvents()
+
+    # --- a launch stopped between the rename and its first save -----------
+    d = tmp / "missing"
+    d.mkdir()
+    sp = d / "session.json"
+    sp.with_suffix(".json.1").write_text('{"version": 6, "gen": "prev"}',
+                                         encoding="utf-8")
+    store = SessionStore(path=sp)
+    got, raised = load(store)
+    check("load-recover: a missing session.json beside a session.json.1 is "
+          "recovered again, not a first run",
+          raised is None and got.get("gen") == "prev"
+          and "session.json missing" in log_of(sp)
+          and "could not find" in store.load_notice, (got, store.load_notice))
+    sp.write_text("{broken", encoding="utf-8")
+    load(SessionStore(path=sp))
+    sp.write_text("{broken again", encoding="utf-8")
+    load(SessionStore(path=sp))
+    baks = sorted(p.name for p in d.iterdir() if ".bak" in p.name)
+    check("load-recover: a second unreadable file never replaces the first "
+          ".bak", len(baks) == 2
+          and (d / "session.json.bak").read_text(encoding="utf-8")
+          == "{broken", baks)
+    sp.with_suffix(".json.1").write_text(
+        '{"version": 6, "workspaces": [{"name": "Prev"}]}', encoding="utf-8")
+    sp.write_text('{"version": 6, "workspaces": null}', encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: a workspace list that is no list is a failed load, "
+          "so its first save cannot rotate the good copy away",
+          raised is None and got.get("workspaces") == [{"name": "Prev"}]
+          and "LOAD-FAIL workspaces is NoneType" in log_of(sp), got)
+    sp.write_text('{"version": 6, "workspaces": [null, 3]}', encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: ...and so is a list with no usable workspace in it",
+          raised is None and got.get("workspaces") == [{"name": "Prev"}]
+          and "workspaces has no usable entry" in log_of(sp), got)
+
+    class RefusingStore(SessionStore):
+        def _archive(self, src, name):
+            raise PermissionError("access is denied")
+    sp.write_text("{broken", encoding="utf-8")
+    refusing = RefusingStore(path=sp)
+    got, raised = load(refusing)
+    check("load-recover: a folder Windows refuses during recovery still "
+          "opens AI Hive, with a notice and a LOAD-ERROR line",
+          raised is None and got == {} and "LOAD-ERROR PermissionError"
+          in log_of(sp) and "could not read the folder" in refusing.load_notice,
+          (got, refusing.load_notice))
+    fresh = tmp / "fresh" / "session.json"
+    store = SessionStore(path=fresh)
+    check("load-recover: a first run (no files at all) is quiet",
+          store.load() == {} and not store.load_notice
+          and not fresh.parent.exists())
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_review_hardening_fixes():
     """Regressions for the six defects a whole-app code review surfaced:
       #1 the SessionStart hook is re-armed on restore even when the orchestrator
@@ -4194,10 +4443,10 @@ def test_options_panel():
     # --- 1. what stayed on the bar, and what left ------------------------
     row = bar._extras.layout()
     on_row = [row.itemAt(i).widget() for i in range(row.count())]
-    check("options: the bar's scrolling row is now the five pills and the +",
+    check("options: the bar's scrolling row holds the usage pills and the +",
           on_row == [bar.usage_badge, bar.usage_weekly_badge, bar.gemini_badge,
                      bar.gemini_weekly_badge, bar.codex_badge,
-                     bar.usage_add_btn],
+                     bar.codex_secondary_badge, bar.usage_add_btn],
           [w.objectName() or type(w).__name__ for w in on_row])
     moved = [bar.recover_btn, bar.resume_btn, bar.sound_btn, bar.taskbar_btn,
              bar.auto_update_btn, bar.updates_manage_btn,

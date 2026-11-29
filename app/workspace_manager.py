@@ -1045,6 +1045,19 @@ class WorkspaceManager(QObject):
         awareness) via --add-dir; Claude additionally gets the board etiquette
         appended to its system prompt (agy has no system-prompt flag — Gemini
         agents rely on the project's context files to mention the board)."""
+        if agent.spec.provider == "openai":
+            # a laned Codex agent gets its lane instructions with the Opus
+            # review step (coordination.codex_lane_text); one without a lane
+            # gets nothing, as before
+            agent.spec.system_prompt = ""
+            if agent.spec.lane and ws.board is not None:
+                # the text only names the roster's path, so a board folder
+                # that can't be created now must not cost the lane its rules
+                ws.board.ensure()
+                agent.spec.system_prompt = coordination.system_prompt_text(
+                    ws.name, agent.spec.name, ws.board.path,
+                    lane=agent.spec.lane, aware=True, provider="openai")
+            return
         if agent.spec.provider not in ("claude", "gemini") or ws.board is None:
             return
         # project folder missing or read-only: ensure() never creates it, or

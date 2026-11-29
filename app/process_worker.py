@@ -224,6 +224,25 @@ class AgentSpec:
                                 for a in args)
                     and providers.codex_has_no_daemon(self.program)):
                 args.insert(0, "--no-daemon")
+            if self.system_prompt:
+                # a laned Codex agent's lane instructions
+                # (coordination.codex_lane_text), custom command or not: a
+                # lane without them never learns its review or Task done
+                # step, so a custom Codex command must accept codex flags.
+                # Through a .cmd/.bat shim, or a custom command AI Hive
+                # can't see into, cmd.exe parses the line, so its
+                # characters go (coordination.CMD_UNSAFE). Codex has no
+                # --append-system-prompt, and developer_instructions adds to
+                # its own instructions instead of replacing them (verified,
+                # codex 0.172). One cmd.exe-safe line, so a codex.cmd shim
+                # passes it whole; a value that isn't TOML is taken as is.
+                text = self.system_prompt
+                shim = os.path.splitext(self.program or "")[1].lower() in (
+                    ".cmd", ".bat")
+                if shim or self.custom_command:
+                    from app.coordination import cmd_safe
+                    text = cmd_safe(text)
+                args += ["-c", f"developer_instructions={text}"]
             if self.resume and self.session_id:
                 # Codex persists threads itself. `codex resume <id>` reopens
                 # this terminal's exact conversation instead of starting an
