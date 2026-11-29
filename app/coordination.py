@@ -37,12 +37,16 @@ REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
 # flag, and the integrator's extra pass on a batch with a Codex lane, is
 # Claude Opus 5.5 at high effort, headless. Read-only: the reviewer may only
 # read files and run git's read commands. --tools leaves it no editing tool,
-# --setting-sources local drops the allow rules of the user's and the
-# project's settings (`--allowedTools` only adds approvals, so an inherited
-# Bash(git:*) let it run git writes), dontAsk refuses everything else, and
-# --strict-mcp-config loads no MCP server. Not `--setting-sources ""`:
-# Windows PowerShell 5.1 drops an empty argument to a native program, and
-# a fresh lane has no settings.local.json anyway. --no-session-persistence:
+# `--setting-sources=` loads no settings file at all (`--allowedTools` only
+# adds approvals, so an inherited Bash(git:*) let it run git writes;
+# measured: with `--setting-sources local` a worktree's own
+# settings.local.json still let it run `git tag`, with the empty value it
+# was refused), dontAsk refuses everything else, and --strict-mcp-config
+# loads no MCP server. The empty value is spelled with `=` in one token:
+# Windows PowerShell 5.1 drops a separate empty `''` argument to a native
+# program. What is left is the git read prefixes themselves, which a
+# reviewer told to change nothing would have to misuse (git diff --output).
+# --no-session-persistence:
 # a saved review transcript in a lane
 # folder would show up as a conversation to resume there (and, run by the
 # integrator, could be taken for its own live conversation). A plain prompt,
@@ -82,7 +86,7 @@ def opus_review_command(base_ref: str) -> str:
     base = str(base_ref).replace("'", "")
     return (f"claude -p '{OPUS_REVIEW_PROMPT.format(base=base)}' "
             f"--model {OPUS_REVIEW_MODEL} --effort high "
-            f"--setting-sources local --tools 'Read,Grep,Glob,Bash' "
+            f"--setting-sources= --tools 'Read,Grep,Glob,Bash' "
             f"--strict-mcp-config --permission-mode dontAsk "
             f"--no-session-persistence "
             f"--allowedTools '{OPUS_REVIEW_TOOLS}'")

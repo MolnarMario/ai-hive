@@ -6698,9 +6698,12 @@ class MainWindow(QMainWindow):
         if any(getattr(a.spec, "provider", "") == "openai" for a, _v in done):
             # said here too: an integrator resumed from before Codex lanes
             # may still hold instructions that never mention this pass
+            base = ((getattr(agent.spec, "lane", None) or {}).get("base")
+                    or "main")
             text += (" A lane written by a Codex agent also needs a clean "
                      "Claude Opus 5.5 review of the pull request at high "
-                     "effort before you merge, as your instructions give it.")
+                     "effort before you merge, run as a command of its own: "
+                     + coordination.opus_review_command(f"origin/{base}"))
         if not agent.nudge(text):
             self._lane_message("Nothing shipped",
                                f"{agent.spec.name} could not take the "
