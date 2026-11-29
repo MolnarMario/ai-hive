@@ -16,7 +16,7 @@ import time
 from urllib.parse import urlparse
 
 from PySide6.QtCore import QEvent, QPoint, QProcess, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QFrame, QHBoxLayout,
                                QLabel, QLineEdit, QMainWindow, QMenu,
@@ -2104,6 +2104,8 @@ class AddTerminalDialog(QDialog):
         # conversations a running agent holds
         self._busy_ids = self._supplier(busy_ids)
         self._resume_loaded = False     # the read has started (once per dialog)
+        # `agy models` has been asked, once per dialog, for the Gemini picker
+        self._gemini_check = None       # None, "running" or "done"
         self._resume_job = None         # the read in flight
         self._count = 1
         self._max_count = max(1, max_count)
@@ -2138,6 +2140,9 @@ class AddTerminalDialog(QDialog):
         self.provider_note.setObjectName("ProviderNote")
         self.provider_note.setWordWrap(True)
         self.model_combo = QComboBox(self)
+        # Qt's 10 rows hid the greyed models at the end of the Gemini list
+        # behind a scrollbar, where nobody saw why they were missing
+        self.model_combo.setMaxVisibleItems(20)
         self.effort_combo = QComboBox(self)
         # startup permission mode: the modes the Claude TUI cycles through
         # with Shift+Tab (Claude only). Default omits the flag.
@@ -2343,9 +2348,8 @@ class AddTerminalDialog(QDialog):
         if is_ai:
             prov = providers.get(AI_KINDS[kind])
             detected = providers.detected(AI_KINDS[kind])
-            if AI_KINDS[kind] == "gemini" and providers._GEMINI_MODELS_CACHE is None:
-                import threading
-                threading.Thread(target=providers.fetch_gemini_models, daemon=True).start()
+            if AI_KINDS[kind] == "gemini":
+                self._ensure_gemini_checked(detected)
             self._populate_models(prov)
             self._model_label.setVisible(True)
             self.model_combo.setVisible(True)
@@ -2378,10 +2382,11 @@ class AddTerminalDialog(QDialog):
 
     def _populate_models(self, prov) -> None:
         self.model_combo.clear()
+        if prov and prov.key == "gemini":
+            self._populate_gemini_models()
+            return
         if prov and prov.key == "openai":
             models = providers.codex_available_models(transcripts.codex_home())
-        elif prov and prov.key == "gemini":
-            models = providers.gemini_available_models()
         else:
             models = prov.models if prov else ()
         for label, value in models:
@@ -2390,6 +2395,74 @@ class AddTerminalDialog(QDialog):
             self._name_claude_default(
                 self.model_combo, self._claude_default_model(), "/model",
                 "--model", "run /model in a terminal and choose Default")
+
+    def _ensure_gemini_checked(self, detected: bool) -> None:
+        """Ask `agy models` which models the signed-in plan includes, once per
+        dialog. It answers in about a second, so the picker opens on the last
+        answer (or the plain catalog) and `_on_gemini_checked` redraws it. A
+        new ask every dialog: a plan changed while AI Hive runs shows up on
+        the next New Agent."""
+        if self._gemini_check is not None or not detected:
+            return
+        self._gemini_check = "running"
+        from .self_update_dialog import Job
+        self._gemini_job = Job(providers.fetch_gemini_models, self,
+                               name="ai-hive-gemini-models", poll_ms=50)
+        self._gemini_job.finished.connect(self._on_gemini_checked)
+        self._gemini_job.start()
+
+    def _on_gemini_checked(self, _result) -> None:
+        self._gemini_check = "done"
+        if self._kind() != AgentKind.GEMINI:
+            return
+        # keep the user's pick unless their plan turned out not to have it
+        keep = self.model_combo.currentData()
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self._populate_gemini_models()
+        i = self.model_combo.findData(keep) if keep is not None else -1
+        model = self.model_combo.model()
+        if i >= 0 and model.item(i).isEnabled():
+            self.model_combo.setCurrentIndex(i)
+        self.model_combo.blockSignals(False)
+
+    def _populate_gemini_models(self) -> None:
+        """Gemini rows: what the plan includes, then a separator and the
+        catalog models it lacks, greyed out and unselectable, each saying
+        why. While `agy models` is still being asked with nothing cached, a
+        faint last row says the list may still change."""
+        combo = self.model_combo
+        model = combo.model()
+        faint = QColor(ui_theme.Palette.TEXT_FAINT)
+
+        def grey_last(tip: str) -> None:
+            item = model.item(combo.count() - 1)
+            item.setEnabled(False)
+            item.setForeground(faint)
+            item.setToolTip(tip)
+
+        choices = providers.gemini_model_choices()
+        separated = False
+        for label, value, available in choices:
+            if available:
+                combo.addItem(label, value)
+                continue
+            if not separated:
+                combo.insertSeparator(combo.count())
+                separated = True
+            combo.addItem(f"{label} ({providers.GEMINI_UNAVAILABLE_NOTE})",
+                          None)
+            grey_last(f"{label} is in Gemini CLI's model list, but the "
+                      "Google account agy is signed in with doesn't include "
+                      "it (`agy models` leaves it out). Upgrade the plan or "
+                      "sign in with another account to use it.")
+        if (self._gemini_check == "running"
+                and providers._GEMINI_MODELS_CACHE is None):
+            combo.insertSeparator(combo.count())
+            combo.addItem("Checking which models your subscription "
+                          "includes…", None)
+            grey_last("Asking `agy models`. Models your plan doesn't "
+                      "include will be greyed out in a moment.")
 
     def _populate_efforts(self, prov) -> None:
         self.effort_combo.clear()
