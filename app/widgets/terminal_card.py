@@ -13,9 +13,9 @@ import time
 
 from PySide6.QtCore import (QEvent, QMimeData, QPoint, QPointF, QRectF, QSize,
                             Qt, QTimer, Signal)
-from PySide6.QtGui import (QAction, QColor, QCursor, QDrag, QPainter,
-                           QPainterPath, QPen, QPixmap, QTextCharFormat,
-                           QTextCursor)
+from PySide6.QtGui import (QAction, QColor, QCursor, QDrag, QGuiApplication,
+                           QPainter, QPainterPath, QPen, QPixmap,
+                           QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
                                QPlainTextEdit, QSizePolicy, QToolButton,
                                QToolTip, QVBoxLayout, QWidget)
@@ -1787,7 +1787,8 @@ class TerminalCard(QFrame):
     def _lane_menu(self):
         """The chip's menu, built but not shown (tests read it)."""
         lane = getattr(self.agent.spec, "lane", None) or {}
-        if not lane.get("branch"):
+        branch = lane.get("branch")
+        if not branch:
             return None
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
@@ -1811,6 +1812,8 @@ class TerminalCard(QFrame):
         act_open.triggered.connect(
             lambda: self.laneActionRequested.emit(self.agent.id, "open"))
         menu.addAction(act_open)
+        menu.addAction("Copy branch name",
+                       lambda: QGuiApplication.clipboard().setText(branch))
         view = self._lane_view
         base = (view.base_ref if view is not None and view.base_ref
                 else lane.get("base") or "the base branch")
