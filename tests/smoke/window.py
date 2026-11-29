@@ -3678,6 +3678,11 @@ def test_session_load_recovery():
           and got.get("workspaces") == []
           and "parts it could read" in sal_store.load_notice
           and "LOAD-SALVAGE" in log_of(salvage), (got, sal_store.load_notice))
+    on_disk = _json.loads(salvage.read_text(encoding="utf-8"))
+    check("load-recover: ...and writes those settings back, so a launch that "
+          "stops before its first save does not come back to defaults",
+          on_disk.get("ui") == {"tooltips": False}
+          and on_disk.get("workspaces") == [], on_disk)
 
     geo = normalize_session({"ui": {"window": None, "sidebar_width": "x"}})
     geo2 = normalize_session({"ui": {"window": {"w": "wide", "h": 700,

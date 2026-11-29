@@ -403,7 +403,12 @@ class SessionStore:
                 f"{lost} in full and found no earlier copy it could use, so "
                 "it restored the parts it could read. Some workspaces or "
                 "agents may be missing." + self._kept_text(where))
-            return normalize_session(primary, self._audit)
+            normalize_session(primary, self._audit)
+            if bak:
+                # the original is archived: a launch that stops before its
+                # first save would otherwise come back to defaults
+                self._replace_quietly(primary)
+            return primary
         self.load_notice = (
             f"{lost} and found no earlier copy it could use, so it started "
             "with no workspaces." + self._kept_text(where))

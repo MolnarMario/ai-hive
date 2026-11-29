@@ -2437,6 +2437,18 @@ def test_background_update():
           main_mod._git_dir(str(wt)) == self_update.git_dir(str(wt))
           and main_mod._git_dir(str(wt)) != main_mod._git_dir(str(user))
           and main_mod._resolve_head(str(wt)) == head)
+    bad_ptr = root / "pip-fails" / "bad-pointer"
+    bad_ptr.mkdir()
+    (bad_ptr / ".git").write_bytes(b"gitdir: " + bytes([255, 254, 128])
+                                   + b"\n")
+    try:
+        ptr_ok = (main_mod._git_dir(str(bad_ptr)) == ""
+                  and self_update.git_dir(str(bad_ptr)) == "")
+    except Exception as e:  # noqa: BLE001
+        ptr_ok = repr(e)
+    check("pending-install: a worktree pointer that is not UTF-8 reads as "
+          "no git folder instead of stopping the launch", ptr_ok is True,
+          ptr_ok)
 
     audits = []
     found_marker = main_mod._pending_install(str(user), audits.append)

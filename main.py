@@ -216,7 +216,7 @@ def _git_dir(repo: str) -> str:
     try:
         with open(dot, encoding="utf-8") as f:
             head = f.readline().strip()
-    except OSError:
+    except (OSError, ValueError):   # ValueError: a pointer not in UTF-8
         return ""
     if not head.startswith("gitdir:"):
         return ""
