@@ -1692,6 +1692,17 @@ def test_codex_usage_tracks_reported_windows():
         "rate_limit": {"primary_window": window(5 * 3600, 3, 4 * 3600),
                        "secondary_window": window(7 * 86400, 10, 1e308)},
     }, now)
+    isobad = xu.parse_usage({
+        "plan_type": "plus",
+        "rate_limit": {"primary_window": window(5 * 3600, 3, 4 * 3600),
+                       "secondary_window": {"limit_window_seconds": 7 * 86400,
+                                            "used_percent": 10,
+                                            "reset_at": "0001-01-01T00:00:00"}},
+    }, now)
+    check("codex usage: an ISO reset Windows can't convert keeps both numbers",
+          isobad.limit is not None and isobad.limit.percent == 3
+          and isobad.secondary_limit is not None
+          and isobad.secondary_limit.resets_at is None, isobad)
     check("codex usage: an unrepresentable reset is unknown, the number stays",
           farout.secondary_limit is not None
           and farout.secondary_limit.resets_at is None

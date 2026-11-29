@@ -111,8 +111,8 @@ def _timestamp(value) -> float | None:
     if isinstance(value, str):
         try:
             return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            return None
+        except (ValueError, OSError, OverflowError):
+            return None     # malformed, or a local time Windows can't convert
     return None
 
 
