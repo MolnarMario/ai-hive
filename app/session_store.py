@@ -72,6 +72,23 @@ _AGENT_TEXT_FIELDS = ("name", "role", "cwd", "user_program", "model",
                       "provider")
 
 
+def _restorable(td) -> bool:
+    """Whether the window can rebuild this agent record: the loader skips
+    every record AgentSpec.from_dict refuses (an unknown kind, a font size
+    that is no number), so recovery uses the same test."""
+    if not isinstance(td, dict):
+        return False
+    try:
+        from .process_worker import AgentSpec
+    except Exception:  # noqa: BLE001 - the shape test alone, then
+        return True
+    try:
+        AgentSpec.from_dict(td)
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
 def normalize_session(data: dict, audit=None) -> dict:
     """`data` with the shape every reader assumes, changed in place. Invalid
     entries are dropped (each with an audit line), never raised on. Missing
@@ -240,15 +257,15 @@ class SessionStore:
     @staticmethod
     def _bad_agent_lists(data: dict) -> list:
         """The workspaces whose agent list restores nothing: not a list, or
-        entries but none usable. Their agents may still be in the previous
-        copy, and their first save would rotate it away."""
+        entries but none the model can restore. Their agents may still be in
+        the previous copy, and their first save would rotate it away."""
         bad = []
         for wd in data.get("workspaces") or []:
             if not isinstance(wd, dict) or "terminals" not in wd:
                 continue
             tds = wd["terminals"]
             if not isinstance(tds, list) or (
-                    tds and not any(isinstance(td, dict) for td in tds)):
+                    tds and not any(_restorable(td) for td in tds)):
                 bad.append(wd)
         return bad
 
@@ -340,6 +357,12 @@ class SessionStore:
                 skipped.append(message)
                 self._audit(message)
             normalize_session(primary, note)
+            for i, wd in enumerate(primary.get("workspaces") or []):
+                lost = [td for td in wd.get("terminals") or []
+                        if not _restorable(td)]
+                if lost:
+                    note(f"LOAD-SKIP workspace #{i}: {len(lost)} agent "
+                         "records the window cannot restore")
             if skipped:
                 # the first save rotates this trimmed session over
                 # session.json.1, which may hold the only intact copy

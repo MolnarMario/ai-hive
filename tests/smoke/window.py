@@ -3589,6 +3589,27 @@ def test_session_load_recovery():
                       for b in sp.parent.glob("session.json.bak*"))
               and "LOAD-REPAIR" in log_of(sp), on_disk)
     sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
+    sp.write_text('{"version": 6, "workspaces": [{"id": "a", "name": "W", '
+                  '"terminals": [{"kind": "invalid"}, {"font_px": "x"}]}]}',
+                  encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: an agent list whose records the window would all "
+          "skip (unknown kind, bad font size) is recovered from the "
+          "previous copy",
+          raised is None and got.get("workspaces")
+          and got["workspaces"][0].get("terminals") == [{"name": "Old agent"}],
+          got)
+    sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
+    sp.write_text('{"version": 6, "workspaces": [{"id": "a", "name": "W", '
+                  '"terminals": [{"name": "Fine"}, {"kind": "invalid"}]}]}',
+                  encoding="utf-8")
+    part_store = SessionStore(path=sp)
+    got, raised = load(part_store)
+    check("load-recover: ...and one the window would skip next to good ones "
+          "keeps the previous copy aside, with a notice",
+          raised is None and "skipped parts" in part_store.load_notice
+          and "cannot restore" in log_of(sp), part_store.load_notice)
+    sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
     sp.write_text('{"version": 4, "workspaces": [{"id": "a", "name": "W", '
                   '"terminals": null}]}', encoding="utf-8")
     got, raised = load(SessionStore(path=sp))
