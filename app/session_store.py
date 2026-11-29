@@ -136,6 +136,28 @@ def normalize_session(data: dict, audit=None) -> dict:
                 wd["terminals"] = good
             kept.append(wd)
         data["workspaces"] = kept
+    if "sidebar" in data:
+        # _normalize_layout iterates a category's children and looks ids up
+        # in a set: null children or a list id would raise mid-restore
+        nodes = data["sidebar"]
+        if not isinstance(nodes, list):
+            note(f"LOAD-SKIP sidebar is {type(nodes).__name__}, not a list")
+            del data["sidebar"]
+        else:
+            for n in nodes:
+                if not isinstance(n, dict):
+                    continue
+                if "id" in n and not isinstance(n["id"], str):
+                    note(f"LOAD-SKIP sidebar node id {n['id']!r}")
+                    n["id"] = None
+                if n.get("type") == "category":
+                    kids = n.get("children")
+                    good = ([c for c in kids if isinstance(c, str)]
+                            if isinstance(kids, list) else [])
+                    if kids is not None and good != kids:
+                        note(f"LOAD-SKIP sidebar category {n.get('name')!r} "
+                             "children that are not workspace ids")
+                    n["children"] = good
     return data
 
 
@@ -224,6 +246,12 @@ class SessionStore:
         prev = self.path.with_suffix(".json.1")
         kept = self._keep_aside(prev)
         older, _ = self._usable(prev)
+        if older and _as_version(older.get("version")) != _as_version(
+                primary.get("version")):
+            # the primary's version picks the migrations: records from
+            # another version would lose fields (a lane) in the wrong one
+            self._audit("LOAD-SKIP previous copy is another session version")
+            older = None
         by_id = {}
         for wd in (older or {}).get("workspaces") or []:
             if isinstance(wd, dict) and isinstance(wd.get("id"), str):

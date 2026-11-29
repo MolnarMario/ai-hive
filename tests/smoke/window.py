@@ -3540,6 +3540,35 @@ def test_session_load_recovery():
               and any(bad_tds in b.read_text(encoding="utf-8")
                       for b in sp.parent.glob("session.json.bak*"))
               and "LOAD-REPAIR" in log_of(sp), on_disk)
+    sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
+    sp.write_text('{"version": 4, "workspaces": [{"id": "a", "name": "W", '
+                  '"terminals": null}]}', encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: agents are not spliced in from a previous copy of "
+          "another session version (its migrations would differ)",
+          raised is None and got.get("workspaces")
+          and got["workspaces"][0].get("terminals") == []
+          and "another session version" in log_of(sp), got)
+    sp.write_text("{broken", encoding="utf-8")
+    sp.with_suffix(".json.1").write_text(_json.dumps({
+        "version": 6, "workspaces": [{"id": "w1", "name": "One"}],
+        "sidebar": [{"type": "category", "name": "C", "children": None},
+                    {"type": "category", "name": "D", "children": ["w1", [1]]},
+                    {"type": "workspace", "id": [2]}]}), encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    from app.workspace_manager import WorkspaceManager
+    try:
+        side_mgr = WorkspaceManager()
+        side_mgr.load_session_dict(got)
+        side = side_mgr.sidebar_layout()
+        side_ok, side_why = True, side
+    except Exception as e:  # noqa: BLE001
+        side_ok, side_why = False, repr(e)
+    check("load-recover: a restored sidebar with null or non-id category "
+          "children loads instead of failing every launch",
+          raised is None and side_ok
+          and [n.get("children") for n in side_why
+               if n.get("type") == "category"] == [[], ["w1"]], side_why)
     sp.with_suffix(".json.1").write_text(
         '{"version": 6, "workspaces": [{"name": "Prev"}]}', encoding="utf-8")
     sp.write_text('{"version": "%s"}' % ("9" * 5000), encoding="utf-8")
