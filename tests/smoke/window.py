@@ -3601,6 +3601,16 @@ def test_session_load_recovery():
           got)
     sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
     sp.write_text('{"version": 6, "workspaces": [{"id": "a", "name": "W", '
+                  '"terminals": [{"name": "Current", "user_args": null, '
+                  '"session_id": "abc"}]}]}', encoding="utf-8")
+    got, raised = load(SessionStore(path=sp))
+    check("load-recover: an agent whose only flaw normalization fixes (null "
+          "user_args) is kept, not replaced by the previous copy's agents",
+          raised is None and got.get("workspaces")
+          and got["workspaces"][0].get("terminals")
+          == [{"name": "Current", "session_id": "abc"}], got)
+    sp.with_suffix(".json.1").write_text(prev_body, encoding="utf-8")
+    sp.write_text('{"version": 6, "workspaces": [{"id": "a", "name": "W", '
                   '"terminals": [{"name": "Fine"}, {"kind": "invalid"}]}]}',
                   encoding="utf-8")
     part_store = SessionStore(path=sp)

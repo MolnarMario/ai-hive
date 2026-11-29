@@ -82,8 +82,12 @@ def _restorable(td) -> bool:
         from .process_worker import AgentSpec
     except Exception:  # noqa: BLE001 - the shape test alone, then
         return True
+    # judged as it will load: normalization drops a malformed field (a null
+    # user_args) and keeps the agent, so that alone must not condemn it
+    wrapped = {"workspaces": [{"terminals": [dict(td)]}]}
+    normalize_session(wrapped)
     try:
-        AgentSpec.from_dict(td)
+        AgentSpec.from_dict(wrapped["workspaces"][0]["terminals"][0])
     except Exception:  # noqa: BLE001
         return False
     return True
