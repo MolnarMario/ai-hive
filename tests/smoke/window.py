@@ -6030,9 +6030,9 @@ def test_new_agent_full_terminal_box_hidden_for_ai():
 def test_ctrl_tab_cycles_agents():
     """Ctrl+Tab focuses the next agent of the active workspace: left to
     right along a row, then the next row down from its left end, and back
-    to the first after the last. Ctrl+Shift+Tab goes backwards. A focused
-    terminal lets both through, a maximized agent hands the maximize on,
-    and Options > Help lists every window shortcut."""
+    to the first after the last. Ctrl+Shift+Tab cycles workspaces top to
+    bottom. A focused terminal lets both through, a maximized agent hands
+    the maximize on, and Options > Help lists every window shortcut."""
     from PySide6.QtCore import QEvent, QEventLoop, Qt, QTimer
     from PySide6.QtGui import QKeyEvent, QShortcut
     from PySide6.QtTest import QTest
@@ -6105,13 +6105,9 @@ def test_ctrl_tab_cycles_agents():
               "left to right, the next row, and wraps to the first",
               seen == cards + cards[:1],
               [cards.index(c) if c in cards else c for c in seen])
-        keys["Ctrl+Shift+Tab"].activated.emit()
-        pump(10)
-        check("ctrl+shift+tab: back from the first wraps to the last",
-              win._focused_card is cards[-1])
         check("ctrl+tab: only the stepped-to card shows as focused",
               [c.property("focused") is True for c in cards]
-              == [False] * 4 + [True])
+              == [True] + [False] * 4)
 
         # real key presses, through Qt's shortcut map
         win._set_focused_card(cards[1])
@@ -6119,10 +6115,23 @@ def test_ctrl_tab_cycles_agents():
         pump(20)
         check("ctrl+tab: the real key press steps to the next agent",
               win._focused_card is cards[2])
-        QTest.keyClick(win, Qt.Key.Key_Backtab, ctrl | shift)
+
+        # Ctrl+Shift+Tab cycles workspaces top to bottom and wraps to the top
+        ws2 = mgr.create_workspace("Workspace 2")
+        ws3 = mgr.create_workspace("Workspace 3")
         pump(20)
-        check("ctrl+shift+tab: the real key press steps back",
-              win._focused_card is cards[1])
+        ws_ids = [w.id for w in mgr.workspaces]
+        check("ctrl+shift+tab: three workspaces exist in order",
+              ws_ids == [ws.id, ws2.id, ws3.id], ws_ids)
+        mgr.set_active(ws.id)
+        pump(10)
+        seen_ws = []
+        for _ in range(3):
+            QTest.keyClick(win, Qt.Key.Key_Backtab, ctrl | shift)
+            pump(20)
+            seen_ws.append(mgr.active_id)
+        check("ctrl+shift+tab: cycles workspaces top to bottom and wraps",
+              seen_ws == [ws2.id, ws3.id, ws.id], seen_ws)
 
         page.maximize_card(cards[1])
         pump(20)

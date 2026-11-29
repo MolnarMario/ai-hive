@@ -4136,11 +4136,11 @@ class MainWindow(QMainWindow):
         # focused terminal no longer receives Ctrl+Up / Ctrl+Down.
         QShortcut(QKeySequence("Ctrl+Up"), self, self._maximize_selected_card)
         QShortcut(QKeySequence("Ctrl+Down"), self, self._restore_card_tiling)
-        # Ctrl+Tab / Ctrl+Shift+Tab step through the active workspace's
-        # agents. TerminalView leaves them unclaimed as well.
+        # Ctrl+Tab steps through the active workspace's agents; Ctrl+Shift+Tab
+        # cycles through workspaces top to bottom. TerminalView leaves both
+        # unclaimed.
         QShortcut(QKeySequence("Ctrl+Tab"), self, lambda: self._cycle_card(1))
-        QShortcut(QKeySequence("Ctrl+Shift+Tab"), self,
-                  lambda: self._cycle_card(-1))
+        QShortcut(QKeySequence("Ctrl+Shift+Tab"), self, self._cycle_workspace)
         # the Options switch: after the panel's click has finished, since
         # entering reparents the bar the click came from
         self.top_bar.fullscreenToggled.connect(
@@ -9769,9 +9769,8 @@ class MainWindow(QMainWindow):
             page.maximize_card(card)
 
     def _cycle_card(self, step: int) -> None:
-        """Ctrl+Tab (+1) / Ctrl+Shift+Tab (-1): focus the next or previous
-        agent of the active workspace. With no agent of it focused yet, the
-        first press lands on the top-left one."""
+        """Ctrl+Tab: focus the next agent of the active workspace. With no
+        agent of it focused yet, the first press lands on the top-left one."""
         page = self._pages.get(self.manager.active_id)
         if page is None:
             return
@@ -9780,6 +9779,20 @@ class MainWindow(QMainWindow):
             self._focus_card(page, card)
             # offscreen or inactive, setFocus delivers no FocusIn
             self._set_focused_card(card)
+
+    def _cycle_workspace(self) -> None:
+        """Ctrl+Shift+Tab: switch to the next workspace from top to bottom,
+        wrapping back to the top after the last."""
+        workspaces = self.manager.workspaces
+        if not workspaces:
+            return
+        ids = [w.id for w in workspaces]
+        cur = self.manager.active_id
+        nxt = ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else ids[0]
+        if nxt == cur:
+            return
+        self.manager.set_active(nxt)
+        self._focus_lead_card(nxt)
 
     def _restore_card_tiling(self) -> None:
         """Ctrl+Down: show every agent of the active workspace again."""
