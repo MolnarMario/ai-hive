@@ -586,10 +586,10 @@ def test_usage_trackers_preference():
     # show a stale checkmark
     menu = bar.build_tracker_menu()
     acts = menu.actions()
-    check("usage-trackers: one checkable entry per readout",
-          len(acts) == len(USAGE_TRACKER_KEYS) and all(a.isCheckable() for a in acts)
+    check("usage-trackers: one checkable entry per known readout",
+          all(a.isCheckable() for a in acts)
           and [a.text() for a in acts]
-          == [USAGE_TRACKER_LABELS[k] for k in USAGE_TRACKER_KEYS])
+          == [*USAGE_TRACKER_LABELS.values(), "Codex usage"])
     check("usage-trackers: the entries start checked",
           all(a.isChecked() for a in acts))
 
@@ -1154,7 +1154,7 @@ def test_usage_poll_policy():
     start.deliver(xu.CodexUsage(error="urlerror"))
     sgap = lambda: round(start.next_poll_at() - clock[0])
     check("usage-poll: a first failure keeps the pill on its checking line",
-          start_pill._loading and start_pill._text == "GPT 5h usage, checking..."
+          start_pill._loading and start_pill._text == "GPT usage, checking..."
           and "unreadable" not in start_pill._text
           and not start_pill._unreadable, start_pill._text)
     check("usage-poll: the tooltip names the error and says it retries itself",
@@ -1646,6 +1646,103 @@ def test_usage_pill_provider_inks():
                    ui_theme.usage_pill_ink("codex")} - {None}) == 3
               for tid in ui_theme.THEMES))
     ui_theme.apply_theme(was)
+
+
+def test_codex_usage_tracks_reported_windows():
+    """The header and picker follow changes in the signed-in account's limits."""
+    from PySide6.QtWidgets import QApplication
+
+    from app import codex_usage as xu
+    from app import usage_poll as up
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    now = time.time()
+
+    def window(seconds, percentage, remaining):
+        return {"limit_window_seconds": seconds, "used_percent": percentage,
+                "reset_after_seconds": remaining}
+
+    go = xu.parse_usage({
+        "plan_type": "go",
+        "rate_limit": {"primary_window": window(30 * 86400, 10, 20 * 86400),
+                       "secondary_window": None},
+    }, now)
+    plus = xu.parse_usage({
+        "plan_type": "plus",
+        "rate_limit": {"primary_window": window(5 * 3600, 3, 4 * 3600),
+                       "secondary_window": window(7 * 86400, 5, 6 * 86400 + 9 * 3600)},
+    }, now)
+    weekly_only = xu.parse_usage({
+        "planType": "team",
+        "rateLimit": {"primaryWindow": {"used_percent": "bad"},
+                      "secondaryWindow": window(7 * 86400, 95, 90)},
+    }, now)
+    check("codex usage: plan and both windows reach the shared polling policy",
+          plus.plan == "plus" and plus.ok and up.limits_of(plus) == plus.limits
+          and [limit.percent for limit in plus.limits] == [3, 5]
+          and weekly_only.ok
+          and up.cadence_ms(up.limits_of(weekly_only), active=True) == up.URGENT_POLL_MS)
+
+    with tempfile.TemporaryDirectory(prefix="ai-hive-codex-usage-") as tmp:
+        win = create_main_window(SessionStore(path=Path(tmp) / "s.json"))
+        try:
+            win.resize(2400, 900)
+            win.show()
+            bar = win.top_bar
+            first, second = bar.codex_badge, bar.codex_secondary_badge
+            bar.set_usage_left(True)
+
+            def codex_actions():
+                return {a.text(): a for a in bar.build_tracker_menu().actions()
+                        if a.text().startswith("Codex ")}
+
+            bar.mark_usage_loading()
+            check("codex usage: startup shows one generic GPT placeholder",
+                  first.isVisible() and not second.isVisible()
+                  and list(codex_actions()) == ["Codex usage"])
+            win._on_codex_usage_ready(go)
+            check("codex usage: a monthly account has one monthly pill and option",
+                  first.isVisible() and not second.isVisible()
+                  and first._text.startswith("Monthly GPT 90% left")
+                  and list(codex_actions()) == ["Codex monthly usage"])
+            win._on_codex_usage_ready(plus)
+            check("codex usage: Plus adds the weekly pill on the next reading",
+                  first.isVisible() and second.isVisible()
+                  and first._text.startswith("5h GPT 97% left")
+                  and second._text.startswith("7d GPT 95% left, resets in 6d")
+                  and "GPT (plus)" in second.toolTip()
+                  and list(codex_actions()) == ["Codex 5-hour usage", "Codex weekly usage"])
+            second.close_btn.click()
+            win._on_codex_usage_ready(plus)
+            weekly_action = codex_actions()["Codex weekly usage"]
+            check("codex usage: a closed weekly pill stays off after another poll",
+                  first.isVisible() and not second.isVisible()
+                  and not weekly_action.isChecked())
+            weekly_action.trigger()
+            check("codex usage: the weekly pill can be restored on its own",
+                  first.isVisible() and second.isVisible())
+
+            win._on_codex_usage_ready(weekly_only)
+            win._on_codex_usage_ready(xu.CodexUsage(error="urlerror"))
+            check("codex usage: a failed poll preserves the only reported window",
+                  not first.isVisible() and second.isVisible()
+                  and second._text.startswith("7d GPT 5% left")
+                  and list(codex_actions()) == ["Codex weekly usage"])
+            win._on_codex_usage_ready(go)
+            check("codex usage: a return to one window removes the weekly option",
+                  first.isVisible() and not second.isVisible()
+                  and list(codex_actions()) == ["Codex monthly usage"])
+
+            win._restore_ui_state({"ui": {"usage_trackers": {"codex_five_hour": False}}})
+            win._on_codex_usage_ready(plus)
+            check("codex usage: the legacy hidden preference applies to both pills",
+                  not first.isVisible() and not second.isVisible()
+                  and not any(a.isChecked() for a in codex_actions().values()))
+        finally:
+            win.close()
+            app.processEvents()
 
 
 def test_codex_summary_reads_first_real_prompt():

@@ -2329,6 +2329,67 @@ def test_app():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_codex_model_picker():
+    """New Codex terminals use the CLI catalog's exact model IDs."""
+    import json
+    from unittest.mock import patch
+
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind
+    from app.widgets.main_window import AddTerminalDialog
+
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ, {"CODEX_HOME": folder}):
+        cache = Path(folder) / "models_cache.json"
+        dlg = AddTerminalDialog("Agent 1")
+        try:
+            codex_idx = dlg.kind_combo.findData(AgentKind.OPENAI)
+            shell_idx = dlg.kind_combo.findData(AgentKind.POWERSHELL)
+            dlg.kind_combo.setCurrentIndex(codex_idx)
+
+            combo = dlg.model_combo
+            check("codex picker: Default delegates model choice to Codex",
+                  combo.currentText() == "Default" and "--model" not in
+                  dlg.result_spec(SCRATCH_CWD).effective_args())
+            for label, slug in (("GPT-6.2-Sol", "gpt-6.2-sol"),
+                                ("GPT-6.2-Astra", "gpt-6.2-astra"),
+                                ("GPT-6.1 Terra", "gpt-6.1-terra"),
+                                ("GPT-6-Luna", "gpt-6-luna"),
+                                ("GPT-5.6-Sol", "gpt-5.6-sol")):
+                index = combo.findText(label)
+                combo.setCurrentIndex(index)
+                spec = dlg.result_spec(SCRATCH_CWD)
+                check(f"codex picker: fallback {label} launches its exact ID",
+                      index > 0 and spec.model == slug
+                      and spec.effective_args()[-2:] == ["--model", slug])
+
+            cache.write_text(json.dumps({"models": [
+                {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna",
+                 "visibility": "list", "priority": 20},
+                {"slug": "gpt-reserve", "display_name": "GPT-Reserve",
+                 "visibility": "hide", "priority": 1},
+                {"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra",
+                 "visibility": "list", "priority": 10},
+            ]}), encoding="utf-8")
+            dlg.kind_combo.setCurrentIndex(shell_idx)
+            dlg.kind_combo.setCurrentIndex(codex_idx)
+            rows = [(combo.itemText(i), combo.itemData(i))
+                    for i in range(combo.count())]
+            check("codex picker: uses only visible cached models in CLI order",
+                  rows == [("Default", ""), ("GPT-6.2-Astra", "gpt-6.2-astra"),
+                           ("GPT-6-Luna", "gpt-6-luna")], rows)
+            combo.setCurrentIndex(combo.findText("GPT-6.2-Astra"))
+            check("codex picker: launches a cached entry with its exact ID",
+                  dlg.result_spec(SCRATCH_CWD).effective_args()[-2:]
+                  == ["--model", "gpt-6.2-astra"])
+        finally:
+            dlg.done(0)
+            dlg.deleteLater()
+            app.processEvents()
+
+
 def test_providers_grid_and_workspace():
     """Provider argv building, explicit grids, per-workspace numbering, stats,
     folder changes and shared-board awareness, the last through the real
@@ -2363,8 +2424,9 @@ def test_providers_grid_and_workspace():
           and "--model" in spec.effective_args() and "max" in spec.effective_args())
     # template expansion must not depend on whether the CLI is installed on
     # this machine (Codex may legitimately exist here)
-    check("v2 providers: current openai model template expands",
-          "gpt-5.6" in providers.build_invocation("openai", model="gpt-5.6")[1])
+    check("v2 providers: saved openai model alias still expands",
+          providers.build_invocation("openai", model="gpt-5.6")[1]
+          == ["--model", "gpt-5.6"])
     prog, args = providers.build_invocation(
         "openai", custom_command='"C:\\Program Files\\OpenAI\\codex.exe" --full-auto')
     check("v2 providers: quoted Windows path unwrapped for launch",
@@ -4379,10 +4441,10 @@ def test_options_panel():
     # --- 1. what stayed on the bar, and what left ------------------------
     row = bar._extras.layout()
     on_row = [row.itemAt(i).widget() for i in range(row.count())]
-    check("options: the bar's scrolling row is now the five pills and the +",
+    check("options: the bar's scrolling row holds the usage pills and the +",
           on_row == [bar.usage_badge, bar.usage_weekly_badge, bar.gemini_badge,
                      bar.gemini_weekly_badge, bar.codex_badge,
-                     bar.usage_add_btn],
+                     bar.codex_secondary_badge, bar.usage_add_btn],
           [w.objectName() or type(w).__name__ for w in on_row])
     moved = [bar.recover_btn, bar.resume_btn, bar.sound_btn, bar.taskbar_btn,
              bar.auto_update_btn, bar.updates_manage_btn,
