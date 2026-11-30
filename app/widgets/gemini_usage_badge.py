@@ -36,11 +36,25 @@ class GeminiUsageBadge(UsagePillBadge):
         self._label = True
 
     def _pick_limit(self, usage):
-        """This pill's window. The pill used to hide ITSELF when a reading
-        carried no matching window, the same silent disappearance the
-        can't-read state exists to prevent; `TopBar` alone decides visibility."""
+        """This pill's window, never another's: a reading with no matching
+        window leaves this pill without content so `TopBar` hides it."""
         return (gemini_usage.weekly(usage) if self.window == "weekly"
-                else gemini_usage.headline(usage))
+                else gemini_usage.five_hour(usage))
+
+    def tracker_label(self) -> str | None:
+        """Picker menu label while this window is reported (or before the
+        first reading arrives)."""
+        if self._usage is not None and self._limit is None:
+            return None
+        return ("Gemini weekly usage" if self.window == "weekly"
+                else "Gemini 5 hour usage")
+
+    def has_reading(self) -> bool:
+        """Has any usage reading reached this pill yet?"""
+        return self._usage is not None
+
+    def has_content(self) -> bool:
+        return self.tracker_label() is not None and super().has_content()
 
     # -- wording ---------------------------------------------------------
     def _loading_text(self) -> str:

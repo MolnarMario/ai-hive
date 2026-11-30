@@ -8,6 +8,13 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.66.1
+
+- Gemini usage pills now follow the windows your Gemini plan reports. A
+  plan with only a weekly limit shows one weekly pill instead of the same
+  number twice, and the 5 hour pill and its menu entry appear only when
+  the plan has a 5 hour limit.
+
 ## 0.66.0
 
 - Gemini agents can work in their own lane like Claude and Codex agents:
