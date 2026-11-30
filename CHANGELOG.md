@@ -8,6 +8,13 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.67.1
+
+- The Grok model menu in New Agent now lists the models your grok offers,
+  such as Grok 4.7, Grok 4.7 Fast, Grok 4.6 and Grok 4.5, instead of the
+  old grok-build. It reads grok's own model list, so new models show up
+  without an AI Hive update.
+
 ## 0.67.0
 
 - Grok usage pills show how much of your Grok plan's allowance is used
