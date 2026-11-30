@@ -530,8 +530,8 @@ def test_usage_trackers_preference():
     The bar used to carry one boolean for all readouts, on a right-click item.
     A user who runs only Claude had to look at two Gemini pills that can never
     say anything (and pay a ~3s subprocess a minute for them), or lose the
-    Claude ones too. The preference is now per pill (Claude 5h, Claude 7d,
-    Gemini 5h, Gemini 7d - four in all), and the + button is the single
+    Claude ones too. The preference is now per pill (Claude, Gemini, Codex
+    and Grok, one entry per window), and the + button is the single
     control - a master toggle sitting on top of four checkboxes is two
     controls for one setting, and a pill checked in one but hidden by the other
     is not explainable.
@@ -589,7 +589,7 @@ def test_usage_trackers_preference():
     check("usage-trackers: one checkable entry per known readout",
           all(a.isCheckable() for a in acts)
           and [a.text() for a in acts]
-          == [*USAGE_TRACKER_LABELS.values(), "Codex usage"])
+          == [*USAGE_TRACKER_LABELS.values(), "Codex usage", "Grok usage"])
     check("usage-trackers: the entries start checked",
           all(a.isChecked() for a in acts))
 
@@ -599,7 +599,8 @@ def test_usage_trackers_preference():
     app.processEvents()
     check("usage-trackers: loading counts as content, so the bar fills at once",
           bar.gemini_badge.isVisible() and bar.gemini_weekly_badge.isVisible()
-          and bar.codex_badge.isVisible()
+          and bar.codex_badge.isVisible() and bar.grok_badge.isVisible()
+          and not bar.grok_secondary_badge.isVisible()
           and bar.usage_badge.isVisible() and bar.usage_weekly_badge.isVisible())
 
     # the X closes exactly one pill
@@ -634,6 +635,7 @@ def test_usage_trackers_preference():
            and not bar.usage_badge.isVisible()
            and not bar.usage_weekly_badge.isVisible())[-1])
     win._on_usage_tracker_toggled("codex_five_hour", False)
+    win._on_usage_tracker_toggled("grok_primary", False)
     check("usage-trackers: the menu now shows every readout unchecked",
           not any(a.isChecked() for a in bar.build_tracker_menu().actions()))
 
@@ -1208,9 +1210,11 @@ def test_usage_poll_policy():
     check("usage-poll: Gemini and GPT get the same idle cadence as Claude",
           {p.cadence_ms() for p in win._usage_pollers.values()}
           == {up.IDLE_POLL_MS})
-    check("usage-poll: GPT pills follow OpenAI agents, Gemini follow Gemini",
+    check("usage-poll: GPT pills follow OpenAI agents, Gemini follow Gemini, "
+          "Grok follows Grok",
           win.usage_poller("codex").source.agent_providers == ("openai",)
-          and win.usage_poller("gemini").source.agent_providers == ("gemini",))
+          and win.usage_poller("gemini").source.agent_providers == ("gemini",)
+          and win.usage_poller("grok").source.agent_providers == ("grok",))
     win.close()
 
 
@@ -1562,20 +1566,22 @@ def test_usage_pill_never_truncates():
 def test_usage_pill_provider_inks():
     """Each usage pill wears its agent's colour and turns red at 85%.
 
-    Claude terracotta, Gemini blue, GPT in the running-head's title ink, so
-    three agents' pills tell apart at a glance and only the one near its
-    limit changes. The pills sit on the TOP BAR, which is vellum on the light
-    skin, so the inks are checked against every skin's bg_panel: the lifted
-    vendor inks and the near-white title ink both vanish on vellum.
+    Claude terracotta, Gemini blue, GPT in the running-head's title ink, Grok
+    in its own orchid, so the pills tell apart at a glance and only the one
+    near its limit changes. The pills sit on the TOP BAR, which is vellum on
+    the light skin, so the inks are checked against every skin's bg_panel:
+    the lifted vendor inks and the near-white title ink both vanish on vellum.
     """
     import time as _time
     from PySide6.QtWidgets import QApplication
     from PySide6.QtGui import QColor
     from app import ui_theme, claude_usage as cu, gemini_usage as gu
     from app import codex_usage as xu
+    from app import grok_usage as gk
     from app.widgets.ornaments import PlanUsageBadge
     from app.widgets.gemini_usage_badge import GeminiUsageBadge
     from app.widgets.codex_usage_badge import CodexUsageBadge
+    from app.widgets.grok_usage_badge import GrokUsageBadge
     from app.widgets.terminal_view import contrast_ratio
 
     QApplication.instance() or QApplication([])
@@ -1598,10 +1604,16 @@ def test_usage_pill_provider_inks():
         b.set_usage(xu.CodexUsage(limit=xu.CodexLimit(pct, reset)))
         return b
 
+    def grok(pct):
+        b = GrokUsageBadge()
+        b.set_usage(gk.GrokUsage(limit=gk.GrokLimit(pct, reset, "weekly")))
+        return b
+
     check("usage-ink: the Claude pill reads like the Gemini pill",
           claude(21.0)._text.startswith("5h Claude 21% used, resets in")
-          and gemini(18.0)._text.startswith("5h Gemini 18% used, resets in"),
-          (claude(21.0)._text, gemini(18.0)._text))
+          and gemini(18.0)._text.startswith("5h Gemini 18% used, resets in")
+          and grok(8.0)._text.startswith("7d Grok 8% used, resets in"),
+          (claude(21.0)._text, gemini(18.0)._text, grok(8.0)._text))
     check("usage-ink: the Codex pill is labelled GPT",
           gpt(30.0)._text.startswith("GPT 30% used, resets in")
           and "ChatGPT" not in gpt(30.0)._text, gpt(30.0)._text)
@@ -1613,13 +1625,15 @@ def test_usage_pill_provider_inks():
             ui_theme.apply_theme(tid)
             want = {"claude": ui_theme.usage_pill_ink("claude"),
                     "gemini": ui_theme.usage_pill_ink("gemini"),
-                    "codex": ui_theme.usage_pill_ink("codex")}
+                    "codex": ui_theme.usage_pill_ink("codex"),
+                    "grok": ui_theme.usage_pill_ink("grok")}
             if not t.light:
                 inks_ok &= (want["claude"] == ui_theme.PROVIDER_INK["claude"]
                             and want["gemini"] == ui_theme.PROVIDER_INK["gemini"]
-                            and want["codex"] == t.cardhead_fg)
+                            and want["codex"] == t.cardhead_fg
+                            and want["grok"] == ui_theme.GROK_PILL_INK)
             for key, make in (("claude", claude), ("gemini", gemini),
-                              ("codex", gpt)):
+                              ("codex", gpt), ("grok", grok)):
                 low, edge, high = make(84.0), make(85.0), make(97.0)
                 if low._color().name() != QColor(want[key]).name():
                     fails.append(f"{tid}:{key} at 84%={low._color().name()}")
@@ -1639,11 +1653,12 @@ def test_usage_pill_provider_inks():
           "running-head title ink for GPT", inks_ok)
     check("usage-ink: at 85% and above every pill turns the skin's red",
           not reds, reds)
-    check("usage-ink: the three agents' resting inks differ on every skin",
+    check("usage-ink: the agents' resting inks differ on every skin",
           all(len({ui_theme.apply_theme(tid) and None,
                    ui_theme.usage_pill_ink("claude"),
                    ui_theme.usage_pill_ink("gemini"),
-                   ui_theme.usage_pill_ink("codex")} - {None}) == 3
+                   ui_theme.usage_pill_ink("codex"),
+                   ui_theme.usage_pill_ink("grok")} - {None}) == 4
               for tid in ui_theme.THEMES))
     ui_theme.apply_theme(was)
 
@@ -1980,6 +1995,238 @@ def test_codex_summary_reads_first_real_prompt():
           (used, window, effort))
 
 
+def test_grok_usage_reads_plan_allowance():
+    """Grok pills follow the billing payload the CLI itself reads.
+
+    ``creditUsagePercent`` is the plan window. An omitted percent is not
+    zero, and a monthly limit of zero is not an allowance. Pay-as-you-go
+    appears only when its cap is above zero. The auth file is read, never
+    written, and an expired token never goes on the wire.
+    """
+    import json as _json
+    import os
+    from PySide6.QtWidgets import QApplication
+
+    from app import grok_usage as gk
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    now = time.time()
+    weekly = {
+        "config": {
+            "currentPeriod": {
+                "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                "start": "2026-11-30T12:42:04.366+00:00",
+                "end": "2026-12-07T12:42:04.366+00:00",
+            },
+            "creditUsagePercent": 8.0,
+            "productUsage": [{"product": "GrokBuild", "usagePercent": 8.0},
+                             {"product": "PRODUCT_UNSPECIFIED",
+                              "usagePercent": 1}],
+            "prepaidBalance": {"val": 0},
+            "billingPeriodEnd": "2026-12-07T12:42:04.366+00:00",
+        }
+    }
+    omitted = {
+        "config": {
+            "currentPeriod": {
+                "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                "start": "2026-11-25T00:00:00+00:00",
+                "end": "2026-12-02T00:00:00+00:00",
+            },
+            "onDemandCap": {"val": 0},
+            "onDemandUsed": {"val": 0},
+            "isUnifiedBillingUser": True,
+        }
+    }
+    monthly_empty = {
+        "config": {
+            "monthlyLimit": {"val": 0},
+            "used": {"val": 169},
+            "onDemandCap": {"val": 0},
+            "billingPeriodEnd": "2026-12-01T00:00:00+00:00",
+        }
+    }
+    monthly_real = {
+        "config": {
+            "monthlyLimit": {"val": 2000},
+            "used": {"val": 500},
+            "onDemandCap": {"val": 5000},
+            "onDemandUsed": {"val": 300},
+            "billingPeriodEnd": "2026-12-01T00:00:00+00:00",
+        }
+    }
+    nano = "2026-11-30T18:42:23.426236900Z"
+    from datetime import datetime as _dt
+    parsed_nano = gk._timestamp(nano)
+    check("grok usage: a nanosecond timestamp still parses",
+          parsed_nano is not None and abs(
+              parsed_nano - _dt.fromisoformat(
+                  "2026-11-30T18:42:23.426236+00:00").timestamp()) < 0.001,
+          parsed_nano)
+
+    lite = gk.parse_billing(weekly, monthly_empty, plan="SuperGrok Lite",
+                            now=now)
+    check("grok usage: weekly credits are the plan window, not 0% of a "
+          "zero monthly limit",
+          lite.ok and lite.plan == "SuperGrok Lite"
+          and lite.limit is not None and lite.limit.kind == "weekly"
+          and lite.limit.percent == 8.0
+          and lite.secondary_limit is None
+          and lite.products == (("Grok Build", 8.0),), lite)
+    blank = gk.parse_billing(omitted, monthly_empty, now=now)
+    check("grok usage: an omitted percent is not invented as zero",
+          not blank.ok and blank.error == "no-limits"
+          and blank.limit is None, blank)
+    both = gk.parse_billing(weekly, monthly_real, now=now)
+    check("grok usage: a monthly allowance and pay-as-you-go are the second "
+          "window, and the cap wins",
+          both.limit is not None and both.limit.kind == "weekly"
+          and both.secondary_limit is not None
+          and both.secondary_limit.kind == "ondemand"
+          and abs(both.secondary_limit.percent - 6.0) < 0.01, both)
+    monthly_only = gk.parse_billing({"config": None}, monthly_real, now=now)
+    check("grok usage: a monthly allowance stands alone when credits omit "
+          "a percent",
+          monthly_only.limit is not None
+          and monthly_only.limit.kind == "monthly"
+          and abs(monthly_only.limit.percent - 25.0) < 0.01
+          and monthly_only.secondary_limit is not None
+          and monthly_only.secondary_limit.kind == "ondemand", monthly_only)
+    check("grok usage: the shared poller sees both windows",
+          [limit.percent for limit in both.limits] == [8.0, 6.0])
+
+    calls = []
+
+    def boom(*_a, **_k):
+        calls.append(1)
+        raise AssertionError("expired token must not be sent")
+
+    real_open = gk.urllib.request.urlopen
+    gk.urllib.request.urlopen = boom
+    old = os.environ.get("GROK_AUTH_PATH")
+    try:
+        with tempfile.TemporaryDirectory(prefix="ai-hive-grok-auth-") as tmp:
+            path = Path(tmp) / "auth.json"
+            os.environ["GROK_AUTH_PATH"] = str(path)
+            missing = gk.fetch()
+            check("grok usage: no login file is no-auth and sends nothing",
+                  missing.error == "no-auth" and calls == [], missing)
+            path.write_text(_json.dumps({
+                "scope": {"key": "secret-token",
+                          "expires_at": "2020-01-01T00:00:00Z",
+                          "user_id": "u"}
+            }), encoding="utf-8")
+            expired = gk.fetch()
+            check("grok usage: an expired token is expired and sends nothing",
+                  expired.error == "expired" and calls == [], expired)
+            path.write_text(_json.dumps({
+                "scope": {"key": "secret-token",
+                          "expires_at": "2099-01-01T00:00:00Z",
+                          "user_id": "u"}
+            }), encoding="utf-8")
+
+            def fake_open(req, timeout=0):
+                calls.append(req.full_url)
+                body = {"config": None}
+                if "format=credits" in req.full_url:
+                    body = weekly
+                elif req.full_url.rstrip("/").endswith("/billing"):
+                    body = monthly_empty
+                elif req.full_url.rstrip("/").endswith("/settings"):
+                    body = {"subscription_tier_display": "SuperGrok Lite"}
+                raw = _json.dumps(body).encode()
+
+                class _Resp:
+                    def read(self):
+                        return raw
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_a):
+                        return False
+
+                return _Resp()
+
+            gk.urllib.request.urlopen = fake_open
+            live = gk.fetch()
+            check("grok usage: a live read asks the CLI billing proxy and "
+                  "names the plan",
+                  live.ok and live.plan == "SuperGrok Lite"
+                  and live.limit is not None and live.limit.percent == 8.0
+                  and any("format=credits" in url for url in calls)
+                  and not any("secret-token" in url for url in calls),
+                  (live, calls))
+    finally:
+        gk.urllib.request.urlopen = real_open
+        if old is None:
+            os.environ.pop("GROK_AUTH_PATH", None)
+        else:
+            os.environ["GROK_AUTH_PATH"] = old
+
+    with tempfile.TemporaryDirectory(prefix="ai-hive-grok-usage-") as tmp:
+        win = create_main_window(SessionStore(path=Path(tmp) / "s.json"))
+        try:
+            win.resize(2400, 900)
+            win.show()
+            bar = win.top_bar
+            first, second = bar.grok_badge, bar.grok_secondary_badge
+
+            def grok_actions():
+                return {a.text(): a for a in bar.build_tracker_menu().actions()
+                        if a.text().startswith("Grok ")}
+
+            bar.mark_usage_loading()
+            check("grok usage: startup shows one generic Grok placeholder",
+                  first.isVisible() and not second.isVisible()
+                  and list(grok_actions()) == ["Grok usage"])
+            grok_actions()["Grok usage"].trigger()
+            check("grok usage: switching Grok off before any reading turns "
+                  "the unseen second tracker off too",
+                  not win._usage_trackers["grok_primary"]
+                  and not win._usage_trackers["grok_secondary"]
+                  and not win._usage_pollers["grok"].wanted())
+            grok_actions()["Grok usage"].trigger()
+            check("grok usage: switching Grok back on leaves the second "
+                  "tracker's own choice alone",
+                  win._usage_trackers["grok_primary"]
+                  and not win._usage_trackers["grok_secondary"])
+            win._on_grok_usage_ready(lite)
+            check("grok usage: a weekly plan shows one weekly pill",
+                  first.isVisible() and not second.isVisible()
+                  and first._text.startswith("7d Grok 8% used, resets in")
+                  and "Grok (SuperGrok Lite)" in first.toolTip()
+                  and "Grok Build: 8% used" in first.toolTip()
+                  and list(grok_actions()) == ["Grok weekly usage"])
+            win._on_grok_usage_ready(both)
+            check("grok usage: pay-as-you-go stays hidden until its own "
+                  "tracker is on",
+                  first.isVisible() and not second.isVisible()
+                  and list(grok_actions()) == ["Grok weekly usage",
+                                               "Grok pay-as-you-go usage"]
+                  and not grok_actions()["Grok pay-as-you-go usage"].isChecked())
+            grok_actions()["Grok pay-as-you-go usage"].trigger()
+            win._on_grok_usage_ready(both)
+            check("grok usage: turning pay-as-you-go on shows its pill",
+                  first.isVisible() and second.isVisible()
+                  and second._text.startswith("PAYG Grok 6% used"))
+            win._on_grok_usage_ready(gk.GrokUsage(error="urlerror"))
+            check("grok usage: a failed poll keeps the windows already shown",
+                  first.isVisible() and second.isVisible()
+                  and first._text.startswith("7d Grok 8% used")
+                  and second._text.startswith("PAYG Grok 6% used"))
+            second.close_btn.click()
+            win._on_grok_usage_ready(both)
+            check("grok usage: a closed pay-as-you-go pill stays off",
+                  first.isVisible() and not second.isVisible()
+                  and not grok_actions()["Grok pay-as-you-go usage"].isChecked())
+        finally:
+            win.close()
+            app.processEvents()
+
+
 def test_usage_pills_show_left():
     """The Options switch "Show usage left" flips every usage pill from
     "21% used" to "79% left", and the ring with it. The red warning still
@@ -1992,6 +2239,7 @@ def test_usage_pills_show_left():
     from PySide6.QtGui import QColor
     from app import claude_usage as cu, gemini_usage as gu
     from app import codex_usage as xu
+    from app import grok_usage as gk
     from app.session_store import SessionStore
     from app.widgets.ornaments import Palette, PlanUsageBadge
     from main import create_main_window
@@ -2006,13 +2254,17 @@ def test_usage_pills_show_left():
     climit = cu.Limit("five_hour", "Session (5h)", "5h", 21.0, reset)
     glimit = gu.GeminiLimit("five_hour", "5-hour", "5h", 18.0, reset)
     xlimit = xu.CodexLimit(30.0, reset)
+    glimit_grok = gk.GrokLimit(8.0, reset, "weekly")
     check("usage-left: every provider's formatter takes the flag",
           cu.format_limit(climit, left=True).startswith("Claude 79% left, ")
           and gu.format_limit(glimit, left=True).startswith("Gemini 82% left, ")
-          and xu.format_limit(xlimit, left=True).startswith("GPT 70% left, "),
+          and xu.format_limit(xlimit, left=True).startswith("GPT 70% left, ")
+          and gk.format_limit(glimit_grok, left=True).startswith(
+              "7d Grok 92% left, "),
           (cu.format_limit(climit, left=True),
            gu.format_limit(glimit, left=True),
-           xu.format_limit(xlimit, left=True)))
+           xu.format_limit(xlimit, left=True),
+           gk.format_limit(glimit_grok, left=True)))
     check("usage-left: the default wording is unchanged",
           cu.format_limit(climit).startswith("Claude 21% used, "))
     spent = cu.Limit("five_hour", "Session (5h)", "5h", 100.0, reset)
