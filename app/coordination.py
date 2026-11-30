@@ -11,7 +11,8 @@ A laned Codex agent gets lane instructions too (codex_lane_text), through
 `-c developer_instructions=`, with Claude Opus 5.5 as its reviewer. So does
 a laned Gemini agent (gemini_lane_text), through a rules file: agy has no
 system-prompt flag, but it loads the AGENTS.md of every `--add-dir` folder
-(write_gemini_rules).
+(write_gemini_rules). A laned Grok agent's (grok_lane_text) goes in grok's
+`--rules`.
 
 The board stays small. Every agent reads it before substantial work, so its
 size is paid in tokens on every task: an unrotated board reached ~80 KB. Each
@@ -70,7 +71,7 @@ SOL_REVIEW_RULES = (
 # quotes, because Codex runs commands in PowerShell, and because a Codex
 # prompt launched through a codex.cmd shim must survive cmd.exe (CMD_UNSAFE).
 OPUS_REVIEW_MODEL = "claude-opus-5-5"
-# the line a Codex or Gemini lane puts in its Task done commit, so an
+# the line a Codex, Gemini or Grok lane puts in its Task done commit, so an
 # integrator asked by hand (no ship request to mark the lane) still finds
 # the lanes that need the Opus pass
 OPUS_REVIEW_MARK = "Reviewed by Claude Opus 5.5"
@@ -184,6 +185,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
         return codex_lane_text(workspace_name, agent_name, board_path, lane)
     if provider == "gemini":
         return gemini_lane_text(workspace_name, agent_name, board_path, lane)
+    if provider == "grok":
+        return grok_lane_text(workspace_name, agent_name, board_path, lane)
     if laned and aware:
         roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
         read = (f"Before starting substantial work, read the roster at "
@@ -241,7 +244,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"user {base} moved, so they pull when they are ready. Whatever "
             f"the doc says, merge only your own pull request, only after a "
             f"clean GPT-6.2-Sol review at high effort (and, when the request "
-            f"names a lane written by a Codex agent or by a Gemini agent, "
+            f"names a lane written by a Codex agent, by a Gemini agent or "
+            f"by a Grok agent, "
             f"or a lane's {lanes.DONE_MARK} commit says {OPUS_REVIEW_MARK}, "
             f"a clean "
             f"Claude Opus 5.5 review at high effort too, as a command of its "
@@ -412,6 +416,25 @@ def _opus_lane_text(workspace_name: str, agent_name: str, board_path: str,
         f"Do not bump the version or edit the CHANGELOG or a test count in "
         f"the README: the integrator does that once per pull request, in "
         f"projects that keep them.")
+
+
+def grok_lane_text(workspace_name: str, agent_name: str, board_path: str,
+                   lane: dict | None) -> str:
+    """The lane instructions a laned Grok agent gets, or "" for a Grok agent
+    without a lane (it gets none, as before lanes took Grok).
+
+    The Codex lane's flow and reviewer: Claude Opus 5.5 at high effort
+    (opus_review_command), never Grok judging its own work. Grok has no AI
+    Hive hooks or board tool, so it skims the roster. It reaches grok as
+    one `--rules` argument, which grok appends to its own system prompt
+    (verified, grok 1.0.92), so like Codex's it is one line with no
+    CMD_UNSAFE character of its own. Grok runs its commands in Windows
+    PowerShell 5.1, which keeps the single-quoted review command whole."""
+    if not (lane and lane.get("root") and lane.get("branch")):
+        return ""
+    text = _opus_lane_text(workspace_name, agent_name, board_path, lane)
+    # one line: a newline would end a shim's command line
+    return " ".join(text.splitlines())
 
 
 def gemini_lane_text(workspace_name: str, agent_name: str, board_path: str,

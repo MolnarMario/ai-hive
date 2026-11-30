@@ -205,12 +205,47 @@ class AgentSpec:
                 if d:
                     args += ["--add-dir", d]
         elif self.provider == "grok":
-            # xAI Grok CLI (grok 0.2.93) resumes the folder's most recent
-            # session with --continue (verified). It exposes --cwd rather than
-            # a repeatable --add-dir, and has no system-prompt flag, so no
-            # board wiring — like Gemini it's an interactive agent only.
+            # xAI Grok CLI (verified grok 1.0.92): each card owns one
+            # conversation like Claude. A fresh start declares its id with
+            # --session-id <uuid> and a resume reopens it with --resume <id>;
+            # --continue (the folder's newest session) is only the fallback
+            # for a card saved before Grok was pinned, guarded by
+            # TerminalAgent._guard_grok_folder_resume. Never --add-dir:
+            # grok refuses it beside --resume/--continue, and on a fresh
+            # start the session fails to open ("a session works only in its
+            # cwd"), so extra_dirs never reach grok.
+            if self.lane:
+                # a laned card works in its lane: a --cwd in its own
+                # arguments would send grok back to the main checkout
+                kept, skip = [], False
+                for arg in args:
+                    if skip:
+                        skip = False
+                    elif arg == "--cwd":
+                        skip = True
+                    elif not arg.startswith("--cwd="):
+                        kept.append(arg)
+                args = kept
             if self.resume:
-                args += ["--continue"]
+                args += (["--resume", self.session_id] if self.session_id
+                         else ["--continue"])
+            elif self.session_id:
+                args += ["--session-id", self.session_id]
+            if self.system_prompt:
+                # a laned Grok agent's lane instructions
+                # (coordination.grok_lane_text): --rules appends to grok's
+                # own system prompt. Grok keeps the rules a session was
+                # created with and ignores --rules on a resume (verified),
+                # so a lane's first start is the one that counts. One
+                # line, and cmd.exe-safe through a .cmd/.bat shim or a
+                # custom command, as for Codex.
+                text = self.system_prompt
+                shim = os.path.splitext(self.program or "")[1].lower() in (
+                    ".cmd", ".bat")
+                if shim or self.custom_command:
+                    from app.coordination import cmd_safe
+                    text = cmd_safe(text)
+                args += ["--rules", text]
         elif self.provider == "openai":
             # Codex 0.156+ otherwise runs the session in one app-server daemon
             # that every Codex client of this Windows user shares. The commands
