@@ -3030,6 +3030,26 @@ def test_copy_joins_codex_reply_rows():
     agent.dispose()
 
 
+def test_copy_rejoins_codex_hyphen_wrap():
+    """Codex wraps inside a hyphenated word and keeps the hyphen on the upper
+    row. A copy rejoins the halves with no space, or "feature-branch" pasted
+    as "feature- branch"."""
+    from app import soft_wrap
+
+    def rows(*lines):
+        return [list(line.ljust(20)) for line in lines]
+
+    check("unwrap Codex: a hyphen wrap rejoins with no space",
+          soft_wrap.joins(rows("  Use the feature-", "  branch now."), 20,
+                          codex=True) == [""])
+    check("unwrap Codex: a spaced dash at the edge still joins with a space",
+          soft_wrap.joins(rows("  pick one, then -", "  sentence ends."), 20,
+                          codex=True) == [" "])
+    check("unwrap Claude: a hyphen at the edge keeps the old space join",
+          soft_wrap.joins(rows("  Use the feature-", "  branch now."), 20)
+          == [" "])
+
+
 def test_projection_happens_once():
     """The scrollback is projected ONCE, at the card's settled width.
 

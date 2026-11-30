@@ -148,4 +148,9 @@ def join_text(above, below, cols: int, *, codex: bool = False):
     if (end >= edge and end - tail + head > edge - start
             and (not codex or tail == base)):
         return ""
+    # Codex wraps with textwrap's hyphen splitter, which breaks inside a
+    # hyphenated word and keeps the hyphen on the upper row ("feature-" /
+    # "branch"). Claude breaks only at spaces.
+    if codex and top[-1:] == "-" and top[-2:-1].isalnum() and low[:1].isalnum():
+        return ""
     return " "
