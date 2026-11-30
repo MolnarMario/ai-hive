@@ -1153,7 +1153,8 @@ class WorkspaceManager(QObject):
         """Give AI agents access to the shared workspace board (peer
         awareness) via --add-dir; Claude additionally gets the board etiquette
         appended to its system prompt (agy has no system-prompt flag — Gemini
-        agents rely on the project's context files to mention the board)."""
+        agents rely on the project's context files to mention the board; a
+        laned one gets its lane rules as an added folder's AGENTS.md)."""
         if agent.spec.provider == "openai":
             # a laned Codex agent gets its lane instructions with the Opus
             # review step (coordination.codex_lane_text); one without a lane
@@ -1189,6 +1190,20 @@ class WorkspaceManager(QObject):
             return
         self._coordination_pending.discard(agent.id)
         agent.spec.extra_dirs = [ws.board.dir]
+        if agent.spec.provider == "gemini":
+            # a laned Gemini agent's lane rules (coordination.gemini_lane_text)
+            # reach agy as the AGENTS.md of a folder of its own, added with
+            # --add-dir; one without a lane has its stale file removed
+            text = coordination.system_prompt_text(
+                ws.name, agent.spec.name, ws.board.path,
+                lane=agent.spec.lane, aware=True, provider="gemini")
+            rules = coordination.write_gemini_rules(
+                ws.board.dir, agent.spec.uid, text)
+            if rules:
+                agent.spec.extra_dirs.append(rules)
+            elif text:
+                self._audit(f"GEMINI-RULES-FAIL agent={agent.spec.name!r}: "
+                            f"its lane rules could not be written")
         if agent.spec.provider == "claude":
             # every Claude agent gets the peer-etiquette prompt: read the board
             # before starting work, and log_activity as it goes. A laned

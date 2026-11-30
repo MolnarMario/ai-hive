@@ -1164,8 +1164,15 @@ def test_lanes_window():
         gemini = dlg.kind_combo.findData(AgentKind.GEMINI)
         if gemini >= 0:
             dlg.kind_combo.setCurrentIndex(gemini)
-            check("lanes dialog: other providers get no lane (Claude and "
-                  "Codex only)", not cb.isChecked() and not cb.isEnabled())
+            check("lanes dialog: a Gemini agent gets a lane too, ticked by "
+                  "the same default", cb.isChecked() and cb.isEnabled()
+                  and dlg.wants_lane())
+        grok = dlg.kind_combo.findData(AgentKind.GROK)
+        if grok >= 0:
+            dlg.kind_combo.setCurrentIndex(grok)
+            check("lanes dialog: other providers get no lane (Claude, Codex "
+                  "and Gemini only)", not cb.isChecked()
+                  and not cb.isEnabled())
         dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(AgentKind.CLAUDE))
         check("lanes dialog: back on Claude it is ticked again",
               cb.isChecked() and cb.isEnabled())
@@ -3056,7 +3063,7 @@ def test_integrator_prompt_project_neutral():
     check("integ-neutral: a batch with a Codex lane also needs a clean "
           "Opus 5.5 review before the merge, doc or no doc",
           coordination.opus_review_command("origin/dev") in prompt
-          and coordination.CODEX_REVIEW_MARK in prompt
+          and coordination.OPUS_REVIEW_MARK in prompt
           and "written by a Codex agent" in prompt, prompt)
     check("integ-neutral: the integrator reviews with GPT-6.2-Sol at high "
           "effort through the pre-approved flags, whatever a checklist names",
@@ -7065,7 +7072,7 @@ def test_codex_lanes_get_the_opus_review():
           and "--tools 'Read,Grep,Glob,Bash'" in cmd
           and "--setting-sources= " in cmd
           and "--strict-mcp-config" in cmd
-          and coordination.CODEX_REVIEW_MARK in prompt
+          and coordination.OPUS_REVIEW_MARK in prompt
           and "Bash(git diff:*)" in cmd and "codex review" not in prompt
           and "keep Claude Opus 5.5" in prompt, cmd)
     doc = (Path(__file__).resolve().parents[2] / "docs" / "agents"
@@ -7145,6 +7152,164 @@ def test_codex_lanes_get_the_opus_review():
                   delivered[0] and coordination.opus_review_command(
                       "origin/main") in delivered[0]
                   and "\n" not in delivered[0], delivered)
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_gemini_lanes_get_the_opus_review():
+    """A Gemini agent can have a lane like a Claude or Codex agent, and gets
+    the Codex lane's flow: merge the newest base, a Claude Opus 5.5 review at
+    high effort, then Task done with the Opus mark. agy has no system-prompt
+    flag, so the text is the AGENTS.md of a folder of the agent's own that it
+    launches with --add-dir; an agent that leaves its lane loses the file.
+    The ship request names Gemini lanes for the integrator's Opus pass, and
+    Restart in own lane is offered on a Gemini card (not on a Codex one)."""
+    from PySide6.QtWidgets import QApplication
+    from app import coordination, lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets import main_window as mw
+    from main import create_main_window
+
+    lane = {"root": "C:/p.lanes/g-10", "branch": "hive/g-10", "base": "main",
+            "repo": "C:/p"}
+    cmd = coordination.opus_review_command("origin/main")
+    prompt = coordination.system_prompt_text(
+        "WS", "Agent 10", "C:/p/.aihive/board.md", lane=lane, aware=True,
+        provider="gemini")
+    merge = prompt.find("merge origin/main into your")
+    review = prompt.find(cmd)
+    flag = prompt.find(f"line of just {lanes.DONE_MARK}")
+    check("gemini lane: merge the newest base, then the Opus review, then "
+          "the Task done line", 0 < merge < review < flag,
+          (merge, review, flag))
+    check("gemini lane: Opus reviews it and the commit carries the Opus "
+          "mark, never codex review or Codex's sandbox note",
+          coordination.OPUS_REVIEW_MARK in prompt
+          and "keep Claude Opus 5.5" in prompt
+          and "codex review" not in prompt
+          and "sandbox keeps .git" not in prompt
+          and lane["root"] in prompt and lane["branch"] in prompt, prompt)
+    check("gemini lane: the rules file says it is AI Hive's, not the "
+          "project's", prompt.startswith("# AI Hive lane rules")
+          and "never edit or commit it" in prompt, prompt[:120])
+    check("gemini lane: a Gemini agent without a lane gets no rules",
+          coordination.system_prompt_text(
+              "WS", "Agent 10", "C:/p/.aihive/board.md", lane={},
+              provider="gemini") == "")
+    codex = coordination.system_prompt_text(
+        "WS", "Agent 10", "C:/p/.aihive/board.md", lane=lane, aware=True,
+        provider="openai")
+    check("gemini lane: the Codex lane text is unchanged by the shared flow",
+          "\n" not in codex and codex.endswith("never work around it.")
+          and coordination.OPUS_REVIEW_MARK in codex, codex[-120:])
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-gemini-lane-"))
+    board = tmp / "board"
+    folder = coordination.write_gemini_rules(str(board), "u1", "rules A\n")
+    path = Path(folder) / coordination.GEMINI_RULES_FILENAME
+    check("gemini rules: written to the agent's own folder",
+          folder == coordination.gemini_rules_dir(str(board), "u1")
+          and path.read_text(encoding="utf-8") == "rules A\n", folder)
+    check("gemini rules: an unchanged text keeps the file as it is",
+          coordination.write_gemini_rules(str(board), "u1", "rules A\n")
+          == folder)
+    coordination.write_gemini_rules(str(board), "u1", "")
+    check("gemini rules: an empty text removes the file",
+          not path.exists())
+
+    spec = build_spec(AgentKind.GEMINI, "Agent 10", cwd="C:/p", pty=True)
+    spec.extra_dirs = ["C:/p/.aihive", "C:/p/.aihive/gemini-rules/u1"]
+    args = spec.effective_args()
+    check("gemini lane: every folder goes to agy as --add-dir",
+          args.count("--add-dir") == 2
+          and "C:/p/.aihive/gemini-rules/u1" in args, args)
+
+    check("gemini lane: the New Agent dialog and Ctrl+Shift+T may give a "
+          "Gemini agent a lane", AgentKind.GEMINI in mw.LANE_KINDS)
+
+    app = QApplication.instance() or QApplication([])
+    work = _make_repo(tmp)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    try:
+        with _stub_starts():
+            uid = "9e3101" + "0" * 26
+            lane_g = _lane_for(work, "Gemini A", uid)
+            gs = build_spec(AgentKind.GEMINI, "Gemini A", cwd=lane_g["root"],
+                            pty=True)
+            gs.uid, gs.lane = uid, lane_g
+            g = win.manager.add_terminal(ws.id, gs, autostart=False)
+            plain = win.manager.add_terminal(
+                ws.id, build_spec(AgentKind.GEMINI, "Gemini B", cwd=str(work),
+                                  pty=True), autostart=False)
+            cx = win.manager.add_terminal(
+                ws.id, build_spec(AgentKind.OPENAI, "Codex B", cwd=str(work),
+                                  pty=True), autostart=False)
+            app.processEvents()
+            rules = coordination.gemini_rules_dir(ws.board.dir, uid)
+            agents_md = Path(rules) / coordination.GEMINI_RULES_FILENAME
+            check("gemini lane: the manager adds the board and the agent's "
+                  "rules folder", g.spec.extra_dirs == [ws.board.dir, rules],
+                  g.spec.extra_dirs)
+            text = (agents_md.read_text(encoding="utf-8")
+                    if agents_md.is_file() else "")
+            check("gemini lane: its AGENTS.md holds the Opus lane rules",
+                  coordination.opus_review_command("origin/main") in text
+                  and lane_g["root"] in text, text[:200])
+            check("gemini lane: a Gemini agent in the workspace folder gets "
+                  "only the board", plain.spec.extra_dirs == [ws.board.dir]
+                  and not (Path(coordination.gemini_rules_dir(
+                      ws.board.dir, plain.spec.uid))
+                      / coordination.GEMINI_RULES_FILENAME).exists(),
+                  plain.spec.extra_dirs)
+
+            win.manager.set_workspace_lanes(ws.id, True)
+            adopt = win._adopt_state(ws, plain)
+            check("gemini lane: Restart in own lane is offered on a Gemini "
+                  "card, and its tip doesn't promise New Agent resumes it",
+                  adopt is not None and adopt[0] is True
+                  and "New Agent can resume it" not in adopt[1], adopt)
+            check("gemini lane: Restart in own lane is not offered on a "
+                  "Codex card", win._adopt_state(ws, cx) is None)
+
+            delivered = []
+
+            class _Integrator:
+                spec = type("S", (), {"name": "Integrator"})()
+
+                @staticmethod
+                def nudge(text):
+                    delivered.append(text)
+                    return True
+            view = lanes.LaneView(uid=uid, branch=lane_g["branch"],
+                                  root=lane_g["root"], ahead=1, done="9" * 40)
+            win._store_audit = lambda line: None
+            win._type_ship(_Integrator, [(g, view)])
+            check("gemini lane: the ship request says a Gemini agent wrote "
+                  "the lane and asks for the Opus pass",
+                  delivered and f"{lane_g['branch']} at {'9' * 12} (written "
+                  "by a Gemini agent)" in delivered[0]
+                  and "A lane written by a Gemini agent also needs a clean "
+                  "Claude Opus 5.5 review" in delivered[0]
+                  and coordination.opus_review_command("origin/main")
+                  in delivered[0] and "\n" not in delivered[0], delivered)
+            cview = lanes.LaneView(uid=cx.spec.uid, branch="hive/c",
+                                   root="C:/c", ahead=1, done="c" * 40)
+            win._type_ship(_Integrator, [(g, view), (cx, cview)])
+            check("gemini lane: a batch with a Codex and a Gemini lane asks "
+                  "for one Opus pass naming both",
+                  "A lane written by a Codex or Gemini agent also needs"
+                  in delivered[-1]
+                  and delivered[-1].count("claude -p") == 1, delivered[-1])
+
+            win.manager.clear_agent_lane(ws.id, g.id)
+            check("gemini lane: an agent that leaves its lane loses its "
+                  "rules", not agents_md.exists()
+                  and g.spec.extra_dirs == [ws.board.dir],
+                  g.spec.extra_dirs)
     finally:
         win.close()
         app.processEvents()
