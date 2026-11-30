@@ -41,10 +41,12 @@ SHOTS.mkdir(parents=True, exist_ok=True)
 # profile path go too: CODEX_HOME (process_worker, transcripts, codex_usage)
 # set by the caller, as in a suite run from a Codex card, pointed the app
 # away from the sandbox's ~/.codex that the fixtures write. CLAUDE_CONFIG_DIR
-# and GROK_HOME (transcripts.grok_home) likewise. No other provider home
-# variable is read by the app.
+# and GROK_HOME (transcripts.grok_home) likewise, and GROK_AUTH_PATH
+# (grok_usage.auth_path), which would hand the usage fetch the real token.
+# No other provider home variable is read by the app.
 _PROFILE_VARS = ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA",
-                 "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "TEMP", "TMP")
+                 "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "GROK_AUTH_PATH",
+                 "TEMP", "TMP")
 _REAL_PROFILE = {k: os.environ.get(k) for k in _PROFILE_VARS}
 REAL_TMP = Path(tempfile.gettempdir()).resolve()
 SANDBOX_HOME = Path(tempfile.mkdtemp(prefix="ai-hive-home-"))
@@ -63,6 +65,7 @@ _SANDBOX_PROFILE = {
     "APPDATA": str(SANDBOX_HOME / "AppData" / "Roaming"),
     "LOCALAPPDATA": str(SANDBOX_HOME / "AppData" / "Local"),
     "CLAUDE_CONFIG_DIR": None, "CODEX_HOME": None, "GROK_HOME": None,
+    "GROK_AUTH_PATH": None,
     "TEMP": str(SANDBOX_HOME / "tmp"), "TMP": str(SANDBOX_HOME / "tmp"),
 }
 for _d in ("APPDATA", "LOCALAPPDATA", "TEMP"):

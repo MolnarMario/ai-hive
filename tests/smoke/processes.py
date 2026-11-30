@@ -838,6 +838,25 @@ def test_sandbox_drops_codex_home():
               str(harness.SANDBOX_HOME / ".codex")), codex_home())
 
 
+def test_sandbox_drops_grok_auth_path():
+    """The suite runs without the caller's GROK_AUTH_PATH. Left set, it
+    points grok_usage at the real account's auth.json, so a usage test
+    without its own override would send the real token to xAI."""
+    from . import harness
+    from app import grok_usage
+
+    check("sandbox: GROK_AUTH_PATH is one of the profile variables that "
+          "real_profile restores", "GROK_AUTH_PATH" in harness._PROFILE_VARS)
+    check("sandbox: the sandbox profile clears GROK_AUTH_PATH",
+          "GROK_AUTH_PATH" in harness._SANDBOX_PROFILE
+          and harness._SANDBOX_PROFILE["GROK_AUTH_PATH"] is None)
+    check("sandbox: Grok's auth file resolves inside the sandbox home",
+          "GROK_AUTH_PATH" not in os.environ
+          and os.path.normcase(str(grok_usage.auth_path())).startswith(
+              os.path.normcase(str(harness.SANDBOX_HOME))),
+          grok_usage.auth_path())
+
+
 def test_cli_tooling_classifier():
     """is_cli_tooling() names the programs an AI CLI runs for itself, which
     the gear badge leaves out. The positives are the image paths of a live

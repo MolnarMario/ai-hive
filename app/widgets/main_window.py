@@ -6537,7 +6537,7 @@ class MainWindow(QMainWindow):
 
     def _adopt_state(self, ws, agent):
         """(enabled, tooltip) for Restart in own lane, or None when the card
-        does not offer it: only an interactive Claude or Gemini agent
+        does not offer it: only an interactive Claude, Gemini or Grok agent
         (ADOPT_KINDS) with no lane, in a git workspace whose lane default is
         on or that already has a lane (a toggle switched off later never
         strands the integrator role)."""
