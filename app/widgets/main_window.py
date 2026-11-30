@@ -29,6 +29,7 @@ from .. import chime
 from .. import custom_fonts
 from .. import claude_usage
 from .. import codex_usage
+from .. import grok_usage
 from .. import fsopen
 from .. import lanes
 from .. import limit_ledger
@@ -133,17 +134,28 @@ ADOPT_KINDS = (AgentKind.CLAUDE, AgentKind.GEMINI)
 OPUS_LANE_AUTHORS = {"openai": "Codex", "gemini": "Gemini"}
 
 # The usage readouts the top bar can show, and the order they sit in. PER PILL
-# rather than per provider: each window (Claude 5h/7d, Gemini 5h/7d) is its own
-# pill on the bar, so anything coarser would leave the X on one of them closing
-# another. Persisted per key under ui.usage_trackers, so a user who runs only
-# Claude (or only Gemini) is not made to look at a readout that can never say
-# anything.
+# rather than per provider: each window (Claude 5h/7d, Gemini 5h/7d, Grok's
+# reported allowance) is its own pill on the bar, so anything coarser would
+# leave the X on one of them closing another. Persisted per key under
+# ui.usage_trackers, so a user who runs only Claude (or only Gemini) is not
+# made to look at a readout that can never say anything.
 # The primary Codex tracker keeps its original saved key across plan changes.
 GEMINI_TRACKER_KEYS = ("gemini_five_hour", "gemini_weekly")
 CODEX_TRACKER_KEYS = ("codex_five_hour", "codex_secondary")
-DYNAMIC_TRACKER_KEYS = (*GEMINI_TRACKER_KEYS, *CODEX_TRACKER_KEYS)
+GROK_TRACKER_KEYS = ("grok_primary", "grok_secondary")
+DYNAMIC_TRACKER_KEYS = (*GEMINI_TRACKER_KEYS, *CODEX_TRACKER_KEYS,
+                        *GROK_TRACKER_KEYS)
 USAGE_TRACKER_KEYS = ("claude_five_hour", "claude_weekly",
-                      *GEMINI_TRACKER_KEYS, *CODEX_TRACKER_KEYS)
+                      *GEMINI_TRACKER_KEYS, *CODEX_TRACKER_KEYS,
+                      *GROK_TRACKER_KEYS)
+# Before the first reading the second tracker has no menu entry and no X,
+# and still counts for polling. Switching the first off takes it along, or
+# the poller keeps running and a pill appears later. A saved session that
+# predates the second key follows the first.
+USAGE_TRACKER_FOLLOWS = (
+    ("codex_five_hour", "codex_secondary"),
+    ("grok_primary", "grok_secondary"),
+)
 USAGE_TRACKER_LABELS = {
     "claude_five_hour": "Claude 5 hour usage",
     "claude_weekly": "Claude weekly usage",
@@ -532,6 +544,10 @@ def usage_sources() -> tuple:
             name="codex", fetch=lambda: codex_usage.fetch(),
             agent_providers=("openai",),
             tracker_keys=CODEX_TRACKER_KEYS),
+        usage_poll.UsageSource(
+            name="grok", fetch=lambda: grok_usage.fetch(),
+            agent_providers=("grok",),
+            tracker_keys=GROK_TRACKER_KEYS),
     )
 
 
@@ -888,7 +904,7 @@ class TopBar(QFrame):
         self.update_pill.setObjectName("UpdatePill")
         self.update_pill.setVisible(False)
 
-        # The four usage readouts: "21% used, resets in 1h20m at 14:49". All
+        # The usage readouts: "21% used, resets in 1h20m at 14:49". All
         # start hidden and EMPTY - no cached figure is ever painted (see
         # `MainWindow.start_usage_polling`), so a pill appears when polling puts
         # it into its loading state and stays only while it has something to
@@ -904,6 +920,9 @@ class TopBar(QFrame):
         from .codex_usage_badge import CodexUsageBadge
         self.codex_badge = CodexUsageBadge(self)
         self.codex_secondary_badge = CodexUsageBadge(self, secondary=True)
+        from .grok_usage_badge import GrokUsageBadge
+        self.grok_badge = GrokUsageBadge(self)
+        self.grok_secondary_badge = GrokUsageBadge(self, secondary=True)
 
         self._usage_pills = {
             "claude_five_hour": self.usage_badge,
@@ -912,6 +931,8 @@ class TopBar(QFrame):
             "gemini_weekly": self.gemini_weekly_badge,
             "codex_five_hour": self.codex_badge,
             "codex_secondary": self.codex_secondary_badge,
+            "grok_primary": self.grok_badge,
+            "grok_secondary": self.grok_secondary_badge,
         }
         self._trackers = dict(DEFAULT_USAGE_TRACKERS)
         # "Show usage left": every pill states what remains instead of what
@@ -1115,7 +1136,7 @@ class TopBar(QFrame):
 
         # The usage readouts are the one thing left on the bar that keeps
         # changing and is worth glancing at, so they stay - inside a scroll
-        # area, because four pills at their real widths still outrun a laptop's
+        # area, because the pills at their real widths still outrun a laptop's
         # spare bar width. `QAbstractScrollArea.minimumSizeHint()` is a small
         # constant regardless of what is inside it (unlike a plain
         # QWidget-with-layout, whose minimum is the sum of every child's own
@@ -1140,6 +1161,8 @@ class TopBar(QFrame):
         extras_lay.addWidget(self.gemini_weekly_badge)
         extras_lay.addWidget(self.codex_badge)
         extras_lay.addWidget(self.codex_secondary_badge)
+        extras_lay.addWidget(self.grok_badge)
+        extras_lay.addWidget(self.grok_secondary_badge)
         extras_lay.addWidget(self.usage_add_btn)
 
         self._extras_scroll = _HWheelScrollArea(self)
@@ -3842,6 +3865,7 @@ class MainWindow(QMainWindow):
         # must never touch the network, the user's account or the agy CLI.
         self._gemini_usage = None     # last Gemini reading with a number in it
         self._codex_usage = None      # last GPT reading with a number in it
+        self._grok_usage = None       # last Grok reading with a number in it
         self._usage_pollers: dict[str, usage_poll.UsagePoller] = {}
         sources = usage_sources()
         covered = [k for src in sources for k in src.tracker_keys]
@@ -3871,6 +3895,8 @@ class MainWindow(QMainWindow):
             lambda r: setattr(self, "_gemini_usage", r))
         self._usage_pollers["codex"].succeeded.connect(
             lambda r: setattr(self, "_codex_usage", r))
+        self._usage_pollers["grok"].succeeded.connect(
+            lambda r: setattr(self, "_grok_usage", r))
         # the network-free auto-continue trigger: resume a cut-off agent once
         # the reset time ITS OWN banner stated has passed, whatever the API is
         # doing (or not doing)
@@ -4441,7 +4467,8 @@ class MainWindow(QMainWindow):
         return ""
 
     def usage_poller(self, name: str) -> usage_poll.UsagePoller:
-        """The poller behind one usage source ("claude", "gemini", "codex")."""
+        """The poller behind one usage source ("claude", "gemini", "codex",
+        "grok")."""
         return self._usage_pollers[name]
 
     def _tracker_has_control(self, key: str) -> bool:
@@ -4477,6 +4504,9 @@ class MainWindow(QMainWindow):
 
     def _on_codex_usage_ready(self, reading) -> None:
         self._usage_pollers["codex"].deliver(reading)
+
+    def _on_grok_usage_ready(self, reading) -> None:
+        self._usage_pollers["grok"].deliver(reading)
 
     def _on_claude_usage_absent(self) -> None:
         """No Claude login at all: the poller has cleared both pills and
@@ -4518,15 +4548,17 @@ class MainWindow(QMainWindow):
         if key not in USAGE_TRACKER_KEYS:
             return
         self._usage_trackers[key] = bool(on)
-        if (key == "codex_five_hour" and not on
-                and not self.top_bar.codex_secondary_badge.has_reading()):
-            # before the first reading the second tracker has no menu entry
-            # and no X, and still counts for polling (_tracker_has_control):
-            # switching GPT usage off takes it along, or it keeps polling and
-            # a pill appears later. After a reading that rule ignores it, so
-            # its saved choice is left alone. Only off is carried: switching
-            # back on must not undo a saved "weekly off".
-            self._usage_trackers["codex_secondary"] = False
+        for parent, child in USAGE_TRACKER_FOLLOWS:
+            if (key == parent and not on
+                    and not self.top_bar._usage_pills[child].has_reading()):
+                # before the first reading the second tracker has no menu
+                # entry and no X, and still counts for polling
+                # (_tracker_has_control): switching the first off takes it
+                # along, or it keeps polling and a pill appears later. After
+                # a reading that rule ignores it, so its saved choice is left
+                # alone. Only off is carried: switching back on must not undo
+                # a saved "weekly off".
+                self._usage_trackers[child] = False
         self.top_bar.set_usage_trackers(self._usage_trackers)
         # a UI PREFERENCE, like sound_enabled. The READING it governs stays
         # transient and still never reaches a save.
@@ -8279,10 +8311,11 @@ class MainWindow(QMainWindow):
         if isinstance(saved_trackers, dict):
             self._usage_trackers = {k: bool(saved_trackers.get(k, True))
                                     for k in USAGE_TRACKER_KEYS}
-            # An older session could hide Codex usage only as a whole.
-            if "codex_secondary" not in saved_trackers:
-                self._usage_trackers["codex_secondary"] = self._usage_trackers[
-                    "codex_five_hour"]
+            # An older session could hide Codex (or, later, Grok) usage only
+            # as a whole, under the first key. A missing second key follows it.
+            for parent, child in USAGE_TRACKER_FOLLOWS:
+                if child not in saved_trackers:
+                    self._usage_trackers[child] = self._usage_trackers[parent]
         elif ui.get("usage_visible", True) is False:
             # MIGRATION off the older single boolean: this user hid the whole
             # readout, so honour that as "every tracker off". Reopening must

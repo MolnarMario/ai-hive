@@ -4,7 +4,8 @@ Claude, Gemini and GPT each used to carry their own timer, in-flight guard,
 429 backoff and retune logic in `MainWindow`, three hand copies that had
 already drifted apart (Gemini polled every 5 minutes, Claude every minute, GPT
 had no backoff and no urgent rate). A pill added later would have been a
-fourth copy. Now there is one `UsagePoller`, and a readout gets its cadence,
+fourth copy. Grok is that pill: it registers a `UsageSource` and gets the
+same `UsagePoller`. A readout gets its cadence,
 its retries and its grey state by registering a `UsageSource` with it. There
 is no other way to put a polled number on the bar.
 

@@ -5265,7 +5265,8 @@ def test_options_panel():
     check("options: the bar's scrolling row holds the usage pills and the +",
           on_row == [bar.usage_badge, bar.usage_weekly_badge, bar.gemini_badge,
                      bar.gemini_weekly_badge, bar.codex_badge,
-                     bar.codex_secondary_badge, bar.usage_add_btn],
+                     bar.codex_secondary_badge, bar.grok_badge,
+                     bar.grok_secondary_badge, bar.usage_add_btn],
           [w.objectName() or type(w).__name__ for w in on_row])
     moved = [bar.recover_btn, bar.resume_btn, bar.sound_btn, bar.taskbar_btn,
              bar.auto_update_btn, bar.updates_manage_btn,

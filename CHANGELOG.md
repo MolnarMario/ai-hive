@@ -8,6 +8,12 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.67.0
+
+- Grok usage pills show how much of your Grok plan's allowance is used
+  and when it resets, the same way the Claude, Gemini and GPT pills do.
+  A plan with pay-as-you-go gets a second pill for that cap.
+
 ## 0.66.1
 
 - Gemini usage pills now follow the windows your Gemini plan reports. A
