@@ -31,6 +31,7 @@ from enum import Enum
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
 from . import providers
+from . import reviewers
 from .lanes import clean_lane
 
 DEFAULT_FONT_PX = 13
@@ -142,6 +143,10 @@ class AgentSpec:
     # once when the lane is created and never recomputed from the name; while
     # it is set, `cwd` is inside `root` and must never be moved out of it.
     lane: dict = field(default_factory=dict)
+    # this card's own reviewers (app/reviewers.py), set only by the user
+    # from its tray or lane chip; [] = the workspace's list for its role.
+    # Additive in the session file, read with a default (no version bump).
+    reviewers: list = field(default_factory=list)
 
     def set_permission_mode(self, mode: str) -> bool:
         """Adopt `mode` as the startup permission mode and REBUILD the provider
@@ -299,6 +304,7 @@ class AgentSpec:
             "session_id": self.session_id,
             "uid": self.uid,
             "lane": dict(self.lane),
+            "reviewers": [dict(r) for r in self.reviewers],
         }
 
     @staticmethod
@@ -321,6 +327,7 @@ class AgentSpec:
         # a pre-uid session keeps the fresh one the dataclass minted, and saves it
         spec.uid = str(d.get("uid", "") or "") or spec.uid
         spec.lane = clean_lane(d.get("lane"))
+        spec.reviewers = reviewers.clean(d.get("reviewers")) or []
         # a file from before this key has only the live mode; keeping that
         # (build_spec's default) is what Restart did before it existed
         if "launch_permission_mode" in d:

@@ -312,6 +312,7 @@ class WorkspacePage(QWidget):
     reorderCommitted = Signal(str, list)  # ws_id, new ordered agent ids
     laneActionRequested = Signal(str, str, str)  # ws_id, agent id, action
     lanesToggled = Signal(str, bool)    # ws_id, the header's ⎇ Lanes toggle
+    reviewersRequested = Signal(str)    # ws_id, the header's Reviewers
 
     def __init__(self, workspace: Workspace, parent=None):
         super().__init__(parent)
@@ -468,9 +469,19 @@ class WorkspacePage(QWidget):
         self.lanes_help_btn.setToolTip("What are lanes?")
         self.lanes_help_btn.setAccessibleName("What are lanes?")
         self.lanes_help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        # who reviews this workspace's lanes and its integrator
+        # (app/reviewers.py); MainWindow sets the tooltip
+        # (set_reviewers_tip). It lives with the toggle: lanes are what
+        # gets reviewed.
+        self.reviewers_btn = QToolButton(self.lanes_box)
+        self.reviewers_btn.setText("Reviewers")
+        self.reviewers_btn.setObjectName("HeaderReviewers")
+        self.reviewers_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reviewers_btn.setToolTip("Who reviews this workspace's lanes")
         lanes_lay.addWidget(self.lanes_label)
         lanes_lay.addWidget(self.lanes_switch)
         lanes_lay.addWidget(self.lanes_help_btn)
+        lanes_lay.addWidget(self.reviewers_btn)
         self.lanes_box.hide()
 
         hl.addWidget(folder_icon)
@@ -504,6 +515,8 @@ class WorkspacePage(QWidget):
         self.lanes_switch.clicked.connect(self._on_lanes_clicked)
         self.lanes_help_btn.clicked.connect(
             lambda: show_lanes_explainer(self.window()))
+        self.reviewers_btn.clicked.connect(
+            lambda: self.reviewersRequested.emit(self.workspace.id))
         return header
 
     def _on_lanes_clicked(self) -> None:
@@ -542,6 +555,10 @@ class WorkspacePage(QWidget):
         if self.lanes_box.isHidden() == bool(available):
             self.lanes_box.setVisible(bool(available))
             self._elide_path()
+
+    def set_reviewers_tip(self, text: str) -> None:
+        """The header Reviewers button's tooltip: who reviews what now."""
+        self.reviewers_btn.setToolTip(text)
 
     def eventFilter(self, obj, event):
         if obj is self.repo_btn and event.type() in (QEvent.Type.Enter,

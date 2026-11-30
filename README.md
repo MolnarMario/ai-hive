@@ -76,9 +76,11 @@ switching projects never pauses anything.
   each card shows commits ahead and uncommitted files, turns amber when two
   lanes touch the same file and red when they would conflict.
 - **Ship finished lanes.** A laned agent marks finished work with a
-  `Task done` commit after its own code review, by the other company's
-  model: a Claude agent's work is reviewed by GPT-6.2-Sol, a Codex agent's
-  by Claude Opus 5.5, both at high effort. When you decide there is
+  `Task done` commit after its own code review. You pick the reviewers
+  (Codex or Claude, any model and effort, one or several) per workspace for
+  the implementers and the integrator, and per agent from its card; the
+  default is GPT-6.2-Sol at high effort. A change applies at the next
+  review, with no restart. When you decide there is
   enough to ship, one click asks the integrator agent to merge the finished
   lanes into one branch, run the tests, get a review, fix what it finds and
   merge a single pull request. Nothing ships until you click.
@@ -148,8 +150,8 @@ Optional, for the lane workflow:
 | What | Needed for | Install |
 |---|---|---|
 | **GitHub CLI**, logged in | Ship finished lanes (the integrator opens and merges a pull request) | `winget install GitHub.cli`, then `gh auth login` |
-| **Codex CLI** | The code review Claude lane agents and the integrator run before shipping (`codex review`) | as above |
-| **Claude Code** | The Opus code review Codex and Gemini lane agents run before shipping (`claude -p`) | as above |
+| **Codex CLI** | A Codex reviewer, the default for lanes and the integrator (`codex review`) | as above |
+| **Claude Code** | A Claude reviewer, if you pick one (`claude -p`) | as above |
 | A GitHub remote on the project | Ship finished lanes, Sync with GitHub, the repo menu | |
 
 Claude Code installed with the native installer above updates itself. A
@@ -253,8 +255,9 @@ Lanes are for git projects where several agents change code at once.
    `⚑` **Make integrator**. It needs `Bash(git:*)` and `PowerShell(git:*)`
    allowed in Claude Code, a GitHub remote and a logged-in `gh`.
 3. The other agents work as usual. When one finishes, it merges the newest
-   `main`, gets a review from the other company's model (GPT-6.2-Sol for a
-   Claude agent, Claude Opus 5.5 for a Codex, Gemini or Grok agent, both at high effort),
+   `main`, gets a review from its reviewers (GPT-6.2-Sol at high effort
+   unless you pick others: **Reviewers** beside the Lanes toggle for the
+   workspace, `⚖` in a card's `⋯` or its lane chip's menu for one agent),
    fixes what it finds, and commits `Task done`. Its chip gets a check mark
    and turns green. A Codex lane gets no overlap notices, since those run
    on Claude Code hooks, and Codex's sandbox keeps `.git` read-only, so its
