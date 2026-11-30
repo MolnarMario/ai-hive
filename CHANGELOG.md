@@ -13,6 +13,15 @@ em dashes: this text is shown in the app.
 - Grok usage pills show how much of your Grok plan's allowance is used
   and when it resets, the same way the Claude, Gemini and GPT pills do.
   A plan with pay-as-you-go gets a second pill for that cap.
+- Each Grok card now keeps its own conversation, like Claude cards, so
+  two Grok agents in one folder never swap chats. A Grok card from before
+  this update resumes its folder's latest chat once more and is pinned to
+  it from then on.
+- Grok card headers show the chat title, model, reasoning effort,
+  auto-approve state and how much context is in use.
+- Grok agents can work in their own lane: tick Own lane in the New Agent
+  dialog, or use Restart in own lane. Claude Opus 5.5 reviews a Grok
+  lane's work before it is marked done.
 
 ## 0.66.1
 
