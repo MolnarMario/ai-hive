@@ -8,6 +8,15 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.66.0
+
+- Gemini agents can work in their own lane like Claude and Codex agents:
+  tick Own lane in the New Agent dialog, press Ctrl+Shift+T, or use
+  Restart in own lane on the card. Claude Opus 5.5 reviews a Gemini lane's
+  work before it is marked Task done.
+- Ctrl+Shift+Tab now switches to the next workspace, top to bottom, and
+  wraps back to the first. Ctrl+Tab still steps through the agents.
+
 ## 0.65.0
 
 - The New Agent dialog's Gemini model list matches what agy offers today
