@@ -108,6 +108,19 @@ CODEX_MODELS = (
     ("GPT-5.6-Luna", "gpt-5.6-luna"),
 )
 
+# grok's catalog as models_cache.json listed it on grok 1.0.92 (2026-11-30).
+# Used when that file is missing or unusable. The live file wins
+# (grok_available_models): a plan or a newer grok can list different ids.
+# Labels are grok's own names; values are the -m ids. "grok-build" was the
+# only id an older grok reported and is not in this catalog.
+GROK_MODELS = (
+    ("Default", ""),
+    ("Grok 4.7", "grok-4.7"),
+    ("Grok 4.7 Fast", "grok-4.7-build-fast"),
+    ("Grok 4.6", "grok-4.6"),
+    ("Grok 4.5", "grok-4.5"),
+)
+
 # agy's launchable models as its /model picker shows them (agy 1.5.20).
 # Labels are also the --model values: agy takes the display name, and
 # sessions saved before this list changed hold those names. `agy models`
@@ -237,10 +250,10 @@ PROVIDERS: dict[str, Provider] = {
         note="Google Gemini CLI (`agy`): Gemini 4 agent."),
     "grok": Provider(
         key="grok", display="Grok (xAI CLI)", exe_names=("grok",),
-        # `grok models` reports one entry for this account (grok-build, the
-        # default); more may appear per plan. "" omits -m and uses the CLI's
+        # The dialog asks grok_available_models, which reads grok's own
+        # catalog. This tuple is the fallback. "" omits -m and uses the CLI's
         # own default. Model IDs are single tokens, so -m {model} is one arg.
-        models=(("Default", ""), ("grok-build", "grok-build")),
+        models=GROK_MODELS,
         base_cmd="grok", model_flag="-m {model}",
         # the xAI installer drops grok.exe under the user profile, which may not
         # be on the app's PATH (verified: %USERPROFILE%\.grok\bin\grok.exe)
@@ -681,6 +694,46 @@ def codex_available_models(codex_home: str) -> tuple[tuple[str, str], ...]:
     ordered = sorted(entries.items(), key=lambda item: item[1][0])
     return (("Default", ""),) + tuple(
         (label, slug) for slug, (_, label) in ordered)
+
+
+# A model id becomes one -m argument, including through a .cmd shim.
+_GROK_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*")
+
+
+def grok_available_models(grok_home: str) -> tuple[tuple[str, str], ...]:
+    """The New Agent picker rows for Grok.
+
+    Default first, then every model grok's catalog lists
+    (``<grok home>/models_cache.json``, the file ``grok models`` refreshes),
+    in the file's order, skipping ``hidden`` entries. grok 1.0.92 writes
+    ``models`` as an object keyed by id, each value ``{"info": {id, name,
+    hidden, ...}}``. A missing catalog, one whose ``models`` is not an
+    object, or one with no launchable id falls back to GROK_MODELS. A file
+    grok is in the middle of rewriting keeps the last good reading."""
+    models = _json_file(os.path.join(grok_home, "models_cache.json")).get(
+        "models")
+    if not isinstance(models, dict):
+        return GROK_MODELS
+
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for key, entry in models.items():
+        info = entry.get("info") if isinstance(entry, dict) else None
+        info = info if isinstance(info, dict) else {}
+        if info.get("hidden") is True:
+            continue
+        model_id = info.get("id") or info.get("model") or key
+        if (not isinstance(model_id, str)
+                or not _GROK_MODEL_ID.fullmatch(model_id)
+                or model_id in seen):
+            continue
+        name = info.get("name")
+        label = name.strip() if isinstance(name, str) and name.strip() else model_id
+        seen.add(model_id)
+        entries.append((label, model_id))
+    if not entries:
+        return GROK_MODELS
+    return (("Default", ""),) + tuple(entries)
 
 
 def gemini_user_default_settings() -> dict:
