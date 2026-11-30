@@ -8,6 +8,16 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.65.0
+
+- The New Agent dialog's Gemini model list matches what agy offers today
+  (Gemini 4 Hydrogen, Gemini 3.8 Flash and the rest). Models your signed-in
+  plan doesn't include are greyed out at the bottom and say so.
+- A Codex card's header shows the conversation's title from Codex's resume
+  list, including a name you gave it, instead of your first prompt.
+- Copying a Codex reply joins lines that only wrapped because the card was
+  narrow, so pasted text reads as the paragraphs Codex wrote.
+
 ## 0.64.1
 
 - A lane chip's menu has Copy branch name, which puts the lane's branch

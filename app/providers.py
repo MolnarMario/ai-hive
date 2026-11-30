@@ -106,23 +106,29 @@ CODEX_MODELS = (
     ("GPT-5.6-Luna", "gpt-5.6-luna"),
 )
 
+# agy's launchable models as its /model picker shows them (agy 1.5.20).
+# Labels are also the --model values: agy takes the display name, and
+# sessions saved before this list changed hold those names. `agy models`
+# lists only what the signed-in account's plan includes, so the live list
+# (fetch_gemini_models) decides which of these the dialog greys out; this
+# list is what is offered when the CLI can't be asked.
 GEMINI_MODELS = (
     ("Default", ""),
+    ("Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (High)"),
+    ("Gemini 4 Hydrogen (XHigh)", "Gemini 4 Hydrogen (XHigh)"),
+    ("Gemini 4 Hydrogen (Medium)", "Gemini 4 Hydrogen (Medium)"),
+    ("Gemini 4 Hydrogen (Low)", "Gemini 4 Hydrogen (Low)"),
     ("Gemini 3.8 Flash (High)", "Gemini 3.8 Flash (High)"),
     ("Gemini 3.8 Flash (Medium)", "Gemini 3.8 Flash (Medium)"),
     ("Gemini 3.8 Flash (Low)", "Gemini 3.8 Flash (Low)"),
-    ("Gemini 3.7 Flash (High)", "Gemini 3.7 Flash (High)"),
-    ("Gemini 3.7 Flash (Medium)", "Gemini 3.7 Flash (Medium)"),
-    ("Gemini 3.7 Flash (Low)", "Gemini 3.7 Flash (Low)"),
-    ("Gemini 3.6 Flash (High)", "Gemini 3.6 Flash (High)"),
-    ("Gemini 3.6 Flash (Medium)", "Gemini 3.6 Flash (Medium)"),
-    ("Gemini 3.6 Flash (Low)", "Gemini 3.6 Flash (Low)"),
-    ("Gemini 3.1 Pro (High)", "Gemini 3.1 Pro (High)"),
-    ("Gemini 3.1 Pro (Low)", "Gemini 3.1 Pro (Low)"),
     ("Claude Sonnet 4.6 (Thinking)", "Claude Sonnet 4.6 (Thinking)"),
     ("Claude Opus 4.6 (Thinking)", "Claude Opus 4.6 (Thinking)"),
     ("GPT-OSS 120B (Medium)", "GPT-OSS 120B (Medium)"),
 )
+# Models agy's picker shows greyed out on plans without them. Only family
+# names: their per-effort launch names show up in `agy models` on a plan
+# that has them, so these are never a --model value, only picker rows.
+GEMINI_PLAN_FAMILIES = ("Gemini 4 Carbon", "Gemini 4 Argon", "Gemini 4 Neon")
 GEMINI_EFFORTS = ("", "low", "medium", "high")
 # The startup permission modes the interactive TUI cycles through with
 # Shift+Tab. "" launches with NO --permission-mode flag and is the dialog
@@ -226,7 +232,7 @@ PROVIDERS: dict[str, Provider] = {
         models=GEMINI_MODELS, efforts=(), native_flags=True,
         base_cmd="agy", model_flag="--model {model}",
         fallback_paths=(r"%LOCALAPPDATA%\agy\bin\agy.exe",),
-        note="Google Gemini CLI (`agy`): Gemini 3.x agent."),
+        note="Google Gemini CLI (`agy`): Gemini 4 agent."),
     "grok": Provider(
         key="grok", display="Grok (xAI CLI)", exe_names=("grok",),
         # `grok models` reports one entry for this account (grok-build, the
@@ -691,47 +697,104 @@ def gemini_user_default_model() -> str:
     return "Gemini 3.8 Flash (High)"
 
 
+# the last list `agy models` gave: what the signed-in plan includes. None
+# until a fetch succeeds. Set from a worker thread, read on the GUI thread;
+# one tuple assignment, so a reader sees the old list or the new one.
 _GEMINI_MODELS_CACHE: tuple | None = None
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+# shown after a model the live list leaves out (no em dash: user visible)
+GEMINI_UNAVAILABLE_NOTE = "unavailable on your connected subscription"
+
+
+def parse_gemini_models(stdout: str) -> tuple[tuple[str, str], ...]:
+    """`agy models` output as (label, --model value) pairs, "Default" first.
+    Each line is "<id>\t<display name>"; the value is the display name, as
+    in GEMINI_MODELS. The spinner ("Fetching available models...", redrawn
+    with CRs and a clear-line escape, on stderr today) and any other line
+    without a tab are skipped. () when no model line was found."""
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    # splitlines() also splits at the spinner's CRs
+    for raw in _ANSI_ESCAPE.sub("", stdout or "").splitlines():
+        # only "<id>\t<name>" rows: a notice agy prints (an update hint, a
+        # warning) is not a model, and a list of notices is no answer
+        parts = raw.strip().split("\t")
+        if len(parts) < 2 or not parts[0].strip():
+            continue
+        display = parts[1].strip()
+        if display and display not in seen:
+            seen.add(display)
+            entries.append((display, display))
+    return (("Default", ""),) + tuple(entries) if entries else ()
 
 
 def fetch_gemini_models() -> tuple[tuple[str, str], ...]:
-    """Query `agy models` to fetch the live model list from the CLI."""
+    """Ask `agy models` which models the signed-in plan includes (about a
+    second, so call it off the GUI thread). Caches and returns the live list.
+    A failed ask clears the cache and returns () (unknown): the account may
+    have changed since the last answer, and greying out models from another
+    account's plan would be worse than not knowing."""
     global _GEMINI_MODELS_CACHE
+    entries: tuple = ()
     prog = resolve_program("gemini")
-    if not prog or not detected("gemini"):
-        return GEMINI_MODELS
-    try:
-        import subprocess
-        res = subprocess.run(
-            [prog, "models"], capture_output=True, text=True, timeout=5)
-        if res.returncode == 0 and res.stdout:
-            entries = [("Default", "")]
-            for line in res.stdout.splitlines():
-                line = line.strip()
-                if not line or line.startswith("Fetching"):
-                    continue
-                parts = line.split("\t")
-                if len(parts) >= 2:
-                    display = parts[1].strip()
-                    if display:
-                        entries.append((display, display))
-                elif line:
-                    entries.append((line, line))
-            if len(entries) > 1:
-                _GEMINI_MODELS_CACHE = tuple(entries)
-                return _GEMINI_MODELS_CACHE
-    except Exception:
-        pass
-    return GEMINI_MODELS
+    if prog and detected("gemini"):
+        try:
+            import subprocess
+            res = subprocess.run(
+                [prog, "models"], capture_output=True, text=True, timeout=15,
+                encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if res.returncode == 0:
+                entries = parse_gemini_models(res.stdout)
+        except Exception:
+            entries = ()
+    _GEMINI_MODELS_CACHE = entries or None
+    return entries
+
+
+# a picker row's state: launchable, missing from the plan's live list, or a
+# family row while nothing is known about the plan (never launchable)
+GEMINI_OK, GEMINI_UNAVAILABLE, GEMINI_UNKNOWN = "ok", "unavailable", "unknown"
+
+
+def gemini_model_choices(live: tuple | None = None
+                         ) -> tuple[tuple[str, str, str], ...]:
+    """The New Agent picker's Gemini rows: (label, --model value, state).
+
+    With a live list (default: the cached `agy models` result) its models
+    come first, in agy's order, then every GEMINI_MODELS entry and
+    GEMINI_PLAN_FAMILIES name it leaves out, GEMINI_UNAVAILABLE. A name
+    counts as listed when a live label is that name or that name plus an
+    effort ("Gemini 4 Carbon" matches "Gemini 4 Carbon (High)"), so a plan
+    that has a model never sees it greyed out beside its own variants. With
+    no live list nothing is known about the plan: every GEMINI_MODELS entry
+    is offered, and the families are GEMINI_UNKNOWN, since only the live
+    list knows their launch names."""
+    if live is None:
+        live = _GEMINI_MODELS_CACHE
+    if not live:
+        return (tuple((label, value, GEMINI_OK)
+                      for label, value in GEMINI_MODELS)
+                + tuple((name, "", GEMINI_UNKNOWN)
+                        for name in GEMINI_PLAN_FAMILIES))
+    rows = [(label, value, GEMINI_OK) for label, value in live]
+    listed = [value for _, value in live if value]
+    catalog = list(GEMINI_MODELS) + [(n, n) for n in GEMINI_PLAN_FAMILIES]
+    for label, value in catalog:
+        if not value or any(v == value or v.startswith(value + " (")
+                            for v in listed):
+            continue
+        rows.append((label, "", GEMINI_UNAVAILABLE))
+    return tuple(rows)
 
 
 def gemini_available_models() -> tuple[tuple[str, str], ...]:
-    """Return available Gemini models. Uses cached CLI output if available,
-    falling back to GEMINI_MODELS."""
-    global _GEMINI_MODELS_CACHE
-    if _GEMINI_MODELS_CACHE is not None:
-        return _GEMINI_MODELS_CACHE
-    return GEMINI_MODELS
+    """The models the picker can launch: the live list when one has been
+    fetched, else GEMINI_MODELS."""
+    return tuple((label, value) for label, value, state
+                 in gemini_model_choices() if state == GEMINI_OK)
 
 
 def resolve_program(key: str) -> str:

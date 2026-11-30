@@ -64,6 +64,68 @@ def test_ai_title_summary():
     a.deleteLater()
 
 
+def test_codex_resume_title_in_terminal_header():
+    import json
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_card import TerminalCard
+    from app.workspace_manager import WorkspaceManager
+
+    app = QApplication.instance() or QApplication([])
+    sid = "11111111-2222-3333-4444-555555555555"
+    prompt = "What is a small feature you would like to implement?"
+    with tempfile.TemporaryDirectory(prefix="aihive-codex-title-") as tmp, \
+            patch.dict(os.environ, {"CODEX_HOME": tmp}):
+        home = Path(tmp)
+        sessions = home / "sessions" / "2026" / "11" / "29"
+        sessions.mkdir(parents=True)
+        rollout = sessions / f"rollout-2026-11-29T00-00-00-{sid}.jsonl"
+        rollout.write_text(json.dumps({"type": "event_msg", "payload": {
+            "type": "user_message", "message": prompt}}) + "\n", encoding="utf-8")
+        saved = {"version": 7, "workspaces": [{"project_path": SCRATCH_CWD,
+                 "terminals": [{"kind": "openai", "provider": "openai",
+                                "name": "Codex", "pty": True, "session_id": sid,
+                                "task": "Saved AI Hive task"}]}]}
+
+        mgr = WorkspaceManager()
+        mgr.load_session_dict(saved)
+        agent, = mgr.all_agents()
+        agent.is_running = lambda: True
+        card = TerminalCard(agent)
+        mgr.refresh_model_effort()
+        check("Codex header: uses the opening prompt before Codex names the thread",
+              card.task_summary.full_text() == prompt)
+
+        index = home / "session_index.jsonl"
+        index.write_text(json.dumps({"id": sid, "thread_name": "Add a header summary",
+                                     "updated_at": "2026-11-29T00:01:00Z"}) + "\n",
+                         encoding="utf-8")
+        mgr.refresh_model_effort()
+        check("Codex header: adopts the resume title without a new rollout write",
+              card.task_summary.full_text() == "Add a header summary")
+
+        with index.open("a", encoding="utf-8") as fh:
+            for thread, name in ((sid, "Show Codex\nthread titles"),
+                                 ("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Other thread")):
+                fh.write(json.dumps({"id": thread, "thread_name": name,
+                                     "updated_at": "2026-11-29T00:02:00Z"}) + "\n")
+            fh.write('{"id":')  # concurrent append has not finished
+        mgr.refresh_model_effort()
+        check("Codex header: follows the latest valid name for its own thread",
+              card.task_summary.full_text() == "Show Codex thread titles")
+
+        restored = WorkspaceManager()
+        restored.load_session_dict(saved)
+        restored_agent, = restored.all_agents()
+        restored_card = TerminalCard(restored_agent)
+        restored.refresh_ai_titles()
+        check("Codex header: a restored, stopped card shows its resume title",
+              restored_card.task_summary.full_text() == "Show Codex thread titles")
+        card.deleteLater()
+        restored_card.deleteLater()
+        app.processEvents()
+
+
 def test_live_model_effort():
     """The card header says which model, effort and permission mode the agent
     is ACTUALLY on. All three change mid-session (/model, /effort, Shift+Tab in
@@ -2390,6 +2452,160 @@ def test_codex_model_picker():
             dlg.deleteLater()
             app.processEvents()
 
+
+
+def test_gemini_model_picker_plan_gating():
+    """The Gemini picker offers what `agy models` lists for the signed-in
+    plan and shows the rest of agy's catalog greyed out and unselectable,
+    with a clarifier, behind a separator. The check runs once per dialog off
+    the GUI thread and redraws the picker, keeping a pick the plan has."""
+    import threading
+    from unittest.mock import patch
+
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from app import providers
+    from app.process_worker import AgentKind
+    from app.widgets.main_window import AddTerminalDialog
+
+    app = QApplication.instance() or QApplication([])
+    out = ("\u280b Fetching available models...\r\x1b[K"
+           "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n"
+           "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+           "gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n"
+           "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+           "claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\n")
+    live = providers.parse_gemini_models(out)
+    check("gemini picker: agy models output parses to display names, "
+          "spinner skipped",
+          live[:3] == (("Default", ""),
+                       ("Gemini 4 Hydrogen (High)", "Gemini 4 Hydrogen (High)"),
+                       ("Gemini 4 Hydrogen (Low)", "Gemini 4 Hydrogen (Low)"))
+          and len(live) == 6, live)
+    check("gemini picker: no model lines parse to unknown",
+          providers.parse_gemini_models("Fetching available models...\n")
+          == () and providers.parse_gemini_models(
+              "A new version of agy is available.\n") == ())
+
+    OK = providers.GEMINI_OK
+    rows = providers.gemini_model_choices(live)
+    off = [label for label, v, state in rows
+           if state == providers.GEMINI_UNAVAILABLE and v == ""]
+    check("gemini picker: catalog models the plan lacks are unavailable, "
+          "a plan's effort variant counts as having the model",
+          "Gemini 4 Carbon" in off and "Gemini 4 Argon" in off
+          and "Gemini 4 Neon" not in off
+          and "Gemini 4 Hydrogen (Medium)" in off
+          and all(s == OK for _l, _v, s in rows[:len(live)])
+          and len(rows) == len(live) + len(off), off)
+    unknown = providers.gemini_model_choices(())
+    check("gemini picker: with no live list every launchable model is "
+          "offered and the plan-only families never launch",
+          [(l, v) for l, v, s in unknown if s == OK]
+          == list(providers.GEMINI_MODELS)
+          and [(l, v) for l, v, s in unknown if s != OK]
+          == [(n, "") for n in providers.GEMINI_PLAN_FAMILIES]
+          and all(" (" not in n for n in providers.GEMINI_PLAN_FAMILIES),
+          unknown)
+
+    from app import transcripts
+    check("gemini picker: XHigh is read as an effort, label and slug",
+          transcripts.parse_gemini_model_effort("Gemini 4 Hydrogen (XHigh)")
+          == ("Gemini 4 Hydrogen", "xhigh")
+          and transcripts.parse_gemini_model_effort("gemini-4-hydrogen-xhigh")
+          == ("Gemini 4 Hydrogen", "xhigh"))
+
+    class FailedRun:
+        returncode, stdout = 1, ""
+
+    saved = providers._GEMINI_MODELS_CACHE
+    providers._GEMINI_MODELS_CACHE = live
+    try:
+        with patch.object(providers, "resolve_program", lambda key: "agy"), \
+                patch.object(providers, "detected", lambda key: True), \
+                patch("subprocess.run", lambda *a, **k: FailedRun()):
+            got = providers.fetch_gemini_models()
+        check("gemini picker: a failed agy ask forgets the last answer "
+              "(it may be another account's plan)",
+              got == () and providers._GEMINI_MODELS_CACHE is None)
+    finally:
+        providers._GEMINI_MODELS_CACHE = saved
+
+    # held until the first draw is checked: real agy takes about a second
+    release = threading.Event()
+
+    def fake_fetch():
+        release.wait(5)
+        providers._GEMINI_MODELS_CACHE = live
+        return live
+
+    def pump_until(cond, ms=3000):
+        end = time.monotonic() + ms / 1000
+        while not cond() and time.monotonic() < end:
+            loop = QEventLoop()
+            QTimer.singleShot(20, loop.quit)
+            loop.exec()
+
+    saved = providers._GEMINI_MODELS_CACHE
+    providers._GEMINI_MODELS_CACHE = None
+    try:
+        with patch.object(providers, "detected", lambda key: True), \
+                patch.object(providers, "fetch_gemini_models", fake_fetch):
+            dlg = AddTerminalDialog("Agent 1")
+            try:
+                dlg.kind_combo.setCurrentIndex(
+                    dlg.kind_combo.findData(AgentKind.GEMINI))
+                combo = dlg.model_combo
+                texts = [combo.itemText(i) for i in range(combo.count())]
+                fam = combo.findText("Gemini 4 Carbon")
+                check("gemini picker: while agy is asked, a faint row says "
+                      "the list may change and the families wait, greyed",
+                      any(t.startswith("Checking which models") for t in texts)
+                      and dlg._gemini_check == "running" and fam > 0
+                      and not combo.model().item(fam).isEnabled(), texts)
+                combo.setCurrentIndex(
+                    combo.findText("Gemini 3.8 Flash (High)"))
+                release.set()
+                pump_until(lambda: dlg._gemini_check == "done")
+                model = combo.model()
+                texts = [combo.itemText(i) for i in range(combo.count())]
+                carbon = combo.findText(
+                    "Gemini 4 Carbon (unavailable on your connected "
+                    "subscription)")
+                first_off = next((i for i in range(1, combo.count())
+                                  if combo.itemData(i) is None), -1)
+                check("gemini picker: plan-less models are greyed, "
+                      "unselectable and say why, after a separator",
+                      carbon > 0 and not model.item(carbon).isEnabled()
+                      and combo.itemData(carbon) is None
+                      and model.item(carbon).toolTip()
+                      and first_off > 0 and combo.itemText(first_off) == ""
+                      and not any(t.startswith("Checking") for t in texts),
+                      texts)
+                check("gemini picker: the live list comes first, in agy's "
+                      "order",
+                      texts[:4] == ["Default", "Gemini 4 Hydrogen (High)",
+                                    "Gemini 4 Hydrogen (Low)",
+                                    "Gemini 3.8 Flash (High)"], texts)
+                check("gemini picker: the redraw keeps the user's pick",
+                      combo.currentText() == "Gemini 3.8 Flash (High)"
+                      and dlg.result_spec(SCRATCH_CWD).model
+                      == "Gemini 3.8 Flash (High)",
+                      combo.currentText())
+                if SHOTS:
+                    dlg.show()
+                    combo.showPopup()
+                    app.processEvents()
+                    combo.view().window().grab().save(
+                        str(Path(SHOTS) / "gemini_model_picker.png"))
+                    combo.hidePopup()
+            finally:
+                dlg.done(0)
+                dlg.deleteLater()
+                app.processEvents()
+    finally:
+        providers._GEMINI_MODELS_CACHE = saved
 
 def test_providers_grid_and_workspace():
     """Provider argv building, explicit grids, per-workspace numbering, stats,

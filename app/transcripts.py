@@ -88,6 +88,9 @@ _MODEL_CACHE: dict[str, tuple[float, int, str, str, str]] = {}
 # owns these files; cache them by path metadata just like Claude's transcript.
 _CODEX_CACHE: dict[str, tuple] = {}
 _CODEX_PATHS: dict[str, str] = {}
+# Codex appends title updates separately from the rollout. Share one index
+# parse across cards while the file is unchanged.
+_CODEX_TITLE_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
 # thread id -> monotonic time a recursive search of ~/.codex/sessions last
 # found no rollout for it. That search runs on the GUI thread and grows with
 # every day of Codex history, so a miss is not repeated for _CODEX_MISS_S.
@@ -1138,6 +1141,10 @@ def _read_gemini_db_token_usage(path: str) -> tuple[int, int]:
 
 
 _GEMINI_MODEL_MAP = {
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-4-argon": "Gemini 4 Argon",
+    "gemini-4-neon": "Gemini 4 Neon",
     "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-3.7-flash-control": "Gemini 3.7 Flash",
     "gemini-3.7-flash": "Gemini 3.7 Flash",
@@ -1154,6 +1161,7 @@ def parse_gemini_model_effort(raw: str) -> tuple[str, str]:
     """Split a raw Gemini model string into (model_display, effort).
     'Gemini 3.8 Flash (High)' -> ('Gemini 3.8 Flash', 'high')
     'gemini-3.8-flash-high' -> ('Gemini 3.8 Flash', 'high')
+    'gemini-4-hydrogen-xhigh' -> ('Gemini 4 Hydrogen', 'xhigh')
     'gemini-3.7-flash-control' -> ('Gemini 3.7 Flash', '')
     'Claude Sonnet 4.6 (Thinking)' -> ('Claude Sonnet 4.6', 'thinking')
     """
@@ -1161,12 +1169,13 @@ def parse_gemini_model_effort(raw: str) -> tuple[str, str]:
     if not raw:
         return ("", "")
     eff = ""
-    m_eff = re.search(r"\((High|Medium|Low|Thinking)\)", raw, re.IGNORECASE)
+    m_eff = re.search(r"\((XHigh|High|Medium|Low|Thinking)\)", raw,
+                      re.IGNORECASE)
     if m_eff:
         eff = m_eff.group(1).lower()
         core = raw[:m_eff.start()].strip()
     else:
-        m_slug = re.search(r"-(high|medium|low|thinking)$", raw, re.IGNORECASE)
+        m_slug = re.search(r"-(xhigh|high|medium|low|thinking)$", raw, re.IGNORECASE)
         if m_slug:
             eff = m_slug.group(1).lower()
             core = raw[:m_slug.start()].strip()
@@ -1704,6 +1713,45 @@ def codex_home() -> str:
         os.environ.get("CODEX_HOME") or "~/.codex"))
 
 
+def latest_codex_title(session_id: str) -> str:
+    """The latest usable generated or manual name in Codex's resume index."""
+    if not session_id:
+        return ""
+    path = os.path.join(codex_home(), "session_index.jsonl")
+    cached = _CODEX_TITLE_CACHE.get(path)
+    try:
+        st = os.stat(path)
+        stamp = (st.st_mtime_ns, st.st_size)
+        if cached and cached[:2] == stamp:
+            return cached[2].get(session_id, "")
+        titles = {}
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue  # Codex may still be appending the last row
+                if not isinstance(row, dict):
+                    continue
+                sid, name = row.get("id"), row.get("thread_name")
+                if isinstance(sid, str) and isinstance(name, str):
+                    title = _codex_summary_line(name)
+                    if title:
+                        titles[sid] = title
+        _CODEX_TITLE_CACHE[path] = (*stamp, titles)
+        return titles.get(session_id, "")
+    except FileNotFoundError:
+        _CODEX_TITLE_CACHE.pop(path, None)
+        return ""
+    except OSError:
+        return cached[2].get(session_id, "") if cached else ""
+
+
+def _codex_summary_line(text: str) -> str:
+    text = " ".join(text.split())
+    return text[:237].rstrip() + "..." if len(text) > 240 else text
+
+
 def codex_user_defaults() -> tuple[str, str]:
     """Read Codex's configured default model and reasoning effort, if set."""
     path = os.path.join(codex_home(), "config.toml")
@@ -1864,22 +1912,25 @@ def latest_codex_state(cwd: str, session_id: str, started_at: float,
     """Return (session id, model, effort, mode, used, window, summary).
 
     Codex's `turn_context` is the per-turn source for model/reasoning effort;
-    `event_msg/token_count` supplies context occupancy. User messages provide
-    the summary, matching the conversation's entry in Codex's resume list.
+    `event_msg/token_count` supplies context occupancy. The session index
+    supplies the resume title, with the first user prompt as a fallback.
     """
     sid, path = session_id, _codex_rollout_path(session_id)
     if not path or not os.path.isfile(path):
         sid, path = latest_codex_session(cwd, started_at, excluded)
+    sid = sid or session_id
+    title = latest_codex_title(sid)
     if not path:
-        return (sid, "", "", "", 0, 0, "")
+        return (sid, "", "", "", 0, 0, title)
     try:
         st = os.stat(path)
         cached = _CODEX_CACHE.get(path)
         if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
-            return (sid, *cached[2:])
+            _, _, model, effort, mode, used, window, prompt = cached
+            return (sid, model, effort, mode, used, window, title or prompt)
         model = effort = mode = summary = ""
         used = window = 0
-        # Read the beginning for the stable conversation summary and the tail
+        # Read the beginning for the fallback prompt and the tail
         # for live model/usage state. Looking only at the tail made the first
         # user message within that window look like the latest prompt.
         with open(path, "rb") as f:
@@ -1931,14 +1982,12 @@ def latest_codex_state(cwd: str, session_id: str, started_at: float,
                     if candidate and "<environment_context>" not in candidate and "<image" not in candidate:
                         summary = candidate
         model = codex_model_display(model)
-        summary = re.sub(r"\s+", " ", summary)
-        if len(summary) > 240:
-            summary = summary[:237].rstrip() + "..."
-        result = (model, effort, mode, used, window, summary)
-        _CODEX_CACHE[path] = (st.st_mtime, st.st_size, *result)
-        return (sid, *result)
+        prompt = _codex_summary_line(summary)
+        _CODEX_CACHE[path] = (st.st_mtime, st.st_size, model, effort, mode,
+                              used, window, prompt)
+        return (sid, model, effort, mode, used, window, title or prompt)
     except (OSError, ValueError, TypeError):
-        return (sid, "", "", "", 0, 0, "")
+        return (sid, "", "", "", 0, 0, title)
 
 
 def codex_model_display(raw: str) -> str:

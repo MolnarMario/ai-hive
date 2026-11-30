@@ -2915,7 +2915,7 @@ def test_copy_joins_wrapped_rows():
           raw.count("\n") == text.count("\r\n"), raw)
     v.deleteLater()
 
-    # the same rows in a shell or Codex card: soft_wrap reads Claude's layout
+    # the same rows in a shell: no provider layout to infer wraps from
     v = TerminalView(rows=text.count("\r\n") + 1, cols=60)
     v.feed(text)
     v.select_all()
@@ -2967,6 +2967,87 @@ def test_copy_joins_wrapped_rows():
           calls == [], calls)
     del v._history_list
     v.deleteLater()
+
+
+def test_copy_joins_codex_reply_rows():
+    """Ctrl+C rejoins a Codex reply's painted rows, including in scrollback."""
+    import textwrap
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QGuiApplication, QKeyEvent
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+    from app.widgets.terminal_card import TerminalCard
+
+    QApplication.instance() or QApplication([])
+    agent = TerminalAgent(build_spec(AgentKind.OPENAI, "Copy", cwd=SCRATCH_CWD))
+    card = TerminalCard(agent)
+    v = card.terminal
+    cols = 60
+    v.project_size(4, cols)
+    paragraph = ("I'd add Copy branch name to the lane chip's menu, next to "
+                 "Open lane folder. You could paste the exact branch name "
+                 "without transcribing it from the tooltip.")
+    first, *continuations = textwrap.wrap(paragraph, cols - 2)
+    item = "A list item can also wrap and still stay one line in the clipboard."
+    item_first, item_last = textwrap.wrap(item, cols - 4)
+    code = ["  result = calculate_with_every_input(first, second, third)",
+            "  print(result)"]
+    tool = ["• Ran a command", "  └ first output row",
+            "    alpha beta gamma delta epsilon zeta eta theta iota",
+            "    another output row"]
+    lines = (["• " + first] + ["  " + line for line in continuations]
+             + ["", "  • " + item_first, "    " + item_last, "  • Next item.", ""]
+             + ["  \x1b[32m" + line[2:] + "\x1b[0m" for line in code]
+             + [""] + tool)
+    v.feed("\r\n".join(lines))
+    first_row = 4 - len(lines)
+    v._sel_anchor, v._sel_end = (first_row, 2), (3, cols - 1)
+    clip = QGuiApplication.clipboard()
+    clip.clear()
+    v.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_C,
+                              Qt.KeyboardModifier.ControlModifier, ""))
+    want = "\n".join([paragraph, "", "  • " + item, "  • Next item.", ""]
+                     + code + [""] + tool)
+    check("unwrap Codex: clipboard joins prose and keeps structured lines",
+          clip.text() == want, repr(clip.text()))
+
+    v._sel_anchor, v._sel_end = (first_row, 2), (first_row + 1, 1)
+    check("unwrap Codex: selecting only the indent adds no trailing space",
+          v.selected_text() == first, repr(v.selected_text()))
+    v._sel_anchor, v._sel_end = (first_row, 2), (first_row + 1, cols - 1)
+    check("unwrap Codex: find prefill still sees painted rows",
+          v.selected_text(unwrap=False) == first + "\n  " + continuations[0],
+          repr(v.selected_text(unwrap=False)))
+
+    v.feed("\x1b[?1049h\x1b[H\x1b[2J" + lines[0] + "\r\n" + lines[1])
+    v._sel_anchor, v._sel_end = (0, 2), (1, cols - 1)
+    check("unwrap Codex: alternate screen retains visual newlines",
+          v.selected_text() == first + "\n  " + continuations[0],
+          repr(v.selected_text()))
+    card.detach()
+    card.close()
+    agent.dispose()
+
+
+def test_copy_rejoins_codex_hyphen_wrap():
+    """Codex wraps inside a hyphenated word and keeps the hyphen on the upper
+    row. A copy rejoins the halves with no space, or "feature-branch" pasted
+    as "feature- branch"."""
+    from app import soft_wrap
+
+    def rows(*lines):
+        return [list(line.ljust(20)) for line in lines]
+
+    check("unwrap Codex: a hyphen wrap rejoins with no space",
+          soft_wrap.joins(rows("  Use the feature-", "  branch now."), 20,
+                          codex=True) == [""])
+    check("unwrap Codex: a spaced dash at the edge still joins with a space",
+          soft_wrap.joins(rows("  pick one, then -", "  sentence ends."), 20,
+                          codex=True) == [" "])
+    check("unwrap Claude: a hyphen at the edge keeps the old space join",
+          soft_wrap.joins(rows("  Use the feature-", "  branch now."), 20)
+          == [" "])
 
 
 def test_projection_happens_once():
