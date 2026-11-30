@@ -9341,14 +9341,15 @@ class MainWindow(QMainWindow):
                 f"The clone destination already exists:\n{destination}")
             return
         made = ""   # the topmost folder made here, removed if the clone fails
-        if data.get("reviewers"):
-            self._pending_reviewers[os.path.normcase(destination)] = \
-                data["reviewers"]
         if create:
             made = self._make_folder(parent)
             if made is None:
                 return
 
+        # this attempt's picks, set even when empty, so an abandoned
+        # attempt's never reach a retry
+        self._pending_reviewers[os.path.normcase(destination)] = \
+            data.get("reviewers") or {}
         progress = QProgressDialog(
             f"Cloning {repo_url}…", "", 0, 0, self)
         progress.setWindowTitle("Creating GitHub workspace")

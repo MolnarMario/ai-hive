@@ -7590,6 +7590,24 @@ def test_reviewers_pick_persist_and_reach_the_runner():
             os.environ[reviewers.REVIEWERS_ENV] = old_env
     check("reviewers: a branch with + or @ is a valid base",
           reviewers._BASE.fullmatch("release/v1+patch") is not None)
+    planted = Path(tempfile.mkdtemp(prefix="ai-hive-planted-"))
+    (planted / "codex.exe").write_text("x")
+    (planted / "codex.cmd").write_text("x")
+    here = os.getcwd()
+    old_path = os.environ.get("PATH", "")
+    os.chdir(planted)
+    os.environ["PATH"] = str(planted) + os.pathsep + old_path
+    try:
+        got = reviewers._program("openai", {})
+    finally:
+        os.chdir(here)
+        os.environ["PATH"] = old_path
+    check("reviewers: a CLI in the lane folder never runs under the "
+          "pre-approved command", not got
+          or not os.path.normcase(got).startswith(
+              os.path.normcase(str(planted))), got)
+    check("reviewers: a non-ASCII branch is a valid base",
+          reviewers._BASE.fullmatch("origin/produção") is not None)
     fake = Path(tempfile.mkdtemp(prefix="ai-hive-fake-cli-")) / "evil.exe"
     fake.write_text("x")
     check("reviewers: a CLI path is used only when it is that provider's "

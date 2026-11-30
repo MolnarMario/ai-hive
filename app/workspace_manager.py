@@ -469,7 +469,8 @@ class WorkspaceManager(QObject):
             self._review_programs())
         role = ("integrator" if ws.integrator_uid == agent.spec.uid
                 else "lane")
-        if not reviewers.write_file(path, rl, role):
+        if not reviewers.write_file(path, rl, role,
+                                    self._review_programs()):
             self._audit(f"REVIEWERS-FAIL agent={agent.spec.name!r}: "
                         f"{path} could not be written")
         return rl

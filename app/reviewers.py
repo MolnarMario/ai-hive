@@ -83,7 +83,7 @@ ROLES = ("lane", "integrator")
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,79}")
 # a branch, as git allows it, minus what could read as an option or a
 # range; it is one argv entry, never shell text
-_BASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+@=,-]{0,199}")
+_BASE = re.compile(r"[^\W_][\w./+@=,-]{0,199}")
 
 CLAUDE_REVIEW_TOOLS = ("Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),"
                        "Bash(git show:*),Bash(git status:*)")
@@ -251,14 +251,18 @@ def programs_env(programs: dict) -> str:
                        and v})
 
 
-def write_file(path: str, reviewers, role: str = "lane") -> bool:
-    """Write an agent's reviewers for the runner. Rewritten only when it
-    changed. False when it could not be written."""
+def write_file(path: str, reviewers, role: str = "lane",
+               programs: dict | None = None) -> bool:
+    """Write an agent's reviewers for the runner, with the CLI paths AI
+    Hive resolves now (a CLI installed after the agent started is found
+    at its next review). Rewritten only when it changed. False when it
+    could not be written."""
     if not path:
         return False
     rs = resolve(reviewers)
     data = {"version": FILE_VERSION, "role": role,
-            "reviewers": [{**r, "label": label(r)} for r in rs]}
+            "reviewers": [{**r, "label": label(r)} for r in rs],
+            "programs": json.loads(programs_env(programs or {}))}
     text = json.dumps(data, indent=1)
     try:
         try:
@@ -294,7 +298,8 @@ def read_file(path: str) -> tuple:
     if not isinstance(data, dict) or not clean(data.get("reviewers")):
         return [], {}, f"{path} lists no reviewer"
     rs = clean(data.get("reviewers"))
-    labels = {}
+    programs = data.get("programs")
+    labels = {"programs": programs if isinstance(programs, dict) else {}}
     for item in data.get("reviewers") or []:
         if isinstance(item, dict) and isinstance(item.get("label"), str):
             key = (item.get("provider"), item.get("model"), item.get("effort"))
@@ -316,8 +321,11 @@ def write_shims(bin_dir: str, python_exe: str = "") -> bool:
         alt = os.path.join(folder, "python.exe")
         py = alt if os.path.isfile(alt) else py
     script = os.path.abspath(__file__)
+    # cmd.exe reads a batch file in the console's code page, which mangles
+    # a non-ASCII path (a user name with an accent): use its 8.3 name
+    cpy, cscript = _short_path(py), _short_path(script)
     cmd = ("@echo off\r\n"
-           f"\"{py.replace('%', '%%')}\" \"{script.replace('%', '%%')}\" %*\r\n")
+           f"\"{cpy.replace('%', '%%')}\" \"{cscript.replace('%', '%%')}\" %*\r\n")
 
     def sq(text):
         return "'" + text.replace("\\", "/").replace("'", "'\\''") + "'"
@@ -340,6 +348,22 @@ def write_shims(bin_dir: str, python_exe: str = "") -> bool:
         return False
 
 
+def _short_path(path: str) -> str:
+    """`path`, or its ASCII 8.3 form when it has other characters and the
+    volume keeps short names."""
+    if path.isascii() or os.name != "nt":
+        return path
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(path, buf, 1024)
+        if 0 < n < 1024 and buf.value.isascii():
+            return buf.value
+    except (OSError, AttributeError):
+        pass
+    return path
+
+
 # ------------------------------------------------------------- runner ---
 
 _CREATE_NO_WINDOW = 0x08000000
@@ -354,15 +378,26 @@ def _env_programs() -> dict:
 
 
 def _program(provider: str, programs: dict) -> str:
-    """The CLI for `provider`: the path AI Hive resolved (PROGRAMS_ENV:
-    claude's native install is often not on PATH), else PATH. The name
-    must still be the provider's own CLI."""
+    """The CLI for `provider`: the path AI Hive resolved (claude's native
+    install is often not on PATH), else PATH. The name must still be the
+    provider's own CLI, and never one in the current folder: the runner
+    runs inside a lane, and Windows looks there first, so a repository
+    could otherwise put its own codex.exe under the pre-approved command."""
     known = programs.get(provider)
-    if (isinstance(known, str) and os.path.isfile(known)
+    if (isinstance(known, str) and os.path.isabs(known)
+            and os.path.isfile(known)
             and os.path.splitext(os.path.basename(known))[0].lower()
             == EXE_NAMES[provider]):
         return known
-    return shutil.which(EXE_NAMES[provider]) or ""
+    here = os.path.normcase(os.path.abspath(os.getcwd()))
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
+            if d and os.path.isabs(d)
+            and os.path.normcase(os.path.abspath(d)) != here]
+    found = shutil.which(EXE_NAMES[provider], path=os.pathsep.join(dirs))
+    if found and os.path.normcase(os.path.dirname(
+            os.path.abspath(found))) == here:
+        return ""
+    return found or ""
 
 
 def _kill_tree(proc) -> None:
@@ -422,6 +457,7 @@ def main(args=None) -> int:
               f"{REVIEW_COMMAND} --base origin/main")
         return 2
     path = os.environ.get(REVIEWERS_ENV, "")
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"   # see _program
     rs, labels, error = read_file(path)
     if error:
         print(f"{REVIEW_COMMAND}: {error}, so no review ran. This is AI "
@@ -429,7 +465,8 @@ def main(args=None) -> int:
               f"the user, and run {REVIEW_COMMAND} again once they have "
               f"picked your reviewers.")
         return 1
-    programs = _env_programs()
+    # the file's paths are the newest; the launch's fill any gap
+    programs = {**_env_programs(), **labels.pop("programs", {})}
 
     def name(r):
         return labels.get((r["provider"], r["model"], r["effort"])) or label(r)
