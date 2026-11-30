@@ -5781,6 +5781,16 @@ def test_grok_header_follows_the_session():
     mgr.refresh_model_effort()
     check("grok-header: ...and a toggle appended later turns it off",
           not a.model_badge().endswith("auto-approve"), a.model_badge())
+    # a poll that lands while grok is halfway through writing a toggle
+    row = json.dumps({"type": "yolo_toggled", "enabled": True}) + "\n"
+    with open(folder / "events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(row[:20])
+    mgr.refresh_model_effort()
+    with open(folder / "events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(row[20:])
+    mgr.refresh_model_effort()
+    check("grok-header: a toggle row read half-written counts once whole",
+          a.model_badge().endswith("auto-approve"), a.model_badge())
     flagged = mgr.add_terminal(ws.id, build_spec(
         AgentKind.GROK, "Flagged", cwd=SCRATCH_CWD, pty=True,
         args=["--always-approve"]), autostart=False)

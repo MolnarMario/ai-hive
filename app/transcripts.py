@@ -2134,28 +2134,43 @@ def _grok_mode(path: str) -> str:
         stamp = (st.st_mtime_ns, st.st_size)
         if cached and cached[:2] == stamp:
             return cached[2]
+        # only whole rows are read: one grok is still writing ends without
+        # its newline, and is read whole on a later poll from `done`
         with open(path, "rb") as fh:
             size = fh.seek(0, os.SEEK_END)
-            if cached and 0 < cached[1] <= size:
-                # appended since the last read: a row cut at the old end
-                # fails to parse and is skipped, as a half-written one is
-                fh.seek(cached[1])
-                data = fh.read(size - cached[1])
-                mode = (_grok_mode_in(data.decode("utf-8", "replace")
+            if cached and 0 < cached[3] <= size:
+                # appended since the last read
+                fh.seek(cached[3])
+                data = fh.read(size - cached[3])
+                done = cached[3] + data.rfind(b"\n") + 1
+                mode = (_grok_mode_in(data[:done - cached[3]]
+                                      .decode("utf-8", "replace")
                                       .splitlines()) or cached[2])
             else:
-                mode, end, carry = "", size, b""
+                mode, end, done, carry = "", size, -1, b""
                 while end > 0 and not mode:
                     start = max(0, end - _GROK_EVENTS_TAIL_BYTES)
                     fh.seek(start)
                     data = fh.read(end - start) + carry
-                    cut = data.find(b"\n") if start else -1
-                    carry, data = (data[:cut + 1], data[cut + 1:]) if cut >= 0 \
-                        else (b"", data)
+                    if done < 0:            # the newest chunk: drop a row
+                        last = data.rfind(b"\n") + 1     # still being written
+                        if last or not start:
+                            done = start + last
+                            data = data[:last]
+                    # its head belongs to the row the next chunk back ends
+                    # with: carried over to it
+                    carry = b""
+                    if start:
+                        cut = data.find(b"\n") + 1
+                        if cut:
+                            carry, data = data[:cut], data[cut:]
+                        else:               # one row longer than a chunk
+                            carry, data = data, b""
                     mode = _grok_mode_in(data.decode("utf-8", "replace")
                                          .splitlines())
                     end = start
-        _GROK_MODE_CACHE[path] = (*stamp, mode)
+                done = max(done, 0)
+        _GROK_MODE_CACHE[path] = (*stamp, mode, done)
         return mode
     except OSError:
         return cached[2] if cached else ""
