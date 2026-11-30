@@ -2453,6 +2453,91 @@ def test_codex_model_picker():
             app.processEvents()
 
 
+def test_grok_model_picker():
+    """New Grok terminals offer grok's own catalog, not the old grok-build id."""
+    import json
+    from unittest.mock import patch
+
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind
+    from app.widgets.main_window import AddTerminalDialog
+    from app import providers
+
+    app = QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ, {"GROK_HOME": folder}):
+        cache = Path(folder) / "models_cache.json"
+        dlg = AddTerminalDialog("Agent 1")
+        try:
+            grok_idx = dlg.kind_combo.findData(AgentKind.GROK)
+            shell_idx = dlg.kind_combo.findData(AgentKind.POWERSHELL)
+            dlg.kind_combo.setCurrentIndex(grok_idx)
+
+            combo = dlg.model_combo
+            rows = [(combo.itemText(i), combo.itemData(i))
+                    for i in range(combo.count())]
+            check("grok picker: without a catalog, offers grok 1.0.92's models",
+                  rows == list(providers.GROK_MODELS)
+                  and ("grok-build", "grok-build") not in rows, rows)
+            check("grok picker: Default omits -m",
+                  combo.currentText() == "Default" and "-m" not in
+                  dlg.result_spec(SCRATCH_CWD).effective_args())
+            for label, model_id in providers.GROK_MODELS[1:]:
+                index = combo.findText(label)
+                combo.setCurrentIndex(index)
+                spec = dlg.result_spec(SCRATCH_CWD)
+                check(f"grok picker: fallback {label} launches its exact id",
+                      index > 0 and spec.model == model_id
+                      and spec.effective_args()[-2:] == ["-m", model_id])
+
+            cache.write_text(json.dumps({"models": {
+                "grok-4.5": {"info": {"id": "grok-4.5", "name": "Grok 4.5",
+                                      "hidden": False}},
+                "hidden-one": {"info": {"id": "grok-hidden", "name": "Secret",
+                                        "hidden": True}},
+                "bad id": {"info": {"id": "not a model", "name": "Broken"}},
+                "grok-4.7-build-fast": {
+                    "info": {"id": "grok-4.7-build-fast",
+                             "name": "Grok 4.7 Fast"}},
+                "alias": {"info": {"model": "grok-4.7", "name": "Grok 4.7"}},
+            }}), encoding="utf-8")
+            dlg.kind_combo.setCurrentIndex(shell_idx)
+            dlg.kind_combo.setCurrentIndex(grok_idx)
+            rows = [(combo.itemText(i), combo.itemData(i))
+                    for i in range(combo.count())]
+            check("grok picker: uses the catalog, in its order, hidden and "
+                  "unsafe ids left out",
+                  rows == [("Default", ""),
+                           ("Grok 4.5", "grok-4.5"),
+                           ("Grok 4.7 Fast", "grok-4.7-build-fast"),
+                           ("Grok 4.7", "grok-4.7")], rows)
+            combo.setCurrentIndex(combo.findText("Grok 4.7 Fast"))
+            check("grok picker: launches a cached entry with its exact id",
+                  dlg.result_spec(SCRATCH_CWD).effective_args()[-2:]
+                  == ["-m", "grok-4.7-build-fast"])
+            live = list(rows)
+
+            cache.write_text("{", encoding="utf-8")
+            dlg.kind_combo.setCurrentIndex(shell_idx)
+            dlg.kind_combo.setCurrentIndex(grok_idx)
+            rows = [(combo.itemText(i), combo.itemData(i))
+                    for i in range(combo.count())]
+            check("grok picker: a half-written catalog keeps the last good list",
+                  rows == live, rows)
+
+            cache.write_text(json.dumps({"models": []}), encoding="utf-8")
+            dlg.kind_combo.setCurrentIndex(shell_idx)
+            dlg.kind_combo.setCurrentIndex(grok_idx)
+            rows = [(combo.itemText(i), combo.itemData(i))
+                    for i in range(combo.count())]
+            check("grok picker: a catalog with no model object uses the fallback",
+                  rows == list(providers.GROK_MODELS), rows)
+        finally:
+            dlg.done(0)
+            dlg.deleteLater()
+            app.processEvents()
+
 
 def test_gemini_model_picker_plan_gating():
     """The Gemini picker offers what `agy models` lists for the signed-in

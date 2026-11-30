@@ -2422,6 +2422,8 @@ class AddTerminalDialog(QDialog):
             return
         if prov and prov.key == "openai":
             models = providers.codex_available_models(transcripts.codex_home())
+        elif prov and prov.key == "grok":
+            models = providers.grok_available_models(transcripts.grok_home())
         else:
             models = prov.models if prov else ()
         for label, value in models:
