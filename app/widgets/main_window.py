@@ -121,10 +121,16 @@ SLEEP_TICK_MS = 60_000
 # the same tick to follow agent activity and to notice the machine waking.
 USAGE_TICK_MS = 20000
 # The agent kinds the New Agent dialog and Ctrl+Shift+T may give a lane.
-# A Codex lane has no AI Hive hooks (overlap notices, the Stop reminder):
-# it gets its lane instructions and the Opus review step through
-# coordination.codex_lane_text.
-LANE_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI)
+# A Codex or Gemini lane has no AI Hive hooks (overlap notices, the Stop
+# reminder): it gets its lane instructions and the Opus review step through
+# coordination.codex_lane_text or gemini_lane_text.
+LANE_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI)
+# The kinds Restart in own lane is offered on. Codex isn't, yet: its move
+# into a lane has not been tried against a live codex.
+ADOPT_KINDS = (AgentKind.CLAUDE, AgentKind.GEMINI)
+# Lane authors whose work Claude Opus 5.5 reviews, by provider, as the ship
+# request names them
+OPUS_LANE_AUTHORS = {"openai": "Codex", "gemini": "Gemini"}
 
 # The usage readouts the top bar can show, and the order they sit in. PER PILL
 # rather than per provider: each window (Claude 5h/7d, Gemini 5h/7d) is its own
@@ -2712,7 +2718,8 @@ class AddTerminalDialog(QDialog):
         else:
             cb.setText("Own lane (git worktree)")
             if self._kind() not in LANE_KINDS:
-                reason = "Lanes are for Claude and Codex agents for now."
+                reason = ("Lanes are for Claude, Codex and Gemini agents "
+                          "for now.")
             elif resume_id:
                 reason = ("A past conversation from the workspace folder "
                           "resumes there, without a lane.")
@@ -4222,11 +4229,11 @@ class MainWindow(QMainWindow):
         # focused terminal no longer receives Ctrl+Up / Ctrl+Down.
         QShortcut(QKeySequence("Ctrl+Up"), self, self._maximize_selected_card)
         QShortcut(QKeySequence("Ctrl+Down"), self, self._restore_card_tiling)
-        # Ctrl+Tab / Ctrl+Shift+Tab step through the active workspace's
-        # agents. TerminalView leaves them unclaimed as well.
+        # Ctrl+Tab steps through the active workspace's agents; Ctrl+Shift+Tab
+        # cycles through workspaces top to bottom. TerminalView leaves both
+        # unclaimed.
         QShortcut(QKeySequence("Ctrl+Tab"), self, lambda: self._cycle_card(1))
-        QShortcut(QKeySequence("Ctrl+Shift+Tab"), self,
-                  lambda: self._cycle_card(-1))
+        QShortcut(QKeySequence("Ctrl+Shift+Tab"), self, self._cycle_workspace)
         # the Options switch: after the panel's click has finished, since
         # entering reparents the bar the click came from
         self.top_bar.fullscreenToggled.connect(
@@ -6493,10 +6500,11 @@ class MainWindow(QMainWindow):
 
     def _adopt_state(self, ws, agent):
         """(enabled, tooltip) for Restart in own lane, or None when the card
-        does not offer it: only an interactive Claude agent with no lane, in
-        a git workspace whose lane default is on or that already has a lane
-        (a toggle switched off later never strands the integrator role)."""
-        if (agent.spec.provider != "claude" or not agent.is_pty
+        does not offer it: only an interactive Claude or Gemini agent
+        (ADOPT_KINDS) with no lane, in a git workspace whose lane default is
+        on or that already has a lane (a toggle switched off later never
+        strands the integrator role)."""
+        if (agent.spec.kind not in ADOPT_KINDS or not agent.is_pty
                 or agent.spec.lane
                 or not (self.lane_default(ws)
                         or any(a.spec.lane for a in ws.agents))
@@ -6508,20 +6516,25 @@ class MainWindow(QMainWindow):
         if agent.is_busy() or agent.is_waiting():
             return False, ("Wait until this agent has finished its turn and "
                            "answered you.")
+        resume = (", and New Agent can resume it"
+                  if agent.spec.provider == "claude" else "")
         return True, (
             "Stops this agent and starts a new conversation in its own git "
             "worktree and branch. Its current conversation stays in the "
-            "workspace folder, and New Agent can resume it.\n\nAgents left "
+            f"workspace folder{resume}.\n\nAgents left "
             "in the workspace folder are invisible to the lanes' overlap "
             "checks until their work is committed and pushed.")
 
     def _confirm_adopt(self, agent) -> bool:
         """The user's go-ahead for Restart in own lane (tests replace it)."""
+        # New Agent's Conversation picker lists Claude conversations only
+        resume = (", and New Agent can resume it"
+                  if agent.spec.provider == "claude" else "")
         answer = QMessageBox.question(
             self, "Restart in own lane",
             f"{agent.spec.name} starts a new conversation in its own lane. "
-            f"The current conversation stays in this workspace's folder, and "
-            f"New Agent can resume it.",
+            f"The current conversation stays in this workspace's "
+            f"folder{resume}.",
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel)
         return answer == QMessageBox.StandardButton.Ok
@@ -7042,24 +7055,27 @@ class MainWindow(QMainWindow):
 
     def _type_ship(self, agent, done: list) -> None:
         """Type the ship request naming `done` into the integrator."""
-        # a Codex lane gets the integrator's extra Opus pass
+        # a Codex or Gemini lane gets the integrator's extra Opus pass
         # (docs/agents/integration.md), so the request says which they are
+        def author(a) -> str:
+            return OPUS_LANE_AUTHORS.get(getattr(a.spec, "provider", ""), "")
         lanes_at = ", ".join(
             f"{view.branch} at {view.done[:12]}"
-            + (" (written by a Codex agent)"
-               if getattr(a.spec, "provider", "") == "openai" else "")
+            + (f" (written by a {author(a)} agent)" if author(a) else "")
             for a, view in done)
         text = (f"Ship the finished lanes now: {lanes_at}. Merge each of "
                 f"those \"Task done\" commits into one integrate/ branch and "
                 f"follow your integrator instructions through to the merge.")
-        if any(getattr(a.spec, "provider", "") == "openai" for a, _v in done):
+        kinds = sorted({author(a) for a, _v in done if author(a)})
+        if kinds:
             # said here too: an integrator resumed from before Codex lanes
             # may still hold instructions that never mention this pass
             base = ((getattr(agent.spec, "lane", None) or {}).get("base")
                     or "main")
-            text += (" A lane written by a Codex agent also needs a clean "
-                     "Claude Opus 5.5 review of the pull request at high "
-                     "effort before you merge, run as a command of its own: "
+            text += (f" A lane written by a {' or '.join(kinds)} agent also "
+                     "needs a clean Claude Opus 5.5 review of the pull "
+                     "request at high effort before you merge, run as a "
+                     "command of its own: "
                      + coordination.opus_review_command(f"origin/{base}"))
         if not agent.nudge(text):
             self._lane_message("Nothing shipped",
@@ -7241,8 +7257,12 @@ class MainWindow(QMainWindow):
                 return
             why = self.manager.can_integrate(agent)
             ws = self.manager.workspace(ws_id)
+            # only a Claude agent can take the role after its lane: a Gemini
+            # card also offers Restart in own lane, and adopting it here
+            # would stop it for a role set_integrator then refuses
             adopt = (self._adopt_state(ws, agent)
                      if why and not agent.spec.lane and ws is not None
+                     and agent.spec.provider == "claude"
                      else None)
             if adopt is not None:
                 # no lane yet: Restart in own lane, and the role follows
@@ -7621,7 +7641,8 @@ class MainWindow(QMainWindow):
             f"Folder: {lane['root']}\nBranch: {lane['branch']}\n\nTo keep "
             f"working on it with Claude, pick its conversation under "
             f"Conversation in the New Agent dialog. With Codex, run codex "
-            f"resume in that folder.")
+            f"resume in that folder. With Gemini, resume its conversation "
+            f"with agy from that folder.")
         keep = box.addButton("Keep", QMessageBox.ButtonRole.AcceptRole)
         open_btn = box.addButton("Open folder",
                                  QMessageBox.ButtonRole.ActionRole)
@@ -9855,9 +9876,8 @@ class MainWindow(QMainWindow):
             page.maximize_card(card)
 
     def _cycle_card(self, step: int) -> None:
-        """Ctrl+Tab (+1) / Ctrl+Shift+Tab (-1): focus the next or previous
-        agent of the active workspace. With no agent of it focused yet, the
-        first press lands on the top-left one."""
+        """Ctrl+Tab: focus the next agent of the active workspace. With no
+        agent of it focused yet, the first press lands on the top-left one."""
         page = self._pages.get(self.manager.active_id)
         if page is None:
             return
@@ -9866,6 +9886,20 @@ class MainWindow(QMainWindow):
             self._focus_card(page, card)
             # offscreen or inactive, setFocus delivers no FocusIn
             self._set_focused_card(card)
+
+    def _cycle_workspace(self) -> None:
+        """Ctrl+Shift+Tab: switch to the next workspace from top to bottom,
+        wrapping back to the top after the last."""
+        workspaces = self.manager.workspaces
+        if not workspaces:
+            return
+        ids = [w.id for w in workspaces]
+        cur = self.manager.active_id
+        nxt = ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else ids[0]
+        if nxt == cur:
+            return
+        self.manager.set_active(nxt)
+        self._focus_lead_card(nxt)
 
     def _restore_card_tiling(self) -> None:
         """Ctrl+Down: show every agent of the active workspace again."""

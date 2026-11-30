@@ -148,7 +148,7 @@ Optional, for the lane workflow:
 |---|---|---|
 | **GitHub CLI**, logged in | Ship finished lanes (the integrator opens and merges a pull request) | `winget install GitHub.cli`, then `gh auth login` |
 | **Codex CLI** | The code review Claude lane agents and the integrator run before shipping (`codex review`) | as above |
-| **Claude Code** | The Opus code review Codex lane agents run before shipping (`claude -p`) | as above |
+| **Claude Code** | The Opus code review Codex and Gemini lane agents run before shipping (`claude -p`) | as above |
 | A GitHub remote on the project | Ship finished lanes, Sync with GitHub, the repo menu | |
 
 Claude Code installed with the native installer above updates itself. A
@@ -245,7 +245,7 @@ Keyboard shortcuts** for the full list.
 Lanes are for git projects where several agents change code at once.
 
 1. Turn on **Lanes** in the workspace header, or tick **Own lane** in the
-   New Agent dialog, for a Claude or a Codex agent. Each laned agent gets a
+   New Agent dialog, for a Claude, Codex or Gemini agent. Each laned agent gets a
    worktree next to the repo
    (`<repo>.lanes\<name>-<id>`) on branch `hive/<name>-<id>`.
 2. Pick one agent as the **integrator**: hover the card's `⋯` and click
@@ -330,7 +330,8 @@ focused terminal.
 | Ctrl+T | New agent |
 | Ctrl+Shift+T | New agent set up like the last one, no dialog |
 | Ctrl+Shift+N | New workspace |
-| Ctrl+Tab, Ctrl+Shift+Tab | Next, previous agent |
+| Ctrl+Tab | Next agent |
+| Ctrl+Shift+Tab | Next workspace, top to bottom |
 | Ctrl+Up, Ctrl+Down | Maximize the selected agent, show all again |
 | Ctrl+Shift+B | Show or hide the sidebar |
 | Ctrl+Shift+L | Event log |
@@ -395,7 +396,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-5413 checks drive the real app headlessly with real child processes, in up
+5437 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

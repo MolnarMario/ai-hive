@@ -105,6 +105,14 @@ set, otherwise the user).
 If `claude` is missing or keeps failing, it leaves the flag off and tells
 the user the work isn't reviewed.
 
+A Gemini lane agent follows the Codex lane's steps, reviewer and commit
+line exactly. Claude Opus 5.5 reviews its work, never Gemini itself. agy
+has no system-prompt flag, so its lane instructions
+(`coordination.gemini_lane_text`) reach it as the `AGENTS.md` of a folder
+of its own, `.aihive/gemini-rules/<agent uid>/`, which agy is launched
+with through `--add-dir`. agy loads that file as rules on every turn. The
+file is AI Hive's, outside the lane, and never committed.
+
 Lanes don't open pull requests of their own. Two lanes that each pass on
 their own can still break each other, and with one pull request per lane,
 the second would need main merged in, a new full run and a new review after
@@ -189,14 +197,14 @@ batch of green lanes in separate areas can be larger.
    did about it) and run the review again.
    If Codex is missing or fails, stop and tell the user. Never merge
    without a clean review.
-   When the ship request marks a lane "(written by a Codex agent)", or a
-   lane's `Task done` commit carries `Reviewed by Claude Opus 5.5`, also
+   When the ship request marks a lane "(written by a Codex agent)" or
+   "(written by a Gemini agent)", or a lane's `Task done` commit carries `Reviewed by Claude Opus 5.5`, also
    get a review from Claude Opus 5.5 at high effort, as its own command:
    `claude -p 'Review every change this branch adds since origin/main (git diff origin/main...HEAD) for correctness bugs, at high effort. Change nothing. For each finding give the file and line, a severity (important, nit or pre_existing) and a concrete failure scenario. End with the line NO FINDINGS when there is nothing to fix.' --model claude-opus-5-5 --effort high --setting-sources= --tools 'Read,Grep,Glob,Bash' --strict-mcp-config --permission-mode dontAsk --no-session-persistence --allowedTools 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)'`.
    Its findings go by the same review rules as Sol's. Merge only when
    both reviews are clean.
 9. Merge only when all of these hold: the last Sol review (and, for a
-   batch with a Codex lane, the last Opus review) is clean, the
+   batch with a Codex or Gemini lane, the last Opus review) is clean, the
    suite passed on the PR head (or the head adds only README.md on top of
    the tested commit), `gh pr view` says MERGEABLE, and `origin/main` has
    not moved since you tested. If main moved, merge it in (a conflict

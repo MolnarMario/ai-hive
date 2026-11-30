@@ -8,7 +8,10 @@ tells them to read the board for peer awareness and post their own updates —
 so agents in the same workspace coordinate and avoid duplicate work. The
 board lives inside the workspace folder, so different workspaces are isolated.
 A laned Codex agent gets lane instructions too (codex_lane_text), through
-`-c developer_instructions=`, with Claude Opus 5.5 as its reviewer.
+`-c developer_instructions=`, with Claude Opus 5.5 as its reviewer. So does
+a laned Gemini agent (gemini_lane_text), through a rules file: agy has no
+system-prompt flag, but it loads the AGENTS.md of every `--add-dir` folder
+(write_gemini_rules).
 
 The board stays small. Every agent reads it before substantial work, so its
 size is paid in tokens on every task: an unrotated board reached ~80 KB. Each
@@ -67,9 +70,10 @@ SOL_REVIEW_RULES = (
 # quotes, because Codex runs commands in PowerShell, and because a Codex
 # prompt launched through a codex.cmd shim must survive cmd.exe (CMD_UNSAFE).
 OPUS_REVIEW_MODEL = "claude-opus-5-5"
-# the line a Codex lane puts in its Task done commit, so an integrator asked
-# by hand (no ship request to mark the lane) still finds the Codex lanes
-CODEX_REVIEW_MARK = "Reviewed by Claude Opus 5.5"
+# the line a Codex or Gemini lane puts in its Task done commit, so an
+# integrator asked by hand (no ship request to mark the lane) still finds
+# the lanes that need the Opus pass
+OPUS_REVIEW_MARK = "Reviewed by Claude Opus 5.5"
 OPUS_REVIEW_TOOLS = ("Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),"
                      "Bash(git show:*),Bash(git status:*)")
 OPUS_REVIEW_PROMPT = (
@@ -110,6 +114,9 @@ ARCHIVE_FILENAME = "board-archive.md"
 # the roster alone, for laned agents: the Read tool returns a whole file, so
 # "skim the top of board.md" still paid for every note in it
 ROSTER_FILENAME = "roster.md"
+# a laned Gemini agent's rules: <board dir>/gemini-rules/<uid>/AGENTS.md
+GEMINI_RULES_DIRNAME = "gemini-rules"
+GEMINI_RULES_FILENAME = "AGENTS.md"
 TASK_CELL_MAX = 80      # a pasted multi-paragraph task stays one short cell
 ROSTER_BEGIN = "<!-- AIHIVE:ROSTER:BEGIN -->"
 ROSTER_END = "<!-- AIHIVE:ROSTER:END -->"
@@ -175,6 +182,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     laned = bool(lane and lane.get("root") and lane.get("branch"))
     if provider == "openai":
         return codex_lane_text(workspace_name, agent_name, board_path, lane)
+    if provider == "gemini":
+        return gemini_lane_text(workspace_name, agent_name, board_path, lane)
     if laned and aware:
         roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
         read = (f"Before starting substantial work, read the roster at "
@@ -232,8 +241,9 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"user {base} moved, so they pull when they are ready. Whatever "
             f"the doc says, merge only your own pull request, only after a "
             f"clean GPT-6.2-Sol review at high effort (and, when the request "
-            f"names a lane written by a Codex agent or a lane's "
-            f"{lanes.DONE_MARK} commit says {CODEX_REVIEW_MARK}, a clean "
+            f"names a lane written by a Codex agent or by a Gemini agent, "
+            f"or a lane's {lanes.DONE_MARK} commit says {OPUS_REVIEW_MARK}, "
+            f"a clean "
             f"Claude Opus 5.5 review at high effort too, as a command of its "
             f"own: {opus_review_command('origin/' + base)}) and passing "
             f"tests on the head you "
@@ -347,10 +357,23 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
     kept as is here; a shim launch strips it there."""
     if not (lane and lane.get("root") and lane.get("branch")):
         return ""
+    text = _opus_lane_text(workspace_name, agent_name, board_path, lane) + (
+        " Your sandbox keeps .git read-only, so git add, commit, merge and "
+        "fetch in your lane ask for approval: ask for it, never work around "
+        "it.")
+    # one line: a newline would end a shim's command line
+    return text.replace("\r", " ").replace("\n", " ")
+
+
+def _opus_lane_text(workspace_name: str, agent_name: str, board_path: str,
+                    lane: dict) -> str:
+    """The lane flow Codex and Gemini lanes share: commit, merge the newest
+    base, test, the Opus review, then the "Task done" line with
+    OPUS_REVIEW_MARK in its body. One line of its own, for a Codex shim."""
     base = lane.get("base") or "main"
     roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
     review = opus_review_command(f"origin/{base}")
-    text = (
+    return (
         f"You are the agent {agent_name}, one of several AI Hive agents "
         f"working together in the {workspace_name} workspace. Before "
         f"starting substantial work, read the roster at {roster} to see who "
@@ -371,7 +394,7 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
         f"finds nothing you accept as a real problem. Only then make a "
         f"commit whose message ends with a line of just Task done (git "
         f"commit --allow-empty when nothing is left to commit). In its body "
-        f"put the line {CODEX_REVIEW_MARK}, and name each finding you "
+        f"put the line {OPUS_REVIEW_MARK}, and name each finding you "
         f"rejected and why. That line marks your "
         f"work ready to ship, so never put it on unfinished or unreviewed "
         f"work. If {base} has docs/agents/integration.md, read its section "
@@ -388,11 +411,72 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
         f"copy, so installing packages there changes them for every lane. "
         f"Do not bump the version or edit the CHANGELOG or a test count in "
         f"the README: the integrator does that once per pull request, in "
-        f"projects that keep them. Your sandbox keeps .git read-only, so git "
-        f"add, commit, merge and fetch in your lane ask for approval: ask for "
-        f"it, never work around it.")
-    # one line: a newline would end a shim's command line
-    return text.replace("\r", " ").replace("\n", " ")
+        f"projects that keep them.")
+
+
+def gemini_lane_text(workspace_name: str, agent_name: str, board_path: str,
+                     lane: dict | None) -> str:
+    """The lane instructions a laned Gemini agent gets, or "" for a Gemini
+    agent without a lane (it relies on the project's own context files, as
+    before lanes took Gemini).
+
+    The Codex lane's flow and reviewer: Claude Opus 5.5 at high effort
+    (opus_review_command), never Gemini judging its own work. Gemini has no
+    AI Hive hooks or board tool either, so it skims the roster. agy has no
+    system-prompt flag: the text reaches it as the AGENTS.md of a folder of
+    its own that it launches with `--add-dir` (write_gemini_rules), and agy
+    loads that file as rules on every turn (verified, agy 1.5.20). The
+    review command quotes with single quotes, which PowerShell, where agy
+    runs its commands on Windows, keeps as one argument."""
+    if not (lane and lane.get("root") and lane.get("branch")):
+        return ""
+    return ("# AI Hive lane rules\n\nAI Hive writes this file for you. It is "
+            "not part of the project: never edit or commit it.\n\n"
+            + _opus_lane_text(workspace_name, agent_name, board_path, lane)
+            + "\n")
+
+
+def gemini_rules_dir(board_dir: str, uid: str) -> str:
+    """The folder whose AGENTS.md carries one laned Gemini agent's rules.
+    A folder per agent, holding nothing else: agy gets the whole folder
+    through --add-dir, and loads only the AGENTS.md at its top, never one
+    in a subfolder (verified), so no agent reads another's rules."""
+    return os.path.join(board_dir, GEMINI_RULES_DIRNAME, uid)
+
+
+def write_gemini_rules(board_dir: str, uid: str, text: str) -> str:
+    """Write `text` as the agent's AGENTS.md (gemini_rules_dir) and return
+    the folder, or "" when it could not be written. Empty `text` removes
+    the file instead, so an agent that left its lane keeps no stale rules.
+    Written only when it changed, so a restore doesn't touch every lane's
+    file."""
+    uid = str(uid or "")
+    # the uid comes from the session file: only a plain folder name, so a
+    # hand-edited one can never reach a file outside gemini-rules
+    if not uid or uid in (".", "..") or os.path.basename(uid) != uid \
+            or os.path.isabs(uid) or ":" in uid:
+        return ""
+    folder = gemini_rules_dir(board_dir, uid)
+    path = os.path.join(folder, GEMINI_RULES_FILENAME)
+    try:
+        if not text:
+            if os.path.isfile(path):
+                os.remove(path)
+            return ""
+        try:
+            with open(path, encoding="utf-8") as f:
+                if f.read() == text:
+                    return folder
+        except (OSError, ValueError):
+            pass    # missing, or not ours any more (UTF-16, say): rewrite it
+        os.makedirs(folder, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+        return folder
+    except OSError:
+        return ""
 
 
 def _with_lane_columns(lines: list, rows: list) -> list:
