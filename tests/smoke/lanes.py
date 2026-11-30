@@ -7557,6 +7557,10 @@ def test_reviewers_pick_persist_and_reach_the_runner():
     from app.session_store import SessionStore
     from main import create_main_window
 
+    def lanes_same_or_under(path, folder):
+        return os.path.normcase(os.path.abspath(path)).startswith(
+            os.path.normcase(os.path.abspath(folder)))
+
     check("reviewers: junk is dropped, a flag-like model never passes",
           reviewers.clean([{"provider": "grok"}, {"provider": "openai",
                             "model": "-c x"}, "x"]) is None
@@ -7569,6 +7573,28 @@ def test_reviewers_pick_persist_and_reach_the_runner():
     check("reviewers: the runner refuses a base that is not a branch",
           reviewers.main(["--base", "origin/main;rm"]) == 2
           and reviewers.main(["--base", "-x"]) == 2)
+    # Sol review: a file that is set but unreadable silently ran Sol, which
+    # then passed for the review the user picked
+    gone = str(Path(tempfile.gettempdir()) / "no-such-reviewers.json")
+    old_env = os.environ.get(reviewers.REVIEWERS_ENV)
+    os.environ[reviewers.REVIEWERS_ENV] = gone
+    try:
+        check("reviewers: a set but missing file fails the run, never "
+              "substitutes the default",
+              reviewers.read_file(gone)[0] == []
+              and reviewers.main(["--base", "origin/main"]) == 1)
+    finally:
+        if old_env is None:
+            os.environ.pop(reviewers.REVIEWERS_ENV, None)
+        else:
+            os.environ[reviewers.REVIEWERS_ENV] = old_env
+    check("reviewers: a branch with + or @ is a valid base",
+          reviewers._BASE.fullmatch("release/v1+patch") is not None)
+    fake = Path(tempfile.mkdtemp(prefix="ai-hive-fake-cli-")) / "evil.exe"
+    fake.write_text("x")
+    check("reviewers: a CLI path is used only when it is that provider's "
+          "CLI", reviewers._program("openai", {"openai": str(fake)})
+          != str(fake))
 
     app = QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-reviewers-"))
@@ -7590,8 +7616,11 @@ def test_reviewers_pick_persist_and_reach_the_runner():
             app.processEvents()
             path = a.spec.env.get(reviewers.REVIEWERS_ENV, "")
             first = reviewers.read_file(path)[0]
-            check("reviewers: a laned agent gets its file, default inside",
-                  path and first == list(reviewers.DEFAULT_REVIEWERS), path)
+            check("reviewers: a laned agent gets its file, default inside, "
+                  "in AI Hive's folder, never the project",
+                  path and first == list(reviewers.DEFAULT_REVIEWERS)
+                  and not lanes_same_or_under(path, str(work))
+                  and reviewers.PROGRAMS_ENV in a.spec.env, path)
             win.manager.set_workspace_reviewers(ws.id, "lane", claude)
             check("reviewers: a workspace change reaches the file at once",
                   reviewers.read_file(path)[0] == claude)

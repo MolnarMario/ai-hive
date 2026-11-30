@@ -174,6 +174,9 @@ class WorkspaceManager(QObject):
         super().__init__(parent)
         self._workspaces: list[Workspace] = []
         self._review_programs_cache = None   # _review_programs
+        # where agents' reviewers files go (_apply_reviewers); MainWindow
+        # sets it to a folder next to the session
+        self.reviewers_dir = ""
         # sidebar layout: ordered top-level nodes (workspaces + categories with
         # workspace children). Empty => all-uncategorized in _workspaces order.
         self._sidebar_nodes: list[dict] = []
@@ -416,6 +419,14 @@ class WorkspaceManager(QObject):
         self.reviewersChanged.emit(ws.id)
         self._touch(ws.id)
 
+    def reapply_reviewers(self) -> None:
+        """Point every laned agent at its reviewers file again: run once
+        `reviewers_dir` is set, for the agents a restore built before it."""
+        for ws in self._workspaces:
+            for agent in ws.agents:
+                if agent.spec.lane:
+                    self._apply_reviewers(ws, agent)
+
     def _review_programs(self) -> dict:
         """The reviewer CLIs as AI Hive finds them, for the runner: an
         agent's shell may not have claude's native install on its PATH."""
@@ -435,25 +446,32 @@ class WorkspaceManager(QObject):
                          folder_ok: bool = True) -> list:
         """Point a laned agent's `aihive-review` at its reviewers file and
         write the file; returns its reviewers, for its prompt. Anyone else
-        has the env var removed. The env var is per run, never saved."""
-        agent.spec.env.pop(reviewers.REVIEWERS_ENV, None)
+        has the env vars removed. They are per run, never saved.
+
+        The file goes in `reviewers_dir` (AI Hive's folder next to the
+        session, set by MainWindow), keyed by the agent's uid: never in the
+        project, where an agent could rewrite what the pre-approved runner
+        runs, and never under the workspace folder, which can change while
+        the agent keeps the path it launched with. Until that folder is set
+        (the restore runs first; reapply_reviewers catches up) there is no
+        file and no env var."""
+        env = agent.spec.env
+        env.pop(reviewers.REVIEWERS_ENV, None)
+        env.pop(reviewers.PROGRAMS_ENV, None)
         if not agent.spec.lane or ws.board is None:
             return []
         rl = self.effective_reviewers(ws, agent)
-        path = reviewers.file_path(ws.board.dir, agent.spec.uid)
+        path = reviewers.file_path(self.reviewers_dir, agent.spec.uid)
         if not path:
             return rl
-        agent.spec.env[reviewers.REVIEWERS_ENV] = path
+        env[reviewers.REVIEWERS_ENV] = path
+        env[reviewers.PROGRAMS_ENV] = reviewers.programs_env(
+            self._review_programs())
         role = ("integrator" if ws.integrator_uid == agent.spec.uid
                 else "lane")
-        # ensure() never creates a missing project folder, so the file can't
-        # bring back a folder the user moved; a folder the restore found
-        # away is not probed again (folder_ok)
-        if folder_ok and ws.board.ensure():
-            if not reviewers.write_file(path, rl, role,
-                                        self._review_programs()):
-                self._audit(f"REVIEWERS-FAIL agent={agent.spec.name!r}: "
-                            f"{path} could not be written")
+        if not reviewers.write_file(path, rl, role):
+            self._audit(f"REVIEWERS-FAIL agent={agent.spec.name!r}: "
+                        f"{path} could not be written")
         return rl
 
     def set_layout(self, ws_id: str, layout: str) -> None:

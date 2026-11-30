@@ -3992,6 +3992,10 @@ class MainWindow(QMainWindow):
             self._hook_settings_path = ""  # degrade: fall back to fs correlation
             self._lane_settings_path = ""
         self.manager.session_map_path = self._session_map_path
+        # agents' reviewers files: AI Hive's folder, never the project's
+        # (WorkspaceManager._apply_reviewers says why)
+        self.manager.reviewers_dir = str(session_dir)
+        self.manager.reapply_reviewers()    # agents the restore built
         self.manager.prompt_events_path = self._prompt_events_path
         manager.arm_agent = self._arm_agent_mcp  # arm new agents before they start
         manager.audit = self._store_audit   # so a degraded save leaves a trace
@@ -9373,6 +9377,8 @@ class MainWindow(QMainWindow):
             self._clone_progress.close()
             self._clone_progress.deleteLater()
             self._clone_progress = None
+        # this clone's picks, whatever happens: a retry starts fresh
+        picked = self._pending_reviewers.pop(os.path.normcase(path), None)
         if error:
             QMessageBox.warning(self, "GitHub clone failed", error)
             return
@@ -9381,8 +9387,7 @@ class MainWindow(QMainWindow):
                                 "Git reported success, but the cloned folder was not found.")
             return
         ws = self.manager.create_workspace(name, path, lanes=want_lanes)
-        self._apply_new_reviewers(
-            ws.id, self._pending_reviewers.pop(os.path.normcase(path), None))
+        self._apply_new_reviewers(ws.id, picked)
         self.manager.set_active(ws.id)
 
     # ------------------------------------------------- sync with GitHub ---

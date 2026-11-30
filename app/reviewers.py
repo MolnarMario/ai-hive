@@ -12,8 +12,9 @@ reviews the same diff.
 Agents never see a reviewer's command line. Every lane prompt names one
 fixed command, `aihive-review --base <ref>` (REVIEW_COMMAND), and this module
 is what it runs (`main`). It reads the agent's CURRENT reviewers from a
-JSON file AI Hive rewrites whenever they change (write_file; the agent's
-REVIEWERS_ENV points at it), runs every reviewer at once and prints each
+JSON file AI Hive rewrites whenever they change, in its own folder next to
+the session, never the project (write_file; the agent's REVIEWERS_ENV
+points at it), runs every reviewer at once and prints each
 one's findings. That is why a change takes effect at the agent's next
 review with no restart: a launch prompt is fixed for the life of the
 conversation, and so is the `--settings` file Claude Code pre-approves
@@ -50,9 +51,16 @@ import tempfile
 import threading
 
 REVIEW_COMMAND = "aihive-review"
-# the agent's reviewers file (write_file), set per agent by the manager
+# the agent's reviewers file (write_file), set per agent by the manager.
+# The file lives in AI Hive's own folder next to the session, never in the
+# project: an agent writes files in its project, and the runner is
+# pre-approved, so nothing an agent can edit may choose what it runs.
 REVIEWERS_ENV = "AIHIVE_REVIEWERS"
-REVIEWERS_DIRNAME = "reviewers"     # <board dir>/reviewers/<uid>.json
+# {provider: CLI path} as AI Hive resolved them, set per launch for the
+# same reason: an env var is fixed for the life of the agent, and a
+# command that changes it is no longer the pre-approved text
+PROGRAMS_ENV = "AIHIVE_REVIEW_PROGRAMS"
+REVIEWERS_DIRNAME = "reviewers"     # <folder>/reviewers/<uid>.json
 FILE_VERSION = 1
 
 # Who can review. Gemini (agy) and Grok have headless modes too, but no
@@ -73,7 +81,9 @@ ROLES = ("lane", "integrator")
 # a model id or effort becomes one argument: letters, digits and the
 # punctuation model ids use, never a leading "-" that would read as a flag
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,79}")
-_BASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+# a branch, as git allows it, minus what could read as an option or a
+# range; it is one argv entry, never shell text
+_BASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+@=,-]{0,199}")
 
 CLAUDE_REVIEW_TOOLS = ("Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),"
                        "Bash(git show:*),Bash(git status:*)")
@@ -222,28 +232,33 @@ def prompt_command(base_ref: str) -> str:
 
 # ------------------------------------------------------- the agent file ---
 
-def file_path(board_dir: str, uid: str) -> str:
-    """<board dir>/reviewers/<uid>.json, or "" for a uid that is not a
-    plain file name (the uid comes from the session file)."""
+def file_path(folder: str, uid: str) -> str:
+    """<folder>/reviewers/<uid>.json, or "" for a uid that is not a
+    plain file name (the uid comes from the session file). `folder` is AI
+    Hive's own (next to the session), keyed by the agent's uid only, so a
+    workspace that changes folders keeps the path its running agents hold."""
     uid = str(uid or "")
     if (not uid or uid in (".", "..") or os.path.basename(uid) != uid
-            or ":" in uid or not board_dir):
+            or ":" in uid or not folder):
         return ""
-    return os.path.join(board_dir, REVIEWERS_DIRNAME, uid + ".json")
+    return os.path.join(folder, REVIEWERS_DIRNAME, uid + ".json")
 
 
-def write_file(path: str, reviewers, role: str = "lane",
-               programs: dict | None = None) -> bool:
+def programs_env(programs: dict) -> str:
+    """PROGRAMS_ENV's value."""
+    return json.dumps({k: v for k, v in (programs or {}).items()
+                       if k in REVIEWER_PROVIDERS and isinstance(v, str)
+                       and v})
+
+
+def write_file(path: str, reviewers, role: str = "lane") -> bool:
     """Write an agent's reviewers for the runner. Rewritten only when it
     changed. False when it could not be written."""
     if not path:
         return False
     rs = resolve(reviewers)
     data = {"version": FILE_VERSION, "role": role,
-            "reviewers": [{**r, "label": label(r)} for r in rs],
-            "programs": {k: v for k, v in (programs or {}).items()
-                         if k in REVIEWER_PROVIDERS and isinstance(v, str)
-                         and v}}
+            "reviewers": [{**r, "label": label(r)} for r in rs]}
     text = json.dumps(data, indent=1)
     try:
         try:
@@ -263,31 +278,28 @@ def write_file(path: str, reviewers, role: str = "lane",
 
 
 def read_file(path: str) -> tuple:
-    """(reviewers, labels, programs, note) from an agent's file. A missing
-    or broken file gives the default reviewers and a note saying so."""
-    note = ""
+    """(reviewers, labels, error) from an agent's file. No path (an agent
+    started before AI Hive had reviewers) gives the default reviewers. A
+    file that is set but missing, unreadable or empty gives an `error` and
+    no reviewers: running a reviewer the user did not pick would pass for
+    the review they asked for."""
     data = {}
     if not path:
-        note = (f"{REVIEWERS_ENV} is not set (an agent started before "
-                f"AI Hive had reviewers): using the default reviewer.")
-    else:
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, ValueError) as e:
-            note = (f"Could not read {path} ({type(e).__name__}): using the "
-                    f"default reviewer.")
-    if not isinstance(data, dict):
-        data = {}
-    rs = resolve(data.get("reviewers"))
+        return [dict(r) for r in DEFAULT_REVIEWERS], {}, ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        return [], {}, f"could not read {path} ({type(e).__name__})"
+    if not isinstance(data, dict) or not clean(data.get("reviewers")):
+        return [], {}, f"{path} lists no reviewer"
+    rs = clean(data.get("reviewers"))
     labels = {}
     for item in data.get("reviewers") or []:
         if isinstance(item, dict) and isinstance(item.get("label"), str):
             key = (item.get("provider"), item.get("model"), item.get("effort"))
             labels[key] = item["label"]
-    programs = data.get("programs")
-    programs = programs if isinstance(programs, dict) else {}
-    return rs, labels, programs, note
+    return rs, labels, ""
 
 
 # -------------------------------------------------------------- shims ---
@@ -333,23 +345,55 @@ def write_shims(bin_dir: str, python_exe: str = "") -> bool:
 _CREATE_NO_WINDOW = 0x08000000
 
 
+def _env_programs() -> dict:
+    try:
+        got = json.loads(os.environ.get(PROGRAMS_ENV, "") or "{}")
+    except ValueError:
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
 def _program(provider: str, programs: dict) -> str:
+    """The CLI for `provider`: the path AI Hive resolved (PROGRAMS_ENV:
+    claude's native install is often not on PATH), else PATH. The name
+    must still be the provider's own CLI."""
     known = programs.get(provider)
-    if isinstance(known, str) and os.path.isfile(known):
+    if (isinstance(known, str) and os.path.isfile(known)
+            and os.path.splitext(os.path.basename(known))[0].lower()
+            == EXE_NAMES[provider]):
         return known
     return shutil.which(EXE_NAMES[provider]) or ""
 
 
-def _run_one(r: dict, base: str, program: str, out: dict) -> None:
+def _kill_tree(proc) -> None:
+    """End a reviewer and what it started (a .cmd shim's node, say)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,
+                           creationflags=_CREATE_NO_WINDOW)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+
+
+def _run_one(r: dict, base: str, program: str, out: dict,
+             procs: list) -> None:
     """Run one reviewer to completion; its output and exit code go in
-    `out`. Output goes to a temp file, not a pipe, so a chatty reviewer
-    can't block on a full pipe while the others run."""
+    `out`, its process in `procs` (so an interrupted run can end it).
+    Output goes to a temp file, not a pipe, so a chatty reviewer can't
+    block on a full pipe while the others run."""
     try:
         with tempfile.TemporaryFile() as buf:
             proc = subprocess.Popen(
                 argv(r, base, program), stdin=subprocess.DEVNULL,
                 stdout=buf, stderr=subprocess.STDOUT,
                 creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0)
+            procs.append(proc)
             out["code"] = proc.wait()
             buf.seek(0)
             out["text"] = buf.read().decode("utf-8", errors="replace")
@@ -378,9 +422,14 @@ def main(args=None) -> int:
               f"{REVIEW_COMMAND} --base origin/main")
         return 2
     path = os.environ.get(REVIEWERS_ENV, "")
-    rs, labels, programs, note = read_file(path)
-    if note:
-        print(note)
+    rs, labels, error = read_file(path)
+    if error:
+        print(f"{REVIEW_COMMAND}: {error}, so no review ran. This is AI "
+              f"Hive's file, not yours: do not count this as a review, tell "
+              f"the user, and run {REVIEW_COMMAND} again once they have "
+              f"picked your reviewers.")
+        return 1
+    programs = _env_programs()
 
     def name(r):
         return labels.get((r["provider"], r["model"], r["effort"])) or label(r)
@@ -389,7 +438,7 @@ def main(args=None) -> int:
           + ", ".join(name(r) for r in rs)
           + (". They run at once and each prints its findings below."
              if len(rs) > 1 else "."), flush=True)
-    results, threads = [], []
+    results, threads, procs = [], [], []
     for r in rs:
         out = {"code": None, "text": ""}
         program = _program(r["provider"], programs)
@@ -399,12 +448,22 @@ def main(args=None) -> int:
                            f"found.")
         else:
             t = threading.Thread(target=_run_one,
-                                 args=(r, base, program, out), daemon=True)
+                                 args=(r, base, program, out, procs),
+                                 daemon=True)
             t.start()
             threads.append(t)
         results.append((r, out))
-    for t in threads:
-        t.join()
+    try:
+        # short joins: a plain join() can't be interrupted on Windows
+        while any(t.is_alive() for t in threads):
+            for t in threads:
+                t.join(0.5)
+    except KeyboardInterrupt:
+        for proc in list(procs):
+            _kill_tree(proc)
+        print(f"\n{REVIEW_COMMAND}: interrupted; every reviewer was "
+              f"stopped and no review counts.", flush=True)
+        return 130
     failed = []
     for i, (r, out) in enumerate(results, 1):
         print(f"\n===== Reviewer {i} of {len(rs)}: {name(r)} "
