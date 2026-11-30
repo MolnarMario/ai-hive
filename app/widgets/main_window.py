@@ -139,9 +139,11 @@ OPUS_LANE_AUTHORS = {"openai": "Codex", "gemini": "Gemini"}
 # Claude (or only Gemini) is not made to look at a readout that can never say
 # anything.
 # The primary Codex tracker keeps its original saved key across plan changes.
+GEMINI_TRACKER_KEYS = ("gemini_five_hour", "gemini_weekly")
 CODEX_TRACKER_KEYS = ("codex_five_hour", "codex_secondary")
+DYNAMIC_TRACKER_KEYS = (*GEMINI_TRACKER_KEYS, *CODEX_TRACKER_KEYS)
 USAGE_TRACKER_KEYS = ("claude_five_hour", "claude_weekly",
-                      "gemini_five_hour", "gemini_weekly", *CODEX_TRACKER_KEYS)
+                      *GEMINI_TRACKER_KEYS, *CODEX_TRACKER_KEYS)
 USAGE_TRACKER_LABELS = {
     "claude_five_hour": "Claude 5 hour usage",
     "claude_weekly": "Claude weekly usage",
@@ -525,7 +527,7 @@ def usage_sources() -> tuple:
         usage_poll.UsageSource(
             name="gemini", fetch=lambda: gemini_usage.fetch(),
             agent_providers=("gemini",),
-            tracker_keys=("gemini_five_hour", "gemini_weekly")),
+            tracker_keys=GEMINI_TRACKER_KEYS),
         usage_poll.UsageSource(
             name="codex", fetch=lambda: codex_usage.fetch(),
             agent_providers=("openai",),
@@ -1878,7 +1880,8 @@ class TopBar(QFrame):
         """
         menu = QMenu(self)
         for key in USAGE_TRACKER_KEYS:
-            label = (self._usage_pills[key].tracker_label() if key in CODEX_TRACKER_KEYS
+            label = (self._usage_pills[key].tracker_label()
+                     if key in DYNAMIC_TRACKER_KEYS
                      else USAGE_TRACKER_LABELS[key])
             if label is None:
                 continue
@@ -4442,12 +4445,12 @@ class MainWindow(QMainWindow):
         return self._usage_pollers[name]
 
     def _tracker_has_control(self, key: str) -> bool:
-        """Can the user see and switch this tracker off right now? A Codex
-        tracker whose window the account doesn't report has no menu entry
+        """Can the user see and switch this tracker off right now? A Gemini or
+        Codex tracker whose window the account doesn't report has no menu entry
         and no X, so it must not keep the poller running on its own. Before
         the first reading every window is unknown, and a saved tracker that
         is on still counts, or nothing would ever poll to find its window."""
-        if key not in CODEX_TRACKER_KEYS:
+        if key not in DYNAMIC_TRACKER_KEYS:
             return True
         pill = self.top_bar.usage_pills_for((key,))[0]
         return not pill.has_reading() or pill.tracker_label() is not None
