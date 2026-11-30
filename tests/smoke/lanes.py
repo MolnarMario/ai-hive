@@ -1170,9 +1170,9 @@ def test_lanes_window():
         grok = dlg.kind_combo.findData(AgentKind.GROK)
         if grok >= 0:
             dlg.kind_combo.setCurrentIndex(grok)
-            check("lanes dialog: other providers get no lane (Claude, Codex "
-                  "and Gemini only)", not cb.isChecked()
-                  and not cb.isEnabled())
+            check("lanes dialog: a Grok agent gets a lane too, ticked by "
+                  "the same default", cb.isChecked() and cb.isEnabled()
+                  and dlg.wants_lane())
         dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(AgentKind.CLAUDE))
         check("lanes dialog: back on Claude it is ticked again",
               cb.isChecked() and cb.isEnabled())
@@ -7351,6 +7351,134 @@ def test_gemini_lanes_get_the_opus_review():
                   "rules", not agents_md.exists()
                   and g.spec.extra_dirs == [ws.board.dir],
                   g.spec.extra_dirs)
+    finally:
+        win.close()
+        app.processEvents()
+
+
+def test_grok_lanes_get_the_opus_review():
+    """A Grok agent can have a lane like a Claude, Codex or Gemini agent,
+    and gets the Codex lane's flow: merge the newest base, a Claude Opus
+    5.5 review at high effort, then Task done with the Opus mark. The text
+    reaches grok as one --rules argument (grok appends it to its own
+    system prompt), one line, cmd.exe-safe through a shim. The ship request
+    names Grok lanes for the integrator's Opus pass, and Restart in own
+    lane is offered on a Grok card."""
+    from PySide6.QtWidgets import QApplication
+    from app import coordination, lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets import main_window as mw
+    from main import create_main_window
+
+    lane = {"root": "C:/p.lanes/x-11", "branch": "hive/x-11", "base": "main",
+            "repo": "C:/p"}
+    cmd = coordination.opus_review_command("origin/main")
+    prompt = coordination.system_prompt_text(
+        "WS", "Agent 11", "C:/p/.aihive/board.md", lane=lane, aware=True,
+        provider="grok")
+    merge = prompt.find("merge origin/main into your")
+    review = prompt.find(cmd)
+    flag = prompt.find(f"line of just {lanes.DONE_MARK}")
+    check("grok lane: merge the newest base, then the Opus review, then "
+          "the Task done line", 0 < merge < review < flag,
+          (merge, review, flag))
+    check("grok lane: Opus reviews it and the commit carries the Opus mark, "
+          "never codex review or Codex's sandbox note",
+          coordination.OPUS_REVIEW_MARK in prompt
+          and "codex review" not in prompt
+          and "sandbox keeps .git" not in prompt
+          and lane["root"] in prompt and lane["branch"] in prompt, prompt)
+    check("grok lane: the text is one line, for a single --rules argument",
+          "\n" not in prompt and "\r" not in prompt)
+    check("grok lane: a Grok agent without a lane gets no rules",
+          coordination.system_prompt_text(
+              "WS", "Agent 11", "C:/p/.aihive/board.md", lane={},
+              provider="grok") == "")
+
+    spec = build_spec(AgentKind.GROK, "Agent 11", cwd="C:/p", pty=True)
+    spec.extra_dirs = ["C:/p/.aihive"]
+    spec.system_prompt = 'say "Task done" & stop'
+    args = spec.effective_args()
+    check("grok lane: the board goes to grok as --add-dir and the rules as "
+          "one --rules argument",
+          args[args.index("--add-dir") + 1] == "C:/p/.aihive"
+          and args[args.index("--rules") + 1] == spec.system_prompt, args)
+    spec.program = "C:/tools/grok.cmd"
+    args = spec.effective_args()
+    check("grok lane: through a .cmd shim the rules lose what cmd.exe acts "
+          "on", args[args.index("--rules") + 1] == "say Task done  stop",
+          args)
+
+    check("grok lane: the New Agent dialog and Ctrl+Shift+T may give a "
+          "Grok agent a lane", AgentKind.GROK in mw.LANE_KINDS)
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-grok-lane-"))
+    work = _make_repo(tmp)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    try:
+        with _stub_starts():
+            uid = "9e3111" + "0" * 26
+            lane_x = _lane_for(work, "Grok A", uid)
+            xs = build_spec(AgentKind.GROK, "Grok A", cwd=lane_x["root"],
+                            pty=True)
+            xs.uid, xs.lane = uid, lane_x
+            x = win.manager.add_terminal(ws.id, xs, autostart=False)
+            plain = win.manager.add_terminal(
+                ws.id, build_spec(AgentKind.GROK, "Grok B", cwd=str(work),
+                                  pty=True), autostart=False)
+            app.processEvents()
+            check("grok lane: the manager gives a laned Grok agent the board "
+                  "and its Opus lane rules",
+                  x.spec.extra_dirs == [ws.board.dir]
+                  and coordination.opus_review_command("origin/main")
+                  in x.spec.system_prompt
+                  and lane_x["root"] in x.spec.system_prompt,
+                  (x.spec.extra_dirs, x.spec.system_prompt[:120]))
+            check("grok lane: a Grok agent in the workspace folder gets only "
+                  "the board", plain.spec.extra_dirs == [ws.board.dir]
+                  and plain.spec.system_prompt == "",
+                  (plain.spec.extra_dirs, plain.spec.system_prompt))
+
+            win.manager.set_workspace_lanes(ws.id, True)
+            adopt = win._adopt_state(ws, plain)
+            check("grok lane: Restart in own lane is offered on a Grok card, "
+                  "and its tip doesn't promise New Agent resumes it",
+                  adopt is not None and adopt[0] is True
+                  and "New Agent can resume it" not in adopt[1], adopt)
+            check("grok lane: a Grok card is not offered the integrator role",
+                  "role" not in win._integration_info(plain))
+
+            delivered = []
+
+            class _Integrator:
+                spec = type("S", (), {"name": "Integrator"})()
+
+                @staticmethod
+                def nudge(text):
+                    delivered.append(text)
+                    return True
+            view = lanes.LaneView(uid=uid, branch=lane_x["branch"],
+                                  root=lane_x["root"], ahead=1, done="7" * 40)
+            win._store_audit = lambda line: None
+            win._type_ship(_Integrator, [(x, view)])
+            check("grok lane: the ship request says a Grok agent wrote the "
+                  "lane and asks for the Opus pass",
+                  delivered and f"{lane_x['branch']} at {'7' * 12} (written "
+                  "by a Grok agent)" in delivered[0]
+                  and "A lane written by a Grok agent also needs a clean "
+                  "Claude Opus 5.5 review" in delivered[0]
+                  and coordination.opus_review_command("origin/main")
+                  in delivered[0], delivered)
+
+            win.manager.clear_agent_lane(ws.id, x.id)
+            check("grok lane: an agent that leaves its lane loses its rules",
+                  x.spec.system_prompt == ""
+                  and x.spec.extra_dirs == [ws.board.dir],
+                  x.spec.system_prompt[:80])
     finally:
         win.close()
         app.processEvents()

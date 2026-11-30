@@ -35,7 +35,7 @@ FOLDER_RECHECK_S = 3.0
 # The providers whose CLI resumes a pinned conversation id, so an agent of
 # theirs can be stopped to save memory and brought back exactly (see
 # TerminalAgent.can_sleep).
-SLEEP_PROVIDERS = ("claude", "gemini", "openai")
+SLEEP_PROVIDERS = ("claude", "gemini", "openai", "grok")
 
 
 class AgentStatus(Enum):
@@ -1133,9 +1133,14 @@ class TerminalAgent(QObject):
         self._drop_pending_submits()
         self._cancel_reflow()
         # first, because it can turn this launch into a fresh one. Grok's is
-        # not gated on the restore flag: every Grok resume is folder-wide.
-        if self.spec.provider == "grok" and self.spec.resume:
+        # not gated on the restore flag: a Grok card with no pin of its own
+        # resumes the folder's newest conversation (--continue).
+        if (self.spec.provider == "grok" and self.spec.resume
+                and not self.spec.session_id):
             self._guard_grok_folder_resume()
+        if (self.spec.provider == "grok" and self.spec.resume
+                and self.spec.session_id and self._verify_resume_target):
+            self._recover_missing_grok_target()
         if (self.spec.provider in ("claude", "gemini") and self.spec.resume
                 and self._verify_resume_target):
             self._recover_missing_resume_target()
@@ -1149,7 +1154,8 @@ class TerminalAgent(QObject):
         # a NON-resume start is a new conversation, so it gets a new pinned
         # identity (rotating also avoids --session-id colliding with an
         # existing transcript); a resume keeps its pin
-        if self.spec.provider in ("claude", "gemini") and not self.spec.resume:
+        if (self.spec.provider in ("claude", "gemini", "grok")
+                and not self.spec.resume):
             self.spec.session_id = str(uuid.uuid4())
         elif self.spec.provider == "openai" and not self.spec.resume:
             # Codex creates its thread id itself; let the rollout poll bind the
@@ -1236,18 +1242,35 @@ class TerminalAgent(QObject):
         except Exception:
             return []
 
+    def _recover_missing_grok_target(self) -> None:
+        """Before a restore-resume of a pinned Grok card, make sure grok
+        wrote that conversation: one closed before its first frame holds a
+        pin no session folder has, and `--resume` could not open it. Such a
+        card starts fresh (start() mints the new pin); it is never moved
+        onto another conversation."""
+        if transcripts.grok_session_exists(self.spec.session_id):
+            return
+        self.notice("[no saved conversation found for this agent; "
+                    "starting fresh]")
+        self.spec.resume = False
+        self.begin_fresh_screen()
+
     def _guard_grok_folder_resume(self) -> None:
-        """Grok has no per-card pin: `--continue` opens the folder's most
-        recent conversation, so two Grok cards in one folder would both
-        reopen it (two agents on one conversation once truncated a Claude
-        transcript). Only the first Grok card of a folder to start during
-        this run resumes; a later one, or one whose folder-mate is running,
-        starts fresh."""
+        """A Grok card saved before Grok cards were pinned has no id of its
+        own, so it resumes with `--continue`, the folder's most recent
+        conversation. Two such cards in one folder would both reopen it (two
+        agents on one conversation once truncated a Claude transcript), and
+        a pinned folder-mate's conversation may be the newest. Only the
+        first unpinned Grok card of a folder to start during this run
+        resumes, and only while no folder-mate is running, has run, or
+        holds a pin; otherwise it starts fresh. Its live id is pinned once
+        it runs (WorkspaceManager.sync_live_sessions)."""
         mates = self._mates()
         if not mates:
             return
         taken = [m for m in mates
-                 if m.is_running() or getattr(m, "_started_this_run", False)]
+                 if m.is_running() or getattr(m, "_started_this_run", False)
+                 or m.spec.session_id]
         if self.audit is not None:
             try:
                 self.audit(f"GROK-SHARED-FOLDER agent={self.spec.name!r} "
@@ -1280,9 +1303,8 @@ class TerminalAgent(QObject):
     def can_sleep(self) -> bool:
         """Would a later start bring this exact conversation back? Only for
         a CLI that resumes a pinned id: Claude (--resume), Antigravity
-        (--conversation) and Codex (resume <id>). Grok only has the folder's
-        newest session and a shell has nothing to resume, so they never
-        sleep."""
+        (--conversation), Codex (resume <id>) and Grok (--resume). A shell
+        has nothing to resume, so it never sleeps."""
         return (self.is_pty and bool(self.spec.session_id)
                 and self.spec.provider in SLEEP_PROVIDERS)
 
@@ -1454,7 +1476,8 @@ class TerminalAgent(QObject):
         # and a Claude one `--resume` of the id minted below
         self.spec.resume = False
         self._verify_resume_target = False
-        if self.spec.provider in ("claude", "gemini"):  # deliberate fresh session
+        # deliberate fresh session
+        if self.spec.provider in ("claude", "gemini", "grok"):
             self.spec.session_id = str(uuid.uuid4())
         elif self.spec.provider == "openai":
             self.spec.session_id = ""  # Codex chooses its own new thread id
@@ -2317,6 +2340,15 @@ class TerminalAgent(QObject):
         if spec.provider == "openai" and not self._live_effort:
             _, configured_effort = transcripts.codex_user_defaults()
             self._live_effort = configured_effort.strip()
+        if spec.provider == "grok":
+            # grok writes nothing until its first frame: what a new
+            # conversation starts on, as grok's own settings say
+            default_model, default_effort, mode = (
+                transcripts.grok_user_defaults())
+            if not self._live_effort and not (spec.model or "").strip():
+                self._live_effort = default_effort
+            if not self._live_mode:
+                self._live_mode = mode
 
     def _reset_to_launch_defaults(self) -> None:
         """Drop what the old conversation left on this agent, so a restart
@@ -2342,7 +2374,8 @@ class TerminalAgent(QObject):
         """The model label to show before the transcript has said anything.
         Claude agents launched on "Default" pass no --model, so the CLI falls
         back to the user's own saved setting: read that rather than show
-        nothing. Gemini agents do the same from ~/.gemini/antigravity-cli/settings.json.
+        nothing. Gemini agents do the same from ~/.gemini/antigravity-cli/settings.json,
+        Grok agents from grok's settings and model catalog under ~/.grok.
         Other providers show spec.model verbatim."""
         chosen = (self.spec.model or "").strip()
         if self.spec.provider == "claude":
@@ -2357,6 +2390,9 @@ class TerminalAgent(QObject):
         if self.spec.provider == "openai":
             raw = chosen or transcripts.codex_user_defaults()[0]
             return transcripts.codex_model_display(raw)
+        if self.spec.provider == "grok":
+            raw = chosen or transcripts.grok_user_defaults()[0]
+            return transcripts.grok_model_display(raw)
         return chosen
 
     def set_live_model(self, model: str, effort: str, mode: str = "") -> None:
@@ -2400,6 +2436,12 @@ class TerminalAgent(QObject):
             return providers.gemini_permission_mode_display(self._live_mode)
         if self.spec.provider == "openai":
             return self._live_mode
+        if self.spec.provider == "grok":
+            # only auto-approve is worth a word: grok's ask-each-time is
+            # its plain state, as "default" names it in its events
+            return (self._live_mode
+                    if self._live_mode == transcripts.GROK_AUTO_APPROVE
+                    else "")
         return ""
 
     def model_badge(self) -> str:

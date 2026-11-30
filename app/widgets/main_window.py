@@ -121,16 +121,19 @@ SLEEP_TICK_MS = 60_000
 # the same tick to follow agent activity and to notice the machine waking.
 USAGE_TICK_MS = 20000
 # The agent kinds the New Agent dialog and Ctrl+Shift+T may give a lane.
-# A Codex or Gemini lane has no AI Hive hooks (overlap notices, the Stop
-# reminder): it gets its lane instructions and the Opus review step through
-# coordination.codex_lane_text or gemini_lane_text.
-LANE_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI)
+# A Codex, Gemini or Grok lane has no AI Hive hooks (overlap notices, the
+# Stop reminder): it gets its lane instructions and the Opus review step
+# through coordination.codex_lane_text, gemini_lane_text or grok_lane_text.
+LANE_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI,
+              AgentKind.GROK)
 # The kinds Restart in own lane is offered on. Codex isn't, yet: its move
 # into a lane has not been tried against a live codex.
-ADOPT_KINDS = (AgentKind.CLAUDE, AgentKind.GEMINI)
+# A Grok agent moves like a Claude one: Restart in own lane clears its
+# pinned id, and the start in the lane mints a new one (--session-id).
+ADOPT_KINDS = (AgentKind.CLAUDE, AgentKind.GEMINI, AgentKind.GROK)
 # Lane authors whose work Claude Opus 5.5 reviews, by provider, as the ship
 # request names them
-OPUS_LANE_AUTHORS = {"openai": "Codex", "gemini": "Gemini"}
+OPUS_LANE_AUTHORS = {"openai": "Codex", "gemini": "Gemini", "grok": "Grok"}
 
 # The usage readouts the top bar can show, and the order they sit in. PER PILL
 # rather than per provider: each window (Claude 5h/7d, Gemini 5h/7d) is its own
@@ -2721,8 +2724,7 @@ class AddTerminalDialog(QDialog):
         else:
             cb.setText("Own lane (git worktree)")
             if self._kind() not in LANE_KINDS:
-                reason = ("Lanes are for Claude, Codex and Gemini agents "
-                          "for now.")
+                reason = "Lanes are for AI agents (Claude, Codex, Gemini, Grok)."
             elif resume_id:
                 reason = ("A past conversation from the workspace folder "
                           "resumes there, without a lane.")
@@ -7058,7 +7060,7 @@ class MainWindow(QMainWindow):
 
     def _type_ship(self, agent, done: list) -> None:
         """Type the ship request naming `done` into the integrator."""
-        # a Codex or Gemini lane gets the integrator's extra Opus pass
+        # a Codex, Gemini or Grok lane gets the integrator's extra Opus pass
         # (docs/agents/integration.md), so the request says which they are
         def author(a) -> str:
             return OPUS_LANE_AUTHORS.get(getattr(a.spec, "provider", ""), "")
@@ -7645,7 +7647,8 @@ class MainWindow(QMainWindow):
             f"working on it with Claude, pick its conversation under "
             f"Conversation in the New Agent dialog. With Codex, run codex "
             f"resume in that folder. With Gemini, resume its conversation "
-            f"with agy from that folder.")
+            f"with agy from that folder, and with Grok, with grok "
+            f"--resume from that folder.")
         keep = box.addButton("Keep", QMessageBox.ButtonRole.AcceptRole)
         open_btn = box.addButton("Open folder",
                                  QMessageBox.ButtonRole.ActionRole)

@@ -77,10 +77,11 @@ This file holds only the rules that protect user data or fail silently.
   after it merges the newest base and its own review comes back clean:
   GPT-6.2-Sol at high effort for a Claude lane
   (`session_hook.LANE_REVIEW_FLAGS`), Claude Opus 5.5 at high effort for a
-  Codex or Gemini lane (`coordination.opus_review_command`, read-only
+  Codex, Gemini or Grok lane (`coordination.opus_review_command`, read-only
   through `--tools`, `--setting-sources=` and `dontAsk`). A Gemini lane's
   instructions reach agy as the `AGENTS.md` of its own `--add-dir` folder
-  (`coordination.write_gemini_rules`): agy has no system-prompt flag. How an agent acts on a
+  (`coordination.write_gemini_rules`): agy has no system-prompt flag. A
+  Grok lane's go in one grok `--rules` argument (`coordination.grok_lane_text`). How an agent acts on a
   Sol review (the agent judges, Sol suggests) is written once, in
   `coordination.SOL_REVIEW_RULES`; docs point there. A Codex lane's
   instructions reach it as one `-c developer_instructions=` argument:
