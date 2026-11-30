@@ -1831,6 +1831,105 @@ def test_codex_usage_tracks_reported_windows():
             app.processEvents()
 
 
+def test_gemini_usage_tracks_reported_windows():
+    """Gemini pills and picker follow the account's reported limits (e.g.
+    weekly-only on Gemini Plus vs 5h + weekly on Gemini Pro), never showing
+    the weekly reading twice or offering an absent 5h tracker."""
+    import shutil
+    from PySide6.QtWidgets import QApplication
+
+    from app import gemini_usage as gu
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    now = time.time()
+
+    plus_out = (
+        "Gemini Models\tWeekly Limit Remaining\t70%\t2026-12-06T21:09:38Z\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+        "Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+    )
+    real_read, real_which = gu._read_usage, shutil.which
+    shutil.which = lambda name: "agy.exe"
+    gu._read_usage = lambda exe, t: plus_out
+    try:
+        parsed_plus = gu.fetch_cli()
+    finally:
+        gu._read_usage, shutil.which = real_read, real_which
+
+    check("gemini-plus: CLI with only Gemini weekly produces only seven_day",
+          parsed_plus is not None and len(parsed_plus.limits) == 1
+          and parsed_plus.limits[0].key == "seven_day"
+          and abs(parsed_plus.limits[0].percent - 30.0) < 0.01,
+          parsed_plus)
+
+    five = gu.GeminiLimit("five_hour", gu._LABELS["five_hour"], "5h", 18.0, now + 3600)
+    week = gu.GeminiLimit("seven_day", gu._LABELS["seven_day"], "7d", 23.0, now + 6 * 86400 + 9 * 3600)
+    weekly_only = gu.GeminiUsage(limits=(week,), fetched_at=now)
+    pro = gu.GeminiUsage(limits=(five, week), fetched_at=now)
+
+    check("gemini-plus: five_hour() never falls back to weekly()",
+          gu.five_hour(weekly_only) is None
+          and gu.weekly(weekly_only) == week
+          and gu.five_hour(pro) == five)
+
+    with tempfile.TemporaryDirectory(prefix="ai-hive-gemini-usage-") as tmp:
+        win = create_main_window(SessionStore(path=Path(tmp) / "s.json"))
+        try:
+            win.resize(2400, 900)
+            win.show()
+            bar = win.top_bar
+            g5, g7 = bar.gemini_badge, bar.gemini_weekly_badge
+
+            def gemini_actions():
+                return {a.text(): a for a in bar.build_tracker_menu().actions()
+                        if a.text().startswith("Gemini ")}
+
+            bar.mark_usage_loading()
+            check("gemini usage: startup shows both Gemini placeholders",
+                  g5.isVisible() and g7.isVisible()
+                  and list(gemini_actions()) == ["Gemini 5 hour usage",
+                                                 "Gemini weekly usage"])
+
+            win._on_gemini_usage_ready(weekly_only)
+            check("gemini usage: weekly-only account shows only the weekly pill and option",
+                  not g5.isVisible() and g7.isVisible()
+                  and g7._text.startswith("7d Gemini 23% used")
+                  and list(gemini_actions()) == ["Gemini weekly usage"])
+
+            g7.close_btn.click()
+            check("gemini usage: closing the only reported Gemini pill stops polling",
+                  not g7.isVisible()
+                  and not gemini_actions()["Gemini weekly usage"].isChecked()
+                  and win._usage_trackers["gemini_five_hour"]
+                  and not win._usage_pollers["gemini"].wanted())
+
+            gemini_actions()["Gemini weekly usage"].trigger()
+            win._on_gemini_usage_ready(weekly_only)
+            win._on_gemini_usage_ready(gu.GeminiUsage(error="no-data"))
+            check("gemini usage: a failed poll preserves the weekly pill and keeps 5h hidden",
+                  not g5.isVisible() and g7.isVisible()
+                  and g7._text.startswith("7d Gemini 23% used")
+                  and list(gemini_actions()) == ["Gemini weekly usage"])
+
+            win._on_gemini_usage_ready(pro)
+            check("gemini usage: Pro adds the 5h pill and menu option on the next reading",
+                  g5.isVisible() and g7.isVisible()
+                  and g5._text.startswith("5h Gemini 18% used")
+                  and g7._text.startswith("7d Gemini 23% used")
+                  and list(gemini_actions()) == ["Gemini 5 hour usage",
+                                                 "Gemini weekly usage"])
+
+            win._on_gemini_usage_ready(weekly_only)
+            check("gemini usage: returning to weekly-only hides the 5h pill and option again",
+                  not g5.isVisible() and g7.isVisible()
+                  and list(gemini_actions()) == ["Gemini weekly usage"])
+        finally:
+            win.close()
+            app.processEvents()
+
+
 def test_codex_summary_reads_first_real_prompt():
     """A Codex card's summary is the conversation's first real user prompt,
     even after the rollout grows past the tail window the live usage is read

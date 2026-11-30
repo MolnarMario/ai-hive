@@ -137,11 +137,26 @@ def headline(usage: GeminiUsage | None) -> GeminiLimit | None:
     return max(usage.limits, key=lambda l: l.percent)
 
 
+def five_hour(usage: GeminiUsage | None) -> GeminiLimit | None:
+    """The 5-hour session window, specifically.
+
+    Unlike `headline`, this never falls back to a different window: the 5h
+    and 7d pills are separate readouts, and a fallback would let one
+    silently show the other's number.
+    """
+    if usage is None or not usage.limits:
+        return None
+    return next((l for l in usage.limits if l.key == "five_hour"), None)
+
+
 def weekly(usage: GeminiUsage | None) -> GeminiLimit | None:
     """Return the weekly limit window (e.g. seven_day, seven_day_pro, seven_day_flash)."""
     if usage is None or not usage.limits:
         return None
-    return next((l for l in usage.limits if l.key.startswith("seven_day")), None)
+    weeklies = [l for l in usage.limits if l.key.startswith("seven_day")]
+    if not weeklies:
+        return None
+    return max(weeklies, key=lambda l: l.percent)
 
 
 #: Suppresses `agy`'s background auto-updater for one subprocess. That updater
