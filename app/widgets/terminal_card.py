@@ -1935,7 +1935,10 @@ class TerminalCard(QFrame):
             if effort:
                 tip += f"\nEffort: {effort}"
             mode = self.agent.permission_mode_label()
-            if mode:
+            if mode and self.agent.spec.provider == "grok":
+                # grok keeps the toggle itself; AI Hive saves no mode for it
+                tip += f"\nPermission mode: {mode}"
+            elif mode:
                 tip += (f"\nPermission mode: {mode}"
                         "\nKept for the next launch, so this agent reopens"
                         " in the same mode")
@@ -1946,6 +1949,9 @@ class TerminalCard(QFrame):
             provider = self.agent.spec.provider
             if provider == "openai":
                 tip += "\nFollows the model and reasoning level used in Codex turns"
+            elif provider == "grok":
+                tip += ("\nFollows /model and the auto-approve toggle in "
+                        "this terminal")
             else:
                 tip += "\nFollows /model, /effort and Shift+Tab in this terminal"
             self.model_label.setToolTip(tip)

@@ -2001,6 +2001,280 @@ def codex_model_display(raw: str) -> str:
     return token
 
 
+# ---- Grok (xAI CLI) --------------------------------------------------------
+# grok 1.0.92 keeps one folder per conversation under
+# ~/.grok/sessions/<url-quoted cwd>/<session id>/. summary.json carries the
+# title, the current model and reasoning effort; signals.json the context
+# window in use (contextTokensUsed of contextWindowTokens); events.jsonl a
+# `yolo_toggled` row per auto-approve toggle and the state at each
+# `turn_started`; ~/.grok/active_sessions.json maps each live grok process
+# id to the session it is on. All verified against real sessions.
+GROK_AUTO_APPROVE = "auto-approve"
+_GROK_ID_RE = re.compile(r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+# session id -> its folder, found once by a scan of every cwd folder
+_GROK_DIRS: dict[str, str] = {}
+# session id -> monotonic time a scan last found no folder for it: before
+# its first frame grok may not have made one, and the scan runs on the GUI
+# thread, so it is not repeated on every poll
+_GROK_MISSES: dict[str, float] = {}
+_GROK_MISS_S = 5.0
+# path -> (mtime_ns, size, parsed JSON) for the small files read per poll
+_GROK_JSON_CACHE: dict[str, tuple[int, int, object]] = {}
+# events.jsonl path -> (mtime_ns, size, mode) from its tail
+_GROK_MODE_CACHE: dict[str, tuple[int, int, str]] = {}
+_GROK_EVENTS_TAIL_BYTES = 65536
+
+
+def grok_home() -> str:
+    """Grok's local state directory (GROK_HOME or ~/.grok)."""
+    return os.path.expandvars(os.path.expanduser(
+        os.environ.get("GROK_HOME") or "~/.grok"))
+
+
+def is_grok_session_id(value: str) -> bool:
+    """A UUID, the only shape grok's -s/--resume treat as an id (anything
+    else is matched as a title), and never a path."""
+    return isinstance(value, str) and bool(_GROK_ID_RE.match(value))
+
+
+def grok_session_dir(session_id: str) -> str:
+    """The folder holding one Grok conversation, "" when there is none
+    (yet). Found by its id, which is unique across cwd folders, so the
+    folder-name quoting never has to be reproduced."""
+    if not is_grok_session_id(session_id):
+        return ""
+    cached = _GROK_DIRS.get(session_id)
+    if cached and os.path.isdir(cached):
+        return cached
+    _GROK_DIRS.pop(session_id, None)
+    import time
+    missed = _GROK_MISSES.get(session_id)
+    if missed is not None and time.monotonic() - missed < _GROK_MISS_S:
+        return ""
+    root = os.path.join(grok_home(), "sessions")
+    try:
+        with os.scandir(root) as it:
+            folders = [e.path for e in it if e.is_dir()]
+    except OSError:
+        folders = []
+    for folder in folders:
+        path = os.path.join(folder, session_id)
+        if os.path.isdir(path):
+            _GROK_DIRS[session_id] = path
+            _GROK_MISSES.pop(session_id, None)
+            return path
+    _GROK_MISSES[session_id] = time.monotonic()
+    return ""
+
+
+def grok_session_exists(session_id: str) -> bool:
+    """Has grok written this conversation, so `--resume <id>` can open it?"""
+    folder = grok_session_dir(session_id)
+    return bool(folder) and os.path.isfile(os.path.join(folder,
+                                                        "summary.json"))
+
+
+def _grok_json(path: str):
+    """`path` parsed as JSON, cached by (mtime, size); None when missing or
+    unreadable. A file grok is rewriting at this moment keeps the last good
+    parse."""
+    cached = _GROK_JSON_CACHE.get(path)
+    try:
+        st = os.stat(path)
+        stamp = (st.st_mtime_ns, st.st_size)
+        if cached and cached[:2] == stamp:
+            return cached[2]
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+        _GROK_JSON_CACHE[path] = (*stamp, data)
+        return data
+    except FileNotFoundError:
+        _GROK_JSON_CACHE.pop(path, None)
+        return None
+    except (OSError, ValueError):
+        return cached[2] if cached else None
+
+
+def _grok_mode_in(lines) -> str:
+    """The newest auto-approve state among `lines` of events.jsonl, ""
+    when none of them records one."""
+    for line in reversed(lines):
+        if '"yolo' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") == "yolo_toggled":
+            on = row.get("enabled")
+        elif row.get("type") == "turn_started":
+            on = row.get("yolo_mode")
+        else:
+            continue
+        if isinstance(on, bool):
+            return GROK_AUTO_APPROVE if on else "default"
+    return ""
+
+
+def _grok_mode(path: str) -> str:
+    """GROK_AUTO_APPROVE or "default", the newest auto-approve state in
+    events.jsonl, "" when the file records none (the caller then keeps what
+    it showed before).
+
+    A turn writes a phase_changed row per streamed chunk, so the newest
+    mode record can sit hundreds of KB above the end (measured: about 4300
+    rows in one turn). A first read scans back in chunks until it finds
+    one; after that only what grok appended is read, and the mode carries
+    over when the new rows hold none."""
+    cached = _GROK_MODE_CACHE.get(path)
+    try:
+        st = os.stat(path)
+        stamp = (st.st_mtime_ns, st.st_size)
+        if cached and cached[:2] == stamp:
+            return cached[2]
+        # only whole rows are read: one grok is still writing ends without
+        # its newline, and is read whole on a later poll from `done`
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            if cached and 0 < cached[3] <= size:
+                # appended since the last read
+                fh.seek(cached[3])
+                data = fh.read(size - cached[3])
+                done = cached[3] + data.rfind(b"\n") + 1
+                mode = (_grok_mode_in(data[:done - cached[3]]
+                                      .decode("utf-8", "replace")
+                                      .splitlines()) or cached[2])
+            else:
+                mode, end, done, carry = "", size, -1, b""
+                while end > 0 and not mode:
+                    start = max(0, end - _GROK_EVENTS_TAIL_BYTES)
+                    fh.seek(start)
+                    data = fh.read(end - start) + carry
+                    if done < 0:            # the newest chunk: drop a row
+                        last = data.rfind(b"\n") + 1     # still being written
+                        if last or not start:
+                            done = start + last
+                            data = data[:last]
+                    # its head belongs to the row the next chunk back ends
+                    # with: carried over to it
+                    carry = b""
+                    if start:
+                        cut = data.find(b"\n") + 1
+                        if cut:
+                            carry, data = data[:cut], data[cut:]
+                        else:               # one row longer than a chunk
+                            carry, data = data, b""
+                    mode = _grok_mode_in(data.decode("utf-8", "replace")
+                                         .splitlines())
+                    end = start
+                done = max(done, 0)
+        _GROK_MODE_CACHE[path] = (*stamp, mode, done)
+        return mode
+    except OSError:
+        return cached[2] if cached else ""
+
+
+def grok_model_display(raw: str) -> str:
+    """A Grok model id as its menu names it ("grok-4.7" -> "Grok 4.7"), from
+    grok's own model catalog, else the id as it is."""
+    token = (raw or "").strip()
+    if not token:
+        return ""
+    cache = _grok_json(os.path.join(grok_home(), "models_cache.json"))
+    models = cache.get("models") if isinstance(cache, dict) else None
+    entry = models.get(token) if isinstance(models, dict) else None
+    info = entry.get("info") if isinstance(entry, dict) else None
+    name = info.get("name") if isinstance(info, dict) else None
+    return name.strip() if isinstance(name, str) and name.strip() else token
+
+
+def grok_user_defaults() -> tuple[str, str, str]:
+    """(model id, reasoning effort, mode) a new Grok conversation starts
+    on: the default model grok's settings name, that model's default effort
+    from its catalog, and GROK_AUTO_APPROVE when the user left auto-approve
+    on (grok writes the toggle to config.toml). Blanks for what is unknown."""
+    home = grok_home()
+    model = ""
+    settings = _grok_json(os.path.join(home, "settings_cache.json"))
+    payload = settings.get("payload") if isinstance(settings, dict) else None
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            payload = None
+    inner = payload.get("settings") if isinstance(payload, dict) else None
+    if isinstance(inner, dict) and isinstance(inner.get("default_model"), str):
+        model = inner["default_model"].strip()
+    effort = ""
+    cache = _grok_json(os.path.join(home, "models_cache.json"))
+    models = cache.get("models") if isinstance(cache, dict) else None
+    entry = models.get(model) if model and isinstance(models, dict) else None
+    info = entry.get("info") if isinstance(entry, dict) else None
+    if isinstance(info, dict) and isinstance(info.get("reasoning_effort"), str):
+        effort = info["reasoning_effort"].strip()
+    mode = ""
+    try:
+        import tomllib
+        with open(os.path.join(home, "config.toml"), "rb") as f:
+            ui = tomllib.load(f).get("ui")
+        if isinstance(ui, dict) and (ui.get("permission_mode")
+                                     == "always-approve"
+                                     or ui.get("yolo") is True):
+            mode = GROK_AUTO_APPROVE
+    except (OSError, ValueError, ImportError):
+        pass
+    return model, effort, mode
+
+
+def latest_grok_state(session_id: str) -> tuple[str, str, str, str, int, int]:
+    """(title, model, effort, mode, context used, context window) of one
+    Grok conversation, blanks and zeros for what it has not written yet.
+    Every file is cached by (mtime, size), so a quiet session costs stats."""
+    folder = grok_session_dir(session_id)
+    if not folder:
+        return ("", "", "", "", 0, 0)
+    summary = _grok_json(os.path.join(folder, "summary.json"))
+    summary = summary if isinstance(summary, dict) else {}
+
+    def text(key: str) -> str:
+        value = summary.get(key)
+        return " ".join(value.split()) if isinstance(value, str) else ""
+    title = _codex_summary_line(text("session_summary")
+                                or text("generated_title"))
+    model = grok_model_display(text("current_model_id"))
+    effort = text("reasoning_effort")
+    mode = _grok_mode(os.path.join(folder, "events.jsonl"))
+    signals = _grok_json(os.path.join(folder, "signals.json"))
+    signals = signals if isinstance(signals, dict) else {}
+
+    def count(src: dict, key: str) -> int:
+        value = src.get(key)
+        return int(value) if isinstance(value, (int, float)) and value > 0 else 0
+    used = count(signals, "contextTokensUsed")
+    window = (count(signals, "contextWindowTokens")
+              or count(summary, "context_window"))
+    return (title, model, effort, mode, used, window)
+
+
+def grok_live_session(pid: int) -> str:
+    """The session id the grok process `pid` is on, per grok's own
+    active_sessions.json, "" when it lists none for that process. Follows a
+    /new or /load inside the TUI, and pins a card that launched without
+    an id."""
+    if not pid:
+        return ""
+    rows = _grok_json(os.path.join(grok_home(), "active_sessions.json"))
+    if not isinstance(rows, list):
+        return ""
+    for row in rows:
+        if (isinstance(row, dict) and row.get("pid") == pid
+                and is_grok_session_id(row.get("session_id"))):
+            return row["session_id"]
+    return ""
+
+
 def _parse_set_model(content: str) -> tuple[str, str]:
     """(model, effort) announced by a `/model` pick; ("", "") if this isn't one.
     The bold run around the name is the precise delimiter; the plain-text form

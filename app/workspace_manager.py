@@ -82,10 +82,12 @@ def _event_ts(rec: dict) -> float:
 def _cli_folder(spec, cwd: str | None = None) -> str:
     """The folder the agent's CLI works in: its cwd (`cwd` overrides the
     spec's), or for Grok the last `--cwd` among its arguments (custom command
-    and extra args included), taken relative to the cwd."""
+    and extra args included), taken relative to the cwd. A laned card's
+    --cwd is dropped at launch (AgentSpec.effective_args), so it counts
+    only off a lane."""
     base = spec.cwd if cwd is None else cwd
     folder = base
-    if spec.provider == "grok":
+    if spec.provider == "grok" and not spec.lane:
         args = list(spec.args or [])
         for i, arg in enumerate(args):
             if arg == "--cwd" and i + 1 < len(args):
@@ -905,7 +907,8 @@ class WorkspaceManager(QObject):
                 and key in _mate_folders(a)]
 
     def refresh_ai_titles(self) -> None:
-        """Refresh conversation titles and live Claude/Gemini context usage.
+        """Refresh conversation titles and live Claude/Gemini/Grok context
+        usage.
 
         Running Codex agents get both from refresh_model_effort, which also
         finds their thread id. Stopped cards can read their saved thread name
@@ -936,6 +939,13 @@ class WorkspaceManager(QObject):
                     title = transcripts.latest_codex_title(spec.session_id)
                     if title:
                         a.set_ai_title(title)
+                elif spec.provider == "grok":
+                    title, _m, _e, _mode, used, window = (
+                        transcripts.latest_grok_state(spec.session_id))
+                    if title:
+                        a.set_ai_title(title)
+                    if a.is_running() and used and window:
+                        a.set_token_usage(used, window)
 
     def refresh_model_effort(self) -> None:
         """Pull each running Claude/Gemini agent's CURRENT model, effort and permission
@@ -989,6 +999,16 @@ class WorkspaceManager(QObject):
                         a.set_live_model(model, effort, mode)
                     if summary:
                         a.set_ai_title(summary)
+                    if used and window:
+                        a.set_token_usage(used, window)
+                elif spec.provider == "grok":
+                    # grok rewrites summary.json as the model, effort or
+                    # title moves (/model), events.jsonl on an auto-approve
+                    # toggle, signals.json after each model call
+                    _t, model, effort, mode, used, window = (
+                        transcripts.latest_grok_state(spec.session_id))
+                    if model or effort or mode:
+                        a.set_live_model(model, effort, mode)
                     if used and window:
                         a.set_token_usage(used, window)
         if changed:
@@ -1060,6 +1080,8 @@ class WorkspaceManager(QObject):
                 a.spec.session_id = live_sid
                 a.note_conversation_replaced()
 
+        changed += self._sync_grok_sessions()
+
         running = [a for a in self.all_agents()
                    if a.spec.provider == "claude" and a.is_running()
                    and a.spec.session_id]
@@ -1128,6 +1150,45 @@ class WorkspaceManager(QObject):
             self.dirty.emit()
         return changed
 
+    def _sync_grok_sessions(self) -> list:
+        """Repin each running Grok card to the session its own grok process
+        is on, as grok's active_sessions.json lists it by process id: a
+        /new or /load inside the TUI moves it, and a card saved before Grok
+        was pinned gets its id here. Matched by the child's own pid, so a
+        folder-mate can never hand a card its conversation. Skipped while a
+        Restart's new child has not started, since the outgoing grok still
+        lists the old id; never onto another Grok card's pin, in any folder
+        (grok ids are unique across folders, and a --cwd can make two cards
+        folder-mates whatever their cwd says)."""
+        changed = []
+        grok = [a for a in self.all_agents() if a.spec.provider == "grok"]
+        for a in grok:
+            if not a.is_running():
+                continue
+            if a._session_started > a._run_started_at:
+                continue
+            try:
+                pid = a.worker.pid() or 0
+            except Exception:
+                pid = 0
+            live = transcripts.grok_live_session(pid)
+            if (not live or live == a.spec.session_id
+                    or any(o is not a and o.spec.session_id == live
+                           for o in grok)):
+                continue
+            old = a.spec.session_id
+            changed.append((a.id, old, live))
+            a.spec.session_id = live
+            if old:
+                # another conversation is on screen now: the old one's
+                # milestones, scrollback, title and context go with it
+                # (the poll ignores a blank reading, so a new chat with
+                # no title yet would keep showing the old one's)
+                a.note_conversation_replaced()
+                a.set_ai_title("")
+                a.set_token_usage(0, 0)
+        return changed
+
     @staticmethod
     def _live_record_current(agent: TerminalAgent, rec: dict) -> bool:
         """Does this SessionStart record describe the agent's CURRENT child?
@@ -1154,7 +1215,8 @@ class WorkspaceManager(QObject):
         awareness) via --add-dir; Claude additionally gets the board etiquette
         appended to its system prompt (agy has no system-prompt flag — Gemini
         agents rely on the project's context files to mention the board; a
-        laned one gets its lane rules as an added folder's AGENTS.md)."""
+        laned one gets its lane rules as an added folder's AGENTS.md). A
+        laned Grok agent gets its lane rules through grok's --rules."""
         if agent.spec.provider == "openai":
             # a laned Codex agent gets its lane instructions with the Opus
             # review step (coordination.codex_lane_text); one without a lane
@@ -1170,7 +1232,8 @@ class WorkspaceManager(QObject):
                     ws.name, agent.spec.name, ws.board.path,
                     lane=agent.spec.lane, aware=True, provider="openai")
             return
-        if agent.spec.provider not in ("claude", "gemini") or ws.board is None:
+        if (agent.spec.provider not in ("claude", "gemini", "grok")
+                or ws.board is None):
             return
         # project folder missing or read-only: ensure() never creates it, or
         # a renamed or unmounted folder would come back empty and pass for it
@@ -1178,6 +1241,12 @@ class WorkspaceManager(QObject):
         # and asking again per agent costs a timeout each on a dead share
         if not folder_ok or not ws.board.ensure():
             self._coordination_pending.add(agent.id)    # retried at start
+            if agent.spec.provider == "grok":
+                # like a Claude lane's below: the rules only name the
+                # roster's path, so the lane keeps them while the board waits
+                agent.spec.system_prompt = coordination.system_prompt_text(
+                    ws.name, agent.spec.name, ws.board.path,
+                    lane=agent.spec.lane, aware=True, provider="grok")
             if agent.spec.provider == "claude" and agent.spec.lane:
                 # the lane's rules (review, "Task done") only name the
                 # roster's path: a lane whose workspace folder is away must
@@ -1206,6 +1275,15 @@ class WorkspaceManager(QObject):
                 self._coordination_pending.add(agent.id)
                 self._audit(f"GEMINI-RULES-FAIL agent={agent.spec.name!r}: "
                             f"its lane rules could not be written")
+        if agent.spec.provider == "grok":
+            # a laned Grok agent's lane rules (coordination.grok_lane_text)
+            # go in grok's --rules; one without a lane gets none, as before.
+            # No board folder: grok takes no --add-dir (effective_args), and
+            # the rules name the roster by its path
+            agent.spec.extra_dirs = []
+            agent.spec.system_prompt = coordination.system_prompt_text(
+                ws.name, agent.spec.name, ws.board.path,
+                lane=agent.spec.lane, aware=True, provider="grok")
         if agent.spec.provider == "claude":
             # every Claude agent gets the peer-etiquette prompt: read the board
             # before starting work, and log_activity as it goes. A laned
@@ -1253,7 +1331,7 @@ class WorkspaceManager(QObject):
         board = ws.board
         if board is not None and folder_ok and (
                 os.path.isfile(board.path)
-                or any(a.spec.provider in ("claude", "gemini")
+                or any(a.spec.provider in ("claude", "gemini", "grok")
                        for a in ws.agents)):
             try:
                 board.update_roster([a.roster_row() for a in ws.agents])

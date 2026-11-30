@@ -355,6 +355,13 @@ PROVIDER_INK_ON_LIGHT: dict[str, str] = {
 }
 
 
+# Grok's pill only. The model chip stays on the default gold rule: this orchid
+# is for the top bar, where it has to stay apart from Claude terracotta,
+# Gemini blue and the GPT title ink, on vellum as well as on the dark bars.
+GROK_PILL_INK = "#e4b3f5"
+GROK_PILL_INK_ON_LIGHT = "#6e2a78"
+
+
 def usage_pill_ink(provider: str) -> str | None:
     """The resting colour of a provider's top-bar usage pill, or None for a
     provider with no ink (the pill then keeps its generic colour).
@@ -363,10 +370,13 @@ def usage_pill_ink(provider: str) -> str | None:
     app, so its pill wears the running-head's title ink (CARDHEAD_FG, the
     near-white agent name on the dark skins). On a light skin that ink is
     written for an ultramarine running-head and vanishes on the vellum bar,
-    so the pill falls back to the chrome's body ink there."""
+    so the pill falls back to the chrome's body ink there. Grok wears its
+    own orchid, darker on a light bar."""
     light = bool(getattr(ACTIVE_THEME, "light", False))
     if provider == "codex":
         return Palette.TEXT if light else Palette.CARDHEAD_FG
+    if provider == "grok":
+        return GROK_PILL_INK_ON_LIGHT if light else GROK_PILL_INK
     return (PROVIDER_INK_ON_LIGHT if light else PROVIDER_INK).get(provider)
 
 

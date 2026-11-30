@@ -5558,3 +5558,332 @@ def test_sleep_at_launch():
         win._close_agent(ws.id, a.id)
     win.close(); pump(120)
     shutil.rmtree(tmp, ignore_errors=True)
+
+def _grok_fixture(sid: str, cwd: str, summary: dict | None = None,
+                  signals: dict | None = None, events: list | None = None):
+    """A Grok session the way grok 1.0.92 writes it, under the sandbox's
+    ~/.grok: sessions/<quoted cwd>/<sid>/ with summary.json, signals.json
+    and events.jsonl, plus the model catalog. Returns the session folder."""
+    import json
+    import urllib.parse
+    from app import transcripts
+
+    home = Path(transcripts.grok_home())
+    folder = home / "sessions" / urllib.parse.quote(cwd, safe="") / sid
+    folder.mkdir(parents=True, exist_ok=True)
+    (home / "models_cache.json").write_text(json.dumps({"models": {
+        "grok-4.7": {"info": {"id": "grok-4.7", "name": "Grok 4.7",
+                              "reasoning_effort": "high"}},
+        "grok-4.6": {"info": {"id": "grok-4.6", "name": "Grok 4.6",
+                              "reasoning_effort": "medium"}}}}),
+        encoding="utf-8")
+    if summary is not None:
+        (folder / "summary.json").write_text(
+            json.dumps({"info": {"id": sid, "cwd": cwd}, **summary}),
+            encoding="utf-8")
+    if signals is not None:
+        (folder / "signals.json").write_text(json.dumps(signals),
+                                             encoding="utf-8")
+    if events is not None:
+        (folder / "events.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    return folder
+
+
+def _grok_forget_caches():
+    """The readers cache by path and (mtime, size); a test that rewrites a
+    file within one tick of the clock must not read the old parse."""
+    from app import transcripts
+    transcripts._GROK_DIRS.clear()
+    transcripts._GROK_MISSES.clear()
+    transcripts._GROK_JSON_CACHE.clear()
+    transcripts._GROK_MODE_CACHE.clear()
+
+
+def test_grok_cards_are_pinned():
+    """A Grok card owns one conversation like a Claude card (grok 1.0.92):
+    a fresh start mints an id and launches with --session-id, a restore
+    reopens it with --resume <id>, and a pin grok never wrote starts fresh
+    instead of failing. A card saved before pinning still resumes with
+    --continue, but never while a folder-mate holds a pin of its own, whose
+    conversation may be the folder's newest. Pinned cards may sleep."""
+    from PySide6.QtWidgets import QApplication
+    from app import transcripts
+    from app.process_worker import AgentKind, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    _grok_forget_caches()
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Grok pins", SCRATCH_CWD)
+    seen, notices = {}, []
+    a = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, "P1",
+                                           cwd=SCRATCH_CWD, pty=True),
+                         autostart=False)
+    _recording(a, seen, notices)
+    a.start()
+    sid = a.spec.session_id
+    check("grok-pin: a fresh start mints its own id",
+          transcripts.is_grok_session_id(sid), sid)
+    check("grok-pin: ...and launches grok with --session-id <id>",
+          seen["P1"][seen["P1"].index("--session-id") + 1] == sid
+          and "--continue" not in seen["P1"], seen["P1"])
+    check("grok-pin: a pinned card may sleep", a.can_sleep())
+
+    # restore of a conversation grok wrote: --resume <that id>
+    _grok_fixture(sid, SCRATCH_CWD, summary={"session_summary": "x"})
+    from app.process_worker import WorkerState
+    a.worker._set_state(WorkerState.DEAD)
+    a.spec.resume, a._verify_resume_target = True, True
+    seen.clear()
+    a.start()
+    check("grok-pin: a restore reopens its own conversation by id",
+          seen["P1"][seen["P1"].index("--resume") + 1] == sid
+          and a.spec.session_id == sid, seen["P1"])
+
+    # a pin grok never wrote (closed before its first frame) starts fresh
+    b = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, "P2",
+                                           cwd=SCRATCH_CWD, pty=True),
+                         autostart=False)
+    _recording(b, seen, notices)
+    ghost = "deadbeef-0000-4000-8000-000000000000"
+    b.spec.session_id = ghost
+    b.spec.resume, b._verify_resume_target = True, True
+    b.start()
+    check("grok-pin: a pin with no saved conversation starts fresh",
+          "--resume" not in seen["P2"] and b.spec.session_id != ghost
+          and seen["P2"][seen["P2"].index("--session-id") + 1]
+          == b.spec.session_id, seen["P2"])
+    check("grok-pin: ...and says so on its card",
+          any(n == "P2" and "no saved conversation" in t
+              for n, t in notices), notices)
+
+    # a card from before pinning, beside a pinned folder-mate that is not
+    # running: --continue could open the mate's conversation
+    a.worker._set_state(WorkerState.DEAD)
+    b.worker._set_state(WorkerState.DEAD)
+    old = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, "Legacy",
+                                             cwd=SCRATCH_CWD, pty=True),
+                           autostart=False)
+    _recording(old, seen, notices)
+    a._started_this_run = b._started_this_run = False
+    old.spec.resume, old._verify_resume_target = True, True
+    old.start()
+    check("grok-pin: an unpinned card beside a pinned folder-mate starts "
+          "fresh instead of --continue",
+          "--continue" not in seen["Legacy"]
+          and "--session-id" in seen["Legacy"], seen["Legacy"])
+
+    # Restart is a new conversation with a new id, never the old one
+    restarted = []
+    a.worker.restart = lambda: restarted.append(a.spec.effective_args())
+    before = a.spec.session_id
+    a.restart()
+    check("grok-pin: Restart mints a new id and declares it",
+          restarted and a.spec.session_id != before
+          and restarted[0][restarted[0].index("--session-id") + 1]
+          == a.spec.session_id, restarted)
+    _grok_forget_caches()
+
+
+def test_grok_header_follows_the_session():
+    """A Grok card's header shows what grok writes for its conversation:
+    the title from summary.json, the model by its catalog name with the
+    reasoning effort, auto-approve from events.jsonl, and the context in
+    use from signals.json. A new card shows grok's own defaults before
+    grok has written anything."""
+    import json
+    from PySide6.QtWidgets import QApplication
+    from app import transcripts
+    from app.process_worker import AgentKind, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    _grok_forget_caches()
+    home = Path(transcripts.grok_home())
+    home.mkdir(parents=True, exist_ok=True)
+    sid = "0a0a0a0a-1111-4222-8333-555555555555"
+    folder = _grok_fixture(
+        sid, SCRATCH_CWD,
+        summary={"session_summary": "Add Grok usage pills",
+                 "generated_title": "ignored", "current_model_id": "grok-4.7",
+                 "reasoning_effort": "high", "context_window": 500000},
+        signals={"contextTokensUsed": 246280, "contextWindowTokens": 500000},
+        events=[{"type": "turn_started", "yolo_mode": False},
+                {"type": "phase_changed", "phase": "streaming_text"},
+                {"type": "yolo_toggled", "enabled": True}])
+    (home / "settings_cache.json").write_text(json.dumps({"payload": json.dumps(
+        {"settings": {"default_model": "grok-4.6"}})}), encoding="utf-8")
+    (home / "config.toml").write_text('[ui]\npermission_mode = "default"\n',
+                                      encoding="utf-8")
+
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Grok header", SCRATCH_CWD)
+    fresh = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, "New",
+                                               cwd=SCRATCH_CWD, pty=True),
+                             autostart=False)
+    check("grok-header: a new card shows grok's default model and effort",
+          fresh.model_badge() == "Grok 4.6 · medium", fresh.model_badge())
+
+    a = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, "G",
+                                           cwd=SCRATCH_CWD, pty=True),
+                         autostart=False)
+    a.spec.session_id = sid
+    a.is_running = lambda: True
+    mgr.refresh_ai_titles()
+    mgr.refresh_model_effort()
+    check("grok-header: the title is grok's session summary",
+          a.summary() == "Add Grok usage pills", a.summary())
+    check("grok-header: model by its catalog name, effort and auto-approve",
+          a.model_badge() == "Grok 4.7 · high · auto-approve",
+          a.model_badge())
+    check("grok-header: the context badge reads signals.json",
+          a.token_badge() == "49% of 500K", a.token_badge())
+
+    # auto-approve switched off, and a /model change
+    (folder / "events.jsonl").write_text(
+        json.dumps({"type": "yolo_toggled", "enabled": False}) + "\n"
+        + json.dumps({"type": "turn_started", "yolo_mode": False}) + "\n",
+        encoding="utf-8")
+    summary = json.loads((folder / "summary.json").read_text("utf-8"))
+    summary.update(current_model_id="grok-4.6-unlisted",
+                   reasoning_effort="low")
+    (folder / "summary.json").write_text(json.dumps(summary), "utf-8")
+    _grok_forget_caches()
+    mgr.refresh_model_effort()
+    check("grok-header: follows /model and the toggle going off; a model "
+          "the catalog doesn't know shows by its id",
+          a.model_badge() == "grok-4.6-unlisted · low", a.model_badge())
+
+    # a stopped card keeps its title but reads no live state
+    b = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, "Stopped",
+                                           cwd=SCRATCH_CWD, pty=True),
+                         autostart=False)
+    b.spec.session_id = sid
+    mgr.refresh_ai_titles()
+    check("grok-header: a stopped card shows its title, no context badge",
+          b.summary() == "Add Grok usage pills" and b.token_badge() == "",
+          (b.summary(), b.token_badge()))
+    # a long turn: thousands of phase rows after the newest mode record,
+    # read cold (a relaunch), then a toggle appended
+    noise = json.dumps({"type": "phase_changed",
+                        "phase": "streaming_reasoning"}) + "\n"
+    (folder / "events.jsonl").write_text(
+        json.dumps({"type": "yolo_toggled", "enabled": True}) + "\n"
+        + noise * 6000, encoding="utf-8")
+    _grok_forget_caches()
+    mgr.refresh_model_effort()
+    check("grok-header: auto-approve is found far above the end of a long "
+          "turn", a.model_badge().endswith("auto-approve"), a.model_badge())
+    with open(folder / "events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(noise * 10 + json.dumps({"type": "yolo_toggled",
+                                         "enabled": False}) + "\n")
+    mgr.refresh_model_effort()
+    check("grok-header: ...and a toggle appended later turns it off",
+          not a.model_badge().endswith("auto-approve"), a.model_badge())
+    # a poll that lands while grok is halfway through writing a toggle
+    row = json.dumps({"type": "yolo_toggled", "enabled": True}) + "\n"
+    with open(folder / "events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(row[:20])
+    mgr.refresh_model_effort()
+    with open(folder / "events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(row[20:])
+    mgr.refresh_model_effort()
+    check("grok-header: a toggle row read half-written counts once whole",
+          a.model_badge().endswith("auto-approve"), a.model_badge())
+    flagged = mgr.add_terminal(ws.id, build_spec(
+        AgentKind.GROK, "Flagged", cwd=SCRATCH_CWD, pty=True,
+        args=["--always-approve"]), autostart=False)
+    check("grok-header: a card launched with --always-approve says so "
+          "before grok writes anything",
+          flagged.model_badge().endswith("auto-approve"),
+          flagged.model_badge())
+    check("grok-header: a session id that is a path finds no folder",
+          transcripts.grok_session_dir("..") == ""
+          and transcripts.latest_grok_state("../x") == ("", "", "", "", 0, 0))
+    (home / "config.toml").unlink()
+    (home / "settings_cache.json").unlink()
+    shutil.rmtree(home / "sessions", ignore_errors=True)
+    _grok_forget_caches()
+
+
+def test_grok_pin_follows_the_live_session():
+    """A running Grok card is repinned to the session its own grok process
+    is on, as grok's active_sessions.json lists it by process id: a /new or
+    /load in the TUI, or a card from before pinning. Never onto a
+    folder-mate's pin, and not while a Restart's new child has yet to
+    start (the outgoing grok still lists the old id)."""
+    import json
+    import time
+    from PySide6.QtWidgets import QApplication
+    from app import transcripts
+    from app.process_worker import AgentKind, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    _grok_forget_caches()
+    home = Path(transcripts.grok_home())
+    home.mkdir(parents=True, exist_ok=True)
+    active = home / "active_sessions.json"
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Grok live", SCRATCH_CWD)
+    a = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, "L1",
+                                           cwd=SCRATCH_CWD, pty=True),
+                         autostart=False)
+    b = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, "L2",
+                                           cwd=SCRATCH_CWD, pty=True),
+                         autostart=False)
+    first = "1a1a1a1a-1111-4222-8333-666666666666"
+    moved = "2b2b2b2b-1111-4222-8333-777777777777"
+    a.spec.session_id, b.spec.session_id = first, ""
+    a.is_running = b.is_running = lambda: True
+    a.worker.pid = lambda: 4242
+    b.worker.pid = lambda: 4343
+    a._session_started = a._run_started_at = time.time()
+    b._session_started = b._run_started_at = time.time()
+    replaced = []
+    a.note_conversation_replaced = lambda: replaced.append("L1")
+    a.set_ai_title("the old chat")
+    a.set_token_usage(400000, 500000)
+
+    def write(rows):
+        active.write_text(json.dumps(rows), encoding="utf-8")
+        _grok_forget_caches()
+
+    write([{"session_id": moved, "pid": 4242, "cwd": SCRATCH_CWD},
+           {"session_id": "3c3c3c3c-1111-4222-8333-888888888888",
+            "pid": 9999, "cwd": SCRATCH_CWD}])
+    changed = mgr.sync_live_sessions()
+    check("grok-live: a /new in the TUI moves the card's pin",
+          a.spec.session_id == moved and (a.id, first, moved) in changed
+          and replaced == ["L1"], (a.spec.session_id, changed))
+    check("grok-live: ...and the old chat's title and context leave the "
+          "header", a.summary() == "" and a.token_badge() == "",
+          (a.summary(), a.token_badge()))
+
+    write([{"session_id": moved, "pid": 4343, "cwd": SCRATCH_CWD}])
+    mgr.sync_live_sessions()
+    check("grok-live: never onto a folder-mate's pin", b.spec.session_id == "",
+          b.spec.session_id)
+    far = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, "Far",
+                                             cwd=str(Path(SCRATCH_CWD).parent),
+                                             pty=True), autostart=False)
+    far.spec.session_id = "5e5e5e5e-1111-4222-8333-aaaaaaaaaaaa"
+    write([{"session_id": far.spec.session_id, "pid": 4343}])
+    mgr.sync_live_sessions()
+    check("grok-live: ...nor onto a Grok card's pin in another folder",
+          b.spec.session_id == "", b.spec.session_id)
+
+    legacy = "4d4d4d4d-1111-4222-8333-999999999999"
+    write([{"session_id": legacy, "pid": 4343, "cwd": SCRATCH_CWD}])
+    mgr.sync_live_sessions()
+    check("grok-live: a card from before pinning gets its live id",
+          b.spec.session_id == legacy, b.spec.session_id)
+
+    a._session_started = a._run_started_at + 5    # Restart, new child pending
+    write([{"session_id": first, "pid": 4242, "cwd": SCRATCH_CWD}])
+    mgr.sync_live_sessions()
+    check("grok-live: the outgoing child of a Restart can't take the pin "
+          "back", a.spec.session_id == moved, a.spec.session_id)
+    active.unlink()
+    _grok_forget_caches()

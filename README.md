@@ -56,8 +56,9 @@ switching projects never pauses anything.
 - **Each card is pinned to its own conversation** and resumes it with
   `--resume <id>` at launch, following `/clear`, `/resume` and compaction.
   Two agents in one folder never swap or overwrite each other's chats.
-  Grok has no per-card pin: it resumes the folder's latest conversation,
-  so only one Grok card per folder resumes and the others start fresh.
+  Grok cards are pinned the same way (grok `--session-id` and
+  `--resume <id>`), and their headers show Grok's title, model, effort,
+  auto-approve state and context use.
 - **Everything that was running comes back.** Agents that were stopped come
   back showing their last screen, and start again on the first keypress.
 - **Saves are atomic, with a backup**, and the session file is never
@@ -245,7 +246,7 @@ Keyboard shortcuts** for the full list.
 Lanes are for git projects where several agents change code at once.
 
 1. Turn on **Lanes** in the workspace header, or tick **Own lane** in the
-   New Agent dialog, for a Claude, Codex or Gemini agent. Each laned agent gets a
+   New Agent dialog, for a Claude, Codex, Gemini or Grok agent. Each laned agent gets a
    worktree next to the repo
    (`<repo>.lanes\<name>-<id>`) on branch `hive/<name>-<id>`.
 2. Pick one agent as the **integrator**: hover the card's `⋯` and click
@@ -253,7 +254,7 @@ Lanes are for git projects where several agents change code at once.
    allowed in Claude Code, a GitHub remote and a logged-in `gh`.
 3. The other agents work as usual. When one finishes, it merges the newest
    `main`, gets a review from the other company's model (GPT-6.2-Sol for a
-   Claude agent, Claude Opus 5.5 for a Codex agent, both at high effort),
+   Claude agent, Claude Opus 5.5 for a Codex, Gemini or Grok agent, both at high effort),
    fixes what it finds, and commits `Task done`. Its chip gets a check mark
    and turns green. A Codex lane gets no overlap notices, since those run
    on Claude Code hooks, and Codex's sandbox keeps `.git` read-only, so its
@@ -396,7 +397,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-5445 checks drive the real app headlessly with real child processes, in up
+5509 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
@@ -421,7 +422,8 @@ app/
   coordination.py       the shared board and agent prompts
   lanes.py, lane_ops.py, lane_service.py   agent lanes
   mcp_server.py         the log_activity MCP server (stdlib only)
-  claude_usage.py, usage_poll.py           usage pills
+  claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py
+  usage_poll.py                            usage pills
   self_update.py        updating AI Hive from GitHub
   widgets/              the Qt UI
 tests/

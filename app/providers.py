@@ -59,7 +59,9 @@ class Provider:
 
 
 # providers whose CLI can resume its previous conversation with --continue
-# (claude verified 2.1.197; agy verified 1.0.16; grok verified 0.2.93)
+# (claude verified 2.1.197; agy verified 1.0.16; grok verified 0.2.93).
+# Each resumes a pinned id instead once it has one (claude --resume, agy
+# --conversation, grok --resume, the last verified with grok 1.0.92).
 RESUME_PROVIDERS = ("claude", "gemini", "grok")
 
 

@@ -2678,14 +2678,30 @@ def test_providers_grid_and_workspace():
           xspec.provider == "grok" and xspec.pty
           and "-m" in xspec.effective_args())
     xspec.resume = True
-    check("v2 providers: grok resumes with --continue",
+    check("v2 providers: grok with no pin resumes with --continue",
           "--continue" in xspec.effective_args())
-    # grok has no --add-dir (it uses --cwd), so extra_dirs must never leak in
+    # pinned like Claude (grok 1.0.92): --resume <id>, or --session-id <id>
+    # on a fresh start; the board folder goes in with --add-dir
+    pin = "0f0f0f0f-1111-4222-8333-444444444444"
+    xspec.session_id = pin
+    xargs = xspec.effective_args()
+    check("v2 providers: a pinned grok resumes its own id, never --continue",
+          xargs[xargs.index("--resume") + 1] == pin
+          and "--continue" not in xargs, xargs)
+    xspec.resume = False
+    xargs = xspec.effective_args()
+    check("v2 providers: a fresh grok start declares its id",
+          xargs[xargs.index("--session-id") + 1] == pin
+          and "--resume" not in xargs, xargs)
     xspec2 = build_spec(AgentKind.GROK, "X2", cwd=str(proj_a))
     xspec2.resume = True
     xspec2.extra_dirs = [str(proj_a)]
+    # grok 1.0.92 refuses --add-dir beside --resume/--continue and fails to
+    # open a fresh session with one ("a session works only in its cwd")
     check("v2 providers: grok never emits --add-dir",
-          "--add-dir" not in xspec2.effective_args())
+          "--add-dir" not in xspec2.effective_args()
+          and "--add-dir" not in xspec.effective_args(),
+          xspec2.effective_args())
 
     # ---- explicit grid (#7) ---------------------------------------------
     ep = explicit_grid(2, 2, 2)
@@ -5265,7 +5281,8 @@ def test_options_panel():
     check("options: the bar's scrolling row holds the usage pills and the +",
           on_row == [bar.usage_badge, bar.usage_weekly_badge, bar.gemini_badge,
                      bar.gemini_weekly_badge, bar.codex_badge,
-                     bar.codex_secondary_badge, bar.usage_add_btn],
+                     bar.codex_secondary_badge, bar.grok_badge,
+                     bar.grok_secondary_badge, bar.usage_add_btn],
           [w.objectName() or type(w).__name__ for w in on_row])
     moved = [bar.recover_btn, bar.resume_btn, bar.sound_btn, bar.taskbar_btn,
              bar.auto_update_btn, bar.updates_manage_btn,

@@ -1,0 +1,400 @@
+"""Read the signed-in Grok account's plan usage.
+
+This is deliberately read-only. Grok owns ``~/.grok/auth.json`` and refreshes
+its own tokens. AI Hive reads the current access token and asks the same
+billing endpoint the Grok CLI uses
+(``GET https://cli-chat-proxy.grok.com/v1/billing?format=credits``, plus the
+unformatted ``/billing`` for a monthly allowance). A failed read is data, not
+an exception, so a usage pill can say what happened without ever affecting
+an agent.
+
+WHAT COUNTS AS A NUMBER. ``creditUsagePercent`` is the plan's allowance for
+the current period (weekly on SuperGrok, monthly on some plans), 0 to 100.
+An omitted percent is not zero: some accounts return a period and no
+percent, and painting 0% there is a lie. A monthly ``used`` only becomes a
+percent when ``monthlyLimit`` is above zero. A limit of zero is "this plan
+has no monthly allowance", not "nothing was used". Pay-as-you-go is a second
+window, and only when its cap is above zero.
+
+TOKEN HANDLING. The bearer token is re-read on every call. AI Hive never
+refreshes it, never writes the auth file, and never logs or persists the
+token. An expired ``expires_at`` returns ``error="expired"`` and sends no
+request, the same rule as Claude's readout.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from .claude_usage import format_countdown, format_countdown_dh, pct_text
+
+CREDITS_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
+MONTHLY_URL = "https://cli-chat-proxy.grok.com/v1/billing"
+SETTINGS_URL = "https://cli-chat-proxy.grok.com/v1/settings"
+_USER_AGENT = "ai-hive (grok-usage readout)"
+_TOKEN_HEADER = "xai-grok-cli"
+
+
+@dataclass(frozen=True)
+class GrokLimit:
+    """One usage window reported for the signed-in Grok account."""
+
+    percent: float
+    resets_at: float | None
+    kind: str
+    window_seconds: float | None = None
+
+    def window_labels(self) -> tuple[str, str]:
+        """Compact pill prefix and period name for the tracker menu."""
+        if self.kind == "weekly":
+            return "7d", "weekly"
+        if self.kind == "monthly":
+            return "Monthly", "monthly"
+        if self.kind == "ondemand":
+            return "PAYG", "pay-as-you-go"
+        return "", ""
+
+
+@dataclass(frozen=True)
+class GrokUsage:
+    limit: GrokLimit | None = None
+    fetched_at: float = 0.0
+    plan: str = ""
+    error: str = ""
+    secondary_limit: GrokLimit | None = None
+    products: tuple[tuple[str, float], ...] = ()
+
+    @property
+    def limits(self) -> tuple[GrokLimit, ...]:
+        return tuple(limit for limit in (self.limit, self.secondary_limit)
+                     if limit is not None)
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.limits) and not self.error
+
+
+def auth_path() -> Path:
+    """Grok CLI's local login file (never written by AI Hive)."""
+    configured = os.environ.get("GROK_AUTH_PATH", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    home = os.environ.get("GROK_HOME", "").strip()
+    root = Path(home).expanduser() if home else Path.home() / ".grok"
+    return root / "auth.json"
+
+
+def _read_json(path: Path) -> dict:
+    with open(path, "r", encoding="utf-8-sig") as fh:
+        data = json.load(fh)
+    return data if isinstance(data, dict) else {}
+
+
+def _timestamp(value) -> float | None:
+    """Epoch seconds from an RFC 3339 string. Never raises.
+
+    Grok writes fractional seconds out to nanoseconds (``...426236900Z``).
+    ``datetime.fromisoformat`` accepts at most microseconds, so the extra
+    digits are dropped before parsing.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip().replace("Z", "+00:00").replace("z", "+00:00")
+    if "." in text:
+        head, frac = text.split(".", 1)
+        digits = []
+        rest = ""
+        for i, ch in enumerate(frac):
+            if ch.isdigit() and len(digits) < 6:
+                digits.append(ch)
+            elif ch.isdigit():
+                continue
+            else:
+                rest = frac[i:]
+                break
+        text = f"{head}.{''.join(digits)}{rest}" if digits else f"{head}{rest}"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def _expired(entry: dict, now: float) -> bool:
+    expires = _timestamp(entry.get("expires_at") or entry.get("expiresAt"))
+    return expires is not None and expires <= now
+
+
+def _credentials() -> tuple[str, str, str, str]:
+    """Return token, user id, email and a safe error code. Never raises."""
+    try:
+        auth = _read_json(auth_path())
+    except (OSError, ValueError):
+        return "", "", "", "no-auth"
+    entries = [v for v in auth.values()
+               if isinstance(v, dict) and isinstance(v.get("key"), str)
+               and v["key"]]
+    if not entries:
+        return "", "", "", "no-auth"
+    now = time.time()
+    live = [entry for entry in entries if not _expired(entry, now)]
+    if not live:
+        return "", "", "", "expired"
+    entry = live[0]
+    user_id = entry.get("user_id") or entry.get("userId") or ""
+    email = entry.get("email") or ""
+    return (entry["key"],
+            user_id if isinstance(user_id, str) else "",
+            email if isinstance(email, str) else "",
+            "")
+
+
+def _client_version() -> str:
+    """The installed Grok CLI's version, or "" when it cannot be read."""
+    try:
+        data = _read_json(auth_path().parent / "version.json")
+    except (OSError, ValueError):
+        return ""
+    version = data.get("version") or data.get("stable_version") or ""
+    return version if isinstance(version, str) else ""
+
+
+def _number(value) -> bool:
+    try:
+        return (type(value) in (int, float) and math.isfinite(value))
+    except OverflowError:
+        return False
+
+
+def _percent(value) -> float | None:
+    """A 0..100 usage figure, or None when the field was not reported."""
+    if not _number(value) or value < 0:
+        return None
+    return max(0.0, min(100.0, float(value)))
+
+
+def _cents(value) -> float | None:
+    """A ``Cent`` magnitude (``{"val": n}``). An empty object is zero.
+
+    Bought credits arrive as negative cents. The magnitude is what a cap
+    and a spend compare.
+    """
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        if "val" not in value or value["val"] is None:
+            return 0.0
+        value = value["val"]
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    if not _number(value):
+        return None
+    return abs(float(value))
+
+
+def _config(payload) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+    config = payload.get("config", payload)
+    return config if isinstance(config, dict) else {}
+
+
+def _period_kind(period: dict) -> str:
+    raw = str(period.get("type") or "").upper()
+    if "WEEKLY" in raw:
+        return "weekly"
+    if "MONTHLY" in raw:
+        return "monthly"
+    return ""
+
+
+def _product_name(raw: str) -> str:
+    """``GrokBuild`` and ``PRODUCT_GROK_BUILD`` both read as "Grok Build"."""
+    name = raw.strip()
+    if name.startswith("PRODUCT_"):
+        name = name[len("PRODUCT_"):]
+    if not name or name.upper() == "UNSPECIFIED":
+        return ""
+    if "_" in name:
+        return " ".join(part.capitalize() for part in name.split("_") if part)
+    out = []
+    for i, ch in enumerate(name):
+        if i and ch.isupper() and not name[i - 1].isupper():
+            out.append(" ")
+        out.append(ch)
+    return "".join(out)
+
+
+def _allowance(config: dict) -> GrokLimit | None:
+    """The plan allowance in ``config``, or None when it reports no percent."""
+    if not config:
+        return None
+    period = config.get("currentPeriod")
+    period = period if isinstance(period, dict) else {}
+    kind = _period_kind(period)
+    reset = (_timestamp(period.get("end"))
+             or _timestamp(config.get("billingPeriodEnd")))
+    start = (_timestamp(period.get("start"))
+             or _timestamp(config.get("billingPeriodStart")))
+    percent = _percent(config.get("creditUsagePercent"))
+    if percent is None:
+        limit = _cents(config.get("monthlyLimit"))
+        used = _cents(config.get("used"))
+        if limit is not None and limit > 0 and used is not None:
+            percent = max(0.0, min(100.0, used / limit * 100.0))
+            kind = kind or "monthly"
+            reset = reset or _timestamp(config.get("billingPeriodEnd"))
+    if percent is None:
+        return None
+    if start is not None and reset is not None and reset > start:
+        seconds = reset - start
+    elif kind == "weekly":
+        seconds = 7 * 86400.0
+    elif kind == "monthly":
+        seconds = 30 * 86400.0
+    else:
+        seconds = None
+    return GrokLimit(percent=percent, resets_at=reset, kind=kind,
+                     window_seconds=seconds)
+
+
+def _ondemand(config: dict) -> GrokLimit | None:
+    """Pay-as-you-go, only when the account has a cap above zero."""
+    cap = _cents(config.get("onDemandCap"))
+    if cap is None or cap <= 0:
+        return None
+    used = _cents(config.get("onDemandUsed"))
+    if used is None:
+        used = 0.0
+    return GrokLimit(percent=max(0.0, min(100.0, used / cap * 100.0)),
+                     resets_at=_timestamp(config.get("billingPeriodEnd")),
+                     kind="ondemand", window_seconds=30 * 86400.0)
+
+
+def _products(config: dict) -> tuple[tuple[str, float], ...]:
+    raw = config.get("productUsage")
+    if not isinstance(raw, list):
+        return ()
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = _product_name(str(item.get("product") or ""))
+        percent = _percent(item.get("usagePercent"))
+        if name and percent is not None:
+            out.append((name, percent))
+    return tuple(out)
+
+
+def parse_billing(credits, monthly=None, plan: str = "",
+                  now: float | None = None) -> GrokUsage:
+    """The plan window, and a second window when the account reports one.
+
+    ``credits`` is the ``?format=credits`` body. ``monthly`` is the plain
+    ``/billing`` body. Either may be missing.
+    """
+    now = time.time() if now is None else now
+    credits_cfg = _config(credits)
+    monthly_cfg = _config(monthly)
+    primary = _allowance(credits_cfg)
+    other = _allowance(monthly_cfg)
+    if primary is None:
+        primary = other
+        other = None
+    elif other is not None and other.kind == primary.kind:
+        other = None
+    secondary = _ondemand(credits_cfg) or _ondemand(monthly_cfg) or other
+    products = _products(credits_cfg)
+    if primary is None and secondary is None:
+        return GrokUsage(fetched_at=now, plan=plan, error="no-limits")
+    return GrokUsage(limit=primary, secondary_limit=secondary, fetched_at=now,
+                     plan=plan, products=products)
+
+
+def _get(url: str, token: str, user_id: str, email: str,
+         timeout: float) -> tuple[dict | None, str]:
+    """GET one billing URL. Never raises. ``(None, error)`` on failure."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "x-xai-token-auth": _TOKEN_HEADER,
+        "User-Agent": _USER_AGENT,
+    }
+    version = _client_version()
+    if version:
+        headers["x-grok-client-version"] = version
+    if user_id:
+        headers["x-userid"] = user_id
+    if email:
+        headers["x-email"] = email
+    try:
+        with urllib.request.urlopen(
+                urllib.request.Request(url, headers=headers),
+                timeout=timeout) as response:
+            payload = json.load(response)
+    except urllib.error.HTTPError as exc:
+        return None, f"http {exc.code}"
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
+        return None, type(exc).__name__.lower()
+    return payload if isinstance(payload, dict) else {}, ""
+
+
+def _plan_name(settings: dict | None) -> str:
+    if not isinstance(settings, dict):
+        return ""
+    name = (settings.get("subscription_tier_display")
+            or settings.get("subscription_tier") or "")
+    return name.strip() if isinstance(name, str) else ""
+
+
+def fetch(timeout: float = 6.0) -> GrokUsage:
+    """Fetch the current Grok plan usage. Never raises."""
+    token, user_id, email, error = _credentials()
+    now = time.time()
+    if error:
+        return GrokUsage(fetched_at=now, error=error)
+    credits, credits_err = _get(CREDITS_URL, token, user_id, email, timeout)
+    monthly, monthly_err = _get(MONTHLY_URL, token, user_id, email, timeout)
+    if credits is None and monthly is None:
+        return GrokUsage(fetched_at=now, error=credits_err or monthly_err)
+    settings, _settings_err = _get(SETTINGS_URL, token, user_id, email, timeout)
+    reading = parse_billing(credits or {}, monthly or {}, _plan_name(settings),
+                            now)
+    if not reading.ok and (credits_err or monthly_err):
+        return GrokUsage(fetched_at=now, plan=reading.plan,
+                         error=credits_err or monthly_err)
+    return reading
+
+
+def format_limit(limit: GrokLimit, now: float | None = None,
+                 left: bool = False) -> str:
+    """Badge text: "7d Grok 8% used, resets in 6d9h on 07 Dec at 12:42"."""
+    now = time.time() if now is None else now
+    head = ("limit reached" if limit.percent >= 100.0
+            else f"Grok {pct_text(limit.percent, left)}")
+    short, _period = limit.window_labels()
+    if short:
+        head = f"{short} {head}"
+    if limit.resets_at is None:
+        return head
+    until_reset = limit.resets_at - now
+    if until_reset <= 0:
+        return f"{head}, resets now"
+    try:
+        reset = datetime.fromtimestamp(limit.resets_at)
+    except (OverflowError, OSError, ValueError):
+        return head
+    if until_reset >= 86400:
+        return (f"{head}, resets in {format_countdown_dh(until_reset)}"
+                f" on {reset:%d %b at %H:%M}")
+    return f"{head}, resets in {format_countdown(until_reset)} at {reset:%H:%M}"
