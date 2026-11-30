@@ -2619,7 +2619,7 @@ class TerminalView(QWidget):
             if ctrl and not shift and not alt \
                     and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
                 return super().event(e)
-            # Ctrl+Tab / Ctrl+Shift+Tab move to the next / previous agent
+            # Ctrl+Tab moves to the next agent; Ctrl+Shift+Tab cycles workspaces
             if ctrl and not alt \
                     and key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
                 return super().event(e)
