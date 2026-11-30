@@ -2095,35 +2095,66 @@ def _grok_json(path: str):
         return cached[2] if cached else None
 
 
+def _grok_mode_in(lines) -> str:
+    """The newest auto-approve state among `lines` of events.jsonl, ""
+    when none of them records one."""
+    for line in reversed(lines):
+        if '"yolo' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("type") == "yolo_toggled":
+            on = row.get("enabled")
+        elif row.get("type") == "turn_started":
+            on = row.get("yolo_mode")
+        else:
+            continue
+        if isinstance(on, bool):
+            return GROK_AUTO_APPROVE if on else "default"
+    return ""
+
+
 def _grok_mode(path: str) -> str:
-    """GROK_AUTO_APPROVE or "default" from the newest auto-approve state in
-    the tail of events.jsonl, "" when the tail says nothing (the caller then
-    keeps what it showed before)."""
+    """GROK_AUTO_APPROVE or "default", the newest auto-approve state in
+    events.jsonl, "" when the file records none (the caller then keeps what
+    it showed before).
+
+    A turn writes a phase_changed row per streamed chunk, so the newest
+    mode record can sit hundreds of KB above the end (measured: about 4300
+    rows in one turn). A first read scans back in chunks until it finds
+    one; after that only what grok appended is read, and the mode carries
+    over when the new rows hold none."""
     cached = _GROK_MODE_CACHE.get(path)
     try:
         st = os.stat(path)
         stamp = (st.st_mtime_ns, st.st_size)
         if cached and cached[:2] == stamp:
             return cached[2]
-        mode = ""
-        for line in reversed(_tail_lines(path, _GROK_EVENTS_TAIL_BYTES)):
-            if '"yolo' not in line:
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(row, dict):
-                continue
-            if row.get("type") == "yolo_toggled":
-                on = row.get("enabled")
-            elif row.get("type") == "turn_started":
-                on = row.get("yolo_mode")
+        with open(path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            if cached and 0 < cached[1] <= size:
+                # appended since the last read: a row cut at the old end
+                # fails to parse and is skipped, as a half-written one is
+                fh.seek(cached[1])
+                data = fh.read(size - cached[1])
+                mode = (_grok_mode_in(data.decode("utf-8", "replace")
+                                      .splitlines()) or cached[2])
             else:
-                continue
-            if isinstance(on, bool):
-                mode = GROK_AUTO_APPROVE if on else "default"
-                break
+                mode, end, carry = "", size, b""
+                while end > 0 and not mode:
+                    start = max(0, end - _GROK_EVENTS_TAIL_BYTES)
+                    fh.seek(start)
+                    data = fh.read(end - start) + carry
+                    cut = data.find(b"\n") if start else -1
+                    carry, data = (data[:cut + 1], data[cut + 1:]) if cut >= 0 \
+                        else (b"", data)
+                    mode = _grok_mode_in(data.decode("utf-8", "replace")
+                                         .splitlines())
+                    end = start
         _GROK_MODE_CACHE[path] = (*stamp, mode)
         return mode
     except OSError:

@@ -214,6 +214,18 @@ class AgentSpec:
             # grok refuses it beside --resume/--continue, and on a fresh
             # start the session fails to open ("a session works only in its
             # cwd"), so extra_dirs never reach grok.
+            if self.lane:
+                # a laned card works in its lane: a --cwd in its own
+                # arguments would send grok back to the main checkout
+                kept, skip = [], False
+                for arg in args:
+                    if skip:
+                        skip = False
+                    elif arg == "--cwd":
+                        skip = True
+                    elif not arg.startswith("--cwd="):
+                        kept.append(arg)
+                args = kept
             if self.resume:
                 args += (["--resume", self.session_id] if self.session_id
                          else ["--continue"])

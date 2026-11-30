@@ -82,10 +82,12 @@ def _event_ts(rec: dict) -> float:
 def _cli_folder(spec, cwd: str | None = None) -> str:
     """The folder the agent's CLI works in: its cwd (`cwd` overrides the
     spec's), or for Grok the last `--cwd` among its arguments (custom command
-    and extra args included), taken relative to the cwd."""
+    and extra args included), taken relative to the cwd. A laned card's
+    --cwd is dropped at launch (AgentSpec.effective_args), so it counts
+    only off a lane."""
     base = spec.cwd if cwd is None else cwd
     folder = base
-    if spec.provider == "grok":
+    if spec.provider == "grok" and not spec.lane:
         args = list(spec.args or [])
         for i, arg in enumerate(args):
             if arg == "--cwd" and i + 1 < len(args):

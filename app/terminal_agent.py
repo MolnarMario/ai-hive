@@ -2347,6 +2347,8 @@ class TerminalAgent(QObject):
                 transcripts.grok_user_defaults())
             if not self._live_effort and not (spec.model or "").strip():
                 self._live_effort = default_effort
+            if "--always-approve" in (spec.args or []):
+                mode = transcripts.GROK_AUTO_APPROVE    # the card's own flag
             if not self._live_mode:
                 self._live_mode = mode
 

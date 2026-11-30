@@ -7404,6 +7404,16 @@ def test_grok_lanes_get_the_opus_review():
           "--add-dir, which grok refuses",
           "--add-dir" not in args
           and args[args.index("--rules") + 1] == spec.system_prompt, args)
+    laned = build_spec(AgentKind.GROK, "Agent 11", cwd=lane["root"],
+                       pty=True, args=["--cwd", "C:/p", "--cwd=C:/p", "-m",
+                                       "grok-4.7"])
+    check("grok lane: a --cwd of the card's own is kept off a lane",
+          laned.effective_args().count("--cwd") == 1, laned.effective_args())
+    laned.lane = dict(lane)
+    check("grok lane: ...and dropped in one, so grok works in the lane",
+          not any(a.startswith("--cwd") or a == "C:/p"
+                  for a in laned.effective_args())
+          and "grok-4.7" in laned.effective_args(), laned.effective_args())
     spec.program = "C:/tools/grok.cmd"
     args = spec.effective_args()
     check("grok lane: through a .cmd shim the rules lose what cmd.exe acts "

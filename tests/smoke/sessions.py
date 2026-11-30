@@ -5764,6 +5764,30 @@ def test_grok_header_follows_the_session():
     check("grok-header: a stopped card shows its title, no context badge",
           b.summary() == "Add Grok usage pills" and b.token_badge() == "",
           (b.summary(), b.token_badge()))
+    # a long turn: thousands of phase rows after the newest mode record,
+    # read cold (a relaunch), then a toggle appended
+    noise = json.dumps({"type": "phase_changed",
+                        "phase": "streaming_reasoning"}) + "\n"
+    (folder / "events.jsonl").write_text(
+        json.dumps({"type": "yolo_toggled", "enabled": True}) + "\n"
+        + noise * 6000, encoding="utf-8")
+    _grok_forget_caches()
+    mgr.refresh_model_effort()
+    check("grok-header: auto-approve is found far above the end of a long "
+          "turn", a.model_badge().endswith("auto-approve"), a.model_badge())
+    with open(folder / "events.jsonl", "a", encoding="utf-8") as fh:
+        fh.write(noise * 10 + json.dumps({"type": "yolo_toggled",
+                                         "enabled": False}) + "\n")
+    mgr.refresh_model_effort()
+    check("grok-header: ...and a toggle appended later turns it off",
+          not a.model_badge().endswith("auto-approve"), a.model_badge())
+    flagged = mgr.add_terminal(ws.id, build_spec(
+        AgentKind.GROK, "Flagged", cwd=SCRATCH_CWD, pty=True,
+        args=["--always-approve"]), autostart=False)
+    check("grok-header: a card launched with --always-approve says so "
+          "before grok writes anything",
+          flagged.model_badge().endswith("auto-approve"),
+          flagged.model_badge())
     check("grok-header: a session id that is a path finds no folder",
           transcripts.grok_session_dir("..") == ""
           and transcripts.latest_grok_state("../x") == ("", "", "", "", 0, 0))
