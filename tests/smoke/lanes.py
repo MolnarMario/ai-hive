@@ -7215,9 +7215,22 @@ def test_gemini_lanes_get_the_opus_review():
     check("gemini rules: an unchanged text keeps the file as it is",
           coordination.write_gemini_rules(str(board), "u1", "rules A\n")
           == folder)
+    path.write_bytes(b"\xff\xfe#\x00")      # UTF-16, not valid UTF-8
+    check("gemini rules: a file in another encoding is rewritten, never "
+          "raised", coordination.write_gemini_rules(
+              str(board), "u1", "rules A\n") == folder
+          and path.read_text(encoding="utf-8") == "rules A\n")
     coordination.write_gemini_rules(str(board), "u1", "")
     check("gemini rules: an empty text removes the file",
           not path.exists())
+    outside = tmp / "AGENTS.md"
+    outside.write_text("theirs", encoding="utf-8")
+    check("gemini rules: a uid that is a path reaches no file outside "
+          "gemini-rules", all(
+              coordination.write_gemini_rules(str(board), bad, "") == ""
+              and coordination.write_gemini_rules(str(board), bad, "x") == ""
+              for bad in ("../..", "..", str(tmp), "", "a/../../.."))
+          and outside.read_text(encoding="utf-8") == "theirs")
 
     spec = build_spec(AgentKind.GEMINI, "Agent 10", cwd="C:/p", pty=True)
     spec.extra_dirs = ["C:/p/.aihive", "C:/p/.aihive/gemini-rules/u1"]
@@ -7304,6 +7317,19 @@ def test_gemini_lanes_get_the_opus_review():
                   "A lane written by a Codex or Gemini agent also needs"
                   in delivered[-1]
                   and delivered[-1].count("claude -p") == 1, delivered[-1])
+
+            real_write = coordination.write_gemini_rules
+            coordination.write_gemini_rules = lambda *a: ""
+            try:
+                win.manager._apply_coordination(ws, g)
+                failed = g.id in win.manager._coordination_pending
+            finally:
+                coordination.write_gemini_rules = real_write
+            win.manager._apply_coordination(ws, g)
+            check("gemini lane: rules that could not be written are tried "
+                  "again before the next start, and then attached",
+                  failed and g.id not in win.manager._coordination_pending
+                  and rules in g.spec.extra_dirs, g.spec.extra_dirs)
 
             win.manager.clear_agent_lane(ws.id, g.id)
             check("gemini lane: an agent that leaves its lane loses its "

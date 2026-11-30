@@ -7637,7 +7637,8 @@ class MainWindow(QMainWindow):
             f"Folder: {lane['root']}\nBranch: {lane['branch']}\n\nTo keep "
             f"working on it with Claude, pick its conversation under "
             f"Conversation in the New Agent dialog. With Codex, run codex "
-            f"resume in that folder, and with Gemini, agy --continue.")
+            f"resume in that folder. With Gemini, resume its conversation "
+            f"with agy from that folder.")
         keep = box.addButton("Keep", QMessageBox.ButtonRole.AcceptRole)
         open_btn = box.addButton("Open folder",
                                  QMessageBox.ButtonRole.ActionRole)

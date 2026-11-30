@@ -450,6 +450,12 @@ def write_gemini_rules(board_dir: str, uid: str, text: str) -> str:
     the file instead, so an agent that left its lane keeps no stale rules.
     Written only when it changed, so a restore doesn't touch every lane's
     file."""
+    uid = str(uid or "")
+    # the uid comes from the session file: only a plain folder name, so a
+    # hand-edited one can never reach a file outside gemini-rules
+    if not uid or uid in (".", "..") or os.path.basename(uid) != uid \
+            or os.path.isabs(uid) or ":" in uid:
+        return ""
     folder = gemini_rules_dir(board_dir, uid)
     path = os.path.join(folder, GEMINI_RULES_FILENAME)
     try:
@@ -461,8 +467,8 @@ def write_gemini_rules(board_dir: str, uid: str, text: str) -> str:
             with open(path, encoding="utf-8") as f:
                 if f.read() == text:
                     return folder
-        except OSError:
-            pass
+        except (OSError, ValueError):
+            pass    # missing, or not ours any more (UTF-16, say): rewrite it
         os.makedirs(folder, exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:

@@ -1202,6 +1202,8 @@ class WorkspaceManager(QObject):
             if rules:
                 agent.spec.extra_dirs.append(rules)
             elif text:
+                # tried again at its next start (_coordinate_before_start)
+                self._coordination_pending.add(agent.id)
                 self._audit(f"GEMINI-RULES-FAIL agent={agent.spec.name!r}: "
                             f"its lane rules could not be written")
         if agent.spec.provider == "claude":
