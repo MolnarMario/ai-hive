@@ -1155,10 +1155,13 @@ class WorkspaceManager(QObject):
         was pinned gets its id here. Matched by the child's own pid, so a
         folder-mate can never hand a card its conversation. Skipped while a
         Restart's new child has not started, since the outgoing grok still
-        lists the old id; never onto a folder-mate's pin."""
+        lists the old id; never onto another Grok card's pin, in any folder
+        (grok ids are unique across folders, and a --cwd can make two cards
+        folder-mates whatever their cwd says)."""
         changed = []
-        for a in self.all_agents():
-            if a.spec.provider != "grok" or not a.is_running():
+        grok = [a for a in self.all_agents() if a.spec.provider == "grok"]
+        for a in grok:
+            if not a.is_running():
                 continue
             if a._session_started > a._run_started_at:
                 continue
@@ -1168,15 +1171,20 @@ class WorkspaceManager(QObject):
                 pid = 0
             live = transcripts.grok_live_session(pid)
             if (not live or live == a.spec.session_id
-                    or live in self.sibling_session_ids(a)):
+                    or any(o is not a and o.spec.session_id == live
+                           for o in grok)):
                 continue
             old = a.spec.session_id
             changed.append((a.id, old, live))
             a.spec.session_id = live
             if old:
                 # another conversation is on screen now: the old one's
-                # milestones and scrollback go with it
+                # milestones, scrollback, title and context go with it
+                # (the poll ignores a blank reading, so a new chat with
+                # no title yet would keep showing the old one's)
                 a.note_conversation_replaced()
+                a.set_ai_title("")
+                a.set_token_usage(0, 0)
         return changed
 
     @staticmethod
@@ -1267,7 +1275,10 @@ class WorkspaceManager(QObject):
                             f"its lane rules could not be written")
         if agent.spec.provider == "grok":
             # a laned Grok agent's lane rules (coordination.grok_lane_text)
-            # go in grok's --rules; one without a lane gets none, as before
+            # go in grok's --rules; one without a lane gets none, as before.
+            # No board folder: grok takes no --add-dir (effective_args), and
+            # the rules name the roster by its path
+            agent.spec.extra_dirs = []
             agent.spec.system_prompt = coordination.system_prompt_text(
                 ws.name, agent.spec.name, ws.board.path,
                 lane=agent.spec.lane, aware=True, provider="grok")

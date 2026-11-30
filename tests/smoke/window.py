@@ -2696,8 +2696,11 @@ def test_providers_grid_and_workspace():
     xspec2 = build_spec(AgentKind.GROK, "X2", cwd=str(proj_a))
     xspec2.resume = True
     xspec2.extra_dirs = [str(proj_a)]
-    check("v2 providers: grok gets the board folder with --add-dir",
-          xspec2.effective_args()[-2:] == ["--add-dir", str(proj_a)],
+    # grok 1.0.92 refuses --add-dir beside --resume/--continue and fails to
+    # open a fresh session with one ("a session works only in its cwd")
+    check("v2 providers: grok never emits --add-dir",
+          "--add-dir" not in xspec2.effective_args()
+          and "--add-dir" not in xspec.effective_args(),
           xspec2.effective_args())
 
     # ---- explicit grid (#7) ---------------------------------------------

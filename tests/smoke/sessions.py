@@ -5809,6 +5809,8 @@ def test_grok_pin_follows_the_live_session():
     b._session_started = b._run_started_at = time.time()
     replaced = []
     a.note_conversation_replaced = lambda: replaced.append("L1")
+    a.set_ai_title("the old chat")
+    a.set_token_usage(400000, 500000)
 
     def write(rows):
         active.write_text(json.dumps(rows), encoding="utf-8")
@@ -5821,11 +5823,22 @@ def test_grok_pin_follows_the_live_session():
     check("grok-live: a /new in the TUI moves the card's pin",
           a.spec.session_id == moved and (a.id, first, moved) in changed
           and replaced == ["L1"], (a.spec.session_id, changed))
+    check("grok-live: ...and the old chat's title and context leave the "
+          "header", a.summary() == "" and a.token_badge() == "",
+          (a.summary(), a.token_badge()))
 
     write([{"session_id": moved, "pid": 4343, "cwd": SCRATCH_CWD}])
     mgr.sync_live_sessions()
     check("grok-live: never onto a folder-mate's pin", b.spec.session_id == "",
           b.spec.session_id)
+    far = mgr.add_terminal(ws.id, build_spec(AgentKind.GROK, "Far",
+                                             cwd=str(Path(SCRATCH_CWD).parent),
+                                             pty=True), autostart=False)
+    far.spec.session_id = "5e5e5e5e-1111-4222-8333-aaaaaaaaaaaa"
+    write([{"session_id": far.spec.session_id, "pid": 4343}])
+    mgr.sync_live_sessions()
+    check("grok-live: ...nor onto a Grok card's pin in another folder",
+          b.spec.session_id == "", b.spec.session_id)
 
     legacy = "4d4d4d4d-1111-4222-8333-999999999999"
     write([{"session_id": legacy, "pid": 4343, "cwd": SCRATCH_CWD}])

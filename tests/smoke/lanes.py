@@ -7400,9 +7400,9 @@ def test_grok_lanes_get_the_opus_review():
     spec.extra_dirs = ["C:/p/.aihive"]
     spec.system_prompt = 'say "Task done" & stop'
     args = spec.effective_args()
-    check("grok lane: the board goes to grok as --add-dir and the rules as "
-          "one --rules argument",
-          args[args.index("--add-dir") + 1] == "C:/p/.aihive"
+    check("grok lane: the rules go to grok as one --rules argument, and no "
+          "--add-dir, which grok refuses",
+          "--add-dir" not in args
           and args[args.index("--rules") + 1] == spec.system_prompt, args)
     spec.program = "C:/tools/grok.cmd"
     args = spec.effective_args()
@@ -7431,15 +7431,15 @@ def test_grok_lanes_get_the_opus_review():
                 ws.id, build_spec(AgentKind.GROK, "Grok B", cwd=str(work),
                                   pty=True), autostart=False)
             app.processEvents()
-            check("grok lane: the manager gives a laned Grok agent the board "
-                  "and its Opus lane rules",
-                  x.spec.extra_dirs == [ws.board.dir]
+            check("grok lane: the manager gives a laned Grok agent its Opus "
+                  "lane rules and no folder to add",
+                  x.spec.extra_dirs == []
                   and coordination.opus_review_command("origin/main")
                   in x.spec.system_prompt
                   and lane_x["root"] in x.spec.system_prompt,
                   (x.spec.extra_dirs, x.spec.system_prompt[:120]))
-            check("grok lane: a Grok agent in the workspace folder gets only "
-                  "the board", plain.spec.extra_dirs == [ws.board.dir]
+            check("grok lane: a Grok agent in the workspace folder gets no "
+                  "rules", plain.spec.extra_dirs == []
                   and plain.spec.system_prompt == "",
                   (plain.spec.extra_dirs, plain.spec.system_prompt))
 
@@ -7476,8 +7476,7 @@ def test_grok_lanes_get_the_opus_review():
 
             win.manager.clear_agent_lane(ws.id, x.id)
             check("grok lane: an agent that leaves its lane loses its rules",
-                  x.spec.system_prompt == ""
-                  and x.spec.extra_dirs == [ws.board.dir],
+                  x.spec.system_prompt == "" and x.spec.extra_dirs == [],
                   x.spec.system_prompt[:80])
     finally:
         win.close()
