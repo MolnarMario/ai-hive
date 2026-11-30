@@ -83,7 +83,7 @@ ROLES = ("lane", "integrator")
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,79}")
 # a branch, as git allows it, minus what could read as an option or a
 # range; it is one argv entry, never shell text
-_BASE = re.compile(r"[^\W_][\w./+@=,-]{0,199}")
+_BASE = re.compile(r"\w[\w./+@=,-]{0,199}")
 
 CLAUDE_REVIEW_TOOLS = ("Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),"
                        "Bash(git show:*),Bash(git status:*)")
@@ -416,6 +416,15 @@ def _kill_tree(proc) -> None:
         pass
 
 
+def _child_env() -> dict:
+    """The runner's env without Claude Code's nested-session markers: the
+    agent's tool shell sets them, and a claude that inherits them thinks it
+    is nested (pty_worker.agent_environment strips the same ones)."""
+    return {k: v for k, v in os.environ.items()
+            if not k.upper().startswith(
+                ("CLAUDECODE", "CLAUDE_CODE", "CLAUDE_EFFORT"))}
+
+
 def _run_one(r: dict, base: str, program: str, out: dict,
              procs: list) -> None:
     """Run one reviewer to completion; its output and exit code go in
@@ -426,7 +435,7 @@ def _run_one(r: dict, base: str, program: str, out: dict,
         with tempfile.TemporaryFile() as buf:
             proc = subprocess.Popen(
                 argv(r, base, program), stdin=subprocess.DEVNULL,
-                stdout=buf, stderr=subprocess.STDOUT,
+                stdout=buf, stderr=subprocess.STDOUT, env=_child_env(),
                 creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0)
             procs.append(proc)
             out["code"] = proc.wait()

@@ -174,6 +174,7 @@ class WorkspaceManager(QObject):
         super().__init__(parent)
         self._workspaces: list[Workspace] = []
         self._review_programs_cache = None   # _review_programs
+        self._review_programs_at = 0.0
         # where agents' reviewers files go (_apply_reviewers); MainWindow
         # sets it to a folder next to the session
         self.reviewers_dir = ""
@@ -430,7 +431,10 @@ class WorkspaceManager(QObject):
     def _review_programs(self) -> dict:
         """The reviewer CLIs as AI Hive finds them, for the runner: an
         agent's shell may not have claude's native install on its PATH."""
-        if self._review_programs_cache is None:
+        # kept a minute: a CLI installed meanwhile is found soon after
+        if (self._review_programs_cache is None
+                or time.monotonic() - self._review_programs_at > 60.0):
+            self._review_programs_at = time.monotonic()
             found = {}
             for key in reviewers.REVIEWER_PROVIDERS:
                 try:

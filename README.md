@@ -77,7 +77,7 @@ switching projects never pauses anything.
   lanes touch the same file and red when they would conflict.
 - **Ship finished lanes.** A laned agent marks finished work with a
   `Task done` commit after its own code review. You pick the reviewers
-  (Codex or Claude, any model and effort, one or several) per workspace for
+  (Codex or Claude, with the model and effort you pick, one or several) per workspace for
   the implementers and the integrator, and per agent from its card; the
   default is GPT-6.2-Sol at high effort. A change applies at the next
   review, with no restart. When you decide there is

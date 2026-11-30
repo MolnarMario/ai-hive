@@ -42,7 +42,8 @@ _ROWS = (
      "Reviewers beside the Lanes toggle sets them for the workspace's "
      "lanes and its integrator; ⚖ on a card sets them for one agent, say "
      "when a reviewer is out of usage. One or several, Codex or Claude, "
-     "any model and effort. A change applies at the next review."),
+     "with the model and effort you pick. A change applies at the next "
+     "review."),
     ("Integrator",
      "The teammate who owns the merge: an agent you pick with Make "
      "integrator. When you ask it to, it combines the finished lanes into "
