@@ -109,8 +109,8 @@ A Gemini lane agent follows the Codex lane's steps, reviewer and commit
 line exactly. Claude Opus 5.5 reviews its work, never Gemini itself. agy
 has no system-prompt flag, so its lane instructions
 (`coordination.gemini_lane_text`) reach it as the `AGENTS.md` of a folder
-of its own, `.aihive/gemini-rules/<agent uid>/`, which it launches with
-through `--add-dir`. agy loads that file as rules on every turn. The
+of its own, `.aihive/gemini-rules/<agent uid>/`, which agy is launched
+with through `--add-dir`. agy loads that file as rules on every turn. The
 file is AI Hive's, outside the lane, and never committed.
 
 Lanes don't open pull requests of their own. Two lanes that each pass on

@@ -7287,6 +7287,21 @@ def test_gemini_lanes_get_the_opus_review():
                   and "New Agent can resume it" not in adopt[1], adopt)
             check("gemini lane: Restart in own lane is not offered on a "
                   "Codex card", win._adopt_state(ws, cx) is None)
+            check("gemini lane: a Gemini card is not offered the integrator "
+                  "role", "role" not in win._integration_info(plain))
+            boxes = len(win._lane_boxes)
+            asked = []
+            win._confirm_integrator_adopt = (
+                lambda agent: (asked.append(agent.spec.name), True)[1])
+            win._on_lane_action(ws.id, plain.id, "integrator")
+            check("gemini lane: a stale Make integrator on a laneless "
+                  "Gemini card says why and restarts nothing",
+                  not asked and not plain.spec.lane
+                  and not plain.start_hold()
+                  and win.manager.integrator(ws.id) is None
+                  and len(win._lane_boxes) == boxes + 1)
+            for box in list(win._lane_boxes):
+                box.close()
 
             delivered = []
 

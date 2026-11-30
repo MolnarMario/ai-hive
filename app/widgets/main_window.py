@@ -7257,8 +7257,12 @@ class MainWindow(QMainWindow):
                 return
             why = self.manager.can_integrate(agent)
             ws = self.manager.workspace(ws_id)
+            # only a Claude agent can take the role after its lane: a Gemini
+            # card also offers Restart in own lane, and adopting it here
+            # would stop it for a role set_integrator then refuses
             adopt = (self._adopt_state(ws, agent)
                      if why and not agent.spec.lane and ws is not None
+                     and agent.spec.provider == "claude"
                      else None)
             if adopt is not None:
                 # no lane yet: Restart in own lane, and the role follows
