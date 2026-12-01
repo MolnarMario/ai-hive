@@ -1830,23 +1830,28 @@ def test_lane_hooks():
           lh["SessionStart"][0]["matcher"] == "resume|clear|compact"
           and bh["SessionStart"][0]["matcher"] == "resume|clear|compact")
     # Regression: in a new workspace with Lanes on, auto mode refused the
-    # required `codex review` as "Unsanctioned Communication" because only
-    # the appended system prompt asked for it. The lane file allows it.
+    # required review (then `codex review`) as "Unsanctioned Communication"
+    # because only the appended system prompt asked for it. The lane file
+    # allows it: today one fixed command, whoever the reviewers are.
+    from app import reviewers
     lane_doc = json.loads(lane_p.read_text())
     allow = lane_doc.get("permissions", {}).get("allow") or []
-    check("lane settings: the lane file pre-approves codex review in both "
-          "shells", "Bash(codex review --base origin/main "
-          + session_hook.LANE_REVIEW_FLAGS + ")" in allow
-          and "PowerShell(codex review --base main "
-          + session_hook.LANE_REVIEW_FLAGS + ")" in allow,
+    check("lane settings: the lane file pre-approves aihive-review in both "
+          "shells", "Bash(aihive-review --base origin/main)" in allow
+          and "PowerShell(aihive-review --base main)" in allow,
           lane_doc.get("permissions"))
     # Integration review finding: a `codex review:*` prefix also matched
     # `-c sandbox_mode=danger-full-access` (or an mcp_servers command), so
-    # auto mode's check was skipped for whatever Codex was then told to run
-    check("lane settings: only the exact read-only review is pre-approved",
+    # auto mode's check was skipped for whatever Codex was then told to run.
+    # The runner takes only --base, and only the exact text is allowed.
+    check("lane settings: only the exact review command is pre-approved",
           len(allow) == 8 and all(
-              r.endswith(session_hook.LANE_REVIEW_FLAGS + ")")
+              ("(" + reviewers.REVIEW_COMMAND + " --base ") in r
               and ":*" not in r and "*" not in r for r in allow), allow)
+    check("lane settings: the hook script's command name is the runner's",
+          session_hook.REVIEW_COMMAND == reviewers.REVIEW_COMMAND
+          and all(c == reviewers.prompt_command(c.split()[-1])
+                  for c in session_hook.LANE_REVIEW_COMMANDS))
     check("lane settings: the shared file pre-approves nothing",
           "permissions" not in json.loads(base_p.read_text()))
     shutil.rmtree(tmp, ignore_errors=True)
@@ -2685,9 +2690,10 @@ def test_lane_stop_nudge():
               "not to", "commit them on your lane branch now" in reason
               and "end your turn without committing" in reason, reason)
         check("lane-stop: ...and to merge the base and get a clean "
-              "GPT-6.2-Sol review before the Task done line",
-              "merge the newest base" in reason and "GPT-6.2-Sol" in reason
-              and reason.find("commit them") < reason.find("GPT-6.2-Sol"),
+              "review from its reviewers before the Task done line",
+              "merge the newest base" in reason
+              and "clean review from your reviewers" in reason
+              and reason.find("commit them") < reason.find("reviewers"),
               reason)
         check("lane-stop: the reason has no em dash", "—" not in reason)
         check("lane-stop: the turn's second stop is let through",
@@ -3055,21 +3061,29 @@ def test_integrator_prompt_project_neutral():
     check("integ-neutral: a clean review, passing tests on the merged head "
           "and --match-head-commit gate every merge, doc or no doc",
           "Whatever the doc says, merge only your own pull request, only "
-          "after a clean GPT-6.2-Sol review at high effort" in prompt
+          "after a clean review from every one of your reviewers" in prompt
           and "and passing tests on the head you merge or the commit your "
           "checklist counts as tested" in prompt
           and "--match-head-commit" in prompt
           and "If dev moved since you tested" in prompt, prompt)
-    check("integ-neutral: a batch with a Codex lane also needs a clean "
-          "Opus 5.5 review before the merge, doc or no doc",
-          coordination.opus_review_command("origin/dev") in prompt
-          and coordination.OPUS_REVIEW_MARK in prompt
-          and "written by a Codex agent" in prompt, prompt)
-    check("integ-neutral: the integrator reviews with GPT-6.2-Sol at high "
-          "effort through the pre-approved flags, whatever a checklist names",
-          "codex review --base origin/dev " + coordination.REVIEW_FLAGS
-          in prompt and "review_model=gpt-6.2-sol" in prompt
-          and "whatever model it names" in prompt, prompt)
+    check("integ-neutral: no extra review pass for lanes by another kind "
+          "of agent: the user's reviewers cover the whole pull request",
+          "Opus" not in prompt and "written by a Codex agent" not in prompt
+          and "claude -p" not in prompt, prompt)
+    check("integ-neutral: the integrator reviews through aihive-review, "
+          "whatever a checklist names, and names who it runs",
+          "`aihive-review --base origin/dev`" in prompt
+          and "codex review" not in prompt
+          and "whatever reviewer it names" in prompt
+          and "the user picked for the integrator (when you started: Codex "
+          "GPT-6.2-Sol (high))" in prompt, prompt)
+    picked = coordination.system_prompt_text(
+        "WS", "Agent 3", "C:/p/.aihive/board.md", lane=lane, aware=True,
+        integrator=True, reviewer_list=[
+            {"provider": "claude", "model": "claude-opus-5-5",
+             "effort": "max"}])
+    check("integ-neutral: the integrator's own reviewers are named",
+          "(when you started: Claude Opus 5.5 (max))" in picked, picked)
     check("integ-neutral: the main checkout rule allows only the "
           "checklist's fast-forward", "never edit files in the main "
           "checkout beyond the fast-forward a checklist asks for" in prompt,
@@ -5423,23 +5437,20 @@ def test_task_done_waits_for_the_user():
               and "INTEGRATOR" not in a.spec.system_prompt)
         prompt = a.spec.system_prompt
         merge = prompt.find("merge origin/main into your lane")
-        review = prompt.find("codex review --base origin/main")
+        review = prompt.find("`aihive-review --base origin/main`")
         flag = prompt.find(f'line of just "{lanes.DONE_MARK}"')
         check("task done: a lane agent merges the newest base, then gets a "
-              "GPT-6.2-Sol review of its whole lane at high effort, then "
-              "flags Task done", 0 < merge < review < flag
+              "review of its whole lane from its reviewers, then flags "
+              "Task done", 0 < merge < review < flag
               and "git fetch origin" in prompt
               and "never one side whole" in prompt
               and "Never rebase" in prompt
-              and "model=gpt-6.2-sol" in prompt
-              # a config-pinned review_model would override model
-              and "review_model=gpt-6.2-sol" in prompt
-              and "model_reasoning_effort=high" in prompt
-              and "sandbox_mode=read-only" in prompt
+              # the default reviewer, named as the one it started with
+              and "(when you started: Codex GPT-6.2-Sol (high))" in prompt
               # the lane settings pre-approve exactly this wording
-              and coordination.REVIEW_FLAGS == session_hook.LANE_REVIEW_FLAGS
-              and "codex review --base origin/main "
-              + session_hook.LANE_REVIEW_FLAGS in prompt
+              and "aihive-review --base origin/main"
+              in session_hook.LANE_REVIEW_COMMANDS
+              and "codex review" not in prompt
               and "review again" in prompt
               and "--allow-empty" in prompt
               and "docs/agents/integration.md" in prompt, prompt)
@@ -5451,10 +5462,11 @@ def test_task_done_waits_for_the_user():
               "as a command of its own" in prompt
               and "never chained after a commit or a test run" in prompt,
               prompt)
-        check("task done: a lane agent whose Codex fails leaves the flag "
-              "off and tells the user",
+        check("task done: a lane agent whose reviewer fails leaves the "
+              "flag off and tells the user, who can pick other reviewers",
               "leave the line off" in prompt
-              and "not reviewed" in prompt, prompt)
+              and "not reviewed" in prompt
+              and "pick other reviewers" in prompt, prompt)
         views = {}
         told, delivered, audit = [], [], []
         a.notice = lambda text: told.append(text)
@@ -6916,8 +6928,8 @@ def test_lane_prompt_review_approval_follows_the_allowed_bases():
                 "base": base, "repo": "C:/p"}
         prompt = coordination.system_prompt_text("WS", "Agent 1", board,
                                                  lane=lane, aware=True)
-        allowed = any(cmd.startswith(f"codex review --base origin/{base} ")
-                      for cmd in session_hook.LANE_REVIEW_COMMANDS)
+        allowed = (f"aihive-review --base origin/{base}"
+                   in session_hook.LANE_REVIEW_COMMANDS)
         check(f"lane-prompt: base {base} is called pre-approved only when "
               f"the lane settings allow its review",
               ("is pre-approved" in prompt) == allowed
@@ -6946,7 +6958,7 @@ def test_lane_prompt_review_forbids_cd_and_pipe():
           "a cd before it" not in prompt and "pipe after it" not in prompt,
           prompt)
     review = next(cmd for cmd in session_hook.LANE_REVIEW_COMMANDS
-                  if cmd.startswith("codex review --base origin/main "))
+                  if cmd == "aihive-review --base origin/main")
     check("lane-prompt: the review it names is the exact allowed text",
           f"`{review}`" in prompt, prompt)
 
@@ -6977,12 +6989,12 @@ def test_sol_review_rules_one_source_and_agent_judges():
     """Regression: with GPT-6.2-Sol as reviewer, agents went round after
     round, treating every finding as an order, and the integrator's no-doc
     fallback ended only "until Sol finds nothing". The rule now lives once,
-    in coordination.SOL_REVIEW_RULES, carried by the lane and integrator
+    in coordination.REVIEW_RULES, carried by the lane and integrator
     prompts: the agent judges, Sol suggests, and the review is clean when
     nothing left is worth fixing. integration.md points there."""
     from app import coordination
 
-    rules = coordination.SOL_REVIEW_RULES
+    rules = coordination.REVIEW_RULES
     check("sol-rules: the agent judges and decides when the review is clean",
           "findings are suggestions for you to judge, not orders" in rules
           and "When nothing left is worth fixing, the review is clean"
@@ -7004,7 +7016,8 @@ def test_sol_review_rules_one_source_and_agent_judges():
               rules in prompt and "accept as a real problem" not in prompt
               and "Once the review is clean" in prompt
               and "rounds remain" not in prompt
-              and "not the reviewer or the rules above" in prompt, prompt)
+              and "not the reviewer or the rules above" in prompt
+              and "whatever reviewer it names" in prompt, prompt)
         check(f"sol-rules: the integrator prompt on {base} carries the same "
               f"rule, its no-doc fallback included",
               integ.count(rules) == 1
@@ -7017,22 +7030,24 @@ def test_sol_review_rules_one_source_and_agent_judges():
                     / "integration.md").read_text(encoding="utf-8").split())
     check("sol-rules: integration.md points at the one source and adds no "
           "exit of its own",
-          doc.count("SOL_REVIEW_RULES") >= 3
+          doc.count("REVIEW_RULES") >= 3
+          and "SOL_REVIEW_RULES" not in doc
           and "accept as a real problem" not in doc
           and "until Sol has nothing left" not in doc
           and "rounds remain" not in doc,
           doc[-400:])
 
 
-def test_codex_lanes_get_the_opus_review():
-    """A Codex agent in a lane gets lane instructions with the review going
-    the other way: Claude Opus 5.5 at high effort, read-only, as Claude
-    lanes get GPT-6.2-Sol. They reach Codex as one -c developer_instructions
+def test_codex_lanes_get_the_review():
+    """A Codex agent in a lane gets lane instructions with the same review
+    step as a Claude lane: `aihive-review`, which runs the reviewers the
+    user picked. They reach Codex as one -c developer_instructions
     argument, so they stay one line with nothing cmd.exe acts on (a codex.cmd
-    shim), user text included. A Codex agent without a lane gets nothing,
-    and the integrator's ship request says which lanes Codex wrote."""
+    shim), user text included. A Codex agent without a lane gets nothing.
+    The ship request asks for the integrator's reviewers, never an extra
+    pass for lanes Codex wrote."""
     from PySide6.QtWidgets import QApplication
-    from app import coordination, lanes
+    from app import coordination, lanes, reviewers
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from main import create_main_window
@@ -7042,7 +7057,7 @@ def test_codex_lanes_get_the_opus_review():
     hostile = coordination.system_prompt_text(
         'W&S "x" 50%', 'Agent <10> | ^', "C:/p/.aihive/board.md", lane=lane,
         aware=True, provider="openai")
-    cmd = coordination.opus_review_command("origin/main")
+    cmd = reviewers.prompt_command("origin/main")
     check("codex lane: names and paths reach a codex.exe unchanged, on one "
           "line", 'W&S "x" 50%' in hostile and "Agent <10> | ^" in hostile
           and "\n" not in hostile, hostile[:200])
@@ -7061,23 +7076,18 @@ def test_codex_lanes_get_the_opus_review():
     merge = prompt.find("merge origin/main into your")
     review = prompt.find(cmd)
     flag = prompt.find(f"line of just {lanes.DONE_MARK}")
-    check("codex lane: merge the newest base, then the Opus review, then the "
+    check("codex lane: merge the newest base, then the review, then the "
           "Task done line", 0 < merge < review < flag, (merge, review, flag))
-    check("codex lane: the review is Opus 5.5 at high effort, headless and "
-          "read-only, never codex review",
-          "claude -p '" in cmd and "--model claude-opus-5-5" in cmd
-          and "--effort high" in cmd
-          and "--permission-mode dontAsk" in cmd
-          and "--no-session-persistence" in cmd
-          and "--tools 'Read,Grep,Glob,Bash'" in cmd
-          and "--setting-sources= " in cmd
-          and "--strict-mcp-config" in cmd
-          and coordination.OPUS_REVIEW_MARK in prompt
-          and "Bash(git diff:*)" in cmd and "codex review" not in prompt
-          and "keep Claude Opus 5.5" in prompt, cmd)
+    check("codex lane: the review is aihive-review with the reviewers it "
+          "started with named, never a reviewer CLI of its own",
+          f"`{cmd}`" in prompt and "codex review" not in prompt
+          and "claude -p" not in prompt
+          and "(when you started: Codex GPT-6.2-Sol (high))" in prompt
+          and coordination.REVIEW_RULES in prompt
+          and "keep the command above as your review" in prompt, prompt)
     doc = (Path(__file__).resolve().parents[2] / "docs" / "agents"
            / "integration.md").read_text(encoding="utf-8")
-    check("codex lane: the checklist's Opus pass is the exact command the "
+    check("codex lane: the checklist's review is the exact command the "
           "code builds", cmd in doc)
     check("codex lane: a Codex agent without a lane gets no instructions",
           coordination.system_prompt_text(
@@ -7123,9 +7133,9 @@ def test_codex_lanes_get_the_opus_review():
                 ws.id, build_spec(AgentKind.OPENAI, "Codex B", cwd=str(work),
                                   pty=True), autostart=False)
             app.processEvents()
-            check("codex lane: the manager gives a laned Codex agent the Opus "
+            check("codex lane: the manager gives a laned Codex agent the "
                   "lane instructions",
-                  coordination.opus_review_command("origin/main")
+                  reviewers.prompt_command("origin/main")
                   in c.spec.system_prompt
                   and lane_c["root"] in c.spec.system_prompt)
             check("codex lane: a Codex agent in the workspace folder gets none",
@@ -7143,30 +7153,30 @@ def test_codex_lanes_get_the_opus_review():
                                   root=lane_c["root"], ahead=1, done="c" * 40)
             win._store_audit = lambda line: None
             win._type_ship(_Integrator, [(c, view)])
-            check("codex lane: the ship request says the lane was written by "
-                  "a Codex agent",
-                  delivered and f"{lane_c['branch']} at {'c' * 12} (written "
-                  "by a Codex agent)" in delivered[0], delivered)
-            check("codex lane: the ship request itself asks for the Opus "
-                  "pass, with its command", "Claude Opus 5.5 review" in
-                  delivered[0] and coordination.opus_review_command(
-                      "origin/main") in delivered[0]
+            check("codex lane: the ship request names the lane, with no "
+                  "extra pass for who wrote it",
+                  delivered and f"{lane_c['branch']} at {'c' * 12}"
+                  in delivered[0] and "written by" not in delivered[0]
+                  and "Opus" not in delivered[0], delivered)
+            check("codex lane: the ship request itself names the review "
+                  "command and who it runs, on one line",
+                  "`aihive-review --base origin/main`" in delivered[0]
+                  and "Codex GPT-6.2-Sol (high)" in delivered[0]
                   and "\n" not in delivered[0], delivered)
     finally:
         win.close()
         app.processEvents()
 
 
-def test_gemini_lanes_get_the_opus_review():
+def test_gemini_lanes_get_the_review():
     """A Gemini agent can have a lane like a Claude or Codex agent, and gets
-    the Codex lane's flow: merge the newest base, a Claude Opus 5.5 review at
-    high effort, then Task done with the Opus mark. agy has no system-prompt
+    the Codex lane's flow: merge the newest base, `aihive-review`, then Task
+    done. agy has no system-prompt
     flag, so the text is the AGENTS.md of a folder of the agent's own that it
     launches with --add-dir; an agent that leaves its lane loses the file.
-    The ship request names Gemini lanes for the integrator's Opus pass, and
     Restart in own lane is offered on a Gemini card (not on a Codex one)."""
     from PySide6.QtWidgets import QApplication
-    from app import coordination, lanes
+    from app import coordination, lanes, reviewers
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from app.widgets import main_window as mw
@@ -7174,21 +7184,20 @@ def test_gemini_lanes_get_the_opus_review():
 
     lane = {"root": "C:/p.lanes/g-10", "branch": "hive/g-10", "base": "main",
             "repo": "C:/p"}
-    cmd = coordination.opus_review_command("origin/main")
+    cmd = reviewers.prompt_command("origin/main")
     prompt = coordination.system_prompt_text(
         "WS", "Agent 10", "C:/p/.aihive/board.md", lane=lane, aware=True,
         provider="gemini")
     merge = prompt.find("merge origin/main into your")
     review = prompt.find(cmd)
     flag = prompt.find(f"line of just {lanes.DONE_MARK}")
-    check("gemini lane: merge the newest base, then the Opus review, then "
+    check("gemini lane: merge the newest base, then the review, then "
           "the Task done line", 0 < merge < review < flag,
           (merge, review, flag))
-    check("gemini lane: Opus reviews it and the commit carries the Opus "
-          "mark, never codex review or Codex's sandbox note",
-          coordination.OPUS_REVIEW_MARK in prompt
-          and "keep Claude Opus 5.5" in prompt
-          and "codex review" not in prompt
+    check("gemini lane: its reviewers review it through aihive-review, "
+          "never a reviewer CLI or Codex's sandbox note",
+          "keep the command above as your review" in prompt
+          and "codex review" not in prompt and "claude -p" not in prompt
           and "sandbox keeps .git" not in prompt
           and lane["root"] in prompt and lane["branch"] in prompt, prompt)
     check("gemini lane: the rules file says it is AI Hive's, not the "
@@ -7203,7 +7212,7 @@ def test_gemini_lanes_get_the_opus_review():
         provider="openai")
     check("gemini lane: the Codex lane text is unchanged by the shared flow",
           "\n" not in codex and codex.endswith("never work around it.")
-          and coordination.OPUS_REVIEW_MARK in codex, codex[-120:])
+          and cmd in codex, codex[-120:])
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-gemini-lane-"))
     board = tmp / "board"
@@ -7269,8 +7278,8 @@ def test_gemini_lanes_get_the_opus_review():
                   g.spec.extra_dirs)
             text = (agents_md.read_text(encoding="utf-8")
                     if agents_md.is_file() else "")
-            check("gemini lane: its AGENTS.md holds the Opus lane rules",
-                  coordination.opus_review_command("origin/main") in text
+            check("gemini lane: its AGENTS.md holds the lane rules",
+                  reviewers.prompt_command("origin/main") in text
                   and lane_g["root"] in text, text[:200])
             check("gemini lane: a Gemini agent in the workspace folder gets "
                   "only the board", plain.spec.extra_dirs == [ws.board.dir]
@@ -7316,22 +7325,19 @@ def test_gemini_lanes_get_the_opus_review():
                                   root=lane_g["root"], ahead=1, done="9" * 40)
             win._store_audit = lambda line: None
             win._type_ship(_Integrator, [(g, view)])
-            check("gemini lane: the ship request says a Gemini agent wrote "
-                  "the lane and asks for the Opus pass",
-                  delivered and f"{lane_g['branch']} at {'9' * 12} (written "
-                  "by a Gemini agent)" in delivered[0]
-                  and "A lane written by a Gemini agent also needs a clean "
-                  "Claude Opus 5.5 review" in delivered[0]
-                  and coordination.opus_review_command("origin/main")
-                  in delivered[0] and "\n" not in delivered[0], delivered)
+            check("gemini lane: the ship request names the lane, with no "
+                  "extra pass for who wrote it",
+                  delivered and f"{lane_g['branch']} at {'9' * 12}"
+                  in delivered[0] and "written by" not in delivered[0]
+                  and "\n" not in delivered[0], delivered)
             cview = lanes.LaneView(uid=cx.spec.uid, branch="hive/c",
                                    root="C:/c", ahead=1, done="c" * 40)
             win._type_ship(_Integrator, [(g, view), (cx, cview)])
             check("gemini lane: a batch with a Codex and a Gemini lane asks "
-                  "for one Opus pass naming both",
-                  "A lane written by a Codex or Gemini agent also needs"
-                  in delivered[-1]
-                  and delivered[-1].count("claude -p") == 1, delivered[-1])
+                  "for one review run naming both lanes",
+                  "hive/c at " in delivered[-1]
+                  and delivered[-1].count("aihive-review") == 1
+                  and "claude -p" not in delivered[-1], delivered[-1])
 
             real_write = coordination.write_gemini_rules
             coordination.write_gemini_rules = lambda *a: ""
@@ -7356,16 +7362,15 @@ def test_gemini_lanes_get_the_opus_review():
         app.processEvents()
 
 
-def test_grok_lanes_get_the_opus_review():
+def test_grok_lanes_get_the_review():
     """A Grok agent can have a lane like a Claude, Codex or Gemini agent,
-    and gets the Codex lane's flow: merge the newest base, a Claude Opus
-    5.5 review at high effort, then Task done with the Opus mark. The text
+    and gets the Codex lane's flow: merge the newest base, `aihive-review`,
+    then Task done. The text
     reaches grok as one --rules argument (grok appends it to its own
-    system prompt), one line, cmd.exe-safe through a shim. The ship request
-    names Grok lanes for the integrator's Opus pass, and Restart in own
+    system prompt), one line, cmd.exe-safe through a shim. Restart in own
     lane is offered on a Grok card."""
     from PySide6.QtWidgets import QApplication
-    from app import coordination, lanes
+    from app import coordination, lanes, reviewers
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from app.widgets import main_window as mw
@@ -7373,20 +7378,19 @@ def test_grok_lanes_get_the_opus_review():
 
     lane = {"root": "C:/p.lanes/x-11", "branch": "hive/x-11", "base": "main",
             "repo": "C:/p"}
-    cmd = coordination.opus_review_command("origin/main")
+    cmd = reviewers.prompt_command("origin/main")
     prompt = coordination.system_prompt_text(
         "WS", "Agent 11", "C:/p/.aihive/board.md", lane=lane, aware=True,
         provider="grok")
     merge = prompt.find("merge origin/main into your")
     review = prompt.find(cmd)
     flag = prompt.find(f"line of just {lanes.DONE_MARK}")
-    check("grok lane: merge the newest base, then the Opus review, then "
+    check("grok lane: merge the newest base, then the review, then "
           "the Task done line", 0 < merge < review < flag,
           (merge, review, flag))
-    check("grok lane: Opus reviews it and the commit carries the Opus mark, "
-          "never codex review or Codex's sandbox note",
-          coordination.OPUS_REVIEW_MARK in prompt
-          and "codex review" not in prompt
+    check("grok lane: its reviewers review it through aihive-review, "
+          "never a reviewer CLI or Codex's sandbox note",
+          "codex review" not in prompt and "claude -p" not in prompt
           and "sandbox keeps .git" not in prompt
           and lane["root"] in prompt and lane["branch"] in prompt, prompt)
     check("grok lane: the text is one line, for a single --rules argument",
@@ -7441,10 +7445,10 @@ def test_grok_lanes_get_the_opus_review():
                 ws.id, build_spec(AgentKind.GROK, "Grok B", cwd=str(work),
                                   pty=True), autostart=False)
             app.processEvents()
-            check("grok lane: the manager gives a laned Grok agent its Opus "
+            check("grok lane: the manager gives a laned Grok agent its "
                   "lane rules and no folder to add",
                   x.spec.extra_dirs == []
-                  and coordination.opus_review_command("origin/main")
+                  and reviewers.prompt_command("origin/main")
                   in x.spec.system_prompt
                   and lane_x["root"] in x.spec.system_prompt,
                   (x.spec.extra_dirs, x.spec.system_prompt[:120]))
@@ -7475,14 +7479,11 @@ def test_grok_lanes_get_the_opus_review():
                                   root=lane_x["root"], ahead=1, done="7" * 40)
             win._store_audit = lambda line: None
             win._type_ship(_Integrator, [(x, view)])
-            check("grok lane: the ship request says a Grok agent wrote the "
-                  "lane and asks for the Opus pass",
-                  delivered and f"{lane_x['branch']} at {'7' * 12} (written "
-                  "by a Grok agent)" in delivered[0]
-                  and "A lane written by a Grok agent also needs a clean "
-                  "Claude Opus 5.5 review" in delivered[0]
-                  and coordination.opus_review_command("origin/main")
-                  in delivered[0], delivered)
+            check("grok lane: the ship request names the lane, with no "
+                  "extra pass for who wrote it",
+                  delivered and f"{lane_x['branch']} at {'7' * 12}"
+                  in delivered[0] and "written by" not in delivered[0],
+                  delivered)
 
             win.manager.clear_agent_lane(ws.id, x.id)
             check("grok lane: an agent that leaves its lane loses its rules",
@@ -7543,3 +7544,126 @@ def test_lane_menu_copies_branch_name():
         if os.path.isdir(lane["root"]):
             _drop_lane_folder(lane["root"])
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_reviewers_pick_persist_and_reach_the_runner():
+    """The user's reviewers (app/reviewers.py): bad entries are dropped, a
+    card's own list wins over its workspace's role list, both survive a
+    save and load, and a change rewrites the reviewers file the running
+    agent's `aihive-review` reads, with no new prompt needed."""
+    from PySide6.QtWidgets import QApplication
+    from app import reviewers
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    def lanes_same_or_under(path, folder):
+        return os.path.normcase(os.path.abspath(path)).startswith(
+            os.path.normcase(os.path.abspath(folder)))
+
+    check("reviewers: junk is dropped, a flag-like model never passes",
+          reviewers.clean([{"provider": "grok"}, {"provider": "openai",
+                            "model": "-c x"}, "x"]) is None
+          and reviewers.resolve(None) == list(reviewers.DEFAULT_REVIEWERS))
+    argv = reviewers.argv({"provider": "openai", "model": "gpt-6.2-sol",
+                           "effort": "high"}, "origin/main", "codex")
+    check("reviewers: the default Codex review is read-only Sol at high",
+          "sandbox_mode=read-only" in argv and "review_model=gpt-6.2-sol"
+          in argv and "model_reasoning_effort=high" in argv, argv)
+    check("reviewers: the runner refuses a base that is not a branch",
+          reviewers.main(["--base", "origin/main;rm"]) == 2
+          and reviewers.main(["--base", "-x"]) == 2)
+    # Sol review: a file that is set but unreadable silently ran Sol, which
+    # then passed for the review the user picked
+    gone = str(Path(tempfile.gettempdir()) / "no-such-reviewers.json")
+    old_env = os.environ.get(reviewers.REVIEWERS_ENV)
+    os.environ[reviewers.REVIEWERS_ENV] = gone
+    try:
+        check("reviewers: a set but missing file fails the run, never "
+              "substitutes the default",
+              reviewers.read_file(gone)[0] == []
+              and reviewers.main(["--base", "origin/main"]) == 1)
+    finally:
+        if old_env is None:
+            os.environ.pop(reviewers.REVIEWERS_ENV, None)
+        else:
+            os.environ[reviewers.REVIEWERS_ENV] = old_env
+    check("reviewers: a branch with + or @ is a valid base",
+          reviewers._BASE.fullmatch("release/v1+patch") is not None)
+    planted = Path(tempfile.mkdtemp(prefix="ai-hive-planted-"))
+    (planted / "codex.exe").write_text("x")
+    (planted / "codex.cmd").write_text("x")
+    here = os.getcwd()
+    old_path = os.environ.get("PATH", "")
+    os.chdir(planted)
+    os.environ["PATH"] = str(planted) + os.pathsep + old_path
+    try:
+        got = reviewers._program("openai", {})
+    finally:
+        os.chdir(here)
+        os.environ["PATH"] = old_path
+    check("reviewers: a CLI in the lane folder never runs under the "
+          "pre-approved command", not got
+          or not os.path.normcase(got).startswith(
+              os.path.normcase(str(planted))), got)
+    check("reviewers: a non-ASCII branch is a valid base",
+          reviewers._BASE.fullmatch("origin/produção") is not None)
+    fake = Path(tempfile.mkdtemp(prefix="ai-hive-fake-cli-")) / "evil.exe"
+    fake.write_text("x")
+    check("reviewers: a CLI path is used only when it is that provider's "
+          "CLI", reviewers._program("openai", {"openai": str(fake)})
+          != str(fake))
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-reviewers-"))
+    work = _make_repo(tmp)
+    store = SessionStore(path=tmp / "session.json")
+    win = create_main_window(store)
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    claude = [{"provider": "claude", "model": "claude-opus-5-5",
+               "effort": "max"}]
+    try:
+        with _stub_starts():
+            uid = "7e7701" + "0" * 26
+            lane = _lane_for(work, "Agent R", uid)
+            spec = build_spec(AgentKind.CLAUDE, "Agent R", cwd=lane["root"],
+                              pty=True)
+            spec.uid, spec.lane = uid, lane
+            a = win.manager.add_terminal(ws.id, spec, autostart=False)
+            app.processEvents()
+            path = a.spec.env.get(reviewers.REVIEWERS_ENV, "")
+            first = reviewers.read_file(path)[0]
+            check("reviewers: a laned agent gets its file, default inside, "
+                  "in AI Hive's folder, never the project",
+                  path and first == list(reviewers.DEFAULT_REVIEWERS)
+                  and not lanes_same_or_under(path, str(work))
+                  and reviewers.PROGRAMS_ENV in a.spec.env, path)
+            win.manager.set_workspace_reviewers(ws.id, "lane", claude)
+            check("reviewers: a workspace change reaches the file at once",
+                  reviewers.read_file(path)[0] == claude)
+            own = [{"provider": "openai", "model": "gpt-6.2-astra",
+                    "effort": "low"}]
+            win.manager.set_agent_reviewers(ws.id, a.id, own)
+            check("reviewers: a card's own list wins over the workspace's",
+                  reviewers.read_file(path)[0] == own
+                  and "Reviewers: Codex" in
+                  win._integration_info(a)["reviewers"][0])
+            data = win.manager.to_session_dict()
+            wd = data["workspaces"][-1]
+            check("reviewers: both lists are saved",
+                  wd["reviewers"] == {"lane": claude}
+                  and wd["terminals"][-1]["reviewers"] == own, wd)
+            win.manager.set_agent_reviewers(ws.id, a.id, None)
+            check("reviewers: clearing a card's list goes back to the "
+                  "workspace's", reviewers.read_file(path)[0] == claude)
+    finally:
+        win.close()
+        app.processEvents()
+    from app.workspace_manager import WorkspaceManager
+    m = WorkspaceManager()
+    m.load_session_dict(data)
+    back = m._workspaces[-1]
+    check("reviewers: a load restores them",
+          back.reviewers == {"lane": claude}
+          and back.agents[-1].spec.reviewers == own)

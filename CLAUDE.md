@@ -74,16 +74,21 @@ This file holds only the rules that protect user data or fail silently.
   leaves a half-deleted worktree.
 - Shipping lanes (`docs/agents/integration.md`): a laned agent flags
   finished work with a commit line of just `Task done` (`lanes.DONE_GREP`),
-  after it merges the newest base and its own review comes back clean:
-  GPT-6.2-Sol at high effort for a Claude lane
-  (`session_hook.LANE_REVIEW_FLAGS`), Claude Opus 5.5 at high effort for a
-  Codex, Gemini or Grok lane (`coordination.opus_review_command`, read-only
-  through `--tools`, `--setting-sources=` and `dontAsk`). A Gemini lane's
+  after it merges the newest base and its own review comes back clean.
+  Every review, lane or integrator, is the one command
+  `aihive-review --base <ref>` (`app/reviewers.py`, pre-approved exactly by
+  `session_hook.LANE_REVIEW_COMMANDS`). It runs the reviewers the user
+  picked for that agent (workspace lists per role, a card's own override;
+  default GPT-6.2-Sol at high effort), read from a file AI Hive rewrites on
+  every change, so a change needs no restart. Reviewers run read-only from
+  argv lists: Codex with `sandbox_mode=read-only`, Claude with `--tools`,
+  `--setting-sources=` and `dontAsk`. Only the user picks reviewers; no
+  bridge op may. A Gemini lane's
   instructions reach agy as the `AGENTS.md` of its own `--add-dir` folder
   (`coordination.write_gemini_rules`): agy has no system-prompt flag. A
   Grok lane's go in one grok `--rules` argument (`coordination.grok_lane_text`). How an agent acts on a
-  Sol review (the agent judges, Sol suggests) is written once, in
-  `coordination.SOL_REVIEW_RULES`; docs point there. A Codex lane's
+  review (the agent judges, the reviewer suggests) is written once, in
+  `coordination.REVIEW_RULES`; docs point there. A Codex lane's
   instructions reach it as one `-c developer_instructions=` argument:
   `coordination.codex_lane_text` stays one line, and a `.cmd`/`.bat` shim
   launch drops every `CMD_UNSAFE` character, since cmd.exe parses it.
@@ -96,7 +101,7 @@ This file holds only the rules that protect user data or fail silently.
   work the moment it landed. Only
   the user picks the integrator, and no bridge op may pick one, merge or
   start an integration. The integrator, and no other agent, merges, and
-  only its own PR after a clean GPT-6.2-Sol review at high effort and a
+  only its own PR after a clean review from each of its reviewers and a
   passing full suite on the PR head, with `--merge --match-head-commit`
   (never a squash: lanes clear their flag and fast-forward by ancestry).
 - `request_repaint` takes a ROW away and gives it back, never a column.

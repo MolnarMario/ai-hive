@@ -1000,23 +1000,24 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
    take the head's subtitle color, not the body text color */
 #CardClose, #WsDelete,
 #CardStart, #CardStop, #CardRestart, #CardAssign, #CardAdopt,
-#CardIntegrator, #CardScheduleSend,
+#CardIntegrator, #CardReviewers, #CardScheduleSend,
 #CardFontDec, #CardFontInc, #CardMaximize {{
     padding: 3px 6px; font-size: 14px; color: {p.CARDHEAD_SUB};
 }}
 #CardStart:hover, #CardStop:hover, #CardRestart:hover, #CardAssign:hover,
-#CardAdopt:hover, #CardIntegrator:hover, #CardScheduleSend:hover,
+#CardAdopt:hover, #CardIntegrator:hover, #CardReviewers:hover,
+#CardScheduleSend:hover,
 #CardFontDec:hover,
 #CardFontInc:hover, #CardMaximize:hover {{ color: {p.CARDHEAD_FG}; }}
 /* the id rules above outrank QToolButton:disabled, so a tray action the
    agent can't take right now needs its own faded rule */
 #CardStart:disabled, #CardStop:disabled, #CardAdopt:disabled,
-#CardIntegrator:disabled {{ color: {p.TEXT_FAINT}; }}
+#CardIntegrator:disabled, #CardReviewers:disabled {{ color: {p.TEXT_FAINT}; }}
 /* the action glyphs have color-emoji forms (U+25B6, U+23F1). Segoe UI Symbol
    draws all of them as one-color outlines that take `color`; left to
    fallback, Windows can pick the emoji, which ignores it. */
 #CardStart, #CardStop, #CardRestart, #CardAssign, #CardAdopt,
-#CardIntegrator, #CardScheduleSend {{ font-family: "Segoe UI Symbol"; }}
+#CardIntegrator, #CardReviewers, #CardScheduleSend {{ font-family: "Segoe UI Symbol"; }}
 /* the A-/A+ font steppers read better a hair smaller than the glyph icons
    (later rules win on equal id specificity). The maximize/restore button
    paints its own icon (terminal_card._MaximizeButton), so it takes only the
@@ -1026,7 +1027,7 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
 #CardClose {{ padding: 0px; }}
 /* the tray icons are meant to look one size: 16px glyphs here, a 16px drawn
    maximize icon, 14px bold A-/A+. (The close button keeps the 14px above.) */
-#CardStop, #CardRestart, #CardAdopt, #CardIntegrator,
+#CardStop, #CardRestart, #CardAdopt, #CardIntegrator, #CardReviewers,
 #CardScheduleSend {{ font-size: 16px; }}
 /* the collapsed stand-in for the action tray: faint enough to read as
    chrome, visible enough to say "there is something here to hover" */
@@ -1307,12 +1308,13 @@ QScrollArea {{ background: transparent; border: none; }}
     background: {p.BG_HOVER}; border: 1px solid {p.BORDER};
     border-radius: 3px; padding: 3px 8px 3px 28px; color: {p.TEXT};
 }}
-#HeaderOpenFolder, #HeaderChangeFolder {{
+#HeaderOpenFolder, #HeaderChangeFolder, #HeaderReviewers {{
     background: {p.BG_HOVER}; border: 1px solid {p.BORDER};
     border-radius: 3px; padding: 3px 8px; color: {p.TEXT};
 }}
 #GridButton:hover, #MapToggle:hover, #ActivityToggle:hover,
-#HeaderOpenFolder:hover, #HeaderChangeFolder:hover {{ border-color: {p.ACCENT_BLUE}; }}
+#HeaderOpenFolder:hover, #HeaderChangeFolder:hover,
+#HeaderReviewers:hover {{ border-color: {p.ACCENT_BLUE}; }}
 #ActivityToggle:checked {{
     border-color: {p.ACCENT_BLUE}; color: {p.ACCENT_BLUE};
 }}

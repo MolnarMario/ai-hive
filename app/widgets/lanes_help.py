@@ -31,16 +31,19 @@ _ROWS = (
      "so the agent hears about a conflict before anyone merges."),
     ("Task done",
      "A developer saying \"ready to merge\". When an agent finishes its "
-     "task it merges the newest main into its lane, the other company's "
-     "model reviews the lane (GPT-6.2-Sol for a Claude agent, Claude Opus "
-     "5.5 for a Codex, Gemini or Grok agent), the agent fixes what it "
-     "finds, and "
-     "then it "
-     "commits with "
+     "task it merges the newest main into its lane, its reviewers review "
+     "the lane, the agent fixes what it finds, and then it commits with "
      "a last line of just Task done. "
      "Nothing ships "
      "until you ask the integrator, or pick Ship finished lanes on its "
      "lane chip."),
+    ("Reviewers",
+     "Who reviews: GPT-6.2-Sol at high effort unless you pick others. "
+     "Reviewers beside the Lanes toggle sets them for the workspace's "
+     "lanes and its integrator; ⚖ on a card sets them for one agent, say "
+     "when a reviewer is out of usage. One or several, Codex or Claude, "
+     "with the model and effort you pick. A change applies at the next "
+     "review."),
     ("Integrator",
      "The teammate who owns the merge: an agent you pick with Make "
      "integrator. When you ask it to, it combines the finished lanes into "

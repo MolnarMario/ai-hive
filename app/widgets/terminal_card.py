@@ -1164,6 +1164,10 @@ class TerminalCard(QFrame):
         # agent lanes Phase 3: one integrator per workspace
         self.btn_integrator = tool("⚑", "CardIntegrator", "Make integrator",
                                    self.header_tools)
+        # a laned card's own reviewers (app/reviewers.py); label and tooltip
+        # come from integration_info each time the tray opens
+        self.btn_reviewers = tool("⚖", "CardReviewers", "Reviewers",
+                                  self.header_tools)
         # the discoverable half of Ctrl+Shift+Enter (which needs the terminal
         # focused and something typed); this opens the same dialog empty
         self.btn_sched = tool("⏱", "CardScheduleSend",
@@ -1180,12 +1184,13 @@ class TerminalCard(QFrame):
         self.btn_max.setToolTip("Maximize (focus this agent)")
         self.btn_max.setCursor(Qt.CursorShape.PointingHandCursor)
         for _b in (self.btn_stop, self.btn_restart, self.btn_adopt,
-                   self.btn_integrator, self.btn_sched, self.btn_font_dec, self.btn_font_inc,
+                   self.btn_integrator, self.btn_reviewers, self.btn_sched, self.btn_font_dec, self.btn_font_inc,
                    self.btn_max):
             if _b is not None:
                 self.header_tools.add(_b)
         self.header_tools.withhold(self.btn_adopt, True)
         self.header_tools.withhold(self.btn_integrator, True)
+        self.header_tools.withhold(self.btn_reviewers, True)
         self.header_tools.withhold(self.btn_sched, not self.is_pty)
         hl.addWidget(self.header_tools)
         # the usage chip sits between the collapsed tools and the close button,
@@ -1291,6 +1296,8 @@ class TerminalCard(QFrame):
             lambda: self.laneActionRequested.emit(self.agent.id, "adopt"))
         self.btn_integrator.clicked.connect(
             lambda: self.laneActionRequested.emit(self.agent.id, "integrator"))
+        self.btn_reviewers.clicked.connect(
+            lambda: self.laneActionRequested.emit(self.agent.id, "reviewers"))
         self.btn_sched.clicked.connect(
             lambda: self.scheduleRequested.emit(self.agent.id, ""))
         self.btn_max.clicked.connect(lambda: self.maximizeRequested.emit(self))
@@ -1373,7 +1380,8 @@ class TerminalCard(QFrame):
                 AgentStatus.STARTING, AgentStatus.RUNNING))
         info = self._integration()
         for btn, key in ((self.btn_adopt, "adopt"),
-                         (self.btn_integrator, "role")):
+                         (self.btn_integrator, "role"),
+                         (self.btn_reviewers, "reviewers")):
             offer = info.get(key)
             self.header_tools.withhold(btn, not offer)
             if offer:
@@ -1722,6 +1730,9 @@ class TerminalCard(QFrame):
         self.lane_mark.setText(" ".join(parts))
         self.lane_mark.set_icon_name("merge" if integrator else "lanes")
         tip = self._lane_tooltip(lane, view)
+        offer = self._integration().get("reviewers")
+        if offer:
+            tip = f"{offer[0]}\n" + tip
         if integrator:
             tip = ("This agent is the workspace's integrator: when you ask "
                    "it to, it ships the lanes whose agent committed \"Task "
@@ -1808,6 +1819,16 @@ class TerminalCard(QFrame):
                     self.agent.id, k))
             menu.addAction(act)
         if offers:
+            menu.addSeparator()
+        if info.get("reviewers"):
+            label, enabled, tip = info["reviewers"]
+            act = QAction(label + "…", menu)
+            act.setEnabled(bool(enabled))
+            act.setToolTip(tip)
+            act.triggered.connect(
+                lambda _c=False: self.laneActionRequested.emit(
+                    self.agent.id, "reviewers"))
+            menu.addAction(act)
             menu.addSeparator()
         act_open = QAction("Open lane folder", menu)
         act_open.triggered.connect(

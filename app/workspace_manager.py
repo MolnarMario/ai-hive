@@ -18,6 +18,7 @@ from PySide6.QtCore import QObject, Signal
 from . import coordination
 from . import lanes
 from . import providers
+from . import reviewers
 from . import session_hook
 from . import session_sync
 from . import terminal_agent
@@ -138,6 +139,10 @@ class Workspace:
     # the workspace's lanes toggle: ON ticks "Own lane" for its new Claude agents. It only
     # sets that default; it never touches an agent that exists.
     lanes: bool = False
+    # the reviewers the user picked for this workspace (app/reviewers.py),
+    # by role: "lane" (every implementer) and "integrator". A role that is
+    # missing uses reviewers.DEFAULT_REVIEWERS. A card may override its own.
+    reviewers: dict = field(default_factory=dict)
 
 
 class WorkspaceManager(QObject):
@@ -151,6 +156,8 @@ class WorkspaceManager(QObject):
     workspaceStatsChanged = Signal(str, dict)  # ws_id, {total,active,idle,error}
     workspacePathChanged = Signal(str, str)  # ws_id, new project_path
     workspaceLanesChanged = Signal(str, bool)  # ws_id, lanes toggle
+    # a workspace's reviewers or one of its cards' own changed
+    reviewersChanged = Signal(str)           # ws_id
     layoutChanged = Signal(str, str)         # ws_id, layout
     sidebarLayoutChanged = Signal()          # workspace order / categories
     # rising edge of an agent's waiting-for-user state (standby -> waiting):
@@ -166,6 +173,11 @@ class WorkspaceManager(QObject):
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
         self._workspaces: list[Workspace] = []
+        self._review_programs_cache = None   # _review_programs
+        self._review_programs_at = 0.0
+        # where agents' reviewers files go (_apply_reviewers); MainWindow
+        # sets it to a folder next to the session
+        self.reviewers_dir = ""
         # sidebar layout: ordered top-level nodes (workspaces + categories with
         # workspace children). Empty => all-uncategorized in _workspaces order.
         self._sidebar_nodes: list[dict] = []
@@ -352,6 +364,120 @@ class WorkspaceManager(QObject):
             self.workspaceLanesChanged.emit(ws_id, on)
             self._touch(ws_id)
         return True
+
+    # ------------------------------------------------------- reviewers ---
+    # Picked only by the USER (the workspace header's Reviewers, a card's
+    # tray or lane chip). No bridge op can change them: an agent choosing
+    # its own reviewer would be grading its own homework.
+
+    def workspace_reviewers(self, ws_id: str, role: str) -> list:
+        """The reviewers `role` ("lane" or "integrator") gets in this
+        workspace, the default when the user picked none."""
+        ws = self.workspace(ws_id)
+        return reviewers.resolve(ws.reviewers.get(role) if ws else None)
+
+    def effective_reviewers(self, ws: Workspace, agent: TerminalAgent) -> list:
+        """Who reviews `agent`'s work: its own list, else its workspace's
+        for its role, else the default."""
+        role = ("integrator" if ws.integrator_uid
+                and ws.integrator_uid == agent.spec.uid else "lane")
+        return reviewers.resolve(agent.spec.reviewers, ws.reviewers.get(role))
+
+    def set_workspace_reviewers(self, ws_id: str, role: str, value) -> bool:
+        """Set a workspace's reviewers for `role`; None or the default
+        clears it. Every laned agent's reviewers file follows at once, so
+        running agents use the new list at their next review."""
+        ws = self.workspace(ws_id)
+        if ws is None or role not in reviewers.ROLES:
+            return False
+        got = reviewers.clean(value)
+        if got is None or reviewers.is_default(got):
+            changed = ws.reviewers.pop(role, None) is not None
+        else:
+            changed = ws.reviewers.get(role) != got
+            ws.reviewers[role] = got
+        if changed:
+            self._reviewers_changed(ws)
+        return True
+
+    def set_agent_reviewers(self, ws_id: str, agent_id: str, value) -> bool:
+        """A card's own reviewers; None or [] goes back to the workspace's."""
+        ws = self.workspace(ws_id)
+        agent = self.agent(ws_id, agent_id) if ws is not None else None
+        if agent is None:
+            return False
+        got = reviewers.clean(value) or []
+        if got != agent.spec.reviewers:
+            agent.spec.reviewers = got
+            self._reviewers_changed(ws)
+        return True
+
+    def _reviewers_changed(self, ws: Workspace) -> None:
+        self._review_programs_cache = None   # a CLI may have been installed
+        for agent in ws.agents:
+            if agent.spec.lane:
+                self._apply_coordination(ws, agent)
+        self.reviewersChanged.emit(ws.id)
+        self._touch(ws.id)
+
+    def reapply_reviewers(self) -> None:
+        """Point every laned agent at its reviewers file again: run once
+        `reviewers_dir` is set, for the agents a restore built before it."""
+        for ws in self._workspaces:
+            for agent in ws.agents:
+                if agent.spec.lane:
+                    self._apply_reviewers(ws, agent)
+
+    def _review_programs(self) -> dict:
+        """The reviewer CLIs as AI Hive finds them, for the runner: an
+        agent's shell may not have claude's native install on its PATH."""
+        # kept a minute: a CLI installed meanwhile is found soon after
+        if (self._review_programs_cache is None
+                or time.monotonic() - self._review_programs_at > 60.0):
+            self._review_programs_at = time.monotonic()
+            found = {}
+            for key in reviewers.REVIEWER_PROVIDERS:
+                try:
+                    prog = providers.resolve_program(key)
+                except Exception:
+                    prog = ""
+                if prog and os.path.isfile(prog):
+                    found[key] = prog
+            self._review_programs_cache = found
+        return self._review_programs_cache
+
+    def _apply_reviewers(self, ws: Workspace, agent: TerminalAgent,
+                         folder_ok: bool = True) -> list:
+        """Point a laned agent's `aihive-review` at its reviewers file and
+        write the file; returns its reviewers, for its prompt. Anyone else
+        has the env vars removed. They are per run, never saved.
+
+        The file goes in `reviewers_dir` (AI Hive's folder next to the
+        session, set by MainWindow), keyed by the agent's uid: never in the
+        project, where an agent could rewrite what the pre-approved runner
+        runs, and never under the workspace folder, which can change while
+        the agent keeps the path it launched with. Until that folder is set
+        (the restore runs first; reapply_reviewers catches up) there is no
+        file and no env var."""
+        env = agent.spec.env
+        env.pop(reviewers.REVIEWERS_ENV, None)
+        env.pop(reviewers.PROGRAMS_ENV, None)
+        if not agent.spec.lane or ws.board is None:
+            return []
+        rl = self.effective_reviewers(ws, agent)
+        path = reviewers.file_path(self.reviewers_dir, agent.spec.uid)
+        if not path:
+            return rl
+        env[reviewers.REVIEWERS_ENV] = path
+        env[reviewers.PROGRAMS_ENV] = reviewers.programs_env(
+            self._review_programs())
+        role = ("integrator" if ws.integrator_uid == agent.spec.uid
+                else "lane")
+        if not reviewers.write_file(path, rl, role,
+                                    self._review_programs()):
+            self._audit(f"REVIEWERS-FAIL agent={agent.spec.name!r}: "
+                        f"{path} could not be written")
+        return rl
 
     def set_layout(self, ws_id: str, layout: str) -> None:
         ws = self.workspace(ws_id)
@@ -1216,7 +1342,9 @@ class WorkspaceManager(QObject):
         appended to its system prompt (agy has no system-prompt flag — Gemini
         agents rely on the project's context files to mention the board; a
         laned one gets its lane rules as an added folder's AGENTS.md). A
-        laned Grok agent gets its lane rules through grok's --rules."""
+        laned Grok agent gets its lane rules through grok's --rules. A
+        laned agent of any kind gets its reviewers file (_apply_reviewers)."""
+        rl = self._apply_reviewers(ws, agent, folder_ok)
         if agent.spec.provider == "openai":
             # a laned Codex agent gets its lane instructions with the Opus
             # review step (coordination.codex_lane_text); one without a lane
@@ -1230,7 +1358,8 @@ class WorkspaceManager(QObject):
                     ws.board.ensure()
                 agent.spec.system_prompt = coordination.system_prompt_text(
                     ws.name, agent.spec.name, ws.board.path,
-                    lane=agent.spec.lane, aware=True, provider="openai")
+                    lane=agent.spec.lane, aware=True, provider="openai",
+                    reviewer_list=rl)
             return
         if (agent.spec.provider not in ("claude", "gemini", "grok")
                 or ws.board is None):
@@ -1246,7 +1375,8 @@ class WorkspaceManager(QObject):
                 # roster's path, so the lane keeps them while the board waits
                 agent.spec.system_prompt = coordination.system_prompt_text(
                     ws.name, agent.spec.name, ws.board.path,
-                    lane=agent.spec.lane, aware=True, provider="grok")
+                    lane=agent.spec.lane, aware=True, provider="grok",
+                    reviewer_list=rl)
             if agent.spec.provider == "claude" and agent.spec.lane:
                 # the lane's rules (review, "Task done") only name the
                 # roster's path: a lane whose workspace folder is away must
@@ -1255,7 +1385,8 @@ class WorkspaceManager(QObject):
                     ws.name, agent.spec.name, ws.board.path,
                     lane=agent.spec.lane, aware=True,
                     integrator=bool(ws.integrator_uid
-                                    and ws.integrator_uid == agent.spec.uid))
+                                    and ws.integrator_uid == agent.spec.uid),
+                    reviewer_list=rl)
             return
         self._coordination_pending.discard(agent.id)
         agent.spec.extra_dirs = [ws.board.dir]
@@ -1265,7 +1396,8 @@ class WorkspaceManager(QObject):
             # --add-dir; one without a lane has its stale file removed
             text = coordination.system_prompt_text(
                 ws.name, agent.spec.name, ws.board.path,
-                lane=agent.spec.lane, aware=True, provider="gemini")
+                lane=agent.spec.lane, aware=True, provider="gemini",
+                reviewer_list=rl)
             rules = coordination.write_gemini_rules(
                 ws.board.dir, agent.spec.uid, text)
             if rules:
@@ -1283,7 +1415,8 @@ class WorkspaceManager(QObject):
             agent.spec.extra_dirs = []
             agent.spec.system_prompt = coordination.system_prompt_text(
                 ws.name, agent.spec.name, ws.board.path,
-                lane=agent.spec.lane, aware=True, provider="grok")
+                lane=agent.spec.lane, aware=True, provider="grok",
+                    reviewer_list=rl)
         if agent.spec.provider == "claude":
             # every Claude agent gets the peer-etiquette prompt: read the board
             # before starting work, and log_activity as it goes. A laned
@@ -1294,7 +1427,8 @@ class WorkspaceManager(QObject):
                 ws.name, agent.spec.name, ws.board.path,
                 lane=agent.spec.lane, aware=bool(agent.spec.lane),
                 integrator=bool(ws.integrator_uid
-                                and ws.integrator_uid == agent.spec.uid))
+                                and ws.integrator_uid == agent.spec.uid),
+                reviewer_list=rl)
 
     def _coordinate_before_start(self, ws_id: str,
                                  agent: TerminalAgent) -> None:
@@ -1513,6 +1647,10 @@ class WorkspaceManager(QObject):
                     # An older build drops it on its next save, which only
                     # resets the toggle to OFF; lanes themselves are kept.
                     "lanes": w.lanes,
+                    # additive like "lanes": an older build drops it, which
+                    # only puts the default reviewers back
+                    "reviewers": {role: [dict(r) for r in rs]
+                                  for role, rs in w.reviewers.items()},
                 }
                 for w in self._workspaces
             ],
@@ -1554,6 +1692,12 @@ class WorkspaceManager(QObject):
                            layout=wd.get("layout", DEFAULT_LAYOUT),
                            board=coordination.WorkspaceBoard(path),
                            lanes=wd.get("lanes") is True)
+            saved = wd.get("reviewers")
+            if isinstance(saved, dict):
+                for role in reviewers.ROLES:
+                    got = reviewers.clean(saved.get(role))
+                    if got and not reviewers.is_default(got):
+                        ws.reviewers[role] = got
             self._workspaces.append(ws)
             self.workspaceAdded.emit(ws)
             for td in wd.get("terminals", [])[:MAX_AGENTS_PER_WORKSPACE]:

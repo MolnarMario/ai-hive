@@ -1,0 +1,533 @@
+"""Lane reviewers: who reviews a lane's work before its "Task done" flag,
+and who reviews the integrator's pull request before it merges.
+
+A reviewer is {"provider", "model", "effort"}: Codex (`codex review`) or
+Claude (`claude -p`), the two CLIs with a review that is verified read-only
+headless. A workspace keeps one list for its implementers (lane agents) and
+one for its integrator; a card can override its own list (the user's choice,
+from the card's tray or lane chip). The default everywhere is GPT-6.2-Sol at
+high effort (DEFAULT_REVIEWERS). More than one reviewer is allowed: each
+reviews the same diff.
+
+Agents never see a reviewer's command line. Every lane prompt names one
+fixed command, `aihive-review --base <ref>` (REVIEW_COMMAND), and this module
+is what it runs (`main`). It reads the agent's CURRENT reviewers from a
+JSON file AI Hive rewrites whenever they change, in its own folder next to
+the session, never the project (write_file; the agent's REVIEWERS_ENV
+points at it), runs every reviewer at once and prints each
+one's findings. That is why a change takes effect at the agent's next
+review with no restart: a launch prompt is fixed for the life of the
+conversation, and so is the `--settings` file Claude Code pre-approves
+commands from (it pins the file's launch-time content). A fixed command
+also keeps that pre-approval exact (session_hook.LANE_REVIEW_COMMANDS): a
+rule per reviewer choice would be hundreds of rules, and a wildcard in the
+middle would let `-c sandbox_mode=...` through.
+
+The reviewers run from argv lists, never a shell, and every model and
+effort is checked against a plain token pattern (clean), so a hand-edited
+session file can't turn a reviewer into a different command. Codex runs
+with `sandbox_mode=read-only`. Claude runs with no editing tool, no
+settings file, no MCP server, dontAsk and only git's read commands
+allowed: `--allowedTools` only ADDS approvals, so an inherited Bash(git:*)
+let a review run git writes until `--setting-sources=` loaded no settings
+at all (measured: with `local` a worktree's settings.local.json still let
+it run `git tag`). --no-session-persistence: a saved review transcript in
+a lane folder would show up as a conversation to resume there. A plain
+prompt, not the /code-review skill: under -p the skill reports its
+findings in a UI tool and prints only a summary (measured, claude
+2.1.332).
+
+Stdlib-only and import-free at the top, like session_hook: the
+`aihive-review` shim runs this file as a script, and it must start fast.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+REVIEW_COMMAND = "aihive-review"
+# the agent's reviewers file (write_file), set per agent by the manager.
+# The file lives in AI Hive's own folder next to the session, never in the
+# project: an agent writes files in its project, and the runner is
+# pre-approved, so nothing an agent can edit may choose what it runs.
+REVIEWERS_ENV = "AIHIVE_REVIEWERS"
+# {provider: CLI path} as AI Hive resolved them, set per launch for the
+# same reason: an env var is fixed for the life of the agent, and a
+# command that changes it is no longer the pre-approved text
+PROGRAMS_ENV = "AIHIVE_REVIEW_PROGRAMS"
+REVIEWERS_DIRNAME = "reviewers"     # <folder>/reviewers/<uid>.json
+FILE_VERSION = 1
+
+# Who can review. Gemini (agy) and Grok have headless modes too, but no
+# read-only review AI Hive has verified, so they are not offered.
+REVIEWER_PROVIDERS = ("openai", "claude")
+PROVIDER_LABELS = {"openai": "Codex", "claude": "Claude"}
+EXE_NAMES = {"openai": "codex", "claude": "claude"}
+EFFORTS = {"openai": ("low", "medium", "high", "xhigh"),
+           "claude": ("low", "medium", "high", "xhigh", "max")}
+DEFAULT_EFFORT = "high"
+DEFAULT_MODELS = {"openai": "gpt-6.2-sol", "claude": "claude-opus-5-5"}
+DEFAULT_REVIEWERS = ({"provider": "openai", "model": "gpt-6.2-sol",
+                      "effort": "high"},)
+MAX_REVIEWERS = 4
+# the two lists a workspace keeps (Workspace.reviewers)
+ROLES = ("lane", "integrator")
+
+# a model id or effort becomes one argument: letters, digits and the
+# punctuation model ids use, never a leading "-" that would read as a flag
+_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,79}")
+# a branch, as git allows it, minus what could read as an option or a
+# range; it is one argv entry, never shell text
+_BASE = re.compile(r"\w[\w./+@=,-]{0,199}")
+
+CLAUDE_REVIEW_TOOLS = ("Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),"
+                       "Bash(git show:*),Bash(git status:*)")
+CLAUDE_REVIEW_PROMPT = (
+    "Review every change this branch adds since {base} (git diff "
+    "{base}...HEAD) for correctness bugs. Change nothing. "
+    "For each finding give the file and line, a severity (important, nit or "
+    "pre_existing) and a concrete failure scenario. End with the line NO "
+    "FINDINGS when there is nothing to fix.")
+
+
+# ------------------------------------------------------------- the model ---
+
+def clean(value) -> list | None:
+    """The valid reviewers in `value`, in order, without duplicates and at
+    most MAX_REVIEWERS; None when `value` holds none (the caller then uses
+    the next list down: the workspace's, then DEFAULT_REVIEWERS). A missing
+    or unknown effort becomes DEFAULT_EFFORT, a missing model the
+    provider's default."""
+    if not isinstance(value, (list, tuple)):
+        return None
+    out = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        provider = item.get("provider")
+        if provider not in REVIEWER_PROVIDERS:
+            continue
+        model = item.get("model")
+        model = (model.strip() if isinstance(model, str) else "") \
+            or DEFAULT_MODELS[provider]
+        if not _TOKEN.fullmatch(model):
+            continue
+        effort = item.get("effort")
+        effort = effort.strip().lower() if isinstance(effort, str) else ""
+        if effort not in EFFORTS[provider]:
+            effort = DEFAULT_EFFORT
+        r = {"provider": provider, "model": model, "effort": effort}
+        if r not in out:
+            out.append(r)
+        if len(out) >= MAX_REVIEWERS:
+            break
+    return out or None
+
+
+def resolve(*lists) -> list:
+    """The first of `lists` that holds a reviewer, else the default."""
+    for value in lists:
+        got = clean(value)
+        if got:
+            return got
+    return [dict(r) for r in DEFAULT_REVIEWERS]
+
+
+def model_label(provider: str, model: str) -> str:
+    """A model as the New Agent dialog names it ("gpt-6.2-sol" ->
+    "GPT-6.2-Sol"), or the id itself."""
+    try:
+        from app import providers
+    except ImportError:         # run as a script: ids are fine
+        return model
+    if provider == "openai":
+        catalog = providers.CODEX_MODELS
+    else:
+        catalog = providers.CLAUDE_MODELS + CLAUDE_FULL_IDS
+    for label, value in catalog:
+        if value and value == model:
+            return label
+    return model
+
+
+# the Claude reviewer's choices name models by full id (an alias resolves
+# to whatever the INSTALLED CLI thinks is newest, so a label could lie)
+CLAUDE_FULL_IDS = (
+    ("Opus 5.5", "claude-opus-5-5"),
+    ("Sonnet 5.5", "claude-sonnet-5-5"),
+    ("Fable 5.2", "claude-fable-5-2"),
+    ("Haiku 5.5", "claude-haiku-5-5"),
+)
+
+
+def model_choices(provider: str, codex_catalog=None) -> list:
+    """(label, model id) pairs a reviewer row offers for `provider`.
+    `codex_catalog`: the live Codex picker list (providers.
+    codex_available_models), when the caller has it."""
+    if provider == "openai":
+        catalog = codex_catalog or ()
+        try:
+            from app import providers
+            catalog = catalog or providers.CODEX_MODELS
+        except ImportError:
+            pass
+        return [(label, value) for label, value in catalog
+                if value and _TOKEN.fullmatch(value)]
+    if provider == "claude":
+        older = []
+        try:
+            from app import providers
+            older = [(label, value) for label, value in providers.CLAUDE_MODELS
+                     if value.startswith("claude-")]
+        except ImportError:
+            pass
+        seen = {v for _l, v in CLAUDE_FULL_IDS}
+        return list(CLAUDE_FULL_IDS) + [p for p in older if p[1] not in seen]
+    return []
+
+
+def label(r: dict) -> str:
+    """"Codex GPT-6.2-Sol (high)" for one reviewer."""
+    return (f"{PROVIDER_LABELS.get(r.get('provider'), '?')} "
+            f"{model_label(r.get('provider', ''), r.get('model', ''))} "
+            f"({r.get('effort', '')})")
+
+
+def summary(reviewers) -> str:
+    """Every reviewer in `reviewers`, for a tooltip or a prompt."""
+    return ", ".join(label(r) for r in resolve(reviewers))
+
+
+def is_default(reviewers) -> bool:
+    return clean(reviewers) == [dict(r) for r in DEFAULT_REVIEWERS]
+
+
+# -------------------------------------------------------- the commands ---
+
+def argv(r: dict, base: str, program: str = "") -> list:
+    """The read-only review `r` runs on everything since `base`."""
+    model, effort = r["model"], r["effort"]
+    if r["provider"] == "openai":
+        return [program or "codex", "review", "--base", base,
+                "-c", f"model={model}", "-c", f"review_model={model}",
+                "-c", f"model_reasoning_effort={effort}",
+                "-c", "sandbox_mode=read-only"]
+    return [program or "claude", "-p", CLAUDE_REVIEW_PROMPT.format(base=base),
+            "--model", model, "--effort", effort,
+            "--setting-sources=", "--tools", "Read,Grep,Glob,Bash",
+            "--strict-mcp-config", "--permission-mode", "dontAsk",
+            "--no-session-persistence",
+            "--allowedTools", CLAUDE_REVIEW_TOOLS]
+
+
+def prompt_command(base_ref: str) -> str:
+    """The exact text a lane or integrator prompt tells the agent to run."""
+    return f"{REVIEW_COMMAND} --base {base_ref}"
+
+
+# ------------------------------------------------------- the agent file ---
+
+def file_path(folder: str, uid: str) -> str:
+    """<folder>/reviewers/<uid>.json, or "" for a uid that is not a
+    plain file name (the uid comes from the session file). `folder` is AI
+    Hive's own (next to the session), keyed by the agent's uid only, so a
+    workspace that changes folders keeps the path its running agents hold."""
+    uid = str(uid or "")
+    if (not uid or uid in (".", "..") or os.path.basename(uid) != uid
+            or ":" in uid or not folder):
+        return ""
+    return os.path.join(folder, REVIEWERS_DIRNAME, uid + ".json")
+
+
+def programs_env(programs: dict) -> str:
+    """PROGRAMS_ENV's value."""
+    return json.dumps({k: v for k, v in (programs or {}).items()
+                       if k in REVIEWER_PROVIDERS and isinstance(v, str)
+                       and v})
+
+
+def write_file(path: str, reviewers, role: str = "lane",
+               programs: dict | None = None) -> bool:
+    """Write an agent's reviewers for the runner, with the CLI paths AI
+    Hive resolves now (a CLI installed after the agent started is found
+    at its next review). Rewritten only when it changed. False when it
+    could not be written."""
+    if not path:
+        return False
+    rs = resolve(reviewers)
+    data = {"version": FILE_VERSION, "role": role,
+            "reviewers": [{**r, "label": label(r)} for r in rs],
+            "programs": json.loads(programs_env(programs or {}))}
+    text = json.dumps(data, indent=1)
+    try:
+        try:
+            with open(path, encoding="utf-8") as f:
+                if f.read() == text:
+                    return True
+        except (OSError, ValueError):
+            pass
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def read_file(path: str) -> tuple:
+    """(reviewers, labels, error) from an agent's file. No path (an agent
+    started before AI Hive had reviewers) gives the default reviewers. A
+    file that is set but missing, unreadable or empty gives an `error` and
+    no reviewers: running a reviewer the user did not pick would pass for
+    the review they asked for."""
+    data = {}
+    if not path:
+        return [dict(r) for r in DEFAULT_REVIEWERS], {}, ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        return [], {}, f"could not read {path} ({type(e).__name__})"
+    if not isinstance(data, dict) or not clean(data.get("reviewers")):
+        return [], {}, f"{path} lists no reviewer"
+    rs = clean(data.get("reviewers"))
+    programs = data.get("programs")
+    labels = {"programs": programs if isinstance(programs, dict) else {}}
+    for item in data.get("reviewers") or []:
+        if isinstance(item, dict) and isinstance(item.get("label"), str):
+            key = (item.get("provider"), item.get("model"), item.get("effort"))
+            labels[key] = item["label"]
+    return rs, labels, ""
+
+
+# -------------------------------------------------------------- shims ---
+
+def write_shims(bin_dir: str, python_exe: str = "") -> bool:
+    """Put `aihive-review` in `bin_dir`: a .cmd for PowerShell and cmd.exe
+    (Codex, Grok and Claude Code's PowerShell tool) and an extensionless sh
+    script for Git Bash (Claude Code's Bash tool), the layout npm uses for
+    its own shims. Both run this file with AI Hive's Python. pythonw is
+    swapped for python: a review must print."""
+    py = python_exe or sys.executable
+    folder, name = os.path.split(py)
+    if name.lower() == "pythonw.exe":
+        alt = os.path.join(folder, "python.exe")
+        py = alt if os.path.isfile(alt) else py
+    script = os.path.abspath(__file__)
+    # cmd.exe reads a batch file in the console's code page, which mangles
+    # a non-ASCII path (a user name with an accent): use its 8.3 name
+    cpy, cscript = _short_path(py), _short_path(script)
+    cmd = ("@echo off\r\n"
+           f"\"{cpy.replace('%', '%%')}\" \"{cscript.replace('%', '%%')}\" %*\r\n")
+
+    def sq(text):
+        return "'" + text.replace("\\", "/").replace("'", "'\\''") + "'"
+    sh = f"#!/bin/sh\nexec {sq(py)} {sq(script)} \"$@\"\n"
+    try:
+        os.makedirs(bin_dir, exist_ok=True)
+        for fname, text in ((REVIEW_COMMAND + ".cmd", cmd),
+                            (REVIEW_COMMAND, sh)):
+            path = os.path.join(bin_dir, fname)
+            try:
+                with open(path, encoding="utf-8", newline="") as f:
+                    if f.read() == text:
+                        continue
+            except (OSError, ValueError):
+                pass
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        return True
+    except OSError:
+        return False
+
+
+def _short_path(path: str) -> str:
+    """`path`, or its ASCII 8.3 form when it has other characters and the
+    volume keeps short names."""
+    if path.isascii() or os.name != "nt":
+        return path
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(path, buf, 1024)
+        if 0 < n < 1024 and buf.value.isascii():
+            return buf.value
+    except (OSError, AttributeError):
+        pass
+    return path
+
+
+# ------------------------------------------------------------- runner ---
+
+_CREATE_NO_WINDOW = 0x08000000
+
+
+def _env_programs() -> dict:
+    try:
+        got = json.loads(os.environ.get(PROGRAMS_ENV, "") or "{}")
+    except ValueError:
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _program(provider: str, programs: dict) -> str:
+    """The CLI for `provider`: the path AI Hive resolved (claude's native
+    install is often not on PATH), else PATH. The name must still be the
+    provider's own CLI, and never one in the current folder: the runner
+    runs inside a lane, and Windows looks there first, so a repository
+    could otherwise put its own codex.exe under the pre-approved command."""
+    known = programs.get(provider)
+    if (isinstance(known, str) and os.path.isabs(known)
+            and os.path.isfile(known)
+            and os.path.splitext(os.path.basename(known))[0].lower()
+            == EXE_NAMES[provider]):
+        return known
+    here = os.path.normcase(os.path.abspath(os.getcwd()))
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
+            if d and os.path.isabs(d)
+            and os.path.normcase(os.path.abspath(d)) != here]
+    found = shutil.which(EXE_NAMES[provider], path=os.pathsep.join(dirs))
+    if found and os.path.normcase(os.path.dirname(
+            os.path.abspath(found))) == here:
+        return ""
+    return found or ""
+
+
+def _kill_tree(proc) -> None:
+    """End a reviewer and what it started (a .cmd shim's node, say)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,
+                           creationflags=_CREATE_NO_WINDOW)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+
+
+def _child_env() -> dict:
+    """The runner's env without Claude Code's nested-session markers: the
+    agent's tool shell sets them, and a claude that inherits them thinks it
+    is nested (pty_worker.agent_environment strips the same ones)."""
+    return {k: v for k, v in os.environ.items()
+            if not k.upper().startswith(
+                ("CLAUDECODE", "CLAUDE_CODE", "CLAUDE_EFFORT"))}
+
+
+def _run_one(r: dict, base: str, program: str, out: dict,
+             procs: list) -> None:
+    """Run one reviewer to completion; its output and exit code go in
+    `out`, its process in `procs` (so an interrupted run can end it).
+    Output goes to a temp file, not a pipe, so a chatty reviewer can't
+    block on a full pipe while the others run."""
+    try:
+        with tempfile.TemporaryFile() as buf:
+            proc = subprocess.Popen(
+                argv(r, base, program), stdin=subprocess.DEVNULL,
+                stdout=buf, stderr=subprocess.STDOUT, env=_child_env(),
+                creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0)
+            procs.append(proc)
+            out["code"] = proc.wait()
+            buf.seek(0)
+            out["text"] = buf.read().decode("utf-8", errors="replace")
+    except OSError as e:
+        out["code"] = -1
+        out["text"] = f"Could not start {program}: {e}"
+
+
+def main(args=None) -> int:
+    """`aihive-review --base <ref>`: run this agent's reviewers on every
+    change since <ref>, all at once, and print each one's findings."""
+    args = list(sys.argv[1:] if args is None else args)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            # UTF-8, as the reviewers themselves print it
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    base = ""
+    if len(args) == 2 and args[0] == "--base":
+        base = args[1]
+    elif len(args) == 1 and args[0].startswith("--base="):
+        base = args[0][len("--base="):]
+    if not _BASE.fullmatch(base or "") or ".." in base:
+        print(f"usage: {REVIEW_COMMAND} --base <branch>, e.g. "
+              f"{REVIEW_COMMAND} --base origin/main")
+        return 2
+    path = os.environ.get(REVIEWERS_ENV, "")
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"   # see _program
+    rs, labels, error = read_file(path)
+    if error:
+        print(f"{REVIEW_COMMAND}: {error}, so no review ran. This is AI "
+              f"Hive's file, not yours: do not count this as a review, tell "
+              f"the user, and run {REVIEW_COMMAND} again once they have "
+              f"picked your reviewers.")
+        return 1
+    # the file's paths are the newest; the launch's fill any gap
+    programs = {**_env_programs(), **labels.pop("programs", {})}
+
+    def name(r):
+        return labels.get((r["provider"], r["model"], r["effort"])) or label(r)
+    print(f"{REVIEW_COMMAND}: {len(rs)} reviewer"
+          f"{'s' if len(rs) != 1 else ''} on everything since {base}: "
+          + ", ".join(name(r) for r in rs)
+          + (". They run at once and each prints its findings below."
+             if len(rs) > 1 else "."), flush=True)
+    results, threads, procs = [], [], []
+    for r in rs:
+        out = {"code": None, "text": ""}
+        program = _program(r["provider"], programs)
+        if not program:
+            out["code"] = -1
+            out["text"] = (f"The {EXE_NAMES[r['provider']]} command was not "
+                           f"found.")
+        else:
+            t = threading.Thread(target=_run_one,
+                                 args=(r, base, program, out, procs),
+                                 daemon=True)
+            t.start()
+            threads.append(t)
+        results.append((r, out))
+    try:
+        # short joins: a plain join() can't be interrupted on Windows
+        while any(t.is_alive() for t in threads):
+            for t in threads:
+                t.join(0.5)
+    except KeyboardInterrupt:
+        for proc in list(procs):
+            _kill_tree(proc)
+        print(f"\n{REVIEW_COMMAND}: interrupted; every reviewer was "
+              f"stopped and no review counts.", flush=True)
+        return 130
+    failed = []
+    for i, (r, out) in enumerate(results, 1):
+        print(f"\n===== Reviewer {i} of {len(rs)}: {name(r)} "
+              f"(exit {out['code']}) =====", flush=True)
+        print(out["text"].rstrip(), flush=True)
+        if out["code"] != 0:
+            failed.append(name(r))
+    print()
+    if failed:
+        print(f"{REVIEW_COMMAND}: these reviewers did not finish: "
+              f"{', '.join(failed)}. Their output is above (out of usage, "
+              f"not signed in or not installed, say). Do not count their "
+              f"review as done: tell the user, who can pick other reviewers "
+              f"for you, then run {REVIEW_COMMAND} again.")
+        return 1
+    print(f"{REVIEW_COMMAND}: every reviewer finished.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

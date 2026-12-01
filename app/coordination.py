@@ -8,7 +8,7 @@ tells them to read the board for peer awareness and post their own updates —
 so agents in the same workspace coordinate and avoid duplicate work. The
 board lives inside the workspace folder, so different workspaces are isolated.
 A laned Codex agent gets lane instructions too (codex_lane_text), through
-`-c developer_instructions=`, with Claude Opus 5.5 as its reviewer. So does
+`-c developer_instructions=`. So does
 a laned Gemini agent (gemini_lane_text), through a rules file: agy has no
 system-prompt flag, but it loads the AGENTS.md of every `--add-dir` folder
 (write_gemini_rules). A laned Grok agent's (grok_lane_text) goes in grok's
@@ -29,60 +29,33 @@ import os
 import subprocess
 
 from . import lanes
+from . import reviewers
 
-# Every review an agent runs, lane or integrator, whatever a project's
-# checklist names. Must equal session_hook.LANE_REVIEW_FLAGS (a smoke check
-# holds them together), which pre-approves exactly this text; session_hook
-# runs as a standalone hook script, so it keeps its own copy.
-REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
-                " -c model_reasoning_effort=high -c sandbox_mode=read-only")
-
-# How an agent acts on a Sol review, lane or integrator, written once here;
+# How an agent acts on a review, lane or integrator, written once here;
 # docs/agents/integration.md points here. The agent that wrote the code is
-# the judge: Sol only suggests. Agents treated every Sol finding as an
-# order, and Sol always has one more, so the old exit ("until Sol finds
-# nothing") never came. Keep this short: a rulebook here gives Sol more to
-# pick at, which is the tedium the switch from Luna was not meant to add.
-SOL_REVIEW_RULES = (
+# the judge: the reviewer only suggests. Agents treated every Sol finding as
+# an order, and Sol always has one more, so the old exit ("until Sol finds
+# nothing") never came. Keep this short: a rulebook here gives the reviewer
+# more to pick at.
+REVIEW_RULES = (
     "The reviewer's findings are suggestions for you to judge, not orders. "
     "Fix the ones that matter and review again. When nothing left is worth "
     "fixing, the review is clean, even if the reviewer still lists "
     "findings: write down each one you skipped and why.")
 
-# The other direction: a Codex lane agent's review before its "Task done"
-# flag, and the integrator's extra pass on a batch with a Codex lane, is
-# Claude Opus 5.5 at high effort, headless. Read-only: the reviewer may only
-# read files and run git's read commands. --tools leaves it no editing tool,
-# `--setting-sources=` loads no settings file at all (`--allowedTools` only
-# adds approvals, so an inherited Bash(git:*) let it run git writes;
-# measured: with `--setting-sources local` a worktree's own
-# settings.local.json still let it run `git tag`, with the empty value it
-# was refused), dontAsk refuses everything else, and --strict-mcp-config
-# loads no MCP server. The empty value is spelled with `=` in one token:
-# Windows PowerShell 5.1 drops a separate empty `''` argument to a native
-# program. What is left is the git read prefixes themselves, which a
-# reviewer told to change nothing would have to misuse (git diff --output).
-# --no-session-persistence:
-# a saved review transcript in a lane
-# folder would show up as a conversation to resume there (and, run by the
-# integrator, could be taken for its own live conversation). A plain prompt,
-# not the /code-review skill: under -p the skill reports its findings in a
-# UI tool and prints only a summary (measured, claude 2.1.332). Single
-# quotes, because Codex runs commands in PowerShell, and because a Codex
-# prompt launched through a codex.cmd shim must survive cmd.exe (CMD_UNSAFE).
-OPUS_REVIEW_MODEL = "claude-opus-5-5"
-# the line a Codex, Gemini or Grok lane puts in its Task done commit, so an
-# integrator asked by hand (no ship request to mark the lane) still finds
-# the lanes that need the Opus pass
-OPUS_REVIEW_MARK = "Reviewed by Claude Opus 5.5"
-OPUS_REVIEW_TOOLS = ("Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),"
-                     "Bash(git show:*),Bash(git status:*)")
-OPUS_REVIEW_PROMPT = (
-    "Review every change this branch adds since {base} (git diff "
-    "{base}...HEAD) for correctness bugs, at high effort. Change nothing. "
-    "For each finding give the file and line, a severity (important, nit or "
-    "pre_existing) and a concrete failure scenario. End with the line NO "
-    "FINDINGS when there is nothing to fix.")
+
+def _review_text(base_ref: str, reviewer_list, who: str = "you") -> str:
+    """What `aihive-review` is, for a prompt: the exact command, who it runs
+    now, and that the user can change that (app/reviewers.py). No character
+    cmd.exe acts on (CMD_UNSAFE): a Codex lane's prompt carries it."""
+    return (f"`{reviewers.prompt_command(base_ref)}`. It runs every reviewer "
+            f"the user picked for {who} (when you started: "
+            f"{reviewers.summary(reviewer_list)}) at once, read-only, and "
+            f"prints each one's findings. The user can change them while you "
+            f"work, so always review through this command, never by running "
+            f"a reviewer yourself")
+
+
 # A Codex agent's lane prompt reaches it as one `-c developer_instructions=`
 # argument. Through an npm codex.cmd shim that argument passes cmd.exe,
 # which acts on these characters even inside quotes once an escaped quote
@@ -95,18 +68,6 @@ CMD_UNSAFE = '"%^&|<>' + chr(13) + chr(10)
 def cmd_safe(text: str) -> str:
     """`text` without the characters cmd.exe would act on (CMD_UNSAFE)."""
     return "".join(ch for ch in str(text) if ch not in CMD_UNSAFE)
-
-
-def opus_review_command(base_ref: str) -> str:
-    """The exact Opus review command for a lane that starts from `base_ref`
-    (e.g. origin/main)."""
-    base = str(base_ref).replace("'", "")
-    return (f"claude -p '{OPUS_REVIEW_PROMPT.format(base=base)}' "
-            f"--model {OPUS_REVIEW_MODEL} --effort high "
-            f"--setting-sources= --tools 'Read,Grep,Glob,Bash' "
-            f"--strict-mcp-config --permission-mode dontAsk "
-            f"--no-session-persistence "
-            f"--allowedTools '{OPUS_REVIEW_TOOLS}'")
 
 
 BOARD_DIRNAME = ".aihive"
@@ -142,7 +103,8 @@ _STATUS_ICON = {
 def system_prompt_text(workspace_name: str, agent_name: str,
                        board_path: str, lane: dict | None = None,
                        aware: bool = False, integrator: bool = False,
-                       provider: str = "claude") -> str:
+                       provider: str = "claude",
+                       reviewer_list=None) -> str:
     """The board etiquette every Claude agent gets, plus a lane section for
     an agent with its own git worktree (app/lanes.py). The board path is
     always the workspace's own absolute one: a lane has no board of its own.
@@ -166,7 +128,7 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     user's working copy, which a pull could change under their editor or
     dev server, so without the doc the integrator leaves it alone. Doc or
     no doc, it merges only its own pull request, only after a clean
-    GPT-6.2-Sol review at high effort and passing tests on the head it
+    review from each of its reviewers and passing tests on the head it
     merges (or the
     commit a checklist counts as tested, as AI Hive's does for a README-only
     count commit), and only by `--match-head-commit` with a merge commit.
@@ -174,19 +136,27 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     oldest flag first, keeping both lanes' intent; only two changes that
     can't both hold go back to the user, so a red lane needs no special
     handling from them.
-    Both the integrator and the lane prompt carry SOL_REVIEW_RULES word
-    for word, so every agent judges a Sol review the same way.
+    Both the integrator and the lane prompt carry REVIEW_RULES word
+    for word, so every agent judges a review the same way.
+
+    `reviewer_list`: the reviewers the user picked for this agent
+    (app/reviewers.py), named in the prompt as the ones it started with.
+    Every review runs through `aihive-review`, which reads the current
+    ones, so a later change needs no new prompt.
     Every other laned agent flags finished work with a "Task
     done" commit line (lanes.DONE_MARK). The flag only marks the work
     ready: the integrator starts when the user asks it to, never because a
     lane was flagged."""
     laned = bool(lane and lane.get("root") and lane.get("branch"))
     if provider == "openai":
-        return codex_lane_text(workspace_name, agent_name, board_path, lane)
+        return codex_lane_text(workspace_name, agent_name, board_path, lane,
+                               reviewer_list)
     if provider == "gemini":
-        return gemini_lane_text(workspace_name, agent_name, board_path, lane)
+        return gemini_lane_text(workspace_name, agent_name, board_path, lane,
+                                reviewer_list)
     if provider == "grok":
-        return grok_lane_text(workspace_name, agent_name, board_path, lane)
+        return grok_lane_text(workspace_name, agent_name, board_path, lane,
+                              reviewer_list)
     if laned and aware:
         roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
         read = (f"Before starting substantial work, read the roster at "
@@ -229,13 +199,16 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"from {base} and follow it: it says how this project tests, "
             f"versions and finishes a release, but not the reviewer or how "
             f"you act on its findings: "
-            f"whatever model it names, every review is GPT-6.2-Sol at high "
-            f"effort, run as a command of its own: `codex review --base "
-            f"origin/{base} {REVIEW_FLAGS}`. {SOL_REVIEW_RULES} Put each "
+            f"whatever reviewer it names, every review is a run of your "
+            f"reviewers, as a command of its own: "
+            f"{_review_text('origin/' + base, reviewer_list, 'the integrator')}"
+            f". If a reviewer can't run (out of usage, say), it says so: "
+            f"tell the user, who can pick other reviewers, then review "
+            f"again. {REVIEW_RULES} Put each "
             f"finding and what you did about it in the pull request body. "
             f"Without the doc, run the "
-            f"project's tests, open the pull request, have GPT-6.2-Sol "
-            f"review it at high effort, fix and review again that way "
+            f"project's tests, open the pull request, have your reviewers "
+            f"review it that way, fix and review again "
             f"until the review is clean, then merge it yourself. Bump "
             f"a version or edit a CHANGELOG only when that doc asks for "
             f"it, and update the main checkout at {lane.get('repo', '')} "
@@ -243,13 +216,7 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"uncommitted changes). Otherwise leave it alone and tell the "
             f"user {base} moved, so they pull when they are ready. Whatever "
             f"the doc says, merge only your own pull request, only after a "
-            f"clean GPT-6.2-Sol review at high effort (and, when the request "
-            f"names a lane written by a Codex agent, by a Gemini agent or "
-            f"by a Grok agent, "
-            f"or a lane's {lanes.DONE_MARK} commit says {OPUS_REVIEW_MARK}, "
-            f"a clean "
-            f"Claude Opus 5.5 review at high effort too, as a command of its "
-            f"own: {opus_review_command('origin/' + base)}) and passing "
+            f"clean review from every one of your reviewers and passing "
             f"tests on the head you "
             f"merge or the commit your checklist counts as tested for it, "
             f"and only with a merge commit through "
@@ -268,7 +235,7 @@ def system_prompt_text(workspace_name: str, agent_name: str,
         # closes. The "Task done" line marks a lane ready to ship (the
         # chip's check mark); session_hook.lane_stop_decision backs the
         # rule for an agent that forgets. Before the flag the lane merges
-        # the newest base and gets its own GPT-6.2-Sol review, so the agent
+        # the newest base and gets its own review, so the agent
         # that wrote the lane fits it to what shipped and fixes its own
         # findings: on the integrator's PR each fix costs a full suite run
         # and a new review, and holds up every other lane in the batch. The
@@ -301,9 +268,9 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"below. Resolve a conflict by keeping what "
             f"both sides meant, never one side whole, and if they can't both "
             f"hold, stop and tell the user. Never rebase. Run the tests that "
-            f"cover what you changed. Then have GPT-6.2-Sol review everything "
-            f"your lane adds, at high effort: `codex review --base "
-            f"origin/{base} {REVIEW_FLAGS}`. Run "
+            f"cover what you changed. Then have your reviewers review "
+            f"everything your lane adds: "
+            f"{_review_text('origin/' + base, reviewer_list)}. Run "
             f"that review as written (with plain {base} in a repo with no "
             f"origin), as a command of its own, "
             f"never chained after a commit or a test run with &&, ;, || or "
@@ -312,7 +279,7 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"own first), no 2>&1 and no pipe "
             f"(Claude Code saves long output to a file you can read). "
             f"{review_approval}"
-            f"{SOL_REVIEW_RULES} Commit each round's fixes and rerun those "
+            f"{REVIEW_RULES} Commit each round's fixes and rerun those "
             f"tests before the next review. Once the review is clean, "
             f"make a commit whose message ends with a line of just "
             f"\"{lanes.DONE_MARK}\" (`git commit --allow-empty` when nothing "
@@ -322,10 +289,10 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"has docs/agents/integration.md, read its section for lane "
             f"agents first, as it can change these commands, but not the "
             f"reviewer or the rules above for acting on its findings: "
-            f"whatever model it names, review with GPT-6.2-Sol "
-            f"and the flags above. If Codex is "
-            f"missing or keeps failing, leave the line off and tell the user "
-            f"the work is not reviewed. The lane is private: "
+            f"whatever reviewer it names, review with the command above. If "
+            f"a reviewer can't run (out of usage, say; the command says "
+            f"which), leave the line off and tell the user the work is not "
+            f"reviewed, so they can pick other reviewers for you. The lane is private: "
             f"nothing in it reaches {base} until the user has the integrator "
             f"ship it. Don't finish a task with uncommitted "
             f"changes, unless the user asked you not to commit; the full "
@@ -344,39 +311,38 @@ def system_prompt_text(workspace_name: str, agent_name: str,
 
 
 def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
-                    lane: dict | None) -> str:
+                    lane: dict | None, reviewer_list=None) -> str:
     """The lane instructions a laned Codex agent gets, or "" for a Codex
     agent without a lane (it gets none, as before lanes took Codex).
 
     The same flow as a Claude lane (commit, merge the newest base, test,
-    review, fix, then the "Task done" line) with the review going the other
-    way: Claude Opus 5.5 at high effort (opus_review_command), as Claude
-    lanes get GPT-6.2-Sol. Codex has no AI Hive hooks or board tool, so it
-    hears of no overlaps and logs nothing; it skims the roster instead.
+    review through `aihive-review`, fix, then the "Task done" line). Codex
+    has no AI Hive hooks or board tool, so it hears of no overlaps and logs
+    nothing; it skims the roster instead.
 
     It reaches Codex as one `-c developer_instructions=` argument
     (process_worker.AgentSpec.effective_args), so it is one line with no
-    character cmd.exe acts on (CMD_UNSAFE) of its own: "Task done" goes unquoted, and the
-    review command quotes with single quotes. User text (names, paths) is
-    kept as is here; a shim launch strips it there."""
+    character cmd.exe acts on (CMD_UNSAFE) of its own: "Task done" goes
+    unquoted. User text (names, paths) is kept as is here; a shim launch
+    strips it there."""
     if not (lane and lane.get("root") and lane.get("branch")):
         return ""
-    text = _opus_lane_text(workspace_name, agent_name, board_path, lane) + (
+    text = _cli_lane_text(workspace_name, agent_name, board_path, lane,
+                          reviewer_list) + (
         " Your sandbox keeps .git read-only, so git add, commit, merge and "
         "fetch in your lane ask for approval: ask for it, never work around "
         "it.")
     # one line: a newline would end a shim's command line
-    return text.replace("\r", " ").replace("\n", " ")
+    return text.replace(chr(13), " ").replace(chr(10), " ")
 
 
-def _opus_lane_text(workspace_name: str, agent_name: str, board_path: str,
-                    lane: dict) -> str:
-    """The lane flow Codex and Gemini lanes share: commit, merge the newest
-    base, test, the Opus review, then the "Task done" line with
-    OPUS_REVIEW_MARK in its body. One line of its own, for a Codex shim."""
+def _cli_lane_text(workspace_name: str, agent_name: str, board_path: str,
+                   lane: dict, reviewer_list=None) -> str:
+    """The lane flow Codex, Gemini and Grok lanes share: commit, merge the
+    newest base, test, the review, then the "Task done" line. One line of
+    its own, for a Codex shim."""
     base = lane.get("base") or "main"
     roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
-    review = opus_review_command(f"origin/{base}")
     return (
         f"You are the agent {agent_name}, one of several AI Hive agents "
         f"working together in the {workspace_name} workspace. Before "
@@ -391,21 +357,21 @@ def _opus_lane_text(workspace_name: str, agent_name: str, board_path: str,
         f"below. Resolve a conflict by keeping what both sides meant, never "
         f"one side whole, and if they cannot both hold, stop and tell the "
         f"user. Never rebase. Run the tests that cover what you changed. "
-        f"Then have Claude Opus 5.5 review everything your lane adds, at "
-        f"high effort, by running this exactly as written, as a command of "
-        f"its own: {review} It only reads, and prints its findings. Commit a "
-        f"fix for every finding that holds up and review again, until Opus "
-        f"finds nothing you accept as a real problem. Only then make a "
-        f"commit whose message ends with a line of just Task done (git "
-        f"commit --allow-empty when nothing is left to commit). In its body "
-        f"put the line {OPUS_REVIEW_MARK}, and name each finding you "
-        f"rejected and why. That line marks your "
+        f"Then have your reviewers review everything your lane adds, by "
+        f"running this as written, as a command of its own: "
+        f"{_review_text('origin/' + base, reviewer_list)}. {REVIEW_RULES} "
+        f"Commit each round's fixes before the next review. Once the review "
+        f"is clean, make a commit whose message ends with a line of just "
+        f"Task done (git commit --allow-empty when nothing is left to "
+        f"commit), with the findings you skipped and why in its body. That "
+        f"line marks your "
         f"work ready to ship, so never put it on unfinished or unreviewed "
         f"work. If {base} has docs/agents/integration.md, read its section "
-        f"for lane agents first, but keep Claude Opus 5.5 and the command "
-        f"above as your reviewer, whatever reviewer that section names. If "
-        f"the claude command is missing or keeps failing, leave the Task "
-        f"done line off and tell the user the work is not reviewed. The "
+        f"for lane agents first, but keep the command above as your review, "
+        f"whatever reviewer that section names. If a reviewer can't run "
+        f"(out of usage, say; the command says which), leave the Task "
+        f"done line off and tell the user the work is not reviewed, so they "
+        f"can pick other reviewers for you. The "
         f"lane is private: nothing in it reaches {base} until the user has "
         f"the integrator ship it. Never edit files in other worktrees or in "
         f"the main checkout at {lane.get('repo', '')}, never commit to "
@@ -419,44 +385,41 @@ def _opus_lane_text(workspace_name: str, agent_name: str, board_path: str,
 
 
 def grok_lane_text(workspace_name: str, agent_name: str, board_path: str,
-                   lane: dict | None) -> str:
+                   lane: dict | None, reviewer_list=None) -> str:
     """The lane instructions a laned Grok agent gets, or "" for a Grok agent
     without a lane (it gets none, as before lanes took Grok).
 
-    The Codex lane's flow and reviewer: Claude Opus 5.5 at high effort
-    (opus_review_command), never Grok judging its own work. Grok has no AI
-    Hive hooks or board tool, so it skims the roster. It reaches grok as
-    one `--rules` argument, which grok appends to its own system prompt
-    (verified, grok 1.0.92), so like Codex's it is one line with no
-    CMD_UNSAFE character of its own. Grok runs its commands in Windows
-    PowerShell 5.1, which keeps the single-quoted review command whole."""
+    The Codex lane's flow. Grok has no AI Hive hooks or board tool, so it
+    skims the roster. It reaches grok as one `--rules` argument, which grok
+    appends to its own system prompt (verified, grok 1.0.92), so like
+    Codex's it is one line with no CMD_UNSAFE character of its own."""
     if not (lane and lane.get("root") and lane.get("branch")):
         return ""
-    text = _opus_lane_text(workspace_name, agent_name, board_path, lane)
+    text = _cli_lane_text(workspace_name, agent_name, board_path, lane,
+                          reviewer_list)
     # one line: a newline would end a shim's command line
     return " ".join(text.splitlines())
 
 
 def gemini_lane_text(workspace_name: str, agent_name: str, board_path: str,
-                     lane: dict | None) -> str:
+                     lane: dict | None, reviewer_list=None) -> str:
     """The lane instructions a laned Gemini agent gets, or "" for a Gemini
     agent without a lane (it relies on the project's own context files, as
     before lanes took Gemini).
 
-    The Codex lane's flow and reviewer: Claude Opus 5.5 at high effort
-    (opus_review_command), never Gemini judging its own work. Gemini has no
-    AI Hive hooks or board tool either, so it skims the roster. agy has no
-    system-prompt flag: the text reaches it as the AGENTS.md of a folder of
-    its own that it launches with `--add-dir` (write_gemini_rules), and agy
-    loads that file as rules on every turn (verified, agy 1.5.20). The
-    review command quotes with single quotes, which PowerShell, where agy
-    runs its commands on Windows, keeps as one argument."""
+    The Codex lane's flow. Gemini has no AI Hive hooks or board tool
+    either, so it skims the roster. agy has no system-prompt flag: the text
+    reaches it as the AGENTS.md of a folder of its own that it launches
+    with `--add-dir` (write_gemini_rules), and agy loads that file as rules
+    on every turn (verified, agy 1.5.20)."""
     if not (lane and lane.get("root") and lane.get("branch")):
         return ""
-    return ("# AI Hive lane rules\n\nAI Hive writes this file for you. It is "
-            "not part of the project: never edit or commit it.\n\n"
-            + _opus_lane_text(workspace_name, agent_name, board_path, lane)
-            + "\n")
+    nl = chr(10)
+    return (f"# AI Hive lane rules{nl}{nl}AI Hive writes this file for you. "
+            f"It is not part of the project: never edit or commit it.{nl}{nl}"
+            + _cli_lane_text(workspace_name, agent_name, board_path, lane,
+                             reviewer_list)
+            + nl)
 
 
 def gemini_rules_dir(board_dir: str, uid: str) -> str:
