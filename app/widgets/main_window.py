@@ -35,6 +35,7 @@ from .. import lanes
 from .. import limit_ledger
 from .. import providers
 from .. import repo_activity
+from .. import reviewers
 from .. import limit_banner
 from ..limit_banner import LIMIT_PROVIDERS, SEVEN_DAY_WINDOWS
 from .. import scheduled_send
@@ -123,7 +124,7 @@ SLEEP_TICK_MS = 60_000
 USAGE_TICK_MS = 20000
 # The agent kinds the New Agent dialog and Ctrl+Shift+T may give a lane.
 # A Codex, Gemini or Grok lane has no AI Hive hooks (overlap notices, the
-# Stop reminder): it gets its lane instructions and the Opus review step
+# Stop reminder): it gets its lane instructions and the review step
 # through coordination.codex_lane_text, gemini_lane_text or grok_lane_text.
 LANE_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI,
               AgentKind.GROK)
@@ -132,9 +133,6 @@ LANE_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI,
 # A Grok agent moves like a Claude one: Restart in own lane clears its
 # pinned id, and the start in the lane mints a new one (--session-id).
 ADOPT_KINDS = (AgentKind.CLAUDE, AgentKind.GEMINI, AgentKind.GROK)
-# Lane authors whose work Claude Opus 5.5 reviews, by provider, as the ship
-# request names them
-OPUS_LANE_AUTHORS = {"openai": "Codex", "gemini": "Gemini", "grok": "Grok"}
 
 # The usage readouts the top bar can show, and the order they sit in. PER PILL
 # rather than per provider: each window (Claude 5h/7d, Gemini 5h/7d, Grok's
@@ -3314,6 +3312,10 @@ class NewWorkspaceDialog(QDialog):
         self.setMinimumWidth(480)
         self._lanes_forced = bool(lanes_forced)
         self._lanes_wanted = False  # the user's tick, kept while greyed out
+        # {role: list} the user picked with Reviewers..., {} for the default
+        # (app/reviewers.py); ask_reviewers is MainWindow._ask_reviewers
+        self.reviewers: dict = {}
+        self.ask_reviewers = getattr(parent, "_ask_reviewers", None)
 
         root = QVBoxLayout(self)
         form = QFormLayout()
@@ -3363,6 +3365,15 @@ class NewWorkspaceDialog(QDialog):
         self.lanes_check.toggled.connect(self._on_lanes_toggled)
         lanes_row = QHBoxLayout()
         lanes_row.addWidget(self.lanes_check)
+        # who reviews the lanes, picked before the first agent starts; the
+        # workspace header's Reviewers button changes it later
+        self.reviewers_btn = QPushButton("Reviewers…", self)
+        self.reviewers_btn.setToolTip(
+            "Who reviews this workspace's lanes and its integrator. "
+            "Default: " + reviewers.summary(None) + ".")
+        self.reviewers_btn.clicked.connect(self._pick_reviewers)
+        self.reviewers_btn.setEnabled(False)
+        lanes_row.addWidget(self.reviewers_btn)
         lanes_row.addStretch(1)
         lanes_row.addWidget(lanes_help_link(self))
         root.addLayout(lanes_row)
@@ -3408,6 +3419,24 @@ class NewWorkspaceDialog(QDialog):
     def _on_lanes_toggled(self, on: bool) -> None:
         if self.lanes_check.isEnabled():
             self._lanes_wanted = bool(on)
+        self.reviewers_btn.setEnabled(bool(on))
+
+    def _pick_reviewers(self) -> None:
+        if self.ask_reviewers is None:
+            return
+        got = self.ask_reviewers(
+            "Reviewers: new workspace", MainWindow.REVIEWERS_INTRO,
+            [("lane", "Implementers (every lane agent)",
+              self.reviewers.get("lane"), None),
+             ("integrator", "Integrator", self.reviewers.get("integrator"),
+              None)])
+        if got is not None:
+            self.reviewers = {role: rs for role, rs in got.items()
+                              if rs and not reviewers.is_default(rs)}
+            self.reviewers_btn.setToolTip(
+                "Implementers: " + reviewers.summary(self.reviewers.get("lane"))
+                + "\nIntegrator: "
+                + reviewers.summary(self.reviewers.get("integrator")))
 
     def _settle_lanes(self) -> None:
         """Run the check the debounce still holds, so OK never reads a box
@@ -3485,6 +3514,8 @@ class NewWorkspaceDialog(QDialog):
                 "integrator to ship their finished work.\nThe toggle in the "
                 "workspace header changes it later.")
         cb.blockSignals(False)
+        # forced on counts: those lanes get reviewed too
+        self.reviewers_btn.setEnabled(cb.isChecked())
 
     def wants_lanes(self) -> bool:
         """Should the new workspace start with its Lanes toggle on?"""
@@ -3521,12 +3552,19 @@ class NewWorkspaceDialog(QDialog):
             return {"mode": "folder", "path": path,
                     "name": os.path.basename(os.path.normpath(path)) or "Workspace",
                     "lanes": self.wants_lanes(),
-                    "create": self.folder_is_missing()}
+                    "create": self.folder_is_missing(),
+                    "reviewers": self.picked_reviewers()}
         return {"mode": "github", "url": self.repo_edit.text().strip(),
                 "name": self.repo_name_edit.text().strip(),
                 "parent": self.parent_edit.text().strip(),
                 "lanes": self.wants_lanes(),
-                "create": self.folder_is_missing()}
+                "create": self.folder_is_missing(),
+                "reviewers": self.picked_reviewers()}
+
+    def picked_reviewers(self) -> dict:
+        """The reviewers picked here, only for a workspace with lanes."""
+        self._settle_lanes()
+        return dict(self.reviewers) if self.lanes_check.isChecked() else {}
 
 
 class ConnectRepoDialog(QDialog):
@@ -3631,6 +3669,8 @@ class MainWindow(QMainWindow):
         self.workspaceCloneFinished.connect(self._on_workspace_clone_finished)
         self.workspaceSyncProgress.connect(self._on_workspace_sync_progress)
         self._clone_progress: QProgressDialog | None = None
+        # New Workspace's reviewers for a clone still running, by folder
+        self._pending_reviewers: dict = {}
         self._map_window: AgentFileMapWindow | None = None  # lazy, reused
         self._event_log_window: EventLogWindow | None = None  # lazy, reused
         self._event_log_state: dict = {}  # its filters/size (persisted)
@@ -3942,6 +3982,7 @@ class MainWindow(QMainWindow):
         # names is what those agents launch with.
         self._terminal_scrollback = bool(
             (session or {}).get("ui", {}).get("terminal_scrollback", True))
+        self._install_review_command(session_dir / "bin")
         try:
             self._write_hook_settings()
             session_hook.reset_map(self._session_map_path)
@@ -3951,6 +3992,10 @@ class MainWindow(QMainWindow):
             self._hook_settings_path = ""  # degrade: fall back to fs correlation
             self._lane_settings_path = ""
         self.manager.session_map_path = self._session_map_path
+        # agents' reviewers files: AI Hive's folder, never the project's
+        # (WorkspaceManager._apply_reviewers says why)
+        self.manager.reviewers_dir = str(session_dir)
+        self.manager.reapply_reviewers()    # agents the restore built
         self.manager.prompt_events_path = self._prompt_events_path
         manager.arm_agent = self._arm_agent_mcp  # arm new agents before they start
         manager.audit = self._store_audit   # so a degraded save leaves a trace
@@ -4039,6 +4084,20 @@ class MainWindow(QMainWindow):
         env[session_hook.LANES_INDEX_ENV] = lane_svc.index_path(ws)
         env[session_hook.LANE_NOTICES_ENV] = lane_svc.notices_path(ws, uid)
         env[session_hook.LANE_SEEN_ENV] = lane_svc.seen_path(ws, uid)
+
+    def _install_review_command(self, bin_dir) -> None:
+        """Put `aihive-review` (app/reviewers.py) on the PATH every agent
+        inherits: the one review command lane prompts name, which runs the
+        reviewers the user picked for that agent. AI Hive's own PATH, so a
+        child started by any path gets it, before any agent starts."""
+        bin_dir = str(bin_dir)
+        if not reviewers.write_shims(bin_dir):
+            self.store.audit(f"REVIEW-SHIM-FAIL could not write {bin_dir}")
+            return
+        path = os.environ.get("PATH", "")
+        first = path.split(os.pathsep, 1)[0]
+        if os.path.normcase(first) != os.path.normcase(bin_dir):
+            os.environ["PATH"] = bin_dir + os.pathsep + path
 
     def _write_hook_settings(self) -> None:
         """(Re)write the shared `--settings` file every Claude agent launches
@@ -4370,6 +4429,7 @@ class MainWindow(QMainWindow):
         mgr.workspacePathChanged.connect(self._on_workspace_path_changed)
         mgr.workspaceLanesChanged.connect(
             lambda ws_id, _on: self._refresh_workspace_lane_toggles(ws_id))
+        mgr.reviewersChanged.connect(self._on_reviewers_changed)
         mgr.layoutChanged.connect(self._on_layout_changed)
         # an agent just settled on a question ("?" appeared) -> sound the chime
         mgr.agentWaiting.connect(self._on_agent_waiting)
@@ -6305,6 +6365,7 @@ class MainWindow(QMainWindow):
                                  forced=self._agent_lanes,
                                  available=bool(lanes.find_repo_root(
                                      ws.project_path)))
+            page.set_reviewers_tip(self._reviewers_tip(ws))
 
     # Lane lifetime (spec "Lane lifetime"). LIVE from creation until the card
     # closes: the path never changes, a missing folder is repaired in place.
@@ -6817,6 +6878,10 @@ class MainWindow(QMainWindow):
             if agent is not None:
                 self._toggle_integrator(ws_id, agent)
             return
+        if action == "reviewers":
+            if agent is not None and agent.spec.lane:
+                self._edit_agent_reviewers(ws_id, agent)
+            return
         lane = dict(agent.spec.lane) if agent is not None else {}
         if not lane:
             return
@@ -6896,6 +6961,17 @@ class MainWindow(QMainWindow):
             return {}
         is_integrator = self.manager.is_integrator(agent)
         info = {"integrator": is_integrator}
+        if agent.spec.lane:
+            own = bool(agent.spec.reviewers)
+            info["reviewers"] = (
+                "Reviewers: " + reviewers.summary(
+                    self.manager.effective_reviewers(ws, agent)),
+                True,
+                ("Picked for this agent. " if own else
+                 "The workspace's reviewers for "
+                 + ("its integrator. " if is_integrator else "its lanes. "))
+                + "Click to change who reviews this agent's work. A change "
+                  "applies at its next review, with no restart.")
         adopt = self._adopt_state(ws, agent)
         if adopt is not None:
             info["adopt"] = ("Restart in own lane (new conversation)",) + adopt
@@ -7094,28 +7170,22 @@ class MainWindow(QMainWindow):
 
     def _type_ship(self, agent, done: list) -> None:
         """Type the ship request naming `done` into the integrator."""
-        # a Codex, Gemini or Grok lane gets the integrator's extra Opus pass
-        # (docs/agents/integration.md), so the request says which they are
-        def author(a) -> str:
-            return OPUS_LANE_AUTHORS.get(getattr(a.spec, "provider", ""), "")
-        lanes_at = ", ".join(
-            f"{view.branch} at {view.done[:12]}"
-            + (f" (written by a {author(a)} agent)" if author(a) else "")
-            for a, view in done)
+        lanes_at = ", ".join(f"{view.branch} at {view.done[:12]}"
+                             for _a, view in done)
         text = (f"Ship the finished lanes now: {lanes_at}. Merge each of "
                 f"those \"Task done\" commits into one integrate/ branch and "
                 f"follow your integrator instructions through to the merge.")
-        kinds = sorted({author(a) for a, _v in done if author(a)})
-        if kinds:
-            # said here too: an integrator resumed from before Codex lanes
-            # may still hold instructions that never mention this pass
-            base = ((getattr(agent.spec, "lane", None) or {}).get("base")
-                    or "main")
-            text += (f" A lane written by a {' or '.join(kinds)} agent also "
-                     "needs a clean Claude Opus 5.5 review of the pull "
-                     "request at high effort before you merge, run as a "
-                     "command of its own: "
-                     + coordination.opus_review_command(f"origin/{base}"))
+        # said here too: an integrator resumed from before reviewers were
+        # the user's pick still holds instructions naming one fixed review
+        base = ((getattr(agent.spec, "lane", None) or {}).get("base")
+                or "main")
+        ws = self.manager.workspace_of(getattr(agent, "id", ""))
+        who = (reviewers.summary(self.manager.effective_reviewers(ws, agent))
+               if ws is not None else reviewers.summary(None))
+        text += (f" Every review is a run of "
+                 f"`{reviewers.prompt_command('origin/' + base)}` as a "
+                 f"command of its own: it runs the reviewers the user picked "
+                 f"for you (now {who}).")
         if not agent.nudge(text):
             self._lane_message("Nothing shipped",
                                f"{agent.spec.name} could not take the "
@@ -7348,6 +7418,100 @@ class MainWindow(QMainWindow):
         for card in (page.cards if page is not None else []):
             card.refresh_lane()
 
+    # Reviewers (app/reviewers.py). The user picks them: per workspace from
+    # its header (implementers and integrator), per card from its tray or
+    # lane chip. A change rewrites the agents' reviewers files, which
+    # `aihive-review` reads at every run, so it needs no restart.
+
+    def _reviewers_tip(self, ws) -> str:
+        own = sum(1 for a in ws.agents if a.spec.lane and a.spec.reviewers)
+        tip = ("Who reviews this workspace's work before it ships.\n"
+               "Implementers (lanes): "
+               + reviewers.summary(ws.reviewers.get("lane"))
+               + "\nIntegrator: "
+               + reviewers.summary(ws.reviewers.get("integrator")))
+        if own:
+            tip += (f"\n{own} agent{'s' if own != 1 else ''} picked "
+                    f"reviewers of {'their' if own != 1 else 'its'} own.")
+        return tip + "\nClick to change."
+
+    def _on_reviewers_changed(self, ws_id: str) -> None:
+        self._refresh_lane_cards(ws_id)
+        self._refresh_workspace_lane_toggles(ws_id)
+
+    def _reviewer_dialog_inputs(self) -> tuple:
+        """(live Codex model catalog, {provider: CLI found}) for the
+        dialog's rows."""
+        try:
+            catalog = providers.codex_available_models(transcripts.codex_home())
+        except Exception:
+            catalog = None
+        found = {}
+        for key in reviewers.REVIEWER_PROVIDERS:
+            try:
+                found[key] = providers.detected(key)
+            except Exception:
+                found[key] = True
+        return catalog, found
+
+    def _ask_reviewers(self, title: str, intro: str, sections: list):
+        """Open the Reviewers dialog; {key: list or None}, or None when
+        cancelled (tests replace it)."""
+        from .reviewers_dialog import ReviewersDialog
+        catalog, found = self._reviewer_dialog_inputs()
+        dlg = ReviewersDialog(title, intro, sections, catalog, found, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return dlg.values()
+
+    REVIEWERS_INTRO = (
+        "A lane agent runs its reviewers on everything its lane adds before "
+        "it marks the work done; the integrator runs its own on the pull "
+        "request before it merges. Several reviewers each review the same "
+        "changes, at once. A change applies at each agent's next review, "
+        "with no restart.")
+
+    def _edit_workspace_reviewers(self, ws_id: str) -> None:
+        ws = self.manager.workspace(ws_id)
+        if ws is None:
+            return
+        got = self._ask_reviewers(
+            f"Reviewers: {ws.name}", self.REVIEWERS_INTRO,
+            [("lane", "Implementers (every lane agent)",
+              ws.reviewers.get("lane"), None),
+             ("integrator", "Integrator", ws.reviewers.get("integrator"),
+              None)])
+        if got is None:
+            return
+        for role in reviewers.ROLES:
+            if role in got:
+                self.manager.set_workspace_reviewers(ws_id, role, got[role])
+        self._store_audit(
+            f"REVIEWERS ws={ws.name!r} lane="
+            f"{reviewers.summary(ws.reviewers.get('lane'))!r} integrator="
+            f"{reviewers.summary(ws.reviewers.get('integrator'))!r}")
+
+    def _edit_agent_reviewers(self, ws_id: str, agent) -> None:
+        ws = self.manager.workspace(ws_id)
+        if ws is None:
+            return
+        role = "integrator" if self.manager.is_integrator(agent) else "lane"
+        inherited = self.manager.workspace_reviewers(ws_id, role)
+        got = self._ask_reviewers(
+            f"Reviewers: {agent.spec.name}",
+            f"Who reviews {agent.spec.name}'s work"
+            + (" (the integrator's pull requests)" if role == "integrator"
+               else "") + ". " + self.REVIEWERS_INTRO,
+            [("agent", agent.spec.name, list(agent.spec.reviewers),
+              inherited)])
+        if got is None or self.manager.agent(ws_id, agent.id) is None:
+            return
+        self.manager.set_agent_reviewers(ws_id, agent.id, got.get("agent"))
+        self._store_audit(
+            f"REVIEWERS agent={agent.spec.name!r} "
+            f"own={bool(agent.spec.reviewers)} "
+            f"now={reviewers.summary(self.manager.effective_reviewers(ws, agent))!r}")
+
     def _merged_agents(self, ws, integrator) -> list:
         """The agents the integrator chip's Close merged agents closes, as
         the lane service last read them: (agent, LaneView) pairs. A laned
@@ -7361,8 +7525,7 @@ class MainWindow(QMainWindow):
         for agent in ws.agents:
             view = getattr(agent, "lane_view", None)
             if (agent is integrator or not agent.spec.lane or view is None
-                    or not view.landed or view.ahead or view.done
-                    or view.dirty or view.error
+                    or not view.merged
                     or agent.spec.uid in self._lane_pending
                     or agent.is_busy() or agent.is_waiting()
                     or agent.last_submit_at() > view.read_at):
@@ -8469,6 +8632,7 @@ class MainWindow(QMainWindow):
         page.reorderCommitted.connect(self.manager.reorder_agents)
         page.laneActionRequested.connect(self._on_lane_action)
         page.lanesToggled.connect(self._on_workspace_lanes_toggled)
+        page.reviewersRequested.connect(self._edit_workspace_reviewers)
         page.integration_info = self._integration_info
         self._pages[ws.id] = page
         self._refresh_workspace_lane_toggles(ws.id)
@@ -9098,6 +9262,12 @@ class MainWindow(QMainWindow):
             return None
         return made
 
+    def _apply_new_reviewers(self, ws_id: str, picked) -> None:
+        """The reviewers the New Workspace dialog picked, onto the new
+        workspace."""
+        for role, rs in (picked or {}).items():
+            self.manager.set_workspace_reviewers(ws_id, role, rs)
+
     def _on_add_workspace_clicked(self) -> None:
         start_dir = os.path.expanduser("~")
         active = self.manager.workspace(self.manager.active_id)
@@ -9130,6 +9300,7 @@ class MainWindow(QMainWindow):
                 return
             ws = self.manager.create_workspace(name, path,
                                                lanes=data["lanes"])
+            self._apply_new_reviewers(ws.id, data.get("reviewers"))
             self.manager.set_active(ws.id)
             self.sidebar.begin_rename(ws.id)
             return
@@ -9174,6 +9345,10 @@ class MainWindow(QMainWindow):
             if made is None:
                 return
 
+        # this attempt's picks, set even when empty, so an abandoned
+        # attempt's never reach a retry
+        self._pending_reviewers[os.path.normcase(destination)] = \
+            data.get("reviewers") or {}
         progress = QProgressDialog(
             f"Cloning {repo_url}…", "", 0, 0, self)
         progress.setWindowTitle("Creating GitHub workspace")
@@ -9202,6 +9377,8 @@ class MainWindow(QMainWindow):
             self._clone_progress.close()
             self._clone_progress.deleteLater()
             self._clone_progress = None
+        # this clone's picks, whatever happens: a retry starts fresh
+        picked = self._pending_reviewers.pop(os.path.normcase(path), None)
         if error:
             QMessageBox.warning(self, "GitHub clone failed", error)
             return
@@ -9210,6 +9387,7 @@ class MainWindow(QMainWindow):
                                 "Git reported success, but the cloned folder was not found.")
             return
         ws = self.manager.create_workspace(name, path, lanes=want_lanes)
+        self._apply_new_reviewers(ws.id, picked)
         self.manager.set_active(ws.id)
 
     # ------------------------------------------------- sync with GitHub ---

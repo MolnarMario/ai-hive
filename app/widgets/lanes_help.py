@@ -21,7 +21,9 @@ _ROWS = (
     ("Lane chip ↑2 ±3 ✓",
      "A glance at git status: 2 commits of its own, 3 uncommitted files, "
      "and ✓ once its agent marked the work done, which turns the chip "
-     "green. Amber means another lane, or main, changed the same files; "
+     "green. Once that work is shipped and the lane holds nothing newer, "
+     "the chip says merged. Amber means another lane, or main, changed "
+     "the same files; "
      "on a done lane that shows as a yellow border on the green chip. "
      "Red means a real merge conflict, and wins over green. A red lane "
      "still ships: the integrator resolves the conflict when it merges."),
@@ -31,16 +33,19 @@ _ROWS = (
      "so the agent hears about a conflict before anyone merges."),
     ("Task done",
      "A developer saying \"ready to merge\". When an agent finishes its "
-     "task it merges the newest main into its lane, the other company's "
-     "model reviews the lane (GPT-6.2-Sol for a Claude agent, Claude Opus "
-     "5.5 for a Codex, Gemini or Grok agent), the agent fixes what it "
-     "finds, and "
-     "then it "
-     "commits with "
+     "task it merges the newest main into its lane, its reviewers review "
+     "the lane, the agent fixes what it finds, and then it commits with "
      "a last line of just Task done. "
      "Nothing ships "
      "until you ask the integrator, or pick Ship finished lanes on its "
      "lane chip."),
+    ("Reviewers",
+     "Who reviews: GPT-6.2-Sol at high effort unless you pick others. "
+     "Reviewers beside the Lanes toggle sets them for the workspace's "
+     "lanes and its integrator; ⚖ on a card sets them for one agent, say "
+     "when a reviewer is out of usage. One or several, Codex or Claude, "
+     "with the model and effort you pick. A change applies at the next "
+     "review."),
     ("Integrator",
      "The teammate who owns the merge: an agent you pick with Make "
      "integrator. When you ask it to, it combines the finished lanes into "

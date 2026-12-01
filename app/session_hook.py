@@ -83,27 +83,26 @@ _WAITING_TOOL_SET = set(WAITING_TOOLS.split("|"))
 # absolute and lives in the workspace's own .aihive folder (never a lane's).
 EDIT_TOOLS = "Edit|Write|MultiEdit|NotebookEdit"
 _EDIT_TOOL_SET = set(EDIT_TOOLS.split("|"))
-# The permission rules the lane settings file pre-approves: the GPT-6.2-Sol
-# review every lane runs before it flags its work, exactly as the lane prompt
+# The permission rules the lane settings file pre-approves: the review every
+# lane runs before it flags its work, exactly as the lane prompt
 # (coordination.system_prompt_text) words it, for the bases lanes usually
 # have, in both of Claude Code's shells (write_settings_file says why). The
-# rule matches the review only when it runs as its own command with nothing
-# around it: chained after a commit or a test run with && or ;, or with a
-# `cd <lane> &&` in front or a `2>&1 | tail` behind, the whole line goes to
-# the auto-mode check, so the lane prompt tells agents to run it alone and says
-# it is pre-approved only for these bases. Exact
-# on purpose, never a `codex review:*` prefix: `-c` overrides any Codex
-# setting, and some (sandbox_mode, an mcp_servers command) undo the read-only
-# sandbox, so a prefix rule pre-approved running anything at all. A lane on
-# another base, or a reworded command, gets the ordinary permission check.
-# review_model too: Codex reviews with review_model when one is set (a
-# user or project config may pin another model), and only falls back to
-# model otherwise.
-LANE_REVIEW_FLAGS = ("-c model=gpt-6.2-sol -c review_model=gpt-6.2-sol"
-                     " -c model_reasoning_effort=high"
-                     " -c sandbox_mode=read-only")
+# command is always the same, `aihive-review --base <ref>` (app/reviewers.py),
+# whichever reviewers the user picked: it reads them at run time, so a change
+# needs no new rule, and Claude Code keeps a --settings file's launch-time
+# content for the whole session anyway. The rule matches the review only
+# when it runs as its own command with nothing around it: chained after a
+# commit or a test run with && or ;, or with a `cd <lane> &&` in front or a
+# `2>&1 | tail` behind, the whole line goes to the auto-mode check, so the
+# lane prompt tells agents to run it alone and says it is pre-approved only
+# for these bases. Exact on purpose, never a prefix: the runner takes only
+# --base, and a prefix rule would pre-approve whatever followed it. A lane
+# on another base, or a reworded command, gets the ordinary permission
+# check. Keep the name in step with reviewers.REVIEW_COMMAND (a smoke check
+# holds them together); this script runs standalone, so it keeps a copy.
+REVIEW_COMMAND = "aihive-review"
 LANE_REVIEW_COMMANDS = tuple(
-    f"codex review --base {base} {LANE_REVIEW_FLAGS}"
+    f"{REVIEW_COMMAND} --base {base}"
     for base in ("origin/main", "origin/master", "main", "master"))
 LANE_ALLOW_RULES = tuple(f"{shell}({cmd})" for cmd in LANE_REVIEW_COMMANDS
                          for shell in ("Bash", "PowerShell"))
@@ -188,7 +187,7 @@ def write_settings_file(settings_path: str, mapping_path: str,
     without the lane env vars. Verified live on Claude Code 2.1.287: both
     reach the model, and a UserPromptSubmit hook does NOT drop the first
     delivered task (it fires after the submit, unlike SessionStart/startup).
-    The lane file also pre-approves the exact `codex review` command
+    The lane file also pre-approves the exact `aihive-review` command
     (LANE_ALLOW_RULES) a laned agent must run before it flags its work.
     """
     cmd = _hook_command(mapping_path, events_path, python_exe)
@@ -231,15 +230,16 @@ def write_settings_file(settings_path: str, mapping_path: str,
         hooks["UserPromptSubmit"] = [{"hooks": lane_hook}]
     payload: dict = {"hooks": hooks}
     if lanes:
-        # A laned agent is told to run `codex review` before it flags its
+        # A laned agent is told to run `aihive-review` before it flags its
         # work (coordination.agent_instructions). That instruction reaches
         # Claude only through --append-system-prompt, which Claude Code's
         # auto-mode check doesn't count as the user's say-so, so in a repo
         # with nothing else sanctioning Codex it refused the review as
-        # "Unsanctioned Communication" and every lane stalled unreviewed.
+        # "Unsanctioned Communication" and every lane stalled unreviewed
+        # (measured with `codex review`, the command lanes ran before it).
         # Allow rules from --settings merge with the user's own. They match
         # the read-only review command exactly (LANE_ALLOW_RULES), so no
-        # other use of Codex is pre-approved.
+        # other command is pre-approved.
         payload["permissions"] = {"allow": list(LANE_ALLOW_RULES)}
     if tui:
         # deliberately a sibling of `hooks`, never folded into it: the matchers
@@ -791,8 +791,8 @@ def lane_stop_decision(payload: dict, env=None, now: float = 0.0) -> str:
             f"file{'' if n == 1 else 's'} ({names}). If the task you just did "
             f"is finished, commit them on your lane branch now, then do what "
             f"your lane instructions ask before the \"Task done\" line: "
-            f"merge the newest base and get a clean GPT-6.2-Sol review. If "
-            f"it is not "
+            f"merge the newest base and get a clean review from your "
+            f"reviewers. If it is not "
             f"finished, or the user asked you not to commit, end your turn "
             f"without committing.")
 

@@ -1,7 +1,7 @@
 # Shipping finished lanes
 
 Every laned agent ends its finished work, once it has merged the newest
-main and GPT-6.2-Sol has reviewed it ("Lane agents" below), with a commit whose message has a last line of just
+main and its reviewers have reviewed it ("Lane agents" below), with a commit whose message has a last line of just
 `Task done`. AI Hive reads every lane, sees that commit
 (`lanes.DONE_GREP`), puts a check mark on the lane chip, turns it green and
 logs it. That is all it does. A flag never tells the integrator.
@@ -21,13 +21,34 @@ AI Hive gives every workspace's integrator the same prompt
 on the base branch. Everything AI Hive-specific lives here: the version
 and CHANGELOG bump, the smoke suite, the README count and step 10's
 update of the main checkout. A project without this file gets the
-prompt's default flow: test, pull request, a clean GPT-6.2-Sol review, a
+prompt's default flow: test, pull request, a clean review, a
 merge commit. It leaves that project's main checkout alone, because it is
 the user's working copy and a pull could change files under their editor
 or dev server.
 
-How a Claude lane or the integrator acts on review findings is written once,
-in `SOL_REVIEW_RULES` in `app/coordination.py`, and both prompts carry it.
+## Reviewers
+
+The user picks who reviews (`app/reviewers.py`): per workspace, one list
+for the implementers (every lane agent) and one for the integrator, from
+the Reviewers button beside the workspace's Lanes toggle; per card, from
+its ⚖ tray button or its lane chip's menu. The default everywhere is
+GPT-6.2-Sol at high effort. A list can hold Codex and Claude reviewers,
+each with its own model and effort, and every one of them reviews the
+same changes.
+
+Every review, lane or integrator, is one command run as a command of its
+own: `aihive-review --base origin/main`. It runs the reviewers the user
+picked for that agent right now, all at once, read-only, and prints each
+one's findings. The user can change them while an agent works (a reviewer
+out of usage, say), and the next run uses the new list. Never run a
+reviewer's CLI yourself instead, and never pick your own reviewer. When
+`aihive-review` says a reviewer did not finish, the review is not done:
+tell the user, who can pick other reviewers, then run it again. If
+`aihive-review` is not found (an AI Hive from before reviewers were the
+user's pick), run the review your own instructions name.
+
+How a lane or the integrator acts on review findings is written once,
+in `REVIEW_RULES` in `app/coordination.py`, and both prompts carry it.
 An agent whose instructions lack those rules (a card started before AI Hive
 had them) reads them from that file on main and follows them.
 
@@ -40,15 +61,14 @@ had them) reads them from that file on main and follows them.
 - The integrator runs the full suite, e2e included, once per pull request,
   on the commit it pushes.
 - After that run only the README count may change, with no rerun. Any
-  other change means a new commit, a new full run and a new GPT-6.2-Sol
-  review.
+  other change means a new commit, a new full run and a new review.
 
 Test command: `.venv\Scripts\python.exe tests\smoke_test.py`
 
 ## Lane agents
 
 Before it writes `Task done`, a lane agent brings in the newest main and
-gets its own GPT-6.2-Sol review. The lane prompt says so, and this section
+gets its own review. The lane prompt says so, and this section
 is what it reads for this project. The agent that wrote the lane fits it
 to what shipped and fixes its own findings best. Left to the integrator's
 pull request, each fix costs a full suite run and another review, and
@@ -60,27 +80,21 @@ every other lane in the batch waits.
    applies here too). If they can't both hold, stop and tell the user.
    Never rebase.
 3. Run the area tests (Testing policy above).
-4. Review everything the lane adds:
-   `codex review --base origin/main -c model=gpt-6.2-sol -c review_model=gpt-6.2-sol -c model_reasoning_effort=high -c sandbox_mode=read-only`.
+4. Review everything the lane adds: `aihive-review --base origin/main`
+   ("Reviewers" above).
    Run it exactly as written, as a command of its own. AI Hive
    pre-approves only this exact text. Anything added to it goes to Claude
    Code's auto-mode check, which blocks it as "Unsanctioned
    Communication": a chain after a commit or a test run with `&&` or `;`,
    a `cd` in front, or a `2>&1` or pipe behind. Long output is fine,
    Claude Code saves it to a file the agent can read.
-   If every command Sol runs fails with `setup refresh had errors`, the
-   npm Codex CLI's sandbox setup hit a file an open Codex app session
-   holds. Run the same review with the Codex app's own binary,
-   `%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe`. No rule
-   pre-approves that path, so expect a permission prompt for the user to
-   answer. A reply where Sol
-   says it couldn't read the diff is not a clean review.
-   AI Hive older than 0.60.7 pre-approved the GPT-6-Luna command
-   instead, and an agent keeps the allow rule it launched with. If this
-   exact command is refused, never fall back to Luna or reword it: leave
-   the flag off and ask the user to update AI Hive and restart your card.
+   If every command a Codex reviewer runs fails with `setup refresh had
+   errors`, the npm Codex CLI's sandbox setup hit a file an open Codex app
+   session holds: tell the user, who can close that session or pick a
+   Claude reviewer. A reply where a reviewer says it couldn't read the
+   diff is not a clean review.
 5. Act on the findings by the review rules in your lane instructions.
-   They are written in one place, `coordination.SOL_REVIEW_RULES`, and
+   They are written in one place, `coordination.REVIEW_RULES`, and
    nothing in this file changes them. After each fix commit, rerun the
    area tests and review again. If main moved
    meanwhile, merge it in again first.
@@ -89,32 +103,22 @@ every other lane in the batch waits.
    commit. Name in its body each finding you rejected and why, so the
    integrator can carry it into the pull request.
 
-If Codex is missing or keeps failing, leave the flag off and tell the user
-the work isn't reviewed.
+If a reviewer is missing or keeps failing, leave the flag off and tell the
+user the work isn't reviewed, so they can pick other reviewers.
 
-A Codex lane agent follows the same steps with the review going the other
-way. In step 4 it runs Claude Opus 5.5 at high effort, read-only, exactly
-the command its lane instructions give (`coordination.opus_review_command`),
-whatever this section says about Codex, and in steps 5 and 6 it acts on
-Opus's findings as its lane instructions say, not by the Sol review rules:
-`claude -p '<review prompt>' --model claude-opus-5-5 --effort high --setting-sources= --tools 'Read,Grep,Glob,Bash' --strict-mcp-config --permission-mode dontAsk --no-session-persistence --allowedTools '<read and git-read tools>'`.
-Its `Task done` commit carries the line `Reviewed by Claude Opus 5.5`.
+A Codex lane agent follows the same steps (`coordination.codex_lane_text`).
 Codex's sandbox keeps `.git` read-only, so its git writes in the lane go
 to Codex's approval step (its auto-reviewer when `approvals_reviewer` is
 set, otherwise the user).
-If `claude` is missing or keeps failing, it leaves the flag off and tells
-the user the work isn't reviewed.
 
-A Gemini lane agent follows the Codex lane's steps, reviewer and commit
-line exactly. Claude Opus 5.5 reviews its work, never Gemini itself. agy
+A Gemini lane agent follows the same steps too. agy
 has no system-prompt flag, so its lane instructions
 (`coordination.gemini_lane_text`) reach it as the `AGENTS.md` of a folder
 of its own, `.aihive/gemini-rules/<agent uid>/`, which agy is launched
 with through `--add-dir`. agy loads that file as rules on every turn. The
 file is AI Hive's, outside the lane, and never committed.
 
-A Grok lane agent follows the Codex lane's steps, reviewer and commit line
-exactly too. Claude Opus 5.5 reviews its work, never Grok itself. Its lane
+A Grok lane agent follows the same steps. Its lane
 instructions (`coordination.grok_lane_text`) reach grok as one `--rules`
 argument, which grok appends to its own system prompt.
 
@@ -191,25 +195,18 @@ batch of green lanes in separate areas can be larger.
    commits it ships, every conflict you resolved and what the resolution
    kept from each side, `Tested-commit: <full sha the suite ran on>` and
    the suite's `RESULT` line.
-8. Get the review from GPT-6.2-Sol at high effort:
-   `codex review --base origin/main -c model=gpt-6.2-sol -c review_model=gpt-6.2-sol -c model_reasoning_effort=high -c sandbox_mode=read-only`.
+8. Get the review from your reviewers: `aihive-review --base origin/main`
+   ("Reviewers" above; the integrator has its own list).
    Run it as a command of its own, as lane agents do (step 4 of "Lane
    agents"): chained after a push or the suite, it gets blocked.
    Act on the findings by the review rules in your integrator
-   instructions (`coordination.SOL_REVIEW_RULES`, the same rules the lanes
+   instructions (`coordination.REVIEW_RULES`, the same rules the lanes
    follow; nothing in this file changes them). After each fix commit,
    rerun the suite, push, update the PR body (each finding and what you
    did about it) and run the review again.
-   If Codex is missing or fails, stop and tell the user. Never merge
-   without a clean review.
-   When the ship request marks a lane "(written by a Codex agent)",
-   "(written by a Gemini agent)" or "(written by a Grok agent)", or a lane's `Task done` commit carries `Reviewed by Claude Opus 5.5`, also
-   get a review from Claude Opus 5.5 at high effort, as its own command:
-   `claude -p 'Review every change this branch adds since origin/main (git diff origin/main...HEAD) for correctness bugs, at high effort. Change nothing. For each finding give the file and line, a severity (important, nit or pre_existing) and a concrete failure scenario. End with the line NO FINDINGS when there is nothing to fix.' --model claude-opus-5-5 --effort high --setting-sources= --tools 'Read,Grep,Glob,Bash' --strict-mcp-config --permission-mode dontAsk --no-session-persistence --allowedTools 'Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)'`.
-   Its findings go by the same review rules as Sol's. Merge only when
-   both reviews are clean.
-9. Merge only when all of these hold: the last Sol review (and, for a
-   batch with a Codex, Gemini or Grok lane, the last Opus review) is clean, the
+   If a reviewer is missing or fails, stop and tell the user, who can pick
+   another. Never merge without a clean review from every reviewer.
+9. Merge only when all of these hold: the last review is clean, the
    suite passed on the PR head (or the head adds only README.md on top of
    the tested commit), `gh pr view` says MERGEABLE, and `origin/main` has
    not moved since you tested. If main moved, merge it in (a conflict

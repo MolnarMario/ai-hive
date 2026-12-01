@@ -8,6 +8,18 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.68.0
+
+- You pick who reviews your agents' work. The Reviewers button in a
+  workspace's header (also in New Workspace) sets one list for
+  implementers and one for the integrator, and a card can have its own
+  from its tray button or lane chip menu. GPT-6.2-Sol at high effort is
+  the default. A change applies at the agent's next review, with no
+  restart.
+- A lane chip now says "merged" once its work has shipped, instead of
+  going blank like a lane that never did anything. Its tooltip names the
+  commit, and the Activity panel shows it too.
+
 ## 0.67.1
 
 - The Grok model menu in New Agent now lists the models your grok offers,
