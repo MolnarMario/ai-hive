@@ -19,7 +19,9 @@ changed-files list is per checkout: the workspace folder's own `git status`,
 then each lane's uncommitted files. Lane data comes from MainWindow
 (`set_lanes`, fed by app/lane_service.py), so the panel runs no git for it.
 A lane whose agent committed "Task done" (`LaneView.done`) shows a check
-mark: it is ready to ship when the user asks the integrator.
+mark: it is ready to ship when the user asks the integrator. Once that work
+is in the base and the lane holds nothing newer (`LaneView.merged`), the
+lane says "merged".
 """
 
 from PySide6.QtCore import (QEasingCurve, QPropertyAnimation, Qt, Signal)
@@ -241,6 +243,8 @@ class ActivityPanel(QFrame):
         lines = [f"{head}  {' '.join(counts)}"]
         if view.done:
             lines.append(f"  \u2713 done at {view.done[:7]}")
+        elif view.merged:
+            lines.append(f"  merged at {view.merged[:7]}")
         for o in view.overlaps[:6]:
             mark = "✖" if o.level == "conflicts" else "⚠"
             if not o.peer_uid:

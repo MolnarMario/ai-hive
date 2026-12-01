@@ -71,7 +71,8 @@ takes its conflicts from the flagged commit (`_ship_overlaps`), while the
 agent's own notices keep following its head, where it works.
 A lane with nothing the base lacks also reports its agent's newest own
 commit (from the branch's reflog) once the base has it (`_landed_commit`):
-the integrator chip's Close merged agents closes those agents.
+the lane chip says "merged" (`LaneView.merged`), and the integrator chip's
+Close merged agents closes those agents.
 """
 
 from __future__ import annotations
@@ -1378,6 +1379,18 @@ class LaneView:
         if self.overlaps:
             return "done-overlap" if self.done else "overlap"
         return "done" if self.done else "clean"
+
+    @property
+    def merged(self) -> str:
+        """The lane's newest own commit once the base has it (`landed`),
+        while the lane holds nothing newer: no commit ahead, no "Task done"
+        waiting, no uncommitted file. Else "". After a ship the idle lane is
+        fast-forwarded to the base, and without this its chip looked like
+        a lane whose agent never did anything."""
+        if self.landed and self.exists and not (
+                self.ahead or self.done or self.dirty or self.error):
+            return self.landed
+        return ""
 
     def touching(self) -> list:
         """Every file this lane changed, committed or not, sorted."""

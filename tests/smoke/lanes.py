@@ -5210,6 +5210,34 @@ def test_close_merged_agents_from_integrator_chip():
               and "Agent A" in act.toolTip() and "Agent F" in act.toolTip()
               and "Agent B" not in act.toolTip(), (act.text(), act.toolTip()))
 
+        # Regression: after a ship the idle lane fast-forwards to the base,
+        # and its chip went blank, like a lane whose agent never committed
+        def chip(agent):
+            return win._pages[ws.id].card_for(agent.id).lane_mark
+        check("merged chip: a shipped lane holding nothing newer says merged",
+              chip(a).text() == "merged" and chip(f).text() == "merged"
+              and "Merged: this agent's work up to aaaaaaa" in chip(a).toolTip()
+              and chip(a).property("lane") == "clean",
+              (chip(a).text(), chip(a).toolTip()))
+        check("merged chip: new uncommitted work, a flag waiting, or no own "
+              "commit never says merged",
+              "merged" not in chip(b).text() and chip(d).text() == "↑1 ✓"
+              and chip(e).text() == "",
+              (chip(b).text(), chip(d).text(), chip(e).text()))
+        check("merged chip: the integrator's chip stays its role",
+              chip(i).text() == "integrator", chip(i).text())
+        check("merged chip: an errored or missing lane is not merged",
+              not view(a, landed="a" * 40, error="boom").merged
+              and not view(a, landed="a" * 40, exists=False).merged)
+        from app.widgets.activity_panel import ActivityPanel
+        panel = ActivityPanel()
+        panel._lane_views = dict(views)
+        check("merged chip: the Activity panel says merged too",
+              "merged at aaaaaaa" in panel._lane_lines(a)
+              and "merged" not in panel._lane_lines(b),
+              (panel._lane_lines(a), panel._lane_lines(b)))
+        panel.deleteLater()
+
         # F was sent a line after its lane was read: the view can't show
         # what that turn wrote, so F waits for the next poll
         f._last_submit_ts = 2000.0
