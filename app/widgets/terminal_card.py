@@ -1740,11 +1740,13 @@ class TerminalCard(QFrame):
                    f"done\" commit). It ships when you ask the integrator "
                    f"to.{clash}\n\n" + tip)
         elif view is not None and view.merged:
-            # landed counts the local base branch or its remote, so name the
-            # branch, not origin/<base>
-            ref = view.base or lane.get("base") or "the base branch"
+            # landed counts the local base branch or its remote (a ship can
+            # leave a dirty local main behind origin), so name both
+            refs = " or ".join(dict.fromkeys(
+                r for r in (view.base or lane.get("base"), view.base_ref)
+                if r)) or "the base branch"
             tip = (f"Merged: this agent's work up to {view.merged[:7]} is in "
-                   f"{ref}, with no newer commit or uncommitted change in "
+                   f"{refs}, with no newer commit or uncommitted change in "
                    f"the lane.\n\n" + tip)
         self.lane_mark.setToolTip(tip)
         if self.lane_mark.property("lane") != state:
