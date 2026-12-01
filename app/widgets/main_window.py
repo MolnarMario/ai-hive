@@ -7525,8 +7525,7 @@ class MainWindow(QMainWindow):
         for agent in ws.agents:
             view = getattr(agent, "lane_view", None)
             if (agent is integrator or not agent.spec.lane or view is None
-                    or not view.landed or view.ahead or view.done
-                    or view.dirty or view.error
+                    or not view.merged
                     or agent.spec.uid in self._lane_pending
                     or agent.is_busy() or agent.is_waiting()
                     or agent.last_submit_at() > view.read_at):

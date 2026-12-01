@@ -1726,6 +1726,8 @@ class TerminalCard(QFrame):
                 parts.append(f"±{len(view.dirty)}")
             if view.done:
                 parts.append("✓")
+            elif view.merged and not integrator:
+                parts.append("merged")
         state = view.state if view is not None else "clean"
         self.lane_mark.setText(" ".join(parts))
         self.lane_mark.set_icon_name("merge" if integrator else "lanes")
@@ -1748,6 +1750,15 @@ class TerminalCard(QFrame):
             tip = (f"✓ Work marked done at {view.done[:7]} (a \"Task "
                    f"done\" commit). It ships when you ask the integrator "
                    f"to.{clash}\n\n" + tip)
+        elif view is not None and view.merged:
+            # landed counts the local base branch or its remote (a ship can
+            # leave a dirty local main behind origin), so name both
+            refs = " or ".join(dict.fromkeys(
+                r for r in (view.base or lane.get("base"), view.base_ref)
+                if r)) or "the base branch"
+            tip = (f"Merged: this agent's work up to {view.merged[:7]} is in "
+                   f"{refs}, with no newer commit or uncommitted change in "
+                   f"the lane.\n\n" + tip)
         self.lane_mark.setToolTip(tip)
         if self.lane_mark.property("lane") != state:
             self.lane_mark.setProperty("lane", state)
