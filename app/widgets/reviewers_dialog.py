@@ -20,10 +20,10 @@ which rewrites the reviewers files running agents read at their next
 review, so nothing restarts.
 """
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog,
+from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog,
                                QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
-                               QPushButton, QRadioButton,
+                               QPushButton, QRadioButton, QScrollArea,
                                QToolButton, QVBoxLayout, QWidget)
 
 from .. import reviewers
@@ -32,7 +32,7 @@ from .. import reviewers
 class ReviewerRow(QWidget):
     """One reviewer: CLI, model, effort, and a remove button."""
     removeRequested = Signal(object)    # self
-    changed = Signal()
+    changed = Signal()      # the CLI changed, so the column widths may
 
     def __init__(self, value: dict, codex_catalog=None, found=None,
                  parent=None):
@@ -111,6 +111,7 @@ class ReviewerRow(QWidget):
 class ReviewerListEditor(QWidget):
     """An ordered list of ReviewerRow, at least one, at most MAX, under
     CLI / Model / Effort column labels."""
+    resized = Signal()      # a row came or went
 
     def __init__(self, value, codex_catalog=None, found=None, parent=None):
         super().__init__(parent)
@@ -187,7 +188,7 @@ class ReviewerListEditor(QWidget):
             # and its text gets cut
             row.provider.ensurePolished()
             row.effort.ensurePolished()
-        cli =max(r.provider.sizeHint().width() for r in self.rows)
+        cli = max(r.provider.sizeHint().width() for r in self.rows)
         effort = max(r.effort.sizeHint().width() for r in self.rows)
         remove = self.rows[0].remove.sizeHint().width()
         for row in self.rows:
@@ -196,6 +197,7 @@ class ReviewerListEditor(QWidget):
         self._head_cli.setFixedWidth(cli)
         self._head_effort.setFixedWidth(effort)
         self._head_pad.setFixedWidth(remove)
+        self.resized.emit()
 
     def set_value(self, value) -> None:
         for row in list(self.rows):
@@ -233,13 +235,29 @@ class ReviewersDialog(QDialog):
         note.setObjectName("ReviewersIntro")
         note.setWordWrap(True)
         root.addWidget(note)
+        # the panels scroll when the screen is too short for them (four
+        # reviewers in both lists on a small or scaled display), so the
+        # buttons below never leave the screen
+        self._body = QWidget(self)
+        self._body.setObjectName("ReviewersBody")
+        body = QVBoxLayout(self._body)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(12)
+        self._scroll = QScrollArea(self)
+        self._scroll.setObjectName("ReviewersScroll")
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setWidget(self._body)
+        root.addWidget(self._scroll, 1)
         self.editors: dict = {}
         self.inherit: dict = {}
         self._groups: list = []
         for section in sections:
             key, heading, value, inherited = section[:4]
             sub = section[4] if len(section) > 4 else ""
-            panel = QFrame(self)
+            panel = QFrame(self._body)
             panel.setObjectName("ReviewerSection")
             box = QVBoxLayout(panel)
             box.setContentsMargins(14, 12, 14, 12)
@@ -289,7 +307,12 @@ class ReviewersDialog(QDialog):
                 self._set_inherited(editor, same.isChecked(), None)
                 self.inherit[key] = same
             self.editors[key] = editor
-            root.addWidget(panel)
+            # after the event loop: a removed row leaves the layout's
+            # size hint only once its pending layout request has run
+            editor.resized.connect(
+                lambda: QTimer.singleShot(0, self, self._fit))
+            body.addWidget(panel)
+        body.addStretch(1)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Cancel
             | QDialogButtonBox.StandardButton.Save, parent=self)
@@ -303,6 +326,34 @@ class ReviewersDialog(QDialog):
         buttons.rejected.connect(self.reject)
         root.addSpacing(2)
         root.addWidget(buttons)
+        self._fit()
+
+    def _fit(self) -> None:
+        """Size the scroll area to its panels, but no taller than the
+        screen leaves room for (the intro, the buttons, the title bar)."""
+        want = self._body.sizeHint().height()
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            # a layout item's hint is the larger of the widget's hint and
+            # its minimum, so this is everything but the scroll area
+            scroll = max(self._scroll.sizeHint().height(),
+                         self._scroll.minimumHeight())
+            other = max(self.layout().sizeHint().height() - scroll, 0)
+            room = screen.availableGeometry().height() - other - 80
+            want = max(min(want, room), 120)
+        self._scroll.setMinimumHeight(want)
+        if self.isVisible():
+            # grow or shrink with the rows, keeping the user's width
+            QTimer.singleShot(0, self, self._fit_height)
+
+    def showEvent(self, event) -> None:
+        # measured again once the theme has polished every widget: before
+        # that a combo's hint leaves out its padding
+        self._fit()
+        super().showEvent(event)
+
+    def _fit_height(self) -> None:
+        self.resize(self.width(), self.sizeHint().height())
 
     @staticmethod
     def _set_inherited(editor, on: bool, inherited) -> None:

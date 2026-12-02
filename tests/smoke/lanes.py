@@ -7610,8 +7610,33 @@ def test_reviewers_dialog_choice_grays_and_keeps_values():
     check("reviewers dialog: a workspace has both roles and no choice",
           set(ws.editors) == {"lane", "integrator"} and not ws.inherit
           and ws.values()["lane"][0]["effort"] == "high")
-    dlg.deleteLater()
-    ws.deleteLater()
+    # identical reviewers collapse to one, so four distinct ones
+    full = [{"provider": "openai", "model": "", "effort": e}
+            for e in ("low", "medium", "high", "xhigh")]
+    big = ReviewersDialog("Reviewers: W", MainWindow.REVIEWERS_INTRO,
+                          MainWindow.reviewer_sections(
+                              {"lane": full, "integrator": full}))
+    big.show()
+    QApplication.processEvents()
+    room = big.screen().availableGeometry().height()
+    check("reviewers dialog: four reviewers in both lists fit the screen",
+          len(big.editors["lane"].rows) == 4
+          and not big.editors["lane"].add_btn.isEnabled()
+          and big.height() <= room - 80
+          and big._scroll.minimumHeight() <= big._body.sizeHint().height(),
+          (big.height(), room))
+    big._fit_height()
+    big.editors["lane"]._remove(big.editors["lane"].rows[-1])
+    QApplication.processEvents()
+    QApplication.processEvents()
+    check("reviewers dialog: a removed row frees its space and the add "
+          "button comes back",
+          big.editors["lane"].add_btn.isEnabled()
+          and big._scroll.minimumHeight() == big._body.sizeHint().height(),
+          (big._scroll.minimumHeight(), big._body.sizeHint().height()))
+    big.close()
+    for d in (dlg, ws, big):
+        d.deleteLater()
 
 
 def test_reviewers_pick_persist_and_reach_the_runner():

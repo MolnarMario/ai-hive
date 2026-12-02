@@ -1271,6 +1271,7 @@ QComboBox:disabled {{
 
 /* ------------------------------------------------ reviewers dialog --- */
 QLabel#ReviewersIntro {{ color: {p.TEXT_DIM}; }}
+QScrollArea#ReviewersScroll, QWidget#ReviewersBody {{ background: transparent; }}
 QFrame#ReviewerSection {{
     background: {p.BG_CARD}; border: 1px solid {p.BORDER_SOFT};
     border-radius: 6px;
