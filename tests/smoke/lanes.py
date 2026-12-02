@@ -7921,6 +7921,27 @@ def test_shared_lane_window():
         loner.spec.session_id = "dddddddd-4444-4444-8444-dddddddddddd"
         win._pick_join_lane = lambda _ws, _a: dict(lane)
         win._confirm_join = lambda _a, _l: True
+        # the lane stops being shareable while the agent stops: it stays,
+        # and goes on with its own conversation
+        real_joinable, asked = win._joinable_lanes, []
+
+        def gone_later(w):
+            asked.append(1)
+            # the tray offer and the move's own check see it, the move
+            # after the stop does not
+            return real_joinable(w) if len(asked) <= 2 else []
+        win._joinable_lanes = gone_later
+        starts.calls.clear()
+        win._on_lane_action(ws.id, loner.id, "join")
+        app.processEvents()
+        del win._joinable_lanes
+        args = starts.calls[0][2] if starts.calls else []
+        check("shared lane: a move whose lane went away meanwhile leaves the "
+              "agent where it was, resuming its own conversation",
+              not loner.spec.lane and "--resume" in args
+              and "dddddddd-4444-4444-8444-dddddddddddd" in args,
+              starts.calls)
+        loner.spec.session_id = "dddddddd-4444-4444-8444-dddddddddddd"
         starts.calls.clear()
         win._on_lane_action(ws.id, loner.id, "join")
         app.processEvents()
@@ -7961,7 +7982,8 @@ def test_shared_lane_window():
               and "reason=shared" in _log(store))
         key = os.path.normcase(os.path.normpath(lane["root"]))
         check("shared lane: ...and keeps its processes for the last retire "
-              "to wait for", win._lane_left_pids.get(key) == [4242],
+              "to wait for",
+              [p for p, _t in win._lane_left_pids.get(key, [])] == [4242],
               win._lane_left_pids)
         win._close_agent(ws.id, mate.id)
         win.lane_ops.drain(60)

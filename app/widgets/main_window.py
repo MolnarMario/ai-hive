@@ -3890,8 +3890,8 @@ class MainWindow(QMainWindow):
         # uids of agents Restart in another agent's lane is moving: {uid:
         # the lane record they join}. Read by _continue_adopt.
         self._lane_joining: dict = {}
-        # pids of agents that left a shared lane, by lane root: its final
-        # retire waits for them too (_retire_lane)
+        # [(pid, monotonic time)] of agents that left a shared lane, by lane
+        # root: its final retire waits for the recent ones too (_retire_lane)
         self._lane_left_pids: dict = {}
         # uids of agents the user made integrator before they had a lane:
         # Restart in own lane gives them one, and the role follows as soon
@@ -6448,6 +6448,9 @@ class MainWindow(QMainWindow):
     # a retire that found a program still running in the lane tries again
     LANE_RETIRE_TRIES = 3
     LANE_RETIRE_RETRY_MS = 30_000
+    # how long a shared lane's final retire still waits for the processes
+    # of an agent that left it earlier
+    LANE_LEFT_PID_S = 120.0
 
     def _live_lane_roots(self) -> set:
         return ({a.spec.lane.get("root", "") for a in self.manager.all_agents()
@@ -6872,6 +6875,8 @@ class MainWindow(QMainWindow):
             # this one stopped: it stays where it was, conversation and all
             agent.notice(f"[not moved: the lane {join['branch']} can't be "
                          f"shared any more]")
+            # its own conversation goes on, never a fresh one in its place
+            agent.spec.resume = bool(agent.spec.session_id)
             agent.release_start(run=True)
             return
         old_sid = agent.spec.session_id
@@ -6955,13 +6960,18 @@ class MainWindow(QMainWindow):
         if users:
             # a shared lane: the last of its agents to go retires it, and
             # waits for the processes of those that went before
-            self._lane_left_pids.setdefault(key, []).extend(pids)
+            now = time.monotonic()
+            self._lane_left_pids.setdefault(key, []).extend(
+                (p, now) for p in pids)
             self._store_audit(
                 f"LANE-KEEP agent={name!r} root={lane['root']} "
                 f"branch={lane['branch']} reason=shared with="
                 f"{', '.join(a.spec.name for a in users)!r}")
             return
-        left = self._lane_left_pids.pop(key, [])
+        # an old pid may be some other program's by now (Windows reuses
+        # them), and a close's processes are gone within seconds anyway
+        recent = time.monotonic() - self.LANE_LEFT_PID_S
+        left = [p for p, t in self._lane_left_pids.pop(key, []) if t > recent]
         pids = list(pids) + [p for p in left if p not in pids]
         self.lane_ops.submit(
             lane["repo"], lanes.retire_lane, lane, tuple(pids), label="retire",
@@ -7146,12 +7156,13 @@ class MainWindow(QMainWindow):
             return
         self._store_audit(f"LANE-REFRESH {where} to={result or 'unchanged'}")
         ws = self.manager.workspace(ws_id)
-        if agent is not None and result:
+        if result and agent is not None:
             agent.notice(f"[this lane was fast-forwarded to {result}]")
+        if result:
             if ws is not None and ws.board is not None:
                 # the agent's files changed under it (and under every agent
                 # sharing its lane): say so on their next prompt
-                for u in self._lane_notice_uids(ws, uid):
+                for u in self._lane_notice_uids(ws, uid, lane):
                     try:
                         session_hook.append_notice(
                             lane_svc.notices_path(ws, u),
@@ -8030,7 +8041,7 @@ class MainWindow(QMainWindow):
         self._store_audit(f"LANE-REFRESH auto {where} to={result}")
         ws = self.manager.workspace(ws_id)
         if ws is not None and ws.board is not None:
-            for u in self._lane_notice_uids(ws, uid):
+            for u in self._lane_notice_uids(ws, uid, lane):
                 try:
                     session_hook.append_notice(
                         lane_svc.notices_path(ws, u),
@@ -8044,12 +8055,14 @@ class MainWindow(QMainWindow):
                     pass
         self.lane_service.poke()
 
-    def _lane_notice_uids(self, ws, uid: str) -> list:
-        """`uid` and every agent of `ws` sharing its lane: whose notices
-        hear that the lane's files changed."""
-        agent = next((a for a in ws.agents if a.spec.uid == uid), None)
-        mates = self.manager.lane_mates(agent) if agent is not None else []
-        return [uid] + [m.spec.uid for m in mates if m in ws.agents]
+    @staticmethod
+    def _lane_notice_uids(ws, uid: str, lane: dict) -> list:
+        """`uid` and every agent of `ws` working in `lane`: whose notices
+        hear that the lane's files changed. From the lane record, so the
+        others hear it even when `uid`'s card closed meanwhile."""
+        return [uid] + [a.spec.uid for a in ws.agents
+                        if a.spec.uid != uid
+                        and lanes.same_lane(a.spec.lane, lane)]
 
     @staticmethod
     def _file_names(paths: list, shown: int = 3) -> str:
