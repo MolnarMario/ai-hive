@@ -342,6 +342,11 @@ def test_terminal_link_path_with_spaces():
     check("spaced path: a URL ends at a nonbreaking space",
           tv._link_at(1, 5) == ("url", "https://example.com/x"),
           tv._link_at(1, 5))
+    # output rewrites the row before the next paint: the old span is stale
+    tv.feed("\x1b[2;1Hgo https://new.example/longer-path\x1b[K")
+    check("spaced path: a stale span never opens a slice of rewritten text",
+          tv._link_at(1, 5) == ("url", "https://new.example/longer-path"),
+          tv._link_at(1, 5))
     tv.deleteLater()
 
 

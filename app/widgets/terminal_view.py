@@ -3652,16 +3652,18 @@ class TerminalView(QWidget):
         None. An underlined span (_rescan_links) under the pointer wins, so a
         path with spaces in it opens from any of its words or spaces, and a
         click stats only that one target. Otherwise the double-click word run
-        is the token."""
+        is the token. The span is trusted only while the word under the
+        pointer still fits inside it: output that rewrote the row before the
+        next paint must not open a slice of the new text."""
         hist, off = self._view_state()
         line = self._visible_line(row, hist, off)
+        rng = self._word_at(row, col)
         span = self._span_at(row, col)
-        if span:
+        if span and (rng is None or span[0] <= rng[0] and rng[1] <= span[1]):
             link = self._classify_link(
                 "".join(line[c].data for c in range(span[0], span[1] + 1)))
             if link:
                 return link
-        rng = self._word_at(row, col)
         if not rng:
             return None
         token = "".join(line[c].data for c in range(rng[0], rng[1] + 1))
