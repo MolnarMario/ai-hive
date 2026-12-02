@@ -606,6 +606,13 @@ def lane_overlap_context(payload: dict, env=None) -> str:
         for owner in index.get("files", {}).get(rel, []) or []:
             if not isinstance(owner, dict) or owner.get("uid") == uid:
                 continue
+            # an agent sharing this lane: its changes are in this worktree
+            peer = lanes_info.get(owner.get("uid"))
+            peer_root = peer.get("root") if isinstance(peer, dict) else ""
+            if (isinstance(peer_root, str) and peer_root
+                    and os.path.normcase(os.path.normpath(peer_root))
+                    == os.path.normcase(os.path.normpath(root))):
+                continue
             level = ("conflicts" if owner.get("state") == "conflicts"
                      else "overlap")
             key = overlap_key(rel, str(owner.get("uid")), level,
@@ -753,6 +760,17 @@ def _lane_dirty_files(root: str):
     return files
 
 
+def _lane_is_shared(index: dict, uid: str, root: str) -> bool:
+    """Another agent in lanes.json works in this same worktree."""
+    mine = os.path.normcase(os.path.normpath(root))
+    for other, info in (index.get("lanes") or {}).items():
+        peer = info.get("root") if isinstance(info, dict) else ""
+        if (other != uid and isinstance(peer, str) and peer
+                and os.path.normcase(os.path.normpath(peer)) == mine):
+            return True
+    return False
+
+
 def lane_stop_decision(payload: dict, env=None, now: float = 0.0) -> str:
     """Stop: the reason to keep a laned agent going once, when it ends a
     turn with uncommitted changes in its lane, or "" to let it stop. The
@@ -765,7 +783,8 @@ def lane_stop_decision(payload: dict, env=None, now: float = 0.0) -> str:
     (`stop_hook_active` is exactly False, so a Claude that never sends the
     field is never blocked at all), whose last message is not a question (an
     agent waiting for the user stays waiting), and only when `git status`
-    in the lane works and lists something. Anything unreadable means no
+    in the lane works and lists something, and never in a lane another
+    agent shares (_lane_is_shared). Anything unreadable means no
     block: a missed nudge costs nothing, a wrong one costs a turn."""
     lane = _lane_env(os.environ if env is None else env)
     if lane is None or payload.get("stop_hook_active") is not False:
@@ -779,6 +798,10 @@ def lane_stop_decision(payload: dict, env=None, now: float = 0.0) -> str:
     # "" is an ordinary lane; a missing role means an index this AI Hive
     # didn't write, and the integrator must never be the one held up
     if not isinstance(entry, dict) or entry.get("role") != "":
+        return ""
+    if _lane_is_shared(index, lane[LANE_UID_ENV], lane[LANE_ROOT_ENV]):
+        # git can't say which agent changed what in a shared worktree: a
+        # nudge would have this agent commit its lane mate's half-done work
         return ""
     files = _lane_dirty_files(lane[LANE_ROOT_ENV])
     if not files:

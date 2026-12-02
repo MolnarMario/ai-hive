@@ -7695,3 +7695,329 @@ def test_reviewers_pick_persist_and_reach_the_runner():
     check("reviewers: a load restores them",
           back.reviewers == {"lane": claude}
           and back.agents[-1].spec.reviewers == own)
+
+
+def test_shared_lane_core():
+    """Two agents sharing one lane are one worktree, never each other's
+    overlap peer: the snapshot pairs them with nobody but other lanes, and
+    the overlap hook stays silent on a file its lane mate changed while it
+    still warns about a file another lane changed."""
+    from app import lanes, session_hook
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-shared-"))
+    work = _make_repo(tmp)
+    a = _lane_for(work, "Agent A", "aaaaaa" + "0" * 26)
+    b = _lane_for(work, "Agent B", "bbbbbb" + "0" * 26)
+    ea, ea2, eb = (_entry("A", "Agent A", a), _entry("A2", "Agent A2", a),
+                   _entry("B", "Agent B", b))
+    check("shared lane: same_lane matches one root, not another",
+          lanes.same_lane(a, dict(a)) and not lanes.same_lane(a, b)
+          and not lanes.same_lane({}, a))
+    check("shared lane: lane_cwd is the lane root for a top-level workspace",
+          lanes_same(lanes.lane_cwd(a, str(work)), a["root"]))
+    _commit(a["root"], "a.txt", "A's version\n")
+    (Path(a["root"]) / "sub" / "b.txt").write_text("A2 draft\n")
+    snap = lanes.snapshot_repo(str(work), [ea, ea2, eb])
+    check("shared lane: the two agents of one lane are not each other's "
+          "overlap", snap.overlaps == {}, snap.overlaps)
+    _commit(b["root"], "a.txt", "B's version\n")
+    snap = lanes.snapshot_repo(str(work), [ea, ea2, eb])
+    peers = {uid: sorted(o.peer_uid for o in snap.overlaps.get(uid, []))
+             for uid in ("A", "A2", "B")}
+    check("shared lane: both lane mates see the other lane's change, and "
+          "only that", peers["A"] == ["B"] and peers["A2"] == ["B"], peers)
+    check("shared lane: the other lane hears of the shared lane's change "
+          "once", len(peers["B"]) == 1, peers)
+    owners = snap.index().get("a.txt", [])
+    check("shared lane: lanes.json lists a shared lane's file once",
+          sorted(o["uid"] for o in owners) == ["A", "B"], owners)
+
+    # the Stop hook's commit nudge never fires in a shared lane
+    sidx = tmp / "stop-lanes.json"
+    stop_env = {session_hook.LANE_UID_ENV: "A",
+                session_hook.LANE_ROOT_ENV: a["root"],
+                session_hook.LANE_REPO_ENV: str(work),
+                session_hook.LANES_INDEX_ENV: str(sidx),
+                session_hook.LANE_NOTICES_ENV: str(tmp / "n.jsonl"),
+                session_hook.LANE_SEEN_ENV: str(tmp / "seen.json")}
+    stop = {"hook_event_name": "Stop", "stop_hook_active": False,
+            "last_assistant_message": "Done."}
+    alone = {"A": {"root": a["root"], "role": ""}}
+    session_hook.write_lanes_index(str(sidx), {
+        "version": 1, "enabled": True, "ts": time.time(), "lanes": alone})
+    check("shared lane stop: a lane of its own is nudged to commit",
+          "uncommitted" in session_hook.lane_stop_decision(stop, stop_env))
+    session_hook.write_lanes_index(str(sidx), {
+        "version": 1, "enabled": True, "ts": time.time(),
+        "lanes": {**alone, "A2": {"root": a["root"], "role": ""}}})
+    check("shared lane stop: a shared lane is not (it can't tell whose "
+          "change is whose)",
+          session_hook.lane_stop_decision(stop, stop_env) == "")
+
+    # the overlap hook, as Claude runs it
+    repo, root = tmp / "hook-proj", tmp / "hook-proj.lanes" / "a-aaaaaa"
+    other_root = tmp / "hook-proj.lanes" / "b-bbbbbb"
+    for d in (repo, root, other_root):
+        d.mkdir(parents=True)
+    index = repo / ".aihive" / "lanes.json"
+    env = {session_hook.LANE_UID_ENV: "me",
+           session_hook.LANE_ROOT_ENV: str(root),
+           session_hook.LANE_REPO_ENV: str(repo),
+           session_hook.LANES_INDEX_ENV: str(index),
+           session_hook.LANE_NOTICES_ENV: str(repo / ".aihive" / "n.jsonl"),
+           session_hook.LANE_SEEN_ENV: str(repo / ".aihive" / "seen.json")}
+    session_hook.write_lanes_index(str(index), {
+        "version": 1, "enabled": True, "ts": time.time(),
+        "lanes": {"me": {"root": str(root)}, "mate": {"root": str(root)},
+                  "peer": {"root": str(other_root)}},
+        "files": {
+            "x.py": [{"uid": "mate", "agent": "Mate", "branch": "hive/a",
+                      "state": "dirty"}],
+            "y.py": [{"uid": "peer", "agent": "Peer", "branch": "hive/b",
+                      "state": "dirty"}]}})
+
+    def edit(name):
+        return {"hook_event_name": "PostToolUse", "tool_name": "Edit",
+                "cwd": str(root), "tool_input": {"file_path": str(root / name)}}
+    rc, out = _run_hook(edit("x.py"), env)
+    check("shared lane hook: a file the lane mate changed is silent",
+          rc == 0 and out == "", out)
+    rc, out = _run_hook(edit("y.py"), env)
+    check("shared lane hook: a file another lane changed still warns",
+          "Peer" in _context(out), out)
+    _drop_lane_folder(a["root"])
+    _drop_lane_folder(b["root"])
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_shared_lane_window():
+    """Sharing a lane through the real window, workers stubbed: New Agent's
+    Share lane puts a new agent in an existing lane (no new worktree, a
+    fresh start in the lane folder), a laneless card's Restart in another
+    agent's lane moves it there with a fresh conversation, the integrator's
+    lane is never offered and a shared lane can't take the role, Ship lists
+    a shared lane once, and only the last agent's close retires it."""
+    from PySide6.QtWidgets import QApplication, QDialog
+    from app import lanes
+    from app.process_worker import AgentKind
+    from app.session_store import SessionStore
+    from app.widgets.main_window import AddTerminalDialog
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-shared-lane-"))
+    work = _make_repo(tmp)
+    lanes_dir = tmp / "proj.lanes"
+    store = SessionStore(path=tmp / "session.json")
+    win = create_main_window(store)
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    win.manager.set_active(ws.id)
+    win.manager.set_workspace_lanes(ws.id, True)
+    seen = {}
+
+    def run_dialog(setup=None):
+        orig = AddTerminalDialog.exec
+
+        def fake_exec(dlg):
+            resume_list_loaded(dlg)
+            if setup is not None:
+                setup(dlg)
+            return QDialog.DialogCode.Accepted
+        AddTerminalDialog.exec = fake_exec
+        try:
+            before = list(ws.agents)
+            win._on_add_terminal_clicked(ws.id)
+        finally:
+            AddTerminalDialog.exec = orig
+        app.processEvents()
+        return [a for a in ws.agents if a not in before]
+
+    with _stub_starts() as starts:
+        run_dialog(lambda d: seen.update(none=d.join_combo))
+        check("shared lane: no Share lane row before any lane exists",
+              seen["none"] is None)
+        first = ws.agents[-1]
+        win.lane_ops.drain(60)
+        app.processEvents()
+        lane = dict(first.spec.lane)
+        check("shared lane: the first agent got its own lane",
+              bool(lane) and os.path.isdir(lane["root"]))
+
+        def pick(d):
+            jc = d.join_combo
+            seen["labels"] = [jc.itemText(i) for i in range(jc.count())]
+            jc.setCurrentIndex(1)
+            seen["wants"] = d.wants_lane()
+            seen["check_on"] = d.lane_check.isEnabled()
+            seen["join"] = d.join_lane()
+        starts.calls.clear()
+        mate = run_dialog(pick)[0]
+        check("shared lane: Share lane offers No and the existing lane by "
+              "agent and branch",
+              seen["labels"][0] == "No" and len(seen["labels"]) == 2
+              and first.spec.name in seen["labels"][1]
+              and lane["branch"] in seen["labels"][1], seen["labels"])
+        check("shared lane: picking it turns Own lane off",
+              seen["wants"] is False and seen["check_on"] is False
+              and lanes.same_lane(seen["join"], lane), seen)
+        check("shared lane: the new agent records the same lane",
+              lanes.same_lane(mate.spec.lane, lane)
+              and lanes_same(mate.spec.cwd, lane["root"]))
+        check("shared lane: no second worktree was made",
+              len(list(lanes_dir.iterdir())) == 1,
+              list(lanes_dir.iterdir()))
+        check("shared lane: it starts at once, in the lane folder",
+              starts.cwds(mate.spec.name) == [mate.spec.cwd], starts.calls)
+        check("shared lane: LANE-JOIN is audited",
+              f"LANE-JOIN agent={mate.spec.name!r}" in _log(store))
+        check("shared lane: Ctrl+Shift+T after a share repeats a lane of "
+              "its own, never none",
+              win._last_agent_setup.get("lane") is True,
+              win._last_agent_setup)
+        check("shared lane: its prompt says how to share a lane",
+              "share this worktree" in mate.spec.system_prompt)
+        check("shared lane: a shared lane can't take the integrator role",
+              "share this one" in win.manager.can_integrate(first))
+
+        # a terminal kind turns Share lane off
+        def shell(d):
+            d.kind_combo.setCurrentIndex(
+                d.kind_combo.findData(AgentKind.POWERSHELL))
+            d.join_combo.setCurrentIndex(1)
+            seen["shell"] = (d.join_combo.isEnabled(), d.join_lane())
+        shell_agent = run_dialog(shell)[0]
+        check("shared lane: Share lane is off for a non-AI agent",
+              seen["shell"] == (False, None) and not shell_agent.spec.lane,
+              seen["shell"])
+        win._close_agent(ws.id, shell_agent.id)
+
+        # Ship lists a lane once, whoever of its agents flagged it
+        for a in (first, mate):
+            a.lane_view = lanes.LaneView(uid=a.spec.uid, branch=lane["branch"],
+                                         root=lane["root"], done="f" * 40)
+        found = win._finished_lanes(ws, None)
+        check("shared lane: Ship finished lanes lists a shared lane once",
+              len(found) == 1, found)
+        for a in (first, mate):
+            a.lane_view = None
+
+        # --- Restart in another agent's lane from a laneless card ----------
+        loner = run_dialog(lambda d: d.lane_check.setChecked(False))[0]
+        check("shared lane: a laneless agent", not loner.spec.lane)
+        offer = win._integration_info(loner).get("join")
+        check("shared lane: its card offers Restart in another agent's lane",
+              offer is not None and offer[1] is True
+              and offer[0].startswith("Restart in another agent's lane"),
+              offer)
+        card = win._pages[ws.id].card_for(loner.id)
+        card.header_tools._set_open(True)
+        shown = [b.toolTip().split("\n")[0] for b in card.header_tools._buttons
+                 if not b.isHidden()]
+        card.header_tools._set_open(False)
+        check("shared lane: ...as a button in the card's tray",
+              any(t.startswith("Restart in another agent's lane")
+                  for t in shown), shown)
+        loner.spec.session_id = "dddddddd-4444-4444-8444-dddddddddddd"
+        win._pick_join_lane = lambda _ws, _a: dict(lane)
+        win._confirm_join = lambda _a, _l: True
+        # the lane stops being shareable while the agent stops: it stays,
+        # and goes on with its own conversation
+        real_joinable, asked = win._joinable_lanes, []
+
+        def gone_later(w):
+            asked.append(1)
+            # the tray offer and the move's own check see it, the move
+            # after the stop does not
+            return real_joinable(w) if len(asked) <= 2 else []
+        win._joinable_lanes = gone_later
+        starts.calls.clear()
+        win._on_lane_action(ws.id, loner.id, "join")
+        app.processEvents()
+        del win._joinable_lanes
+        args = starts.calls[0][2] if starts.calls else []
+        check("shared lane: a move whose lane went away meanwhile leaves the "
+              "agent where it was, resuming its own conversation",
+              not loner.spec.lane and "--resume" in args
+              and "dddddddd-4444-4444-8444-dddddddddddd" in args,
+              starts.calls)
+        loner.spec.session_id = "dddddddd-4444-4444-8444-dddddddddddd"
+        starts.calls.clear()
+        win._on_lane_action(ws.id, loner.id, "join")
+        app.processEvents()
+        check("shared lane: Restart in another agent's lane records that "
+              "lane", lanes.same_lane(loner.spec.lane, lane)
+              and lanes_same(loner.spec.cwd, lane["root"]))
+        args = starts.calls[0][2] if starts.calls else []
+        check("shared lane: ...and starts fresh there, never a resume",
+              starts.cwds(loner.spec.name) == [loner.spec.cwd]
+              and "--resume" not in args
+              and loner.spec.session_id != "dddddddd-4444-4444-8444-"
+                                           "dddddddddddd", starts.calls)
+        check("shared lane: ...audited as a shared adopt",
+              "shared=1" in _log(store))
+        check("shared lane: a laned card no longer offers it",
+              "join" not in win._integration_info(loner))
+
+        # the integrator's lane is never offered
+        integ = run_dialog()[0]
+        win.lane_ops.drain(60)
+        app.processEvents()
+        check("shared lane: the integrator candidate has its own lane",
+              bool(integ.spec.lane)
+              and win.manager.set_integrator(ws.id, integ.id))
+        roots = [l["root"] for _t, l in win._joinable_lanes(ws)]
+        check("shared lane: the integrator's lane is not shareable",
+              not any(lanes_same(r, integ.spec.lane["root"]) for r in roots)
+              and any(lanes_same(r, lane["root"]) for r in roots), roots)
+
+        # --- only the last agent's close retires the lane -------------------
+        win._lane_retire_args = (lambda a, real=win._lane_retire_args:
+                                 (real(a)[0], [4242] if a is first else [],
+                                  a.spec.name))
+        win._close_agent(ws.id, first.id)
+        win.lane_ops.drain(60)
+        check("shared lane: closing one of its agents keeps the lane",
+              os.path.isdir(lane["root"])
+              and "reason=shared" in _log(store))
+        key = os.path.normcase(os.path.normpath(lane["root"]))
+        check("shared lane: ...and keeps its processes for the last retire "
+              "to wait for",
+              [p for p, _t in win._lane_left_pids.get(key, [])] == [4242],
+              win._lane_left_pids)
+        win._close_agent(ws.id, mate.id)
+        win.lane_ops.drain(60)
+        check("shared lane: ...and the next",
+              os.path.isdir(lane["root"]))
+        waited = []
+        real_retire = lanes.retire_lane
+
+        def spy_retire(ln, pids=(), wait_s=None):
+            waited.append(list(pids))
+            return real_retire(ln, (), wait_s)
+        lanes.retire_lane = spy_retire
+        try:
+            win._close_agent(ws.id, loner.id)
+            win.lane_ops.drain(60)
+        finally:
+            lanes.retire_lane = real_retire
+        app.processEvents()
+        check("shared lane: the last retire waits for the earlier agents' "
+              "processes too", waited == [[4242]] and key
+              not in win._lane_left_pids, waited)
+        check("shared lane: the last agent's close retires it",
+              not os.path.exists(lane["root"])
+              and f"LANE-REMOVE agent={loner.spec.name!r}" in _log(store),
+              _log(store)[-600:])
+        for a in list(ws.agents):
+            win._close_agent(ws.id, a.id)
+        win.lane_ops.drain(60)
+    for box in list(win._lane_boxes):
+        box.close()
+    win._save_timer.stop()
+    win.close()
+    win.deleteLater()
+    app.processEvents()
+    check("shared lane: the real .venv survived",
+          (work / ".venv" / "marker.txt").read_text() == "real venv")
+    shutil.rmtree(tmp, ignore_errors=True)

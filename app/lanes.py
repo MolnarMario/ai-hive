@@ -39,6 +39,15 @@ Step 0 findings, measured here on 2026-10-02 (git 2.51.2, Claude Code
   An agent moved back to the main checkout would edit it while believing it
   is in its lane.
 
+Sharing a lane: the user can put more agents in an existing lane (New
+Agent's Share lane, a laneless card's Restart in another agent's lane).
+They all record the same lane dict, and nothing else changes for them:
+each commits, reviews and flags "Task done" as usual. What counts lanes
+counts that one once (`same_lane`): the overlap checks never pair it with
+itself, Ship finished lanes lists it once, and only its last agent's close
+retires it (MainWindow._retire_lane). The integrator's lane is never
+shared: it merges the other lanes into its own branch.
+
 Shared state never lives in a lane: the board and every later lane file stay
 in the workspace's own `.aihive\\` folder, addressed by absolute path (see
 "Where shared state lives" in the spec). `.aihive/` is also added to the
@@ -383,6 +392,21 @@ def plan_lane(repo: str, project_path: str, name: str, uid: str) -> LanePlan:
     root = os.path.join(lanes_dir_for(repo), tail)
     return LanePlan(root=root, branch=BRANCH_PREFIX + tail, repo=repo,
                     cwd=_mapped_cwd(root, repo, project_path))
+
+
+def lane_cwd(lane: dict, project_path: str) -> str:
+    """Where an agent of the workspace at `project_path` starts in an
+    existing lane: its root, or the same subfolder of it. An agent that
+    joins another agent's lane starts where that lane's own agent did."""
+    return _mapped_cwd(lane["root"], lane["repo"], project_path)
+
+
+def same_lane(a: dict, b: dict) -> bool:
+    """True when two lane records name one worktree. The user can put more
+    than one agent in a lane (New Agent's Share lane, the card's Restart in
+    another agent's lane); every place that counts lanes counts it once."""
+    return bool(a and b and a.get("root") and b.get("root")
+                and same_path(a["root"], b["root"]))
 
 
 def _mapped_cwd(root: str, repo: str, project_path: str) -> str:
@@ -1441,10 +1465,14 @@ class RepoSnapshot:
         conflicted = {(uid, o.path) for uid, ovs in self.overlaps.items()
                       for o in ovs if o.level == CONFLICTS}
         out: dict = {}
+        listed: set = set()     # (path, worktree): a shared lane once
         for s in self.lanes:
             if s.role == INTEGRATOR_ROLE:
                 continue
             for path, state in s.files().items():
+                if (path, _norm(s.root)) in listed:
+                    continue
+                listed.add((path, _norm(s.root)))
                 if (s.uid, path) in conflicted:
                     state = CONFLICTS
                 out.setdefault(path, []).append(
@@ -1707,7 +1735,8 @@ def snapshot_repo(repo: str, entries: list, cache: dict | None = None,
     """Every lane of one repository, and every overlap between them and with
     their base. `entries` are {uid, agent, ws_id, lane} dicts.
 
-    Two lanes overlap on a file both changed (committed or not). When both
+    Two lanes overlap on a file both changed (committed or not). Two
+    entries on one lane (agents sharing it) are one worktree, never peers. When both
     committed changes to it, a real merge of the two heads decides whether it
     CONFLICTS. A lane overlaps its base on a file it changed that the base
     also changed since the fork. A done lane also gets `ship_overlaps`, the
@@ -1731,12 +1760,23 @@ def snapshot_repo(repo: str, entries: list, cache: dict | None = None,
             and s.role != INTEGRATOR_ROLE]
     files = {s.uid: s.files() for s in live}
     ovs: dict = {}
+    # (uid, path, peer worktree): agents sharing a lane changed a file once,
+    # so a peer hears of it once, from the first of them
+    told: set = set()
 
     def add(uid, overlap):
         ovs.setdefault(uid, []).append(overlap)
 
+    def add_peer(uid, overlap, peer_root):
+        key = (uid, overlap.path, _norm(peer_root))
+        if key not in told:
+            told.add(key)
+            add(uid, overlap)
+
     for i, a in enumerate(live):
         for b in live[i + 1:]:
+            if same_path(a.root, b.root):
+                continue        # two agents sharing one lane: one worktree
             shared = set(files[a.uid]) & set(files[b.uid])
             if not shared:
                 continue
@@ -1754,12 +1794,14 @@ def snapshot_repo(repo: str, entries: list, cache: dict | None = None,
                         and files[b.uid][path] == "committed"):
                     continue
                 hot = path in conflicts
-                add(a.uid, Overlap(path, b.uid, b.agent, b.branch,
-                                   CONFLICTS if hot else files[b.uid][path],
-                                   a.fork, b.fork))
-                add(b.uid, Overlap(path, a.uid, a.agent, a.branch,
-                                   CONFLICTS if hot else files[a.uid][path],
-                                   b.fork, a.fork))
+                add_peer(a.uid, Overlap(path, b.uid, b.agent, b.branch,
+                                        CONFLICTS if hot
+                                        else files[b.uid][path],
+                                        a.fork, b.fork), b.root)
+                add_peer(b.uid, Overlap(path, a.uid, a.agent, a.branch,
+                                        CONFLICTS if hot
+                                        else files[a.uid][path],
+                                        b.fork, a.fork), a.root)
     base_heads: dict = {}
     for s in live:
         shared = set(files[s.uid]) & set(s.base_changed)
@@ -1801,9 +1843,11 @@ def _ship_overlaps(repo: str, live: list, files: dict, ovs: dict,
             continue
         mine = set(a.done_paths)
         hot: dict = {}              # peer uid ("" = base) -> paths or None
+        roots = {_norm(a.root)}     # a shared lane counts once, its first
         for b in live:
-            if b is a:
+            if _norm(b.root) in roots:
                 continue
+            roots.add(_norm(b.root))
             ship, paths = ((b.done, b.done_paths) if b.done
                            else (b.head, b.committed))
             if mine & set(paths) and ship != a.done:
