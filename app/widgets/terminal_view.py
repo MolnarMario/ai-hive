@@ -3741,7 +3741,10 @@ class TerminalView(QWidget):
                 continue
             link = self._classify_link(token)
             last = i
-            if ((not link or (link[0] == "file" and os.path.isdir(link[1])))
+            # the last word on a row has nothing to run on into: no stats
+            if (i + 1 < len(words)
+                    and (not link
+                         or (link[0] == "file" and os.path.isdir(link[1])))
                     and self._path_may_continue(token)):
                 stop = min(len(words), i + 1 + self._SPACED_PATH_WORDS)
                 for j in range(i + 1, stop):

@@ -347,6 +347,28 @@ def test_terminal_link_path_with_spaces():
     check("spaced path: a stale span never opens a slice of rewritten text",
           tv._link_at(1, 5) == ("url", "https://new.example/longer-path"),
           tv._link_at(1, 5))
+
+    # one path per line (git status, dir listings): a path that ends its
+    # row has nothing to run on into, so the scan probes no folders for it
+    open(os.path.join(base, "docs", "plain.md"), "w").close()
+    tv.feed("\x1b[2J\x1b[Hdocs/plain.md\r\ndocs/\r\n")
+    calls = []
+    real_isdir = os.path.isdir
+
+    def counting_isdir(p):
+        calls.append(p)
+        return real_isdir(p)
+    os.path.isdir = counting_isdir
+    try:
+        links = [tv._row_links(tv.screen.buffer[r]) for r in (0, 1)]
+    finally:
+        os.path.isdir = real_isdir
+    check("spaced path: a path ending its row is still a link",
+          all(len(l) == 1 for l in links), links)
+    check("spaced path: a path ending its row probes no folders",
+          calls == [], calls)
+    import shutil
+    shutil.rmtree(base, ignore_errors=True)
     tv.deleteLater()
 
 
