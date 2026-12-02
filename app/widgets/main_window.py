@@ -16,7 +16,8 @@ import time
 from urllib.parse import urlparse
 
 from PySide6.QtCore import QEvent, QPoint, QProcess, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QKeySequence,
+                           QShortcut)
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QFrame, QHBoxLayout,
                                QLabel, QLineEdit, QMainWindow, QMenu,
@@ -2112,6 +2113,11 @@ class AddTerminalDialog(QDialog):
     at its identical path (`revive_lane`). Lanes of agents that still have
     a card (`live_lane_roots`) are left out.
 
+    Share lane (`join_lanes`, MainWindow._joinable_lanes): put the new
+    agent in a lane another agent of this workspace already works in,
+    instead of a new one. A fresh conversation only: a picked past one
+    resumes where it started, so it turns the choice off.
+
     The picker's list is read on a worker thread: over a folder with a
     hundred transcripts the read took 60 ms warm and 230 ms cold, on every
     opening, before the dialog appeared. Until it arrives the picker says
@@ -2128,7 +2134,7 @@ class AddTerminalDialog(QDialog):
                  cwd: str = "", busy_ids=(),
                  max_count: int = MAX_AGENTS_PER_WORKSPACE,
                  lane_default: bool = False, repo_root: str = "",
-                 live_lane_roots=(), audit=None):
+                 live_lane_roots=(), audit=None, join_lanes=()):
         super().__init__(parent)
         self.setWindowTitle("New Agent")
         self.setMinimumWidth(480)
@@ -2229,6 +2235,17 @@ class AddTerminalDialog(QDialog):
             self.lane_check = QCheckBox("Own lane (git worktree)", self)
             self.lane_check.toggled.connect(self._on_lane_toggled)
             self.lanes_help = lanes_help_link(self)
+        # existing lanes a new agent can share: (label, lane record)
+        self.join_combo = None
+        if repo_root and join_lanes:
+            self.join_combo = QComboBox(self)
+            self.join_combo.addItem("No", None)
+            for label, lane in join_lanes:
+                self.join_combo.addItem(label, dict(lane))
+                self.join_combo.setItemData(
+                    self.join_combo.count() - 1,
+                    f"{lane['root']}" + chr(10) + f"branch {lane['branch']}",
+                    Qt.ItemDataRole.ToolTipRole)
 
         # how many agents to open: [-] n [+]
         self.count_minus = QPushButton("-", self)
@@ -2271,6 +2288,9 @@ class AddTerminalDialog(QDialog):
             lane_row.addStretch(1)
             lane_row.addWidget(self.lanes_help)
             form.addRow("", lane_row)
+        if self.join_combo is not None:
+            self._join_label = QLabel("Share lane", self)
+            form.addRow(self._join_label, self.join_combo)
         self._cmd_label = QLabel("Command", self)
         form.addRow(self._cmd_label, self.command_edit)
         self._prog_label = QLabel("Program", self)
@@ -2310,6 +2330,9 @@ class AddTerminalDialog(QDialog):
             lambda _i: self._set_count(self._count))
         self.resume_combo.currentIndexChanged.connect(
             lambda _i: self._refresh_lane_check())
+        if self.join_combo is not None:
+            self.join_combo.currentIndexChanged.connect(
+                lambda _i: self._refresh_lane_check())
         self._on_kind_changed(0)
 
     def count(self) -> int:
@@ -2725,7 +2748,16 @@ class AddTerminalDialog(QDialog):
     def wants_lane(self) -> bool:
         """True when OK should give each new agent its own lane."""
         return (self.lane_check is not None and self.lane_check.isEnabled()
-                and self.lane_check.isChecked() and self.revive_lane() is None)
+                and self.lane_check.isChecked() and self.revive_lane() is None
+                and self.join_lane() is None)
+
+    def join_lane(self):
+        """The existing lane picked under Share lane (a lane record), or
+        None for no sharing."""
+        cb = self.join_combo
+        if cb is None or not cb.isEnabled():
+            return None
+        return cb.currentData() or None
 
     def _on_lane_toggled(self, on: bool) -> None:
         if self.lane_check is not None and self.lane_check.isEnabled():
@@ -2737,8 +2769,15 @@ class AddTerminalDialog(QDialog):
             return
         resume_id = self._resume_id()
         conv = self._lane_convs.get(resume_id) if resume_id else None
+        join = self._refresh_join(resume_id)
         cb.blockSignals(True)
-        if conv is not None:
+        if join is not None:
+            cb.setText("Own lane (git worktree)")
+            cb.setChecked(False)
+            cb.setEnabled(False)
+            tip = (f"This agent shares the lane {join['root']} (branch "
+                   f"{join['branch']}) picked under Share lane.")
+        elif conv is not None:
             cb.setText("Resumes in its own lane")
             cb.setChecked(True)
             cb.setEnabled(False)
@@ -2765,6 +2804,31 @@ class AddTerminalDialog(QDialog):
                        f"repository.\n\n{tip}")
         cb.setToolTip(tip)
         cb.blockSignals(False)
+
+    def _refresh_join(self, resume_id: str):
+        """Enable Share lane where it can apply, and return the lane it
+        picks, or None."""
+        jc = self.join_combo
+        if jc is None:
+            return None
+        if self._kind() not in LANE_KINDS:
+            reason = "Lanes are for AI agents (Claude, Codex, Gemini, Grok)."
+        elif resume_id:
+            reason = ("A past conversation resumes where it started. Sharing "
+                      "a lane starts a new conversation.")
+        else:
+            reason = ""
+        jc.blockSignals(True)
+        if reason:
+            jc.setCurrentIndex(0)
+        jc.setEnabled(not reason)
+        jc.blockSignals(False)
+        jc.setToolTip(reason or (
+            "Put this agent in a lane another agent already works in: the "
+            "same worktree and branch. They commit, review and flag \"Task "
+            "done\" there exactly as in a lane of their own, so ask them to "
+            "keep to their own files."))
+        return self.join_lane()
 
     def _validate(self) -> None:
         ok = True
@@ -3823,6 +3887,12 @@ class MainWindow(QMainWindow):
         # uids of agents Restart in own lane is stopping, before their lane
         # is planned: {uid: the status slot waiting for the worker to end}
         self._lane_adopting: dict = {}
+        # uids of agents Restart in another agent's lane is moving: {uid:
+        # the lane record they join}. Read by _continue_adopt.
+        self._lane_joining: dict = {}
+        # [(pid, monotonic time)] of agents that left a shared lane, by lane
+        # root: its final retire waits for the recent ones too (_retire_lane)
+        self._lane_left_pids: dict = {}
         # uids of agents the user made integrator before they had a lane:
         # Restart in own lane gives them one, and the role follows as soon
         # as the lane is recorded (_continue_adopt). Transient by design.
@@ -6378,10 +6448,46 @@ class MainWindow(QMainWindow):
     # a retire that found a program still running in the lane tries again
     LANE_RETIRE_TRIES = 3
     LANE_RETIRE_RETRY_MS = 30_000
+    # how long a shared lane's final retire still waits for the processes
+    # of an agent that left it earlier
+    LANE_LEFT_PID_S = 120.0
 
     def _live_lane_roots(self) -> set:
         return ({a.spec.lane.get("root", "") for a in self.manager.all_agents()
                  if a.spec.lane} | self._lane_retiring)
+
+    def _lane_in_use(self, lane: dict) -> list:
+        """The agents still working in `lane` (any workspace)."""
+        return [a for a in self.manager.all_agents()
+                if lanes.same_lane(a.spec.lane, lane)]
+
+    def _joinable_lanes(self, ws) -> list:
+        """(label, lane record) for each lane of this workspace a new or
+        laneless agent may share: one entry per lane, never the
+        integrator's (it merges the other lanes into its own), never one
+        being created, repaired or retired, and only a lane of this
+        workspace's repository whose folder is there."""
+        repo = lanes.find_repo_root(ws.project_path)
+        if not repo:
+            return []
+        integrator = self.manager.integrator(ws.id)
+        busy = self._lane_pending | set(self._lane_adopting)
+        by_root: dict = {}
+        for a in ws.agents:
+            lane = a.spec.lane
+            if not lane or not lanes.same_path(lane.get("repo", ""), repo):
+                continue
+            key = os.path.normcase(os.path.normpath(lane["root"]))
+            by_root.setdefault(key, (lane, []))[1].append(a)
+        out = []
+        for lane, users in by_root.values():
+            if (any(a is integrator or a.spec.uid in busy for a in users)
+                    or lane["root"] in self._lane_retiring
+                    or not os.path.isdir(lane["root"])):
+                continue
+            names = " + ".join(a.spec.name for a in users)
+            out.append((f"{names} ({lane['branch']})", dict(lane)))
+        return out
 
     def _create_lane(self, ws_id: str, agent, plan,
                      adopt: bool = False) -> None:
@@ -6470,7 +6576,8 @@ class MainWindow(QMainWindow):
         ws = self.manager.workspace(ws_id)
         if (ws is None or ws_id in self._integrator_hinted
                 or self.manager.integrator(ws_id) is not None
-                or sum(1 for a in ws.agents if a.spec.lane) < 2):
+                or len({os.path.normcase(os.path.normpath(a.spec.lane["root"]))
+                        for a in ws.agents if a.spec.lane}) < 2):
             return
         self._integrator_hinted.add(ws_id)
         agent.notice(self.TWO_LANES_HINT)
@@ -6625,6 +6732,57 @@ class MainWindow(QMainWindow):
             "in the workspace folder are invisible to the lanes' overlap "
             "checks until their work is committed and pushed.")
 
+    def _join_state(self, ws, agent):
+        """(enabled, tooltip) for Restart in another agent's lane, or None
+        when the card does not offer it: the agents Restart in own lane is
+        for, in a workspace with a lane they may share (_joinable_lanes)."""
+        if (agent.spec.kind not in ADOPT_KINDS or not agent.is_pty
+                or agent.spec.lane or not self._joinable_lanes(ws)):
+            return None
+        uid = agent.spec.uid
+        if uid in self._lane_pending or uid in self._lane_adopting:
+            return False, "This agent is already moving into a lane."
+        if agent.is_busy() or agent.is_waiting():
+            return False, ("Wait until this agent has finished its turn and "
+                           "answered you.")
+        resume = (", and New Agent can resume it"
+                  if agent.spec.provider == "claude" else "")
+        return True, (
+            "Stops this agent and starts a new conversation in a lane "
+            "another agent already works in: the same worktree and branch. "
+            "Its current conversation stays in the workspace "
+            f"folder{resume}.")
+
+    def _pick_join_lane(self, ws, agent):
+        """The lane the user picks for Restart in another agent's lane, or
+        None (tests replace it)."""
+        options = self._joinable_lanes(ws)
+        if not options:
+            return None
+        menu = QMenu(self)
+        for label, lane in options:
+            menu.addAction(label).setData(lane["root"])
+        picked = menu.exec(QCursor.pos())
+        if picked is None:
+            return None
+        return next((lane for _label, lane in options
+                     if lane["root"] == picked.data()), None)
+
+    def _confirm_join(self, agent, lane: dict) -> bool:
+        """The user's go-ahead for Restart in another agent's lane (tests
+        replace it)."""
+        resume = (", and New Agent can resume it"
+                  if agent.spec.provider == "claude" else "")
+        answer = QMessageBox.question(
+            self, "Restart in another agent's lane",
+            f"{agent.spec.name} starts a new conversation in the lane "
+            f"{lane['branch']}, which it shares with the agents already "
+            f"there. The current conversation stays in this workspace's "
+            f"folder{resume}.",
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        return answer == QMessageBox.StandardButton.Ok
+
     def _confirm_adopt(self, agent) -> bool:
         """The user's go-ahead for Restart in own lane (tests replace it)."""
         # New Agent's Conversation picker lists Claude conversations only
@@ -6659,17 +6817,27 @@ class MainWindow(QMainWindow):
                                          AgentStatus.RUNNING,
                                          AgentStatus.STOPPING))
 
-    def _restart_in_lane(self, ws_id: str, agent) -> None:
+    def _restart_in_lane(self, ws_id: str, agent, join=None) -> None:
+        """Restart in own lane, or with `join` (a lane record) Restart in
+        another agent's lane: the same stop, then the lane is recorded and
+        the agent starts there without creating anything."""
         ws = self.manager.workspace(ws_id)
-        state = self._adopt_state(ws, agent) if ws is not None else None
+        state = None
+        if ws is not None:
+            state = (self._join_state(ws, agent) if join is not None
+                     else self._adopt_state(ws, agent))
         if not state or not state[0]:
             if state:
                 self._lane_message("Not moved", state[1])
             return
         uid, agent_id = agent.spec.uid, agent.id
+        if join is not None:
+            self._lane_joining[uid] = dict(join)
+        where = ("another agent's lane" if join is not None
+                 else "its own lane")
         # 1. nothing may relaunch it in the main folder from here on
-        agent.hold_start("[moving this agent into its own lane...]")
-        agent.notice("[moving this agent into its own lane...]")
+        agent.hold_start(f"[moving this agent into {where}...]")
+        agent.notice(f"[moving this agent into {where}...]")
         if self._adopt_stopped(agent):
             self._lane_adopting[uid] = None
             self._continue_adopt(ws_id, agent_id, uid)
@@ -6693,18 +6861,41 @@ class MainWindow(QMainWindow):
                 pass
         integrate = uid in self._integrator_after_adopt
         self._integrator_after_adopt.discard(uid)
+        join = self._lane_joining.pop(uid, None)
         ws = self.manager.workspace(ws_id)
         agent = self.manager.agent(ws_id, agent_id)
         if (ws is None or agent is None or agent.spec.lane
                 or getattr(agent, "_disposing", False)):
             return              # its card closed while it stopped
         name = agent.spec.name
+        if join is not None and not any(
+                lanes.same_lane(lane, join)
+                for _label, lane in self._joinable_lanes(ws)):
+            # the lane's agents closed (or one became the integrator) while
+            # this one stopped: it stays where it was, conversation and all
+            agent.notice(f"[not moved: the lane {join['branch']} can't be "
+                         f"shared any more]")
+            # its own conversation goes on, never a fresh one in its place
+            agent.spec.resume = bool(agent.spec.session_id)
+            agent.release_start(run=True)
+            return
         old_sid = agent.spec.session_id
         # 3. the main-folder conversation is let go of BEFORE the lane is
         # recorded: the lane's first start is a fresh one, never a --resume
         agent.spec.session_id = ""
         agent.spec.resume = False
         agent.note_conversation_replaced()
+        if join is not None:
+            # 4. the lane exists: record it and start there
+            self.manager.set_agent_lane(ws_id, agent_id, join,
+                                        lanes.lane_cwd(join, ws.project_path))
+            self._store_audit(f"LANE-ADOPT agent={name!r} root={join['root']} "
+                              f"branch={join['branch']} left={old_sid or '-'} "
+                              f"shared=1")
+            self._joined_lane(ws_id, agent, adopt=True)
+            agent.begin_fresh_screen()
+            agent.release_start(run=True)
+            return
         repo = lanes.find_repo_root(ws.project_path)
         try:
             plan = lanes.plan_lane(repo, ws.project_path, name, uid)
@@ -6764,6 +6955,24 @@ class MainWindow(QMainWindow):
 
     def _retire_lane(self, lane: dict, pids, name: str,
                      attempt: int = 1) -> None:
+        users = self._lane_in_use(lane)
+        key = os.path.normcase(os.path.normpath(lane["root"]))
+        if users:
+            # a shared lane: the last of its agents to go retires it, and
+            # waits for the processes of those that went before
+            now = time.monotonic()
+            self._lane_left_pids.setdefault(key, []).extend(
+                (p, now) for p in pids)
+            self._store_audit(
+                f"LANE-KEEP agent={name!r} root={lane['root']} "
+                f"branch={lane['branch']} reason=shared with="
+                f"{', '.join(a.spec.name for a in users)!r}")
+            return
+        # an old pid may be some other program's by now (Windows reuses
+        # them), and a close's processes are gone within seconds anyway
+        recent = time.monotonic() - self.LANE_LEFT_PID_S
+        left = [p for p, t in self._lane_left_pids.pop(key, []) if t > recent]
+        pids = list(pids) + [p for p in left if p not in pids]
         self.lane_ops.submit(
             lane["repo"], lanes.retire_lane, lane, tuple(pids), label="retire",
             callback=lambda res, err: self._on_lane_retired(
@@ -6872,6 +7081,19 @@ class MainWindow(QMainWindow):
             if agent is not None and self._confirm_adopt(agent):
                 self._restart_in_lane(ws_id, agent)
             return
+        if action == "join":
+            ws = self.manager.workspace(ws_id)
+            if agent is None or ws is None:
+                return
+            state = self._join_state(ws, agent)
+            if not state or not state[0]:
+                if state:
+                    self._lane_message("Not moved", state[1])
+                return
+            lane = self._pick_join_lane(ws, agent)
+            if lane is not None and self._confirm_join(agent, lane):
+                self._restart_in_lane(ws_id, agent, join=lane)
+            return
         if action == "integrator":
             # before the lane check: an agent without a lane may take the
             # role through Restart in own lane
@@ -6897,6 +7119,13 @@ class MainWindow(QMainWindow):
             if agent.is_busy() or agent.is_waiting():
                 agent.notice("[lane not updated: this agent is working. "
                              "Update it once its turn is over.]")
+                return
+            working = [m.spec.name for m in self.manager.lane_mates(agent)
+                       if m.is_busy() or m.is_waiting()]
+            if working:
+                agent.notice(f"[lane not updated: {', '.join(working)}, "
+                             f"sharing this lane, is working. Update it once "
+                             f"its turn is over.]")
                 return
             uid, name = agent.spec.uid, agent.spec.name
             self.lane_ops.submit(
@@ -6927,19 +7156,23 @@ class MainWindow(QMainWindow):
             return
         self._store_audit(f"LANE-REFRESH {where} to={result or 'unchanged'}")
         ws = self.manager.workspace(ws_id)
-        if agent is not None and result:
+        if result and agent is not None:
             agent.notice(f"[this lane was fast-forwarded to {result}]")
+        if result:
             if ws is not None and ws.board is not None:
-                # the agent's files changed under it: say so on its next prompt
-                try:
-                    session_hook.append_notice(
-                        lane_svc.notices_path(ws, uid),
-                        f"refresh|{time.time():.3f}",
-                        f"The user fast-forwarded your lane to {result}. "
-                        f"Files in your lane may have changed since you read "
-                        f"them; read a file again before you edit it.")
-                except OSError:
-                    pass
+                # the agent's files changed under it (and under every agent
+                # sharing its lane): say so on their next prompt
+                for u in self._lane_notice_uids(ws, uid, lane):
+                    try:
+                        session_hook.append_notice(
+                            lane_svc.notices_path(ws, u),
+                            f"refresh|{time.time():.3f}",
+                            f"The user fast-forwarded your lane to {result}. "
+                            f"Files in your lane may have changed since you "
+                            f"read them; read a file again before you edit "
+                            f"it.")
+                    except OSError:
+                        pass
         self.lane_service.poke()
 
     # The integrator (docs/agents/integration.md). The USER picks it. A lane
@@ -6975,6 +7208,10 @@ class MainWindow(QMainWindow):
         adopt = self._adopt_state(ws, agent)
         if adopt is not None:
             info["adopt"] = ("Restart in own lane (new conversation)",) + adopt
+        join = self._join_state(ws, agent)
+        if join is not None:
+            info["join"] = ("Restart in another agent's lane (new "
+                            "conversation)",) + join
         if is_integrator:
             info["role"] = ("Stop being the integrator", True,
                             "This agent stops being the one that ships "
@@ -7011,7 +7248,10 @@ class MainWindow(QMainWindow):
         for agent in ws.agents:
             view = getattr(agent, "lane_view", None)
             if (agent is not integrator and agent.spec.lane
-                    and view is not None and view.done):
+                    and view is not None and view.done
+                    # a lane two agents share ships once
+                    and not any(lanes.same_lane(a.spec.lane, agent.spec.lane)
+                                for a, _v in found)):
                 found.append((agent, view))
         return found
 
@@ -7728,7 +7968,8 @@ class MainWindow(QMainWindow):
             # the integrator's branch carries the flags it merged in
             if view is None or not view.done or agent is integrator:
                 continue
-            key = (agent.spec.uid, view.done)
+            # per lane, not per agent: agents sharing one log its flag once
+            key = (os.path.normcase(os.path.normpath(view.root)), view.done)
             if key in self._done_seen:
                 continue
             self._done_seen.add(key)
@@ -7750,11 +7991,17 @@ class MainWindow(QMainWindow):
         for agent in (ws.agents if ws is not None else []):
             uid = agent.spec.uid
             view = views.get(uid) if agent.spec.lane else None
+            mates = self.manager.lane_mates(agent)
             if (view is None or not view.can_refresh()
                     or uid in self._auto_refreshing
                     or self._refresh_held(uid, view)
                     or uid in self._lane_pending
-                    or agent.is_busy() or agent.is_waiting()):
+                    or agent.is_busy() or agent.is_waiting()
+                    # a shared lane moves only while all its agents rest,
+                    # and once: its first agent here does it
+                    or any(m.is_busy() or m.is_waiting()
+                           or m.spec.uid in self._auto_refreshing
+                           for m in mates)):
                 continue
             self._auto_refreshing.add(uid)
             self._auto_refresh_held.pop(uid, None)
@@ -7794,16 +8041,28 @@ class MainWindow(QMainWindow):
         self._store_audit(f"LANE-REFRESH auto {where} to={result}")
         ws = self.manager.workspace(ws_id)
         if ws is not None and ws.board is not None:
-            try:
-                session_hook.append_notice(
-                    lane_svc.notices_path(ws, uid), f"refresh|{time.time():.3f}",
-                    f"AI Hive fast-forwarded your lane to {result}, because it "
-                    f"had no work of its own and {result} moved on. Files in "
-                    f"your lane may have changed since you read them; read a "
-                    f"file again before you edit it.")
-            except OSError:
-                pass
+            for u in self._lane_notice_uids(ws, uid, lane):
+                try:
+                    session_hook.append_notice(
+                        lane_svc.notices_path(ws, u),
+                        f"refresh|{time.time():.3f}",
+                        f"AI Hive fast-forwarded your lane to {result}, "
+                        f"because it had no work of its own and {result} "
+                        f"moved on. Files in your lane may have changed "
+                        f"since you read them; read a file again before you "
+                        f"edit it.")
+                except OSError:
+                    pass
         self.lane_service.poke()
+
+    @staticmethod
+    def _lane_notice_uids(ws, uid: str, lane: dict) -> list:
+        """`uid` and every agent of `ws` working in `lane`: whose notices
+        hear that the lane's files changed. From the lane record, so the
+        others hear it even when `uid`'s card closed meanwhile."""
+        return [uid] + [a.spec.uid for a in ws.agents
+                        if a.spec.uid != uid
+                        and lanes.same_lane(a.spec.lane, lane)]
 
     @staticmethod
     def _file_names(paths: list, shown: int = 3) -> str:
@@ -9787,33 +10046,52 @@ class MainWindow(QMainWindow):
                                    lane_default=self.lane_default(ws),
                                    repo_root=repo,
                                    live_lane_roots=self._live_lane_roots,
-                                   audit=self._store_audit)
+                                   audit=self._store_audit,
+                                   join_lanes=self._joinable_lanes(ws))
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         revive = dialog.revive_lane()
+        join = dialog.join_lane()
+        if join is not None and not any(
+                lanes.same_lane(lane, join)
+                for _label, lane in self._joinable_lanes(ws)):
+            # its last agent closed (or became the integrator) while the
+            # dialog was open
+            self._lane_message(
+                "Lane not shared",
+                f"The lane {join['branch']} can't be shared any more, so no "
+                f"agent was added.")
+            return
         # the user's tick decides; the toggles only set where it started
         new_lanes = dialog.wants_lane() and bool(repo)
         first = None
         for spec in dialog.result_specs(cwd=ws.project_path):
             agent = self._add_new_agent(ws, spec, repo if new_lanes else "",
-                                        revive)
+                                        revive, join=join)
             if agent is None:
                 break
             if first is None:
                 first = agent
                 # what Ctrl+Shift+T repeats next, in whatever workspace
+                # a shared lane repeats as a lane of its own, never as
+                # no lane at all
                 self._last_agent_setup = setup_template(
-                    spec, lane=dialog.wants_lane() or revive is not None)
+                    spec, lane=dialog.wants_lane() or revive is not None
+                    or join is not None)
                 self._schedule_save()
         # opening a terminal is for typing into it right away
         if first is not None:
             self._reveal_agent(ws.id, first.id)
 
-    def _add_new_agent(self, ws, spec, lane_repo: str = "", revive=None):
+    def _add_new_agent(self, ws, spec, lane_repo: str = "", revive=None,
+                       join=None):
         """Add one agent the user just asked for and start it, in a new
         lane of `lane_repo` when one is given (a failed plan leaves it in
-        the workspace folder, and says so). Returns the agent, or None at
-        the workspace's agent limit."""
+        the workspace folder, and says so), or in the existing lane `join`
+        (New Agent's Share lane). Returns the agent, or None at the
+        workspace's agent limit."""
+        if join is not None:
+            return self._add_lane_mate(ws, spec, join)
         plan = None
         if lane_repo:
             try:
@@ -9840,6 +10118,38 @@ class MainWindow(QMainWindow):
             agent.notice("[no lane: this agent works in the workspace "
                          "folder]")
         return agent
+
+    def _add_lane_mate(self, ws, spec, lane: dict):
+        """A new agent in an existing lane: recorded before the add, so the
+        add's own save and its lane hooks carry it, then started at once
+        (the worktree is already there)."""
+        spec.lane = lanes.clean_lane(lane)
+        spec.cwd = lanes.lane_cwd(spec.lane, ws.project_path)
+        agent = self.manager.add_terminal(ws.id, spec)
+        if agent is None:
+            QMessageBox.warning(self, "AI Hive",
+                                "This workspace is at its agent limit.")
+            return None
+        self._joined_lane(ws.id, agent, adopt=False)
+        return agent
+
+    def _joined_lane(self, ws_id: str, agent, adopt: bool) -> None:
+        """What follows an agent's arrival in a lane it shares."""
+        lane = agent.spec.lane
+        mates = self.manager.lane_mates(agent)
+        names = ", ".join(a.spec.name for a in mates) or "no other agent"
+        self._store_audit(f"LANE-JOIN agent={agent.spec.name!r} "
+                          f"root={lane['root']} branch={lane['branch']} "
+                          f"with={names!r}" + (" adopt=1" if adopt else ""))
+        agent.notice(f"[shares the lane {lane['branch']} with {names}]")
+        if self.event_hub is not None:
+            self.event_hub.lane_event(
+                agent, f"joined the lane {lane['branch']} (shared with "
+                       f"{names})",
+                {"root": lane["root"], "branch": lane["branch"]})
+        self._lanes_now_on(ws_id)
+        self._sync_lane_service()
+        self._push_lane_view(ws_id, agent)
 
     def _repeat_last_agent(self, ws_id: str = "") -> None:
         """Ctrl+Shift+T: open one agent in the active workspace set up like
@@ -9892,10 +10202,18 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
         # the workspace's laned agents retire their lanes like a closed card
-        retiring = [self._lane_retire_args(a) for a in ws.agents
-                    if a.spec.lane and a.spec.uid not in self._lane_pending]
+        retiring: dict = {}
+        for a in ws.agents:
+            if a.spec.lane and a.spec.uid not in self._lane_pending:
+                lane, pids, name = self._lane_retire_args(a)
+                key = os.path.normcase(os.path.normpath(lane["root"]))
+                # agents sharing a lane: one retire, waiting for all of them
+                if key in retiring:
+                    retiring[key][1].extend(pids)
+                else:
+                    retiring[key] = (lane, pids, name)
         self.manager.remove_workspace(ws_id)
-        for lane, pids, name in retiring:
+        for lane, pids, name in retiring.values():
             self._retire_lane(lane, pids, name)
 
     def _change_global_font(self, delta: int) -> None:

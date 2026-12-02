@@ -8,6 +8,14 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.69.0
+
+- Several agents can now work in one lane. In New Agent, pick an existing
+  lane under Share lane, or on a card without a lane click Restart in
+  another agent's lane. They commit, review and mark Task done there as
+  usual, the lane counts once everywhere, and it is removed only when the
+  last of its agents closes. The integrator's lane is never shared.
+
 ## 0.68.0
 
 - You pick who reviews your agents' work. The Reviewers button in a

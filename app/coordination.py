@@ -65,6 +65,17 @@ def _review_text(base_ref: str, reviewer_list, who: str = "you") -> str:
 CMD_UNSAFE = '"%^&|<>' + chr(13) + chr(10)
 
 
+# every lane prompt carries it: the user can put more than one agent in a
+# lane, and a mate may join after this agent launched, so the roster (which
+# lists each agent's lane branch) is what says whether it applies. No
+# CMD_UNSAFE character: it goes into a Codex shim's command line too.
+SHARED_LANE_TEXT = (
+    "The user can put more than one agent in one lane: when the roster "
+    "lists another agent on your lane's branch, you share this worktree "
+    "and branch with it, so stage and commit only your own changes, by "
+    "path, and never reset, revert, stash or discard its work.")
+
+
 def cmd_safe(text: str) -> str:
     """`text` without the characters cmd.exe would act on (CMD_UNSAFE)."""
     return "".join(ch for ch in str(text) if ch not in CMD_UNSAFE)
@@ -258,7 +269,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             review_approval = ""
         text += (
             f" You work in your own git worktree (your lane) at {lane['root']}, "
-            f"on the branch {lane['branch']}, which starts from {base}. Commit "
+            f"on the branch {lane['branch']}, which starts from {base}. "
+            f"{SHARED_LANE_TEXT} Commit "
             f"each finished task on your lane branch yourself, without asking "
             f"first. Then get it ready to ship, in this order. Run `git fetch "
             f"origin` (run it again if it fails on a locked ref: another "
@@ -349,7 +361,8 @@ def _cli_lane_text(workspace_name: str, agent_name: str, board_path: str,
         f"starting substantial work, read the roster at {roster} to see who "
         f"is working on what. You work in your own git worktree (your lane) "
         f"at {lane['root']}, on the branch {lane['branch']}, which starts "
-        f"from {base}. Commit each finished task on your lane branch "
+        f"from {base}. {SHARED_LANE_TEXT} Commit each finished task on "
+        f"your lane branch "
         f"yourself, without asking first. Then get it ready to ship, in this "
         f"order. Run git fetch origin and merge origin/{base} into your "
         f"lane, so your work fits what shipped since your lane started. In "

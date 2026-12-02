@@ -71,7 +71,10 @@ This file holds only the rules that protect user data or fail silently.
   lane, never the close. Lane reads off the queue (`app/lane_service.py`)
   hold `lane_ops.lock_for(repo)` around each lane: Windows won't delete a
   folder that is some process's cwd, so a poll inside a lane being removed
-  leaves a half-deleted worktree.
+  leaves a half-deleted worktree. Agents can share one lane (New Agent's
+  Share lane, Restart in another agent's lane): `_retire_lane` refuses
+  while any agent still records that lane (`_lane_in_use`), so only the
+  last one's close retires it, and the integrator's lane is never shared.
 - Shipping lanes (`docs/agents/integration.md`): a laned agent flags
   finished work with a commit line of just `Task done` (`lanes.DONE_GREP`),
   after it merges the newest base and its own review comes back clean.
