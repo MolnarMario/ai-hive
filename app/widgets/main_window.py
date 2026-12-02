@@ -2338,6 +2338,10 @@ class AddTerminalDialog(QDialog):
         # a pick the user made by hand is theirs: _follow_resume_pick keeps it
         self.model_combo.activated.connect(
             lambda _i: setattr(self, "_model_picked", True))
+        # High is the start effort for Opus only: another model the user
+        # picks starts on its own saved effort (Default)
+        self.model_combo.activated.connect(
+            lambda _i: self._follow_resume_pick())
         self.effort_combo.activated.connect(
             lambda _i: setattr(self, "_effort_picked", True))
         if self.join_combo is not None:
@@ -2569,7 +2573,9 @@ class AddTerminalDialog(QDialog):
         xhigh, more than most tasks need. A resumed conversation starts on
         Default instead, so claude restores the model it was saved with
         rather than being switched by a flag nobody asked for. A Model or
-        Effort the user picked by hand stays."""
+        Effort the user picked by hand stays. High is the start effort for
+        Opus only: a model the user picked by hand starts on its own saved
+        effort (Default), since claude saves /effort per model."""
         if self._kind() != AgentKind.CLAUDE:
             return
         fresh = not self._resume_id()
@@ -2577,8 +2583,10 @@ class AddTerminalDialog(QDialog):
             self.model_combo.setCurrentIndex(max(0, self.model_combo.findData(
                 providers.CLAUDE_START_MODEL if fresh else "")))
         if not self._effort_picked:
+            on_start = (fresh and self.model_combo.currentData()
+                        == providers.CLAUDE_START_MODEL)
             self.effort_combo.setCurrentIndex(max(0, self.effort_combo.findData(
-                providers.CLAUDE_START_EFFORT if fresh else "")))
+                providers.CLAUDE_START_EFFORT if on_start else "")))
         self._name_effort_default()
 
     def repeat_pick(self) -> tuple:
@@ -2594,7 +2602,8 @@ class AddTerminalDialog(QDialog):
             if not self._model_picked:
                 model = providers.CLAUDE_START_MODEL
             if not self._effort_picked:
-                effort = providers.CLAUDE_START_EFFORT
+                effort = (providers.CLAUDE_START_EFFORT
+                          if model == providers.CLAUDE_START_MODEL else "")
         return model, effort
 
     def _name_effort_default(self) -> None:

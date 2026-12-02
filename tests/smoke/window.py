@@ -595,6 +595,30 @@ def test_new_agent_starts_on_opus_high():
         check("new agent: Default stays in the picker",
               dlg.model_combo.findData("") >= 0
               and dlg.effort_combo.findData("") >= 0)
+        # High is for Opus: another model picked by hand starts on its own
+        # saved effort (Default), and Opus picked back gets High again
+        dlg.model_combo.setCurrentIndex(dlg.model_combo.findData("sonnet"))
+        dlg.model_combo.activated.emit(dlg.model_combo.currentIndex())
+        spec = dlg.result_spec(str(SCRATCH_CWD))
+        check("new agent: a hand-picked Sonnet starts on its saved effort",
+              (spec.model, spec.effort) == ("sonnet", "")
+              and "--effort" not in spec.args,
+              (spec.model, spec.effort, spec.args))
+        check("new agent: Ctrl+Shift+T repeats Sonnet on Default effort",
+              dlg.repeat_pick() == ("sonnet", ""), dlg.repeat_pick())
+        dlg.model_combo.setCurrentIndex(dlg.model_combo.findData("opus"))
+        dlg.model_combo.activated.emit(dlg.model_combo.currentIndex())
+        check("new agent: Opus picked back starts on High again",
+              dlg.effort_combo.currentData() == "high",
+              dlg.effort_combo.currentData())
+        # an effort picked by hand stays through a model change
+        dlg.effort_combo.setCurrentIndex(dlg.effort_combo.findData("low"))
+        dlg.effort_combo.activated.emit(dlg.effort_combo.currentIndex())
+        dlg.model_combo.setCurrentIndex(dlg.model_combo.findData("sonnet"))
+        dlg.model_combo.activated.emit(dlg.model_combo.currentIndex())
+        check("new agent: a hand-picked effort survives a model change",
+              dlg.effort_combo.currentData() == "low",
+              dlg.effort_combo.currentData())
     finally:
         dlg.done(0)
         dlg.deleteLater()

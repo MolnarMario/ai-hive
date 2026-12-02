@@ -1678,7 +1678,7 @@ def test_resume_picker():
               (picked.model, picked.effort) == ("sonnet", ""),
               (picked.model, picked.effort))
         check("resume: Ctrl+Shift+T keeps the hand pick",
-              dlg.repeat_pick() == ("sonnet", "high"), dlg.repeat_pick())
+              dlg.repeat_pick() == ("sonnet", ""), dlg.repeat_pick())
         dlg.resume_combo.setCurrentIndex(0)
 
         # -- permission-mode (Shift+Tab) picker: Claude-only, default = Normal
