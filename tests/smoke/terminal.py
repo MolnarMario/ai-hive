@@ -280,6 +280,54 @@ def test_terminal_block_glyphs():
     v.deleteLater()
 
 
+def test_terminal_link_path_with_spaces():
+    """A path with spaces in it ('...\\AI Hive vs oIDE.md,') is one link:
+    every word underlines as one span and Ctrl+click or the right-click menu
+    on any word gets the whole file. A sentence after it doesn't join in, and
+    a missing path stays plain text."""
+    import os
+    import tempfile
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_view import TerminalView
+    QApplication.instance() or QApplication([])
+
+    base = tempfile.mkdtemp(prefix="aihive_sp_")
+    os.makedirs(os.path.join(base, "My Docs"), exist_ok=True)
+    absf = os.path.join(base, "My Docs", "AI Hive vs oIDE.md")
+    open(absf, "w").close()
+    os.makedirs(os.path.join(base, "docs"), exist_ok=True)
+    relf = os.path.join(base, "docs", "My Notes.md")
+    open(relf, "w").close()
+
+    tv = TerminalView(rows=6, cols=160)
+    tv.resize(1400, 220)
+    tv.set_base_dir(base)
+    line0 = f"now at {absf}, and gone."
+    tv.feed(line0 + "\r\n")
+    tv.feed("also docs/My Notes.md here\r\n")
+    tv.feed(f"no {os.path.join(base, 'My Docs', 'Nope file.md')} here\r\n")
+    tv.grab()
+
+    start = line0.index(absf)
+    want = ("file", os.path.abspath(absf))
+    spans = [(c0, c1) for (r, c0, c1) in tv._link_spans if r == 0]
+    check("spaced path: one span from the drive to the comma",
+          spans == [(start, start + len(absf))], (spans, start))
+    hive = start + len(absf) - len("Hive vs oIDE.md")
+    check("spaced path: a middle word opens the whole file",
+          tv._link_at(0, hive) == want, tv._link_at(0, hive))
+    check("spaced path: the words after it are not part of the link",
+          tv._link_at(0, start + len(absf) + 3) is None)
+    actions = [a.text() for a in tv._build_context_menu(0, hive).actions()]
+    check("spaced path: right-click a middle word offers the file actions",
+          "Reveal in folder" in actions, actions)
+    check("spaced path: a relative path with spaces resolves too",
+          tv._link_at(1, len("also docs/My ")) == ("file", os.path.abspath(relf)))
+    check("spaced path: a missing path with spaces is not a link",
+          not [s for s in tv._link_spans if s[0] == 2])
+    tv.deleteLater()
+
+
 def test_terminal_link_underline():
     """Every clickable URL/path on the visible screen is scanned + underlined
     (not just the hovered one), so links stand out in the body text; the scan
