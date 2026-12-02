@@ -3536,10 +3536,7 @@ class NewWorkspaceDialog(QDialog):
             return
         got = self.ask_reviewers(
             "Reviewers: new workspace", MainWindow.REVIEWERS_INTRO,
-            [("lane", "Implementers (every lane agent)",
-              self.reviewers.get("lane"), None),
-             ("integrator", "Integrator", self.reviewers.get("integrator"),
-              None)])
+            MainWindow.reviewer_sections(self.reviewers))
         if got is not None:
             self.reviewers = {role: rs for role, rs in got.items()
                               if rs and not reviewers.is_default(rs)}
@@ -7751,11 +7748,21 @@ class MainWindow(QMainWindow):
         return dlg.values()
 
     REVIEWERS_INTRO = (
-        "A lane agent runs its reviewers on everything its lane adds before "
-        "it marks the work done; the integrator runs its own on the pull "
-        "request before it merges. Several reviewers each review the same "
-        "changes, at once. A change applies at each agent's next review, "
-        "with no restart.")
+        "Reviewers check the work before it ships. Each one you add reviews "
+        "the same changes, at the same time. A change here applies at the "
+        "next review, with no restart.")
+
+    @staticmethod
+    def reviewer_sections(lists: dict) -> list:
+        """The workspace Reviewers dialog's two sections, from its
+        {role: list}."""
+        return [
+            ("lane", "Implementers", lists.get("lane"), None,
+             "Every lane agent runs these on its work before it marks it "
+             "done."),
+            ("integrator", "Integrator", lists.get("integrator"), None,
+             "The integrator runs these on its pull request before it "
+             "merges.")]
 
     def _edit_workspace_reviewers(self, ws_id: str) -> None:
         ws = self.manager.workspace(ws_id)
@@ -7763,10 +7770,7 @@ class MainWindow(QMainWindow):
             return
         got = self._ask_reviewers(
             f"Reviewers: {ws.name}", self.REVIEWERS_INTRO,
-            [("lane", "Implementers (every lane agent)",
-              ws.reviewers.get("lane"), None),
-             ("integrator", "Integrator", ws.reviewers.get("integrator"),
-              None)])
+            self.reviewer_sections(ws.reviewers))
         if got is None:
             return
         for role in reviewers.ROLES:
@@ -7785,11 +7789,15 @@ class MainWindow(QMainWindow):
         inherited = self.manager.workspace_reviewers(ws_id, role)
         got = self._ask_reviewers(
             f"Reviewers: {agent.spec.name}",
-            f"Who reviews {agent.spec.name}'s work"
-            + (" (the integrator's pull requests)" if role == "integrator"
-               else "") + ". " + self.REVIEWERS_INTRO,
+            (f"Who reviews {agent.spec.name}'s pull requests before it "
+             "merges them." if role == "integrator" else
+             f"Who reviews {agent.spec.name}'s work before it marks it "
+             "done.")
+            + " Several reviewers each review the same changes, at the "
+            "same time. A change applies at its next review, with no "
+            "restart.",
             [("agent", agent.spec.name, list(agent.spec.reviewers),
-              inherited)])
+              inherited, f"Only {agent.spec.name} uses them.")])
         if got is None or self.manager.agent(ws_id, agent.id) is None:
             return
         self.manager.set_agent_reviewers(ws_id, agent.id, got.get("agent"))
