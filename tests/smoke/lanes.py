@@ -7574,6 +7574,46 @@ def test_lane_menu_copies_branch_name():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_reviewers_dialog_choice_grays_and_keeps_values():
+    """The Reviewers dialog (app/widgets/reviewers_dialog.py): a card left
+    on the workspace's list shows its own list disabled (it used to look
+    editable while it could not be touched), picking its own enables it,
+    a lone row has no remove button, and Reset goes back to the
+    workspace's list."""
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.main_window import MainWindow
+    from app.widgets.reviewers_dialog import ReviewersDialog
+    QApplication.instance() or QApplication([])
+    inh = [{"provider": "openai", "model": "", "effort": "high"}]
+    dlg = ReviewersDialog("Reviewers: A", "intro",
+                          [("agent", "A", [], inh, "Only A uses them.")])
+    editor, same = dlg.editors["agent"], dlg.inherit["agent"]
+    check("reviewers dialog: the workspace's list is picked, own is grayed",
+          same.isChecked() and not editor.isEnabled()
+          and dlg.values() == {"agent": None})
+    own = next(b for b in same.group().buttons() if b is not same)
+    own.setChecked(True)
+    row = editor.rows[0]
+    check("reviewers dialog: its own enables the rows, a lone row can't go",
+          editor.isEnabled() and row.remove.isHidden()
+          and dlg.values()["agent"][0]["provider"] == "openai")
+    editor._add_default()
+    check("reviewers dialog: a second row adds the other CLI, both removable",
+          [r.value()["provider"] for r in editor.rows] == ["openai", "claude"]
+          and not any(r.remove.isHidden() for r in editor.rows))
+    dlg.reset()
+    check("reviewers dialog: Reset goes back to the workspace's list",
+          same.isChecked() and dlg.values() == {"agent": None}
+          and len(editor.rows) == 1 and not editor.isEnabled())
+    ws = ReviewersDialog("Reviewers: W", MainWindow.REVIEWERS_INTRO,
+                         MainWindow.reviewer_sections({"lane": inh}))
+    check("reviewers dialog: a workspace has both roles and no choice",
+          set(ws.editors) == {"lane", "integrator"} and not ws.inherit
+          and ws.values()["lane"][0]["effort"] == "high")
+    dlg.deleteLater()
+    ws.deleteLater()
+
+
 def test_reviewers_pick_persist_and_reach_the_runner():
     """The user's reviewers (app/reviewers.py): bad entries are dropped, a
     card's own list wins over its workspace's role list, both survive a

@@ -1247,6 +1247,58 @@ QCheckBox::indicator:disabled {{
     background: {p.BG_HOVER}; border-color: {p.BORDER};
 }}
 QCheckBox:disabled {{ color: {p.TEXT_FAINT}; }}
+/* Radio buttons: the same box language as the checkbox, round, with an
+   accent dot when picked. */
+QRadioButton {{ background: transparent; spacing: 8px; }}
+QRadioButton::indicator {{
+    width: 14px; height: 14px; border-radius: 8px;
+    border: 1px solid {p.BORDER}; background: {p.BG_INPUT};
+}}
+QRadioButton::indicator:hover {{ border-color: {p.ACCENT_GOLD}; }}
+QRadioButton::indicator:checked {{
+    border: 1px solid {p.ACCENT_GOLD};
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+        stop:0 {p.ACCENT_GOLD}, stop:0.5 {p.ACCENT_GOLD},
+        stop:0.6 {p.BG_INPUT}, stop:1 {p.BG_INPUT});
+}}
+QRadioButton:disabled {{ color: {p.TEXT_FAINT}; }}
+/* A disabled combo must look it: without this it kept the input surface
+   and full text color, so a locked row read as editable. */
+QComboBox:disabled {{
+    background: {p.BG_PANEL}; color: {p.TEXT_FAINT};
+    border-color: {p.BORDER_SOFT};
+}}
+
+/* ------------------------------------------------ reviewers dialog --- */
+QLabel#ReviewersIntro {{ color: {p.TEXT_DIM}; }}
+QFrame#ReviewerSection {{
+    background: {p.BG_CARD}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 6px;
+}}
+QLabel#ReviewerSectionTitle {{ font-weight: 600; font-size: 14px; }}
+QLabel#ReviewerSectionNote, QLabel#ReviewerChoiceNote {{
+    color: {p.TEXT_DIM}; font-size: 12px;
+}}
+QLabel#ReviewerChoiceNote {{ margin-left: 22px; }}
+QRadioButton#ReviewerChoice {{ font-weight: 600; }}
+QLabel#ReviewerColumn {{
+    color: {p.TEXT_FAINT}; font-size: 11px; font-weight: 600;
+}}
+QLabel#ReviewerColumn:disabled {{ color: {p.BORDER}; }}
+QPushButton#ReviewerAdd {{
+    background: transparent; border: 1px dashed {p.BORDER};
+    color: {p.TEXT_DIM}; padding: 4px 12px;
+}}
+QPushButton#ReviewerAdd:hover {{
+    border-color: {p.ACCENT_BLUE}; color: {p.TEXT};
+}}
+QPushButton#ReviewerAdd:disabled {{
+    border-color: {p.BORDER_SOFT}; color: {p.TEXT_FAINT};
+}}
+QToolButton#ReviewerRemove {{ color: {p.TEXT_DIM}; padding: 3px 7px; }}
+QToolButton#ReviewerRemove:hover {{
+    color: {p.RED}; border-color: {p.RED}; background: transparent;
+}}
 
 /* -------------------------------------------------------- scrollbars --- */
 QScrollBar:vertical {{
