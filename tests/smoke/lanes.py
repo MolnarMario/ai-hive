@@ -6943,6 +6943,70 @@ def test_repeat_last_agent():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_repeat_after_resume_starts_on_opus_high():
+    """A resumed Claude conversation starts on Default so claude keeps the
+    model it was saved with, but Ctrl+Shift+T after it opens a NEW
+    conversation, so it repeats the fresh Opus/High start. Starting the
+    agent clears spec.resume, so the window asks the dialog instead."""
+    import json
+    import uuid
+    from PySide6.QtWidgets import QApplication, QDialog
+    from app import session_sync
+    from app.session_store import SessionStore
+    from app.widgets.main_window import AddTerminalDialog
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-repeat-resume-"))
+    work = tmp / "plain"
+    work.mkdir()
+    proj = (Path(os.path.expanduser("~")) / ".claude" / "projects"
+            / session_sync.transcripts.encode_project_dir(str(work)))
+    proj.mkdir(parents=True, exist_ok=True)
+    sid = str(uuid.uuid4())
+    (proj / f"{sid}.jsonl").write_text(json.dumps(
+        {"type": "user", "message": {"role": "user",
+         "content": "pick me up"}}) + "\n", encoding="utf-8")
+    store = SessionStore(path=tmp / "session.json")
+    win = create_main_window(store)
+    win._save_timer.stop()
+    mgr = win.manager
+    ws = mgr.create_workspace("Plain", str(work))
+    orig_exec = AddTerminalDialog.exec
+
+    def fake_exec(dlg):
+        resume_list_loaded(dlg)
+        dlg.resume_combo.setCurrentIndex(dlg.resume_combo.findData(sid))
+        return QDialog.DialogCode.Accepted
+
+    from app import providers as _providers
+    orig_detected = _providers.detected
+    _providers.detected = lambda key: True
+    AddTerminalDialog.exec = fake_exec
+    try:
+        with _stub_starts() as starts:
+            mgr.set_active(ws.id)
+            win._on_add_terminal_clicked(ws.id)
+            app.processEvents()
+            args = starts.calls[0][2] if starts.calls else []
+            check("repeat-resume: the resume launched without --model",
+                  "--resume" in args and "--model" not in args
+                  and "--effort" not in args, args)
+            setup = win._last_agent_setup
+            check("repeat-resume: Ctrl+Shift+T repeats Opus/High",
+                  (setup.get("model"), setup.get("effort"))
+                  == ("opus", "high"), setup)
+            for agent in list(ws.agents):
+                win._close_agent(ws.id, agent.id)
+    finally:
+        AddTerminalDialog.exec = orig_exec
+        _providers.detected = orig_detected
+    win.close()
+    app.processEvents()
+    shutil.rmtree(proj, ignore_errors=True)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_lane_prompt_review_approval_follows_the_allowed_bases():
     """Regression: the lane prompt said the unchained review was
     pre-approved for every base, but session_hook.LANE_REVIEW_COMMANDS

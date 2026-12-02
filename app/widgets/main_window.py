@@ -2584,7 +2584,9 @@ class AddTerminalDialog(QDialog):
     def repeat_pick(self) -> tuple:
         """(model, effort) for Ctrl+Shift+T to repeat. That always starts a
         new conversation, so a resume's automatic Default becomes the fresh
-        start pick again; a hand pick is kept."""
+        start pick again; a hand pick is kept. () for a non-AI agent."""
+        if not self._is_ai():
+            return ()
         model = self.model_combo.currentData() or ""
         effort = (self.effort_combo.currentData() or ""
                   if not self.effort_combo.isHidden() else "")
@@ -10122,9 +10124,12 @@ class MainWindow(QMainWindow):
                 self._last_agent_setup = setup_template(
                     spec, lane=dialog.wants_lane() or revive is not None
                     or join is not None)
-                if spec.resume:
+                # asked of the dialog, not spec.resume: starting the agent
+                # already cleared that
+                pick = dialog.repeat_pick()
+                if pick:
                     (self._last_agent_setup["model"],
-                     self._last_agent_setup["effort"]) = dialog.repeat_pick()
+                     self._last_agent_setup["effort"]) = pick
                 self._schedule_save()
         # opening a terminal is for typing into it right away
         if first is not None:
