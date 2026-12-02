@@ -1465,10 +1465,14 @@ class RepoSnapshot:
         conflicted = {(uid, o.path) for uid, ovs in self.overlaps.items()
                       for o in ovs if o.level == CONFLICTS}
         out: dict = {}
+        listed: set = set()     # (path, worktree): a shared lane once
         for s in self.lanes:
             if s.role == INTEGRATOR_ROLE:
                 continue
             for path, state in s.files().items():
+                if (path, _norm(s.root)) in listed:
+                    continue
+                listed.add((path, _norm(s.root)))
                 if (s.uid, path) in conflicted:
                     state = CONFLICTS
                 out.setdefault(path, []).append(
@@ -1756,9 +1760,18 @@ def snapshot_repo(repo: str, entries: list, cache: dict | None = None,
             and s.role != INTEGRATOR_ROLE]
     files = {s.uid: s.files() for s in live}
     ovs: dict = {}
+    # (uid, path, peer worktree): agents sharing a lane changed a file once,
+    # so a peer hears of it once, from the first of them
+    told: set = set()
 
     def add(uid, overlap):
         ovs.setdefault(uid, []).append(overlap)
+
+    def add_peer(uid, overlap, peer_root):
+        key = (uid, overlap.path, _norm(peer_root))
+        if key not in told:
+            told.add(key)
+            add(uid, overlap)
 
     for i, a in enumerate(live):
         for b in live[i + 1:]:
@@ -1781,12 +1794,14 @@ def snapshot_repo(repo: str, entries: list, cache: dict | None = None,
                         and files[b.uid][path] == "committed"):
                     continue
                 hot = path in conflicts
-                add(a.uid, Overlap(path, b.uid, b.agent, b.branch,
-                                   CONFLICTS if hot else files[b.uid][path],
-                                   a.fork, b.fork))
-                add(b.uid, Overlap(path, a.uid, a.agent, a.branch,
-                                   CONFLICTS if hot else files[a.uid][path],
-                                   b.fork, a.fork))
+                add_peer(a.uid, Overlap(path, b.uid, b.agent, b.branch,
+                                        CONFLICTS if hot
+                                        else files[b.uid][path],
+                                        a.fork, b.fork), b.root)
+                add_peer(b.uid, Overlap(path, a.uid, a.agent, a.branch,
+                                        CONFLICTS if hot
+                                        else files[a.uid][path],
+                                        b.fork, a.fork), a.root)
     base_heads: dict = {}
     for s in live:
         shared = set(files[s.uid]) & set(s.base_changed)
@@ -1828,9 +1843,11 @@ def _ship_overlaps(repo: str, live: list, files: dict, ovs: dict,
             continue
         mine = set(a.done_paths)
         hot: dict = {}              # peer uid ("" = base) -> paths or None
+        roots = {_norm(a.root)}     # a shared lane counts once, its first
         for b in live:
-            if b is a or same_path(a.root, b.root):
+            if _norm(b.root) in roots:
                 continue
+            roots.add(_norm(b.root))
             ship, paths = ((b.done, b.done_paths) if b.done
                            else (b.head, b.committed))
             if mine & set(paths) and ship != a.done:

@@ -3890,6 +3890,9 @@ class MainWindow(QMainWindow):
         # uids of agents Restart in another agent's lane is moving: {uid:
         # the lane record they join}. Read by _continue_adopt.
         self._lane_joining: dict = {}
+        # pids of agents that left a shared lane, by lane root: its final
+        # retire waits for them too (_retire_lane)
+        self._lane_left_pids: dict = {}
         # uids of agents the user made integrator before they had a lane:
         # Restart in own lane gives them one, and the role follows as soon
         # as the lane is recorded (_continue_adopt). Transient by design.
@@ -6948,13 +6951,18 @@ class MainWindow(QMainWindow):
     def _retire_lane(self, lane: dict, pids, name: str,
                      attempt: int = 1) -> None:
         users = self._lane_in_use(lane)
+        key = os.path.normcase(os.path.normpath(lane["root"]))
         if users:
-            # a shared lane: the last of its agents to go retires it
+            # a shared lane: the last of its agents to go retires it, and
+            # waits for the processes of those that went before
+            self._lane_left_pids.setdefault(key, []).extend(pids)
             self._store_audit(
                 f"LANE-KEEP agent={name!r} root={lane['root']} "
                 f"branch={lane['branch']} reason=shared with="
                 f"{', '.join(a.spec.name for a in users)!r}")
             return
+        left = self._lane_left_pids.pop(key, [])
+        pids = list(pids) + [p for p in left if p not in pids]
         self.lane_ops.submit(
             lane["repo"], lanes.retire_lane, lane, tuple(pids), label="retire",
             callback=lambda res, err: self._on_lane_retired(
@@ -7141,16 +7149,19 @@ class MainWindow(QMainWindow):
         if agent is not None and result:
             agent.notice(f"[this lane was fast-forwarded to {result}]")
             if ws is not None and ws.board is not None:
-                # the agent's files changed under it: say so on its next prompt
-                try:
-                    session_hook.append_notice(
-                        lane_svc.notices_path(ws, uid),
-                        f"refresh|{time.time():.3f}",
-                        f"The user fast-forwarded your lane to {result}. "
-                        f"Files in your lane may have changed since you read "
-                        f"them; read a file again before you edit it.")
-                except OSError:
-                    pass
+                # the agent's files changed under it (and under every agent
+                # sharing its lane): say so on their next prompt
+                for u in self._lane_notice_uids(ws, uid):
+                    try:
+                        session_hook.append_notice(
+                            lane_svc.notices_path(ws, u),
+                            f"refresh|{time.time():.3f}",
+                            f"The user fast-forwarded your lane to {result}. "
+                            f"Files in your lane may have changed since you "
+                            f"read them; read a file again before you edit "
+                            f"it.")
+                    except OSError:
+                        pass
         self.lane_service.poke()
 
     # The integrator (docs/agents/integration.md). The USER picks it. A lane
@@ -8019,16 +8030,26 @@ class MainWindow(QMainWindow):
         self._store_audit(f"LANE-REFRESH auto {where} to={result}")
         ws = self.manager.workspace(ws_id)
         if ws is not None and ws.board is not None:
-            try:
-                session_hook.append_notice(
-                    lane_svc.notices_path(ws, uid), f"refresh|{time.time():.3f}",
-                    f"AI Hive fast-forwarded your lane to {result}, because it "
-                    f"had no work of its own and {result} moved on. Files in "
-                    f"your lane may have changed since you read them; read a "
-                    f"file again before you edit it.")
-            except OSError:
-                pass
+            for u in self._lane_notice_uids(ws, uid):
+                try:
+                    session_hook.append_notice(
+                        lane_svc.notices_path(ws, u),
+                        f"refresh|{time.time():.3f}",
+                        f"AI Hive fast-forwarded your lane to {result}, "
+                        f"because it had no work of its own and {result} "
+                        f"moved on. Files in your lane may have changed "
+                        f"since you read them; read a file again before you "
+                        f"edit it.")
+                except OSError:
+                    pass
         self.lane_service.poke()
+
+    def _lane_notice_uids(self, ws, uid: str) -> list:
+        """`uid` and every agent of `ws` sharing its lane: whose notices
+        hear that the lane's files changed."""
+        agent = next((a for a in ws.agents if a.spec.uid == uid), None)
+        mates = self.manager.lane_mates(agent) if agent is not None else []
+        return [uid] + [m.spec.uid for m in mates if m in ws.agents]
 
     @staticmethod
     def _file_names(paths: list, shown: int = 3) -> str:
@@ -10039,8 +10060,11 @@ class MainWindow(QMainWindow):
             if first is None:
                 first = agent
                 # what Ctrl+Shift+T repeats next, in whatever workspace
+                # a shared lane repeats as a lane of its own, never as
+                # no lane at all
                 self._last_agent_setup = setup_template(
-                    spec, lane=dialog.wants_lane() or revive is not None)
+                    spec, lane=dialog.wants_lane() or revive is not None
+                    or join is not None)
                 self._schedule_save()
         # opening a terminal is for typing into it right away
         if first is not None:

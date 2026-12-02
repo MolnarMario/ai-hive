@@ -7726,6 +7726,33 @@ def test_shared_lane_core():
              for uid in ("A", "A2", "B")}
     check("shared lane: both lane mates see the other lane's change, and "
           "only that", peers["A"] == ["B"] and peers["A2"] == ["B"], peers)
+    check("shared lane: the other lane hears of the shared lane's change "
+          "once", len(peers["B"]) == 1, peers)
+    owners = snap.index().get("a.txt", [])
+    check("shared lane: lanes.json lists a shared lane's file once",
+          sorted(o["uid"] for o in owners) == ["A", "B"], owners)
+
+    # the Stop hook's commit nudge never fires in a shared lane
+    sidx = tmp / "stop-lanes.json"
+    stop_env = {session_hook.LANE_UID_ENV: "A",
+                session_hook.LANE_ROOT_ENV: a["root"],
+                session_hook.LANE_REPO_ENV: str(work),
+                session_hook.LANES_INDEX_ENV: str(sidx),
+                session_hook.LANE_NOTICES_ENV: str(tmp / "n.jsonl"),
+                session_hook.LANE_SEEN_ENV: str(tmp / "seen.json")}
+    stop = {"hook_event_name": "Stop", "stop_hook_active": False,
+            "last_assistant_message": "Done."}
+    alone = {"A": {"root": a["root"], "role": ""}}
+    session_hook.write_lanes_index(str(sidx), {
+        "version": 1, "enabled": True, "ts": time.time(), "lanes": alone})
+    check("shared lane stop: a lane of its own is nudged to commit",
+          "uncommitted" in session_hook.lane_stop_decision(stop, stop_env))
+    session_hook.write_lanes_index(str(sidx), {
+        "version": 1, "enabled": True, "ts": time.time(),
+        "lanes": {**alone, "A2": {"root": a["root"], "role": ""}}})
+    check("shared lane stop: a shared lane is not (it can't tell whose "
+          "change is whose)",
+          session_hook.lane_stop_decision(stop, stop_env) == "")
 
     # the overlap hook, as Claude runs it
     repo, root = tmp / "hook-proj", tmp / "hook-proj.lanes" / "a-aaaaaa"
@@ -7844,6 +7871,10 @@ def test_shared_lane_window():
               starts.cwds(mate.spec.name) == [mate.spec.cwd], starts.calls)
         check("shared lane: LANE-JOIN is audited",
               f"LANE-JOIN agent={mate.spec.name!r}" in _log(store))
+        check("shared lane: Ctrl+Shift+T after a share repeats a lane of "
+              "its own, never none",
+              win._last_agent_setup.get("lane") is True,
+              win._last_agent_setup)
         check("shared lane: its prompt says how to share a lane",
               "share this worktree" in mate.spec.system_prompt)
         check("shared lane: a shared lane can't take the integrator role",
@@ -7920,18 +7951,38 @@ def test_shared_lane_window():
               and any(lanes_same(r, lane["root"]) for r in roots), roots)
 
         # --- only the last agent's close retires the lane -------------------
+        win._lane_retire_args = (lambda a, real=win._lane_retire_args:
+                                 (real(a)[0], [4242] if a is first else [],
+                                  a.spec.name))
         win._close_agent(ws.id, first.id)
         win.lane_ops.drain(60)
         check("shared lane: closing one of its agents keeps the lane",
               os.path.isdir(lane["root"])
               and "reason=shared" in _log(store))
+        key = os.path.normcase(os.path.normpath(lane["root"]))
+        check("shared lane: ...and keeps its processes for the last retire "
+              "to wait for", win._lane_left_pids.get(key) == [4242],
+              win._lane_left_pids)
         win._close_agent(ws.id, mate.id)
         win.lane_ops.drain(60)
         check("shared lane: ...and the next",
               os.path.isdir(lane["root"]))
-        win._close_agent(ws.id, loner.id)
-        win.lane_ops.drain(60)
+        waited = []
+        real_retire = lanes.retire_lane
+
+        def spy_retire(ln, pids=(), wait_s=None):
+            waited.append(list(pids))
+            return real_retire(ln, (), wait_s)
+        lanes.retire_lane = spy_retire
+        try:
+            win._close_agent(ws.id, loner.id)
+            win.lane_ops.drain(60)
+        finally:
+            lanes.retire_lane = real_retire
         app.processEvents()
+        check("shared lane: the last retire waits for the earlier agents' "
+              "processes too", waited == [[4242]] and key
+              not in win._lane_left_pids, waited)
         check("shared lane: the last agent's close retires it",
               not os.path.exists(lane["root"])
               and f"LANE-REMOVE agent={loner.spec.name!r}" in _log(store),
