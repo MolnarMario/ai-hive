@@ -39,6 +39,15 @@ Step 0 findings, measured here on 2026-10-02 (git 2.51.2, Claude Code
   An agent moved back to the main checkout would edit it while believing it
   is in its lane.
 
+Sharing a lane: the user can put more agents in an existing lane (New
+Agent's Share lane, a laneless card's Restart in another agent's lane).
+They all record the same lane dict, and nothing else changes for them:
+each commits, reviews and flags "Task done" as usual. What counts lanes
+counts that one once (`same_lane`): the overlap checks never pair it with
+itself, Ship finished lanes lists it once, and only its last agent's close
+retires it (MainWindow._retire_lane). The integrator's lane is never
+shared: it merges the other lanes into its own branch.
+
 Shared state never lives in a lane: the board and every later lane file stay
 in the workspace's own `.aihive\\` folder, addressed by absolute path (see
 "Where shared state lives" in the spec). `.aihive/` is also added to the
@@ -383,6 +392,21 @@ def plan_lane(repo: str, project_path: str, name: str, uid: str) -> LanePlan:
     root = os.path.join(lanes_dir_for(repo), tail)
     return LanePlan(root=root, branch=BRANCH_PREFIX + tail, repo=repo,
                     cwd=_mapped_cwd(root, repo, project_path))
+
+
+def lane_cwd(lane: dict, project_path: str) -> str:
+    """Where an agent of the workspace at `project_path` starts in an
+    existing lane: its root, or the same subfolder of it. An agent that
+    joins another agent's lane starts where that lane's own agent did."""
+    return _mapped_cwd(lane["root"], lane["repo"], project_path)
+
+
+def same_lane(a: dict, b: dict) -> bool:
+    """True when two lane records name one worktree. The user can put more
+    than one agent in a lane (New Agent's Share lane, the card's Restart in
+    another agent's lane); every place that counts lanes counts it once."""
+    return bool(a and b and a.get("root") and b.get("root")
+                and same_path(a["root"], b["root"]))
 
 
 def _mapped_cwd(root: str, repo: str, project_path: str) -> str:
@@ -1707,7 +1731,8 @@ def snapshot_repo(repo: str, entries: list, cache: dict | None = None,
     """Every lane of one repository, and every overlap between them and with
     their base. `entries` are {uid, agent, ws_id, lane} dicts.
 
-    Two lanes overlap on a file both changed (committed or not). When both
+    Two lanes overlap on a file both changed (committed or not). Two
+    entries on one lane (agents sharing it) are one worktree, never peers. When both
     committed changes to it, a real merge of the two heads decides whether it
     CONFLICTS. A lane overlaps its base on a file it changed that the base
     also changed since the fork. A done lane also gets `ship_overlaps`, the
@@ -1737,6 +1762,8 @@ def snapshot_repo(repo: str, entries: list, cache: dict | None = None,
 
     for i, a in enumerate(live):
         for b in live[i + 1:]:
+            if same_path(a.root, b.root):
+                continue        # two agents sharing one lane: one worktree
             shared = set(files[a.uid]) & set(files[b.uid])
             if not shared:
                 continue
@@ -1802,7 +1829,7 @@ def _ship_overlaps(repo: str, live: list, files: dict, ovs: dict,
         mine = set(a.done_paths)
         hot: dict = {}              # peer uid ("" = base) -> paths or None
         for b in live:
-            if b is a:
+            if b is a or same_path(a.root, b.root):
                 continue
             ship, paths = ((b.done, b.done_paths) if b.done
                            else (b.head, b.committed))

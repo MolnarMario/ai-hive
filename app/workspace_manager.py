@@ -620,7 +620,21 @@ class WorkspaceManager(QObject):
             return "The integrator must be an interactive Claude agent."
         if not agent.spec.lane:
             return "The integrator needs its own lane (git worktree)."
+        if self.lane_mates(agent):
+            # its lane is the one it merges the others into: a mate's work
+            # there would ship as integrator work, unflagged and unreviewed
+            return ("The integrator needs a lane of its own, and other "
+                    "agents share this one.")
         return ""
+
+    def lane_mates(self, agent: TerminalAgent) -> list:
+        """The other agents, in any workspace, that work in `agent`'s lane
+        (lanes.same_lane). Empty for an agent without a lane."""
+        if not agent.spec.lane:
+            return []
+        return [a for a in self.all_agents()
+                if a is not agent and lanes.same_lane(a.spec.lane,
+                                                      agent.spec.lane)]
 
     def set_integrator(self, ws_id: str, agent_id: str) -> bool:
         """Make `agent_id` the workspace's one integrator, or clear the role

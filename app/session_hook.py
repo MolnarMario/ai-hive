@@ -606,6 +606,13 @@ def lane_overlap_context(payload: dict, env=None) -> str:
         for owner in index.get("files", {}).get(rel, []) or []:
             if not isinstance(owner, dict) or owner.get("uid") == uid:
                 continue
+            # an agent sharing this lane: its changes are in this worktree
+            peer = lanes_info.get(owner.get("uid"))
+            peer_root = peer.get("root") if isinstance(peer, dict) else ""
+            if (isinstance(peer_root, str) and peer_root
+                    and os.path.normcase(os.path.normpath(peer_root))
+                    == os.path.normcase(os.path.normpath(root))):
+                continue
             level = ("conflicts" if owner.get("state") == "conflicts"
                      else "overlap")
             key = overlap_key(rel, str(owner.get("uid")), level,

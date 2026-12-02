@@ -74,7 +74,8 @@ switching projects never pauses anything.
 - **Agent lanes** (off by default). Give an agent its own git worktree and
   branch, so it can't reset, restage or commit anyone else's work. A chip on
   each card shows commits ahead and uncommitted files, turns amber when two
-  lanes touch the same file and red when they would conflict.
+  lanes touch the same file and red when they would conflict. Several
+  agents can share one lane when they work on the same thing.
 - **Ship finished lanes.** A laned agent marks finished work with a
   `Task done` commit after its own code review. You pick the reviewers
   (Codex or Claude, with the model and effort you pick, one or several) per workspace for
@@ -250,7 +251,12 @@ Lanes are for git projects where several agents change code at once.
 1. Turn on **Lanes** in the workspace header, or tick **Own lane** in the
    New Agent dialog, for a Claude, Codex, Gemini or Grok agent. Each laned agent gets a
    worktree next to the repo
-   (`<repo>.lanes\<name>-<id>`) on branch `hive/<name>-<id>`.
+   (`<repo>.lanes\<name>-<id>`) on branch `hive/<name>-<id>`. To put
+   another agent in a lane that already exists, pick that lane under
+   **Share lane** in the New Agent dialog, or hover a card without a lane
+   and click `⇉` **Restart in another agent's lane**. Agents sharing a lane
+   commit, review and flag `Task done` there as usual; the lane is removed
+   when the last of them closes. The integrator's lane is never shared.
 2. Pick one agent as the **integrator**: hover the card's `⋯` and click
    `⚑` **Make integrator**. It needs `Bash(git:*)` and `PowerShell(git:*)`
    allowed in Claude Code, a GitHub remote and a logged-in `gh`.

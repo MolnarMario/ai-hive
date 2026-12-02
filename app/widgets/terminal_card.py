@@ -808,6 +808,7 @@ class TerminalCard(QFrame):
     scheduleRequested = Signal(str, str)  # agent id, text to prefill (may be "")
     # the lane chip's and the action tray's lane actions: agent id, "open" |
     # "refresh" (app/lanes.py) | "integrator" | "adopt" (Restart in own lane)
+    # | "join" (Restart in another agent's lane)
     # | "ship" (the integrator's Ship finished lanes) | "close_merged" (its
     # Close merged agents)
     laneActionRequested = Signal(str, str)
@@ -831,7 +832,7 @@ class TerminalCard(QFrame):
         self._lane_view = None
         # MainWindow's view of this agent's lane roles, asked when the action
         # tray or a menu opens or the lane chip repaints: callable(agent) ->
-        # dict with "integrator" (bool), "role", "adopt", "ship" and
+        # dict with "integrator" (bool), "role", "adopt", "join", "ship" and
         # "close_merged" ((label, enabled, tooltip) or absent).
         # Set by WorkspacePage; None when nothing provides it.
         self.integration_info = None
@@ -1161,6 +1162,10 @@ class TerminalCard(QFrame):
         # and tooltip come from integration_info each time the tray opens.
         self.btn_adopt = tool("⎇", "CardAdopt", "Restart in own lane",
                               self.header_tools)
+        # ...or into a lane another agent already works in, shared
+        self.btn_join = tool("⇉", "CardJoinLane",
+                             "Restart in another agent's lane",
+                             self.header_tools)
         # agent lanes Phase 3: one integrator per workspace
         self.btn_integrator = tool("⚑", "CardIntegrator", "Make integrator",
                                    self.header_tools)
@@ -1184,11 +1189,12 @@ class TerminalCard(QFrame):
         self.btn_max.setToolTip("Maximize (focus this agent)")
         self.btn_max.setCursor(Qt.CursorShape.PointingHandCursor)
         for _b in (self.btn_stop, self.btn_restart, self.btn_adopt,
-                   self.btn_integrator, self.btn_reviewers, self.btn_sched, self.btn_font_dec, self.btn_font_inc,
+                   self.btn_join, self.btn_integrator, self.btn_reviewers, self.btn_sched, self.btn_font_dec, self.btn_font_inc,
                    self.btn_max):
             if _b is not None:
                 self.header_tools.add(_b)
         self.header_tools.withhold(self.btn_adopt, True)
+        self.header_tools.withhold(self.btn_join, True)
         self.header_tools.withhold(self.btn_integrator, True)
         self.header_tools.withhold(self.btn_reviewers, True)
         self.header_tools.withhold(self.btn_sched, not self.is_pty)
@@ -1294,6 +1300,8 @@ class TerminalCard(QFrame):
         self.btn_restart.clicked.connect(self._on_restart_clicked)
         self.btn_adopt.clicked.connect(
             lambda: self.laneActionRequested.emit(self.agent.id, "adopt"))
+        self.btn_join.clicked.connect(
+            lambda: self.laneActionRequested.emit(self.agent.id, "join"))
         self.btn_integrator.clicked.connect(
             lambda: self.laneActionRequested.emit(self.agent.id, "integrator"))
         self.btn_reviewers.clicked.connect(
@@ -1379,7 +1387,7 @@ class TerminalCard(QFrame):
             self.btn_stop.setEnabled(self.agent.status in (
                 AgentStatus.STARTING, AgentStatus.RUNNING))
         info = self._integration()
-        for btn, key in ((self.btn_adopt, "adopt"),
+        for btn, key in ((self.btn_adopt, "adopt"), (self.btn_join, "join"),
                          (self.btn_integrator, "role"),
                          (self.btn_reviewers, "reviewers")):
             offer = info.get(key)
