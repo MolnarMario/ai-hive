@@ -122,7 +122,10 @@ click) opens a URL or an existing local file path under the pointer via the OS
 default handler (_link_at/_classify_link/_open_target). File paths may be
 ABSOLUTE, or RELATIVE to the agent's working directory when that base dir has
 been supplied via set_base_dir() -- so a repo-relative path Claude prints
-(app/widgets/sidebar.py) is clickable too; opening a file also emits
+(app/widgets/sidebar.py) is clickable too. A path with spaces in it
+(C:/Users/me/Documents/My Notes.md) is joined back across its words when the
+joined path exists (_row_links), so every word of it underlines and opens
+the one file. Opening a file also emits
 fileActivated(abspath) so the app can reveal it in the sidebar file tree.
 Ctrl+LEFT-click is primary -- the left button always delivers, while the middle
 button is often eaten by the OS (autoscroll). RIGHT-clicking that same token
@@ -3646,12 +3649,23 @@ class TerminalView(QWidget):
 
     def _link_at(self, row: int, col: int):
         """('url'|'file', target) for a clickable token at (row, col), else
-        None. Reuses the double-click word run as the token."""
-        rng = self._word_at(row, col)
-        if not rng:
-            return None
+        None. An underlined span (_rescan_links) under the pointer wins, so a
+        path with spaces in it opens from any of its words or spaces, and a
+        click stats only that one target. Otherwise the double-click word run
+        is the token. The span is trusted only while the word under the
+        pointer still fits inside it: output that rewrote the row before the
+        next paint must not open a slice of the new text."""
         hist, off = self._view_state()
         line = self._visible_line(row, hist, off)
+        rng = self._word_at(row, col)
+        span = self._span_at(row, col)
+        if span and (rng is None or span[0] <= rng[0] and rng[1] <= span[1]):
+            link = self._classify_link(
+                "".join(line[c].data for c in range(span[0], span[1] + 1)))
+            if link:
+                return link
+        if not rng:
+            return None
         token = "".join(line[c].data for c in range(rng[0], rng[1] + 1))
         return self._classify_link(token)
 
@@ -3681,38 +3695,97 @@ class TerminalView(QWidget):
 
     def _rescan_links(self, lines) -> None:
         """Recompute every clickable span on the visible screen. Called only
-        when the content signature changed (see paintEvent), never per repaint.
-        Tokenizes each row on whitespace, pre-filters, then classifies, recording
-        the raw token span so it can be underlined."""
-        cols = self.screen.columns
+        when the content signature changed (see paintEvent), never per repaint."""
         spans: list[tuple[int, int, int]] = []
         for row in range(min(self.screen.lines, len(lines))):
-            line = lines[row]
-            col = 0
-            while col < cols:
-                if line[col].data in ("", " "):
-                    col += 1
-                    continue
-                c0 = col
-                while col < cols and line[col].data not in ("", " "):
-                    col += 1
-                c1 = col - 1
-                token = "".join(line[i].data for i in range(c0, c1 + 1))
-                link = self._maybe_link(token) and self._classify_link(token)
-                if link:
-                    if link[0] == "url":
-                        # underline only what opens, not wrapping brackets
-                        # or the sentence's period
-                        core = link[1]
-                        if core.startswith("http://") and "http://" not in token:
-                            core = core[len("http://"):]  # a www. link
-                        i = token.find(core)
-                        # (string offsets are cell offsets only when every
-                        # cell holds one character)
-                        if i >= 0 and len(token) == c1 - c0 + 1:
-                            c0, c1 = c0 + i, c0 + i + len(core) - 1
-                    spans.append((row, c0, c1))
+            spans.extend((row, c0, c1)
+                         for (c0, c1, _link) in self._row_links(lines[row]))
         self._link_spans = spans
+
+    # How many more words a path may run on for (C:\Docs\AI Hive vs oIDE.md)
+    _SPACED_PATH_WORDS = 8
+
+    def _row_links(self, line) -> list:
+        """[(c0, c1, link)] for every clickable span on one painted row.
+        Tokenizes on the double-click word gaps, pre-filters, then classifies,
+        recording the raw token span so it can be underlined. A path-ish token
+        that names nothing or a folder, but whose own folder exists, may be the
+        start of a path with spaces in it (Windows' own folders and users' file
+        names have them), so it is extended word by word and the LONGEST run
+        that names a file or folder wins. The folder check keeps a plain
+        'and/or' from costing extra stats."""
+        import os
+
+        cols = self.screen.columns
+        words: list[tuple[int, int]] = []
+        col = 0
+        while col < cols:
+            if line[col].data in _WORD_GAPS:
+                col += 1
+                continue
+            c0 = col
+            while col < cols and line[col].data not in _WORD_GAPS:
+                col += 1
+            words.append((c0, col - 1))
+
+        def text(c0, c1):
+            return "".join(line[i].data for i in range(c0, c1 + 1))
+
+        out = []
+        i = 0
+        while i < len(words):
+            c0, c1 = words[i]
+            token = text(c0, c1)
+            if not self._maybe_link(token):
+                i += 1
+                continue
+            link = self._classify_link(token)
+            last = i
+            if ((not link or (link[0] == "file" and os.path.isdir(link[1])))
+                    and self._path_may_continue(token)):
+                stop = min(len(words), i + 1 + self._SPACED_PATH_WORDS)
+                for j in range(i + 1, stop):
+                    got = self._classify_link(text(c0, words[j][1]))
+                    if got and got[0] == "file":
+                        link, last = got, j
+                c1 = words[last][1]
+            if link:
+                if link[0] == "url":
+                    # underline only what opens, not wrapping brackets
+                    # or the sentence's period
+                    core = link[1]
+                    if core.startswith("http://") and "http://" not in token:
+                        core = core[len("http://"):]  # a www. link
+                    k = token.find(core)
+                    # (string offsets are cell offsets only when every
+                    # cell holds one character)
+                    if k >= 0 and len(token) == c1 - c0 + 1:
+                        c0, c1 = c0 + k, c0 + k + len(core) - 1
+                out.append((c0, c1, link))
+            i = last + 1
+        return out
+
+    def _path_may_continue(self, token: str) -> bool:
+        """Could this path-ish token be the first word of a path with spaces?
+        Only when it has a separator and the folder it names exists."""
+        import os
+
+        t = token.strip().lstrip("'\"()[]{}<>,;`")
+        if "/" not in t and "\\" not in t:
+            return False
+        if re.match(r"(?i)^(https?|ftp|file)://", t) or t.lower().startswith("www."):
+            return False
+        parent = os.path.dirname(os.path.expanduser(t))
+        if not parent:
+            return False
+        if not os.path.isabs(parent):
+            if not self._base_dir:
+                return False
+            parent = os.path.join(self._base_dir, parent)
+        try:
+            return os.path.isdir(parent)
+        except (OSError, ValueError):
+            return False
 
     def _classify_link(self, token: str):
         """Classify a token as an openable URL or an existing local file.
