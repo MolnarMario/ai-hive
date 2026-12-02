@@ -7610,31 +7610,42 @@ def test_reviewers_dialog_choice_grays_and_keeps_values():
     check("reviewers dialog: a workspace has both roles and no choice",
           set(ws.editors) == {"lane", "integrator"} and not ws.inherit
           and ws.values()["lane"][0]["effort"] == "high")
-    # identical reviewers collapse to one, so four distinct ones
-    full = [{"provider": "openai", "model": "", "effort": e}
-            for e in ("low", "medium", "high", "xhigh")]
-    big = ReviewersDialog("Reviewers: W", MainWindow.REVIEWERS_INTRO,
-                          MainWindow.reviewer_sections(
-                              {"lane": full, "integrator": full}))
-    big.show()
-    QApplication.processEvents()
-    room = big.screen().availableGeometry().height()
-    check("reviewers dialog: four reviewers in both lists fit the screen",
-          len(big.editors["lane"].rows) == 4
-          and not big.editors["lane"].add_btn.isEnabled()
-          and big.height() <= room - 80
-          and big._scroll.minimumHeight() <= big._body.sizeHint().height(),
-          (big.height(), room))
-    big._fit_height()
-    big.editors["lane"]._remove(big.editors["lane"].rows[-1])
-    QApplication.processEvents()
-    QApplication.processEvents()
-    check("reviewers dialog: a removed row frees its space and the add "
-          "button comes back",
-          big.editors["lane"].add_btn.isEnabled()
-          and big._scroll.minimumHeight() == big._body.sizeHint().height(),
-          (big._scroll.minimumHeight(), big._body.sizeHint().height()))
-    big.close()
+    # the real theme, whatever an earlier test in this process left: its
+    # padding is what makes full lists tall
+    from app import ui_theme
+    app = QApplication.instance()
+    old_qss = app.styleSheet()
+    app.setStyleSheet(ui_theme.build_qss())
+    try:
+        big = ReviewersDialog("Reviewers: W", MainWindow.REVIEWERS_INTRO,
+                              MainWindow.reviewer_sections({}))
+        big.show()
+        QApplication.processEvents()
+        for _ in range(3):      # the user fills both lists, dialog open
+            for ed in big.editors.values():
+                ed._add_default()
+                QApplication.processEvents()
+        QApplication.processEvents()
+        avail = big.screen().availableGeometry()
+        lane = big.editors["lane"]
+        check("reviewers dialog: four reviewers in both lists keep Save on "
+              "the screen",
+              len(lane.rows) == 4 and not lane.add_btn.isEnabled()
+              and big.frameGeometry().bottom() <= avail.bottom()
+              and big._scroll.minimumHeight() <= big._room(),
+              (big.frameGeometry(), avail))
+        lane._remove(lane.rows[-1])
+        QApplication.processEvents()
+        QApplication.processEvents()
+        want = min(big._body.sizeHint().height(), big._room())
+        check("reviewers dialog: a removed row frees its space and the add "
+              "button comes back",
+              lane.add_btn.isEnabled()
+              and big._scroll.minimumHeight() == want,
+              (big._scroll.minimumHeight(), want))
+        big.close()
+    finally:
+        app.setStyleSheet(old_qss)
     for d in (dlg, ws, big):
         d.deleteLater()
 

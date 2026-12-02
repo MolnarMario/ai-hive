@@ -23,7 +23,9 @@ review, so nothing restarts.
 from PySide6.QtCore import QTimer, Qt, Signal
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog,
                                QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
+                               QLayout,
                                QPushButton, QRadioButton, QScrollArea,
+                               QSizePolicy,
                                QToolButton, QVBoxLayout, QWidget)
 
 from .. import reviewers
@@ -282,11 +284,17 @@ class ReviewersDialog(QDialog):
                 same_note = QLabel(reviewers.summary(inherited), panel)
                 same_note.setObjectName("ReviewerChoiceNote")
                 same_note.setWordWrap(True)
+                same_note.setToolTip(same_note.text())
                 own = QRadioButton("Its own reviewers", panel)
                 own.setObjectName("ReviewerChoice")
                 own_note = QLabel(sub or "Only this agent uses them.", panel)
                 own_note.setObjectName("ReviewerChoiceNote")
                 own_note.setWordWrap(True)
+                for wide in (same_note, own_note):
+                    # a long model ID never widens the panel past the
+                    # dialog, where the rows' Effort would scroll off
+                    wide.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                       QSizePolicy.Policy.Preferred)
                 group = QButtonGroup(self)
                 group.addButton(same)
                 group.addButton(own)
@@ -307,8 +315,7 @@ class ReviewersDialog(QDialog):
                 self._set_inherited(editor, same.isChecked(), None)
                 self.inherit[key] = same
             self.editors[key] = editor
-            # after the event loop: a removed row leaves the layout's
-            # size hint only once its pending layout request has run
+            # after the event loop, once a removed row has left its layout
             editor.resized.connect(
                 lambda: QTimer.singleShot(0, self, self._fit))
             body.addWidget(panel)
@@ -328,20 +335,36 @@ class ReviewersDialog(QDialog):
         root.addWidget(buttons)
         self._fit()
 
-    def _fit(self) -> None:
-        """Size the scroll area to its panels, but no taller than the
-        screen leaves room for (the intro, the buttons, the title bar)."""
-        want = self._body.sizeHint().height()
+    def _screen_rect(self):
         screen = self.screen() or QApplication.primaryScreen()
-        if screen is not None:
-            # a layout item's hint is the larger of the widget's hint and
-            # its minimum, so this is everything but the scroll area
-            scroll = max(self._scroll.sizeHint().height(),
-                         self._scroll.minimumHeight())
-            other = max(self.layout().sizeHint().height() - scroll, 0)
-            room = screen.availableGeometry().height() - other - 80
-            want = max(min(want, room), 120)
-        self._scroll.setMinimumHeight(want)
+        return screen.availableGeometry() if screen is not None else None
+
+    def _room(self) -> int:
+        """The tallest the scroll area may be: the screen less the intro,
+        the buttons and the title bar."""
+        avail = self._screen_rect()
+        if avail is None:
+            return 10_000
+        # a layout item's hint is the larger of the widget's hint and its
+        # minimum, so this is everything but the scroll area
+        scroll = max(self._scroll.sizeHint().height(),
+                     self._scroll.minimumHeight())
+        other = max(self.layout().sizeHint().height() - scroll, 0)
+        return max(avail.height() - other - 80, 120)
+
+    def _fit(self) -> None:
+        """Size the scroll area to its panels, capped by `_room`."""
+        # a removed row stays in the cached hints up the chain until
+        # something invalidates them, and then the body measures stale
+        for lay in self._body.findChildren(QLayout):
+            lay.invalidate()
+        for editor in self.editors.values():
+            w = editor
+            while w is not None and w is not self._scroll:
+                w.updateGeometry()
+                w = w.parentWidget()
+        self._scroll.setMinimumHeight(
+            min(self._body.sizeHint().height(), self._room()))
         if self.isVisible():
             # grow or shrink with the rows, keeping the user's width
             QTimer.singleShot(0, self, self._fit_height)
@@ -353,7 +376,16 @@ class ReviewersDialog(QDialog):
         super().showEvent(event)
 
     def _fit_height(self) -> None:
-        self.resize(self.width(), self.sizeHint().height())
+        """Resize to the content, never past the screen's bottom edge."""
+        avail = self._screen_rect()
+        height = self.sizeHint().height()
+        if avail is not None:
+            height = min(height, avail.height() - 40)
+        self.resize(self.width(), max(height, self.minimumHeight()))
+        if avail is not None:
+            over = self.frameGeometry().bottom() - avail.bottom()
+            if over > 0:
+                self.move(self.x(), max(avail.top(), self.y() - over))
 
     @staticmethod
     def _set_inherited(editor, on: bool, inherited) -> None:
