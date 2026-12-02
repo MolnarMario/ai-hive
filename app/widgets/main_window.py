@@ -2147,6 +2147,9 @@ class AddTerminalDialog(QDialog):
         self._gemini_check = None       # None, "running" or "done"
         self._resume_job = None         # the read in flight
         self._count = 1
+        # the user chose Model / Effort by hand (_follow_resume_pick)
+        self._model_picked = False
+        self._effort_picked = False
         self._max_count = max(1, max_count)
         self._repo_root = repo_root
         self._live_lane_roots = self._supplier(live_lane_roots)
@@ -2330,6 +2333,13 @@ class AddTerminalDialog(QDialog):
             lambda _i: self._set_count(self._count))
         self.resume_combo.currentIndexChanged.connect(
             lambda _i: self._refresh_lane_check())
+        self.resume_combo.currentIndexChanged.connect(
+            lambda _i: self._follow_resume_pick())
+        # a pick the user made by hand is theirs: _follow_resume_pick keeps it
+        self.model_combo.activated.connect(
+            lambda _i: setattr(self, "_model_picked", True))
+        self.effort_combo.activated.connect(
+            lambda _i: setattr(self, "_effort_picked", True))
         if self.join_combo is not None:
             self.join_combo.currentIndexChanged.connect(
                 lambda _i: self._refresh_lane_check())
@@ -2453,8 +2463,7 @@ class AddTerminalDialog(QDialog):
             self._name_claude_default(
                 self.model_combo, self._claude_default_model(), "/model",
                 "--model", "run /model in a terminal and choose Default")
-            self.model_combo.setCurrentIndex(max(
-                0, self.model_combo.findData(providers.CLAUDE_START_MODEL)))
+            self._model_picked = False
 
     def _ensure_gemini_checked(self, detected: bool) -> None:
         """Ask `agy models` which models the signed-in plan includes, once per
@@ -2542,9 +2551,8 @@ class AddTerminalDialog(QDialog):
         for tok in prov.efforts:
             self.effort_combo.addItem(tok.capitalize() if tok else "Default", tok)
         if prov.key == "claude":
-            self.effort_combo.setCurrentIndex(max(
-                0, self.effort_combo.findData(providers.CLAUDE_START_EFFORT)))
-            self._name_effort_default()
+            self._effort_picked = False
+            self._follow_resume_pick()
         # Ultracode isn't a launch flag (claude --effort only takes
         # low/medium/high/xhigh/max); it's an in-session mode. Show it, greyed
         # out, so users know to enable it manually in the terminal.
@@ -2554,6 +2562,24 @@ class AddTerminalDialog(QDialog):
             model = self.effort_combo.model()
             item = model.item(self.effort_combo.count() - 1)
             item.setEnabled(False)  # visible but non-selectable
+
+    def _follow_resume_pick(self) -> None:
+        """Claude starts a fresh conversation on Opus 5.5 at High
+        (providers.CLAUDE_START_*): the CLI's own default on Opus 5.5 is
+        xhigh, more than most tasks need. A resumed conversation starts on
+        Default instead, so claude restores the model it was saved with
+        rather than being switched by a flag nobody asked for. A Model or
+        Effort the user picked by hand stays."""
+        if self._kind() != AgentKind.CLAUDE:
+            return
+        fresh = not self._resume_id()
+        if not self._model_picked:
+            self.model_combo.setCurrentIndex(max(0, self.model_combo.findData(
+                providers.CLAUDE_START_MODEL if fresh else "")))
+        if not self._effort_picked:
+            self.effort_combo.setCurrentIndex(max(0, self.effort_combo.findData(
+                providers.CLAUDE_START_EFFORT if fresh else "")))
+        self._name_effort_default()
 
     def _name_effort_default(self) -> None:
         """Name the effort Default for the model picked above it. claude
