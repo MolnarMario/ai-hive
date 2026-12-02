@@ -1653,6 +1653,8 @@ def test_resume_picker():
 
         # a fresh agent starts on Opus/High, but a resumed conversation keeps
         # the model it was saved with: no --model/--effort unless picked
+        check("resume: Ctrl+Shift+T after a resume repeats Opus/High",
+              dlg.repeat_pick() == ("opus", "high"), dlg.repeat_pick())
         check("resume: a resumed conversation launches on Default",
               (spec.model, spec.effort) == ("", "")
               and "--model" not in spec.effective_args()
@@ -1675,6 +1677,8 @@ def test_resume_picker():
         check("resume: a hand-picked model is kept on resume",
               (picked.model, picked.effort) == ("sonnet", ""),
               (picked.model, picked.effort))
+        check("resume: Ctrl+Shift+T keeps the hand pick",
+              dlg.repeat_pick() == ("sonnet", "high"), dlg.repeat_pick())
         dlg.resume_combo.setCurrentIndex(0)
 
         # -- permission-mode (Shift+Tab) picker: Claude-only, default = Normal

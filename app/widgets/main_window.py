@@ -2581,6 +2581,20 @@ class AddTerminalDialog(QDialog):
                 providers.CLAUDE_START_EFFORT if fresh else "")))
         self._name_effort_default()
 
+    def repeat_pick(self) -> tuple:
+        """(model, effort) for Ctrl+Shift+T to repeat. That always starts a
+        new conversation, so a resume's automatic Default becomes the fresh
+        start pick again; a hand pick is kept."""
+        model = self.model_combo.currentData() or ""
+        effort = (self.effort_combo.currentData() or ""
+                  if not self.effort_combo.isHidden() else "")
+        if self._kind() == AgentKind.CLAUDE and self._resume_id():
+            if not self._model_picked:
+                model = providers.CLAUDE_START_MODEL
+            if not self._effort_picked:
+                effort = providers.CLAUDE_START_EFFORT
+        return model, effort
+
     def _name_effort_default(self) -> None:
         """Name the effort Default for the model picked above it. claude
         2.1.316 saves /effort per model, so Opus at xhigh and Sonnet at high
@@ -10108,6 +10122,9 @@ class MainWindow(QMainWindow):
                 self._last_agent_setup = setup_template(
                     spec, lane=dialog.wants_lane() or revive is not None
                     or join is not None)
+                if spec.resume:
+                    (self._last_agent_setup["model"],
+                     self._last_agent_setup["effort"]) = dialog.repeat_pick()
                 self._schedule_save()
         # opening a terminal is for typing into it right away
         if first is not None:
