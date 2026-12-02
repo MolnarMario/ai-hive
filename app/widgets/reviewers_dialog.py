@@ -20,7 +20,7 @@ which rewrites the reviewers files running agents read at their next
 review, so nothing restarts.
 """
 
-from PySide6.QtCore import QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt, Signal
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog,
                                QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
                                QLayout,
@@ -29,6 +29,18 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog,
                                QToolButton, QVBoxLayout, QWidget)
 
 from .. import reviewers
+
+
+class _WheelToScroll(QObject):
+    """A closed picker the user hasn't clicked passes the wheel on, so
+    scrolling the dialog's list never changes a reviewer under the
+    pointer."""
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.Wheel and not obj.hasFocus():
+            event.ignore()
+            return True
+        return False
 
 
 class ReviewerRow(QWidget):
@@ -59,6 +71,10 @@ class ReviewerRow(QWidget):
         for box in (self.provider, self.effort):
             box.setSizeAdjustPolicy(
                 QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self._wheel = _WheelToScroll(self)
+        for box in (self.provider, self.model, self.effort):
+            box.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            box.installEventFilter(self._wheel)
         self.remove = QToolButton(self)
         self.remove.setText("✕")
         self.remove.setObjectName("ReviewerRemove")
@@ -86,6 +102,12 @@ class ReviewerRow(QWidget):
             self.model.addItem(model, model)
         at = self.model.findData(model or reviewers.DEFAULT_MODELS[provider])
         self.model.setCurrentIndex(max(at, 0))
+        # the list opens as wide as its longest name, not just the box, so
+        # two IDs that differ at the end stay told apart
+        fm = self.model.fontMetrics()
+        widest = max((fm.horizontalAdvance(self.model.itemText(i))
+                      for i in range(self.model.count())), default=0)
+        self.model.view().setMinimumWidth(widest + 40)
         self.effort.clear()
         for e in reviewers.EFFORTS[provider]:
             self.effort.addItem(e, e)

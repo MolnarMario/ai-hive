@@ -7634,6 +7634,18 @@ def test_reviewers_dialog_choice_grays_and_keeps_values():
               and big.frameGeometry().bottom() <= avail.bottom()
               and big._scroll.minimumHeight() <= big._room(),
               (big.frameGeometry(), avail))
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        cli = lane.rows[0].provider
+        before = cli.currentData()
+        QApplication.sendEvent(cli, QWheelEvent(
+            QPointF(5, 5), QPointF(cli.mapToGlobal(QPoint(5, 5))),
+            QPoint(0, 0), QPoint(0, -120), Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase,
+            False))
+        check("reviewers dialog: the wheel over a picker scrolls, it never "
+              "changes the reviewer",
+              cli.currentData() == before, (before, cli.currentData()))
         lane._remove(lane.rows[-1])
         QApplication.processEvents()
         QApplication.processEvents()
