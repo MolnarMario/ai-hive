@@ -8,6 +8,20 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.70.0
+
+- New Agent now starts Claude on Opus 5.5 at High effort instead of the
+  CLI's default. Default is still one pick away, a resumed conversation
+  keeps the model it was saved with, and Ctrl+Shift+T repeats your pick.
+- A file path with spaces in it (an absolute path, or one like
+  "docs/My Notes.md") is now one clickable link in a card, and clicking
+  anywhere on it opens the whole path.
+- The Reviewers dialog is easier to read: each list has its own panel
+  with column labels, a card picks between the workspace's list and its
+  own with two options, and a locked list looks grayed out. Long lists
+  scroll so Save stays on screen, and the mouse wheel scrolls the dialog
+  instead of changing a picker you didn't click.
+
 ## 0.69.0
 
 - Several agents can now work in one lane. In New Agent, pick an existing
