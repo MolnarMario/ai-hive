@@ -325,6 +325,23 @@ def test_terminal_link_path_with_spaces():
           tv._link_at(1, len("also docs/My ")) == ("file", os.path.abspath(relf)))
     check("spaced path: a missing path with spaces is not a link",
           not [s for s in tv._link_spans if s[0] == 2])
+    gap = start + len(absf) - len(" Hive vs oIDE.md")
+    check("spaced path: Ctrl+click on a space inside the link opens it",
+          tv._link_at(0, gap) == want, tv._link_at(0, gap))
+
+    # a folder that is also the first word of a file name in it
+    os.makedirs(os.path.join(base, "Project"), exist_ok=True)
+    notes = os.path.join(base, "Project Notes.md")
+    open(notes, "w").close()
+    tv.feed(f"\x1b[2J\x1b[Hsee {notes} now\r\n")
+    tv.feed("go https://example.com/x\xa0next\r\n")
+    tv.grab()
+    check("spaced path: a folder runs on into the longer file name",
+          tv._link_at(0, len("see ") + len(notes) - 2)
+          == ("file", os.path.abspath(notes)))
+    check("spaced path: a URL ends at a nonbreaking space",
+          tv._link_at(1, 5) == ("url", "https://example.com/x"),
+          tv._link_at(1, 5))
     tv.deleteLater()
 
 

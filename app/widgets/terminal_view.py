@@ -3649,17 +3649,21 @@ class TerminalView(QWidget):
 
     def _link_at(self, row: int, col: int):
         """('url'|'file', target) for a clickable token at (row, col), else
-        None. The row goes through the same _row_links scan that underlines
-        links, so a path with spaces in it opens from any of its words. A
-        token that scan skips still falls back to the double-click word run."""
+        None. An underlined span (_rescan_links) under the pointer wins, so a
+        path with spaces in it opens from any of its words or spaces, and a
+        click stats only that one target. Otherwise the double-click word run
+        is the token."""
+        hist, off = self._view_state()
+        line = self._visible_line(row, hist, off)
+        span = self._span_at(row, col)
+        if span:
+            link = self._classify_link(
+                "".join(line[c].data for c in range(span[0], span[1] + 1)))
+            if link:
+                return link
         rng = self._word_at(row, col)
         if not rng:
             return None
-        hist, off = self._view_state()
-        line = self._visible_line(row, hist, off)
-        for (c0, c1, link) in self._row_links(line):
-            if c0 <= col <= c1:
-                return link
         token = "".join(line[c].data for c in range(rng[0], rng[1] + 1))
         return self._classify_link(token)
 
@@ -3701,21 +3705,24 @@ class TerminalView(QWidget):
 
     def _row_links(self, line) -> list:
         """[(c0, c1, link)] for every clickable span on one painted row.
-        Tokenizes on whitespace, pre-filters, then classifies, recording the
-        raw token span so it can be underlined. A path-ish token that names
-        nothing, but whose folder exists, may be the start of a path with
-        spaces in it (Windows' own folders and users' file names have them),
-        so it is extended word by word and the LONGEST run that exists wins.
-        The folder check keeps a plain 'and/or' from costing extra stats."""
+        Tokenizes on the double-click word gaps, pre-filters, then classifies,
+        recording the raw token span so it can be underlined. A path-ish token
+        that names nothing or a folder, but whose own folder exists, may be the
+        start of a path with spaces in it (Windows' own folders and users' file
+        names have them), so it is extended word by word and the LONGEST run
+        that names a file or folder wins. The folder check keeps a plain
+        'and/or' from costing extra stats."""
+        import os
+
         cols = self.screen.columns
         words: list[tuple[int, int]] = []
         col = 0
         while col < cols:
-            if line[col].data in ("", " "):
+            if line[col].data in _WORD_GAPS:
                 col += 1
                 continue
             c0 = col
-            while col < cols and line[col].data not in ("", " "):
+            while col < cols and line[col].data not in _WORD_GAPS:
                 col += 1
             words.append((c0, col - 1))
 
@@ -3732,7 +3739,8 @@ class TerminalView(QWidget):
                 continue
             link = self._classify_link(token)
             last = i
-            if not link and self._path_may_continue(token):
+            if ((not link or (link[0] == "file" and os.path.isdir(link[1])))
+                    and self._path_may_continue(token)):
                 stop = min(len(words), i + 1 + self._SPACED_PATH_WORDS)
                 for j in range(i + 1, stop):
                     got = self._classify_link(text(c0, words[j][1]))
