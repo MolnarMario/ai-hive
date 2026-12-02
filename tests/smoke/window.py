@@ -562,6 +562,44 @@ def test_live_model_effort():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_new_agent_starts_on_opus_high():
+    """+ Terminal opened on Default, which on Opus 5.5 is the CLI's xhigh:
+    more than most tasks need. A new Claude agent starts on Opus 5.5 at
+    High, and Default is still one pick away."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind
+    from app.widgets.main_window import AddTerminalDialog
+
+    QApplication.instance() or QApplication([])
+    dlg = AddTerminalDialog("Agent 1", cwd=str(SCRATCH_CWD))
+    try:
+        dlg.kind_combo.setCurrentIndex(
+            dlg.kind_combo.findData(AgentKind.CLAUDE))
+        check("new agent: starts on Opus 5.5 at High",
+              (dlg.model_combo.currentData(), dlg.effort_combo.currentData())
+              == ("opus", "high"),
+              (dlg.model_combo.currentData(), dlg.effort_combo.currentData()))
+        spec = dlg.result_spec(str(SCRATCH_CWD))
+        check("new agent: launches with --model opus --effort high",
+              (spec.model, spec.effort) == ("opus", "high")
+              and "--model" in spec.args and "--effort" in spec.args,
+              (spec.model, spec.effort, spec.args))
+        # flipping Type away and back starts over on the same pick
+        dlg.kind_combo.setCurrentIndex(
+            dlg.kind_combo.findData(AgentKind.POWERSHELL))
+        dlg.kind_combo.setCurrentIndex(
+            dlg.kind_combo.findData(AgentKind.CLAUDE))
+        check("new agent: Type flipped back starts on Opus/High again",
+              (dlg.model_combo.currentData(), dlg.effort_combo.currentData())
+              == ("opus", "high"))
+        check("new agent: Default stays in the picker",
+              dlg.model_combo.findData("") >= 0
+              and dlg.effort_combo.findData("") >= 0)
+    finally:
+        dlg.done(0)
+        dlg.deleteLater()
+
+
 def test_new_agent_default_names_saved_pick():
     """The New Agent dialog's Default launches Claude with no --model or
     --effort, so the CLI uses whatever /model and /effort last saved from
@@ -598,6 +636,9 @@ def test_new_agent_default_names_saved_pick():
             dlg.kind_combo.setCurrentIndex(i)
             m = dlg.model_combo.findData("")
             e = dlg.effort_combo.findData("")
+            # the dialog starts on Opus/High; pick Default to test it
+            dlg.model_combo.setCurrentIndex(m)
+            dlg.effort_combo.setCurrentIndex(e)
             first = (dlg.model_combo.itemText(m), dlg.effort_combo.itemText(e),
                      dlg.effort_combo.itemData(e, Qt.ItemDataRole.ToolTipRole),
                      dlg.result_spec(str(SCRATCH_CWD)))

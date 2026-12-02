@@ -2453,6 +2453,8 @@ class AddTerminalDialog(QDialog):
             self._name_claude_default(
                 self.model_combo, self._claude_default_model(), "/model",
                 "--model", "run /model in a terminal and choose Default")
+            self.model_combo.setCurrentIndex(max(
+                0, self.model_combo.findData(providers.CLAUDE_START_MODEL)))
 
     def _ensure_gemini_checked(self, detected: bool) -> None:
         """Ask `agy models` which models the signed-in plan includes, once per
@@ -2540,6 +2542,8 @@ class AddTerminalDialog(QDialog):
         for tok in prov.efforts:
             self.effort_combo.addItem(tok.capitalize() if tok else "Default", tok)
         if prov.key == "claude":
+            self.effort_combo.setCurrentIndex(max(
+                0, self.effort_combo.findData(providers.CLAUDE_START_EFFORT)))
             self._name_effort_default()
         # Ultracode isn't a launch flag (claude --effort only takes
         # low/medium/high/xhigh/max); it's an in-session mode. Show it, greyed
