@@ -20,6 +20,10 @@ from dataclasses import dataclass, field
 
 DEFAULT_MODEL = ""   # empty = omit the flag, use the CLI's own default
 DEFAULT_EFFORT = ""
+# What the New Agent dialog starts on for Claude. The CLI's own default on
+# Opus 5.5 is xhigh, more than most tasks need; Default stays in the picker.
+CLAUDE_START_MODEL = "opus"
+CLAUDE_START_EFFORT = "high"
 
 # _json_file's cache of the CLIs' settings files (Claude's and
 # Antigravity's): path -> (mtime, size, dict)

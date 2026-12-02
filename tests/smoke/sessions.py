@@ -1651,10 +1651,35 @@ def test_resume_picker():
               spec.resume and spec.session_id == A
               and spec.effective_args()[-2:] == ["--resume", A], spec)
 
+        # a fresh agent starts on Opus/High, but a resumed conversation keeps
+        # the model it was saved with: no --model/--effort unless picked
+        check("resume: Ctrl+Shift+T after a resume repeats Opus/High",
+              dlg.repeat_pick() == ("opus", "high"), dlg.repeat_pick())
+        check("resume: a resumed conversation launches on Default",
+              (spec.model, spec.effort) == ("", "")
+              and "--model" not in spec.effective_args()
+              and "--effort" not in spec.effective_args(),
+              spec.effective_args())
+
         dlg.resume_combo.setCurrentIndex(0)  # 'New conversation'
         fresh = dlg.result_spec(cwd=str(cwd))
         check("resume: 'New conversation' starts fresh (no resume)",
               not fresh.resume and not fresh.session_id)
+        check("resume: back to a new conversation starts on Opus/High",
+              (fresh.model, fresh.effort) == ("opus", "high"),
+              (fresh.model, fresh.effort))
+
+        # a Model the user picked by hand survives the resume choice
+        dlg.model_combo.setCurrentIndex(dlg.model_combo.findData("sonnet"))
+        dlg.model_combo.activated.emit(dlg.model_combo.currentIndex())
+        dlg.resume_combo.setCurrentIndex(ids.index(A))
+        picked = dlg.result_spec(cwd=str(cwd))
+        check("resume: a hand-picked model is kept on resume",
+              (picked.model, picked.effort) == ("sonnet", ""),
+              (picked.model, picked.effort))
+        check("resume: Ctrl+Shift+T keeps the hand pick",
+              dlg.repeat_pick() == ("sonnet", "high"), dlg.repeat_pick())
+        dlg.resume_combo.setCurrentIndex(0)
 
         # -- permission-mode (Shift+Tab) picker: Claude-only, default = Normal
         mode_vals = [dlg.mode_combo.itemData(i)
