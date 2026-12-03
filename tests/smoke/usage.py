@@ -2227,6 +2227,60 @@ def test_grok_usage_reads_plan_allowance():
             app.processEvents()
 
 
+def test_grok_expired_signin_names_the_fix():
+    """An expired Grok token is renewed only by a running Grok, never by AI
+    Hive, so a click re-reads the same expired file. The pill used to say
+    "unreadable, click to refresh" and the click seemed to do nothing
+    (reported live). It must name the fix, and keep re-reading the file on
+    the 2 s local recheck so the number lands as soon as an agent renews it.
+    """
+    from PySide6.QtWidgets import QApplication
+    from app import grok_usage as gk
+    from app import usage_poll as up
+    from app.widgets.grok_usage_badge import GrokUsageBadge
+
+    QApplication.instance() or QApplication([])
+    clock = [time.time()]
+    pill = GrokUsageBadge()
+    pill.mark_loading()
+    src = up.UsageSource(name="grok", fetch=lambda: None,
+                         agent_providers=("grok",), tracker_keys=("grok",))
+    poller = up.UsagePoller(src, pills=lambda: [pill], active=lambda: False,
+                            wanted=lambda: True, clock=lambda: clock[0])
+    poller._running = True              # as start() leaves it, minus the fetch
+
+    poller.deliver(gk.GrokUsage(error="expired"))
+    check("grok expired: at launch the pill keeps checking",
+          pill._loading and pill._text == "Grok usage, checking...", pill._text)
+    check("grok expired: ...and its tooltip says a Grok agent renews it",
+          "expired" in pill.toolTip() and "Grok agent" in pill.toolTip(),
+          pill.toolTip())
+    check("grok expired: the file is re-read in 2 s, not a cadence",
+          round(poller.next_poll_at() - clock[0])
+          == up.LOCAL_RECHECK_MS // 1000)
+
+    poller._fail.at -= up.STARTUP_PATIENCE_S   # no agent renewed it for 3 min
+    poller.deliver(gk.GrokUsage(error="expired"))
+    check("grok expired: the pill names the fix, not a click",
+          pill._text == "Grok sign-in expired, start a Grok agent to renew",
+          pill._text)
+    check("grok expired: ...its tooltip explains why a click cannot fix it",
+          "Only Grok itself renews" in pill.toolTip(), pill.toolTip())
+    check("grok expired: the 2 s recheck keeps going past startup",
+          round(poller.next_poll_at() - clock[0])
+          == up.LOCAL_RECHECK_MS // 1000)
+
+    poller.deliver(gk.GrokUsage(error="http 500"))
+    check("grok expired: any other failure still offers the click",
+          pill._text == "Grok usage unreadable, click to refresh", pill._text)
+
+    poller.deliver(gk.GrokUsage(limit=gk.GrokLimit(12.0, clock[0] + 3600,
+                                                   "weekly"),
+                                fetched_at=clock[0]))
+    check("grok expired: a renewed token's reading replaces the pill",
+          pill._text.startswith("7d Grok 12% used"), pill._text)
+
+
 def test_usage_pills_show_left():
     """The Options switch "Show usage left" flips every usage pill from
     "21% used" to "79% left", and the ring with it. The red warning still

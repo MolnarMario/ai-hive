@@ -49,11 +49,27 @@ class GrokUsageBadge(UsagePillBadge):
         return grok_usage.format_limit(self._limit, left=self._show_left)
 
     def _unreadable_text(self) -> str:
+        # An expired token is the usual state after a break: only a running
+        # Grok renews ~/.grok/auth.json (AI Hive never writes it), so a click
+        # re-reads the same expired file. Name the thing that fixes it.
+        if self._unreadable == "expired":
+            return "Grok sign-in expired, start a Grok agent to renew"
         return "Grok usage unreadable, click to refresh"
 
     def _build_tooltip(self) -> str:
+        if self._loading and self._load_error == "expired":
+            return ("Reading Grok usage...\n"
+                    "The Grok sign-in has expired. Starting any Grok agent "
+                    "renews it, and the number shows up within seconds of "
+                    "that.")
         if self._loading:
             return self._loading_tip("Reading Grok usage...")
+        if self._limit is None and self._unreadable == "expired":
+            return ("Grok usage could not be read.\n"
+                    "The Grok sign-in has expired. Only Grok itself renews "
+                    "it, so starting any Grok agent fixes this, and the pill "
+                    "picks it up within seconds.\n"
+                    "Click to check again now.")
         if self._limit is None and self._unreadable:
             return ("Grok usage could not be read.\n"
                     f"Last attempt failed: {self._unreadable}\n"
