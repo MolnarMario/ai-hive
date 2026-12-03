@@ -2389,6 +2389,21 @@ def test_grok_expired_token_is_renewed_hourly():
                   and env_path.replace("\\", "/").endswith("rel/grok/auth.json"),
                   env_path)
 
+            planted = Path(tmp) / "planted"
+            planted.mkdir()
+            (planted / "grok.exe").write_bytes(b"MZ")
+            here = os.getcwd()
+            os.chdir(planted)
+            try:
+                picked = gk._renew_exe()
+            finally:
+                os.chdir(here)
+            check("grok renew: a grok.exe in the working folder is never run",
+                  not picked or Path(picked).parent != planted, picked)
+            check("grok renew: the suite guards the real renewal launch",
+                  getattr(real_runner, "__name__", "") == "renew"
+                  and real_runner.__module__ != gk.__name__, real_runner)
+
             from PySide6.QtWidgets import QApplication
             QApplication.instance() or QApplication([])
             pill = GrokUsageBadge()

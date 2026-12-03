@@ -154,6 +154,19 @@ def _guard_real_ai_launches():
     for cls in (pty_worker.PtyWorker, process_worker.ProcessWorker):
         cls.start = guarded(cls.start)
 
+    # the Grok usage pill's hidden `grok models` renewal (grok_usage RENEWAL)
+    # starts its CLI with Popen, outside any worker
+    from app import grok_usage
+    real_renew = grok_usage._renew_runner
+
+    def renew(timeout):
+        if _REAL_AI_ALLOWED:
+            return real_renew(timeout)
+        REAL_AI_LAUNCHES.append("grok usage renewal: grok models")
+        return False
+
+    grok_usage._renew_runner = renew
+
 
 PASS = 0
 FAIL = 0

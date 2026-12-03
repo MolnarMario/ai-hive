@@ -400,6 +400,28 @@ def _renew_env() -> dict:
     return env
 
 
+def _renew_exe() -> str:
+    """The grok to run for a renewal nobody asked for: Grok's own install
+    first, then PATH, never a ``grok.exe`` in AI Hive's working folder
+    (Windows' ``which`` looks there first, and that folder may be a
+    project the user has not vetted). "" when there is none."""
+    from . import providers
+
+    for guess in providers.PROVIDERS["grok"].fallback_paths:
+        path = os.path.expandvars(guess)
+        if os.path.isfile(path):
+            return path
+    exe = providers.resolve_program("grok")
+    if not exe or not os.path.isfile(exe):
+        return ""
+    try:
+        if Path(exe).resolve().parent == Path.cwd().resolve():
+            return ""
+    except OSError:
+        return ""
+    return exe
+
+
 def _run_grok_models(timeout: float) -> bool:
     """Run ``grok models`` hidden. Its output is not read: only its side
     effect, Grok rewriting its own ``auth.json``, matters. False when grok
@@ -407,10 +429,8 @@ def _run_grok_models(timeout: float) -> bool:
 
     The child goes in a kill-on-close Job Object (``WinJob``), so a timeout
     and AI Hive exiting mid-run both end its whole tree."""
-    from . import providers
-
-    exe = providers.resolve_program("grok")
-    if not exe or not os.path.isfile(exe):
+    exe = _renew_exe()
+    if not exe:
         return False
     folder = auth_path().parent
     kwargs = {}
