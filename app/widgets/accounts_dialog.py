@@ -24,7 +24,7 @@ says whether agy is signed in.
 The dialog asks the window for everything about agents through three
 callables, so tests drive it without a MainWindow: `agents(provider)` ->
 [(ws_id, agent, workspace name)], `switch(ws_id, agent, account_id)` -> ""
-or why not, `login(account)` -> bool.
+or why not, `login(account)` -> "" or why not.
 
 No em dash in any string below: this is all read by the user.
 """
@@ -128,6 +128,10 @@ class AccountsDialog(QDialog):
         lay.addWidget(buttons)
 
         self._login_seen: dict = {}
+        # accounts whose sign-in console this dialog opened: a second one
+        # for the same account would sign in over the first (Refresh
+        # forgets them, for a console closed without signing in)
+        self._signing_in: set = set()
         self._poll = QTimer(self)
         self._poll.setInterval(LOGIN_POLL_MS)
         self._poll.timeout.connect(self._poll_logins)
@@ -305,7 +309,9 @@ class AccountsDialog(QDialog):
         elif name == "login":
             self.sign_in(acc)
         elif name == "active":
-            self.registry.set_active(key, acc.id)
+            if not self.registry.set_active(key, acc.id):
+                self._message("Not changed",
+                              f"AI Hive could not write {self.registry.path}.")
             self._fill_tables()
         elif name == "move":
             self.move_agents(acc)
@@ -336,8 +342,18 @@ class AccountsDialog(QDialog):
         return acc
 
     def sign_in(self, acc) -> bool:
-        ok = bool(self._login(acc))
+        key = (acc.provider, acc.id)
+        if key in self._signing_in and not accounts.has_login(acc):
+            self._message(
+                "Sign in",
+                f"A sign-in window for \"{acc.label}\" is open already. "
+                f"Finish it there, or close it and press Refresh to start "
+                f"another.")
+            return False
+        why = self._login(acc)
+        ok = not why
         if ok:
+            self._signing_in.add(key)
             self._message(
                 "Sign in",
                 f"A console window opened with the {provider_name(acc.provider)}"
@@ -347,8 +363,8 @@ class AccountsDialog(QDialog):
             self._poll.start()
         else:
             self._message("Sign in",
-                          f"AI Hive could not start the "
-                          f"{provider_name(acc.provider)} CLI.")
+                          f"Not signed in: {why}.")
+            self.refresh()
         return ok
 
     def forget(self, acc) -> bool:
@@ -416,6 +432,7 @@ class AccountsDialog(QDialog):
         """Read every login (fast, files) and then every usage (network),
         both off the GUI thread."""
         self._installed.clear()
+        self._signing_in.clear()
         targets = [(key, acc) for key in self.sections
                    for acc in self.registry.accounts(key)]
         read_status = self._read_status
@@ -498,7 +515,10 @@ class MoveAgentsDialog(QDialog):
         for ws_id, agent, ws_name in rows:
             now = registry.find(acc.provider, agent.spec.account)
             where = now.label if now is not None else "a forgotten account"
-            busy = agent.is_busy() or agent.is_waiting()
+            # an agent parked on its plan limit's menu reads as waiting, and
+            # is the one most worth moving
+            busy = agent.is_busy() or (agent.is_waiting()
+                                       and not agent.is_limit_blocked())
             text = f"{agent.spec.name}  ({ws_name}, on {where})"
             if busy:
                 text += "  working"

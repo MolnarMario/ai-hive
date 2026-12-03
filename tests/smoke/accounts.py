@@ -207,6 +207,11 @@ def test_account_registry_and_launch_env():
               accounts.launch_env("gemini", "b2") == {})
         check("registry: muse moves XDG_CONFIG_HOME",
               accounts.HOME_VAR["muse"] == "XDG_CONFIG_HOME")
+        g = accounts.Account("g", "grok", "G", "C:/acc/g")
+        check("registry: grok pins GROK_AUTH_PATH beside GROK_HOME",
+              accounts.account_env(g) == {
+                  "GROK_HOME": "C:/acc/g",
+                  "GROK_AUTH_PATH": os.path.join("C:/acc/g", "auth.json")})
         check("registry: set_active saves",
               reg.set_active("claude", "c3")
               and accounts.Registry.load().active("claude") == "c3")
@@ -215,6 +220,18 @@ def test_account_registry_and_launch_env():
               and accounts.load().find("openai", "a1").label == "Codex Go")
         check("registry: load caches until the file changes",
               accounts.load() is accounts.load())
+        real_save = reg.save
+        reg.save = lambda: False
+        try:
+            moved = reg.set_active("openai", "")
+            renamed = reg.rename("openai", "a1", "Other")
+            forgot = reg.forget("openai", "a1")
+        finally:
+            reg.save = real_save
+        check("registry: a change the file did not take is rolled back",
+              not moved and not renamed and not forgot
+              and reg.active("openai") == "a1"
+              and reg.find("openai", "a1").label == "Codex Go")
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("{broken")
         accounts._CACHE.clear()
@@ -317,7 +334,8 @@ def test_account_usage_readers_take_a_folder():
 
 def test_account_login_console():
     """Sign in runs the CLI's own login in a new console, with the account's
-    folder variable and cmd's quoting for a path with a space."""
+    folder variable and cmd's quoting for a path with a space, and never
+    over a login that is already there."""
     from app import accounts
 
     acc = accounts.Account("x1", "openai", "Go", r"C:\acc\x1")
@@ -330,18 +348,37 @@ def test_account_login_console():
     def popen(line, **kw):
         seen.update(kw)
         seen["line"] = line
-    ok = accounts.start_login(acc, "codex.exe", {"PATH": "p"}, popen=popen)
+    tmp = tempfile.mkdtemp(prefix="ai-hive-acc-login-")
+    acc = accounts.Account("x1", "openai", "Go", tmp)
+    why = accounts.start_login(acc, "codex.exe", {"PATH": "p"}, popen=popen)
     check("login: new console, own folder variable, base env kept",
-          ok and seen["env"] == {"PATH": "p", "CODEX_HOME": r"C:\acc\x1"}
+          why == "" and seen["env"] == {"PATH": "p", "CODEX_HOME": tmp}
           and seen["creationflags"] == accounts.CREATE_NEW_CONSOLE
-          and seen["cwd"] == r"C:\acc\x1")
-    main = accounts.main_account("claude")
-    accounts.start_login(main, "claude.exe", {"A": "1"}, popen=popen)
-    check("login: the main login sets no folder variable",
-          seen["env"] == {"A": "1"} and "auth login" in seen["line"])
+          and seen["cwd"] == tmp)
+    seen.clear()
+    Path(tmp, "auth.json").write_text("{}")
+    why = accounts.start_login(acc, "codex.exe", {}, popen=popen)
+    check("login: refused over an existing login, looked at right before",
+          why and not seen)
+    gone = accounts.Account("x2", "grok", "G", os.path.join(tmp, "missing"))
+    accounts.start_login(gone, "grok.exe", {}, popen=popen)
+    check("login: a missing folder starts the console in the profile",
+          seen.get("cwd") == os.path.expanduser("~"))
+    check("login: grok pins its auth file over an inherited override",
+          seen["env"].get("GROK_AUTH_PATH") == os.path.join(
+              gone.home, "auth.json")
+          and seen["env"].get("GROK_HOME") == gone.home)
+    check("login: launch and sign-in build the same variables",
+          accounts.login_env(gone, {}) == accounts.account_env(gone))
+    main = accounts.main_account("muse")
+    seen.clear()
+    if not accounts.has_login(main):
+        accounts.start_login(main, "muse.exe", {"A": "1"}, popen=popen)
+        check("login: the main login sets no folder variable",
+              seen["env"] == {"A": "1"} and "login" in seen["line"])
     check("login: gemini has no sign-in here",
-          not accounts.start_login(accounts.main_account("gemini"), "agy",
-                                   {}, popen=popen))
+          accounts.start_login(accounts.main_account("gemini"), "agy",
+                               {}, popen=popen) != "")
 
 
 def test_agent_account_saved_and_launched():
@@ -455,10 +492,14 @@ def test_switch_agent_account_flow():
 
         check("switch: an unknown account is refused",
               win._switch_agent_account(ws.id, agent, "nope") != "")
+        agent.spec.session_id = "aaaaaaaa-2222-3333-4444-555555555555"
+        agent.spec.resume = False
         why = win._switch_agent_account(ws.id, agent, acc.id)
         check("switch: a stopped agent just records the account",
               why == "" and agent.spec.account == acc.id
               and not win._account_switching)
+        check("switch: a stopped agent resumes its conversation next start",
+              agent.spec.resume is True)
 
         # a running agent: stubs stand in for the child
         state = {"running": True}
@@ -478,6 +519,13 @@ def test_switch_agent_account_flow():
               win._switch_agent_account(ws.id, agent, "") != ""
               and agent.spec.account == acc.id)
         agent.is_busy = lambda: False
+        agent.is_waiting = lambda: True
+        agent.is_limit_blocked = lambda: False
+        check("switch: an agent asking the user something is refused",
+              win._switch_agent_account(ws.id, agent, "") != "")
+        # parked on its plan limit's menu: the one most worth moving
+        agent.is_limit_blocked = lambda: True
+        agent.spec.resume = False
         why = win._switch_agent_account(ws.id, agent, "")
         check("switch: a running agent stops, then starts again",
               why == "" and stops == [1] and released == [True]
@@ -566,6 +614,9 @@ def test_accounts_dialog():
         def is_waiting(self):
             return False
 
+        def is_limit_blocked(self):
+            return False
+
     try:
         reg = accounts.Registry.load()
         agents = {"claude": [("w1", FakeAgent("A1")),
@@ -581,7 +632,7 @@ def test_accounts_dialog():
         dlg = AccountsDialog(
             lambda p: [(w, a, "WS") for w, a in agents.get(p, [])],
             lambda ws, a, acc_id: switches.append((a.spec.name, acc_id))
-            or "", lambda acc: logins.append(acc.id) or True,
+            or "", lambda acc: logins.append(acc.id) or "",
             registry=reg, status_reader=status,
             usage_reader=lambda acc: None, detected=lambda k: True)
         dlg._message = lambda *a, **k: None
@@ -611,6 +662,8 @@ def test_accounts_dialog():
               and logins == [acc.id] and t.rowCount() == 2)
         check("dashboard: the new account is not signed in yet",
               dlg.sections["claude"].buttons["login"].isEnabled())
+        check("dashboard: no second sign-in window for the same account",
+              not dlg.sign_in(acc) and logins == [acc.id])
 
         dlg._pick_agents = lambda a, rows: [(w, ag) for w, ag, _n in rows
                                             if not ag.is_busy()]

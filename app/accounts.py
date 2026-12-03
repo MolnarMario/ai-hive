@@ -254,14 +254,27 @@ class Registry:
         return self._active.get(provider, "")
 
     # ---- changing (each saves)
+    def _commit(self, before) -> bool:
+        """Save, or put the in-memory state back as `before` (from
+        `_snapshot`): a change the file did not take must not show in the
+        dialog while New Agent reads the old file."""
+        if self.save():
+            return True
+        self._accounts, self._active = before
+        return False
+
+    def _snapshot(self):
+        return list(self._accounts), dict(self._active)
+
     def set_active(self, provider: str, account_id: str) -> bool:
         if self.find(provider, account_id) is None:
             return False
+        before = self._snapshot()
         if account_id:
             self._active[provider] = account_id
         else:
             self._active.pop(provider, None)
-        return self.save()
+        return self._commit(before)
 
     def add(self, provider: str, label: str) -> Account:
         """A new account with its folder set up, saved. Raises AccountError
@@ -284,19 +297,21 @@ class Registry:
         label = (label or "").strip()
         if acc is None or acc.is_main or not label:
             return False
+        before = self._snapshot()
         i = self._accounts.index(acc)
         self._accounts[i] = Account(acc.id, acc.provider, label, acc.home)
-        return self.save()
+        return self._commit(before)
 
     def forget(self, provider: str, account_id: str) -> bool:
         """Drop the entry. The folder stays (module docstring)."""
         acc = self.find(provider, account_id)
         if acc is None or acc.is_main:
             return False
+        before = self._snapshot()
         self._accounts.remove(acc)
         if self._active.get(provider) == account_id:
             self._active.pop(provider, None)
-        return self.save()
+        return self._commit(before)
 
     def save(self) -> bool:
         data = {"version": REGISTRY_VERSION,
@@ -343,6 +358,23 @@ def find_account(provider: str, account_id: str) -> Account | None:
     return load().find(provider, account_id)
 
 
+def account_env(account: Account) -> dict:
+    """The variables that put a CLI on `account`: its folder variable, and
+    the explicit login-file variables a CLI reads before that folder, so an
+    override in AI Hive's own environment (GROK_AUTH_PATH, MUSE_AUTH_PATH)
+    can't leave an extra account on the main login. {} for the main login.
+    One builder for the agent's launch and the sign-in console, so the two
+    can never disagree about which file is the account's."""
+    if account.is_main or account.provider not in SWITCHABLE:
+        return {}
+    env = {HOME_VAR[account.provider]: account.home}
+    if account.provider == "grok":
+        env["GROK_AUTH_PATH"] = os.path.join(account.home, "auth.json")
+    elif account.provider == "muse":
+        env["MUSE_AUTH_PATH"] = os.path.join(account.home, "muse", "auth.json")
+    return env
+
+
 def launch_env(provider: str, account_id: str, registry=None) -> dict:
     """The variables an agent of `provider` on `account_id` starts with:
     {} for the main login, and for an account the registry no longer has
@@ -350,9 +382,9 @@ def launch_env(provider: str, account_id: str, registry=None) -> dict:
     if not account_id or provider not in SWITCHABLE:
         return {}
     acc = (registry or load()).find(provider, account_id)
-    if acc is None or acc.is_main:
+    if acc is None:
         return {}
-    return {HOME_VAR[provider]: acc.home}
+    return account_env(acc)
 
 
 # ----------------------------------------------------------- folder setup ---
@@ -597,25 +629,35 @@ def login_env(account: Account, base_env: dict) -> dict:
     """`base_env` (the caller's agent environment, nested-session markers
     already stripped) with the account's folder variable set."""
     env = dict(base_env)
-    if not account.is_main:
-        env[HOME_VAR[account.provider]] = account.home
+    env.update(account_env(account))
     return env
 
 
 def start_login(account: Account, program: str, base_env: dict,
-                popen=None) -> bool:
-    """Open a console window running the account's own sign-in. AI Hive does
-    not watch it: the dashboard reads the login file again when asked."""
-    if account.provider not in LOGIN_ARGS or not program:
-        return False
+                popen=None) -> str:
+    """Open a console window running the account's own sign-in. Returns ""
+    or why not. AI Hive does not watch it: the dashboard reads the login
+    file again. The login file is looked at HERE, right before the launch,
+    not trusted from a status read seconds old: a sign-in over a login
+    revokes it (Codex), and every agent on it fails its next refresh."""
+    if account.provider not in LOGIN_ARGS:
+        return "this provider signs in inside its own CLI"
+    if not program:
+        return "its CLI was not found"
+    if has_login(account):
+        return "it is signed in already"
+    home = home_of(account)
+    # a CLI installed but never run has no folder yet: the console starts
+    # in the profile folder and the CLI makes its own
+    cwd = home if os.path.isdir(home) else os.path.expanduser("~")
     try:
         (popen or subprocess.Popen)(
             login_command(account, program),
-            env=login_env(account, base_env), cwd=home_of(account),
+            env=login_env(account, base_env), cwd=cwd,
             creationflags=CREATE_NEW_CONSOLE if os.name == "nt" else 0)
-    except OSError:
-        return False
-    return True
+    except OSError as exc:
+        return f"it could not start ({exc})"
+    return ""
 
 
 # ------------------------------------------------------------------ usage ---

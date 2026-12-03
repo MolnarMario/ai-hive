@@ -5147,7 +5147,10 @@ class MainWindow(QMainWindow):
         # when the screen doesn't, so borrow it. CLAUDE's account, and therefore
         # only for a Claude agent: filling a Gemini latch with the time the
         # Claude plan reopens would nudge it at an unrelated moment.
-        if agent.spec.provider == "claude" and agent.limit_resets_at() is None:
+        # The reading is the MAIN login's (app/accounts.py): an agent on
+        # another Claude account keeps to what its own screen said.
+        if (agent.spec.provider == "claude" and not agent.spec.account
+                and agent.limit_resets_at() is None):
             usage = self.plan_usage()
             if usage is not None:
                 agent.set_limit_reset(usage.resets_at)
@@ -5764,7 +5767,10 @@ class MainWindow(QMainWindow):
         now = time.time()
         blocked = [a for a in self.manager.all_agents()
                    if a.spec.provider in LIMIT_PROVIDERS and a.is_pty
-                   and (due is not None or a.spec.provider == "claude")
+                   # the account-wide reading is Claude's MAIN login:
+                   # an agent on another account resumes on its own clock
+                   and (due is not None or (a.spec.provider == "claude"
+                                            and not a.spec.account))
                    and a.is_running() and not a.is_busy()
                    and a.is_limit_blocked()
                    and (self._startup_recovery if a.limit_from_startup()
@@ -7029,6 +7035,8 @@ class MainWindow(QMainWindow):
         uid = agent.spec.uid
         if uid in self._lane_pending or uid in self._lane_adopting:
             return False, "This agent is already moving into its own lane."
+        if uid in self._account_switching:
+            return False, "This agent is switching accounts."
         if agent.is_busy() or agent.is_waiting():
             return False, ("Wait until this agent has finished its turn and "
                            "answered you.")
@@ -7051,6 +7059,8 @@ class MainWindow(QMainWindow):
         uid = agent.spec.uid
         if uid in self._lane_pending or uid in self._lane_adopting:
             return False, "This agent is already moving into a lane."
+        if uid in self._account_switching:
+            return False, "This agent is switching accounts."
         if agent.is_busy() or agent.is_waiting():
             return False, ("Wait until this agent has finished its turn and "
                            "answered you.")
@@ -9747,15 +9757,15 @@ class MainWindow(QMainWindow):
         return [(ws.id, a, ws.name) for ws in self.manager.workspaces()
                 for a in ws.agents if a.spec.provider == provider]
 
-    def _start_account_login(self, account) -> bool:
-        """The account's own CLI sign-in in a console window (tests replace
-        it: the suite never starts an AI CLI)."""
+    def _start_account_login(self, account) -> str:
+        """The account's own CLI sign-in in a console window: "" or why not
+        (tests replace it: the suite never starts an AI CLI)."""
         program = providers.resolve_program(account.provider)
-        ok = accounts.start_login(account, program, agent_environment())
+        why = accounts.start_login(account, program, agent_environment())
         self._store_audit(f"ACCOUNT-LOGIN provider={account.provider} "
                           f"account={account.id or 'main'} "
-                          f"{'started' if ok else 'FAILED'}")
-        return ok
+                          f"{why or 'started'}")
+        return why
 
     def _switch_agent_account(self, ws_id: str, agent, account_id: str) -> str:
         """Move `agent` onto another login of its provider. A stopped agent
@@ -9768,7 +9778,10 @@ class MainWindow(QMainWindow):
         acc = accounts.find_account(agent.spec.provider, account_id)
         if acc is None:
             return "That account is no longer in Accounts and integrations."
-        if agent.is_busy() or agent.is_waiting():
+        # an agent parked on its plan limit's menu reads as waiting, and is
+        # the one most worth moving off a spent login
+        if agent.is_busy() or (agent.is_waiting()
+                               and not agent.is_limit_blocked()):
             return ("Wait until this agent has finished its turn and "
                     "answered you.")
         uid = agent.spec.uid
@@ -9781,6 +9794,9 @@ class MainWindow(QMainWindow):
                           f"provider={agent.spec.provider} "
                           f"account={account_id or 'main'}")
         if self._adopt_stopped(agent):
+            # its next start, whoever asks for it, reopens its own
+            # conversation on the new login rather than a fresh one
+            agent.arm_resume()
             agent.notice(f"[account: {acc.label}, from its next start]")
             return ""
         agent.hold_start(f"[switching to the account {acc.label}...]",
