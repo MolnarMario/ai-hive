@@ -2839,7 +2839,7 @@ class TerminalAgent(QObject):
             self._emit(STREAM_SYSTEM,
                        "[This is a line-mode terminal, so interactive Claude "
                        "Code can't run here. Add a \"Claude Code "
-                       "(interactive)\" terminal (+ Terminal), or tick \"Full "
+                       "(interactive)\" terminal (+ New Agent), or tick \"Full "
                        "terminal\" when adding one. For a one-shot in this "
                        'card, use:  claude -p "your prompt"]\n')
         elif program in TUI_PROGRAMS:

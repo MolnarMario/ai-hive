@@ -46,8 +46,9 @@ from .. import transcripts
 from .. import ui_theme
 from .. import usage_poll
 from ..process_worker import (AI_KINDS, PTY_ONLY_KINDS, AgentKind, build_spec,
-                              setup_template, spec_from_template)
-from ..pty_worker import HAS_CONPTY
+                              enable_ctrl_c_for_children, setup_template,
+                              spec_from_template)
+from ..pty_worker import HAS_CONPTY, agent_environment
 from ..session_store import SessionStore
 from ..terminal_agent import AgentStatus
 from ..workspace_manager import (MAX_AGENTS_PER_WORKSPACE, Workspace,
@@ -578,7 +579,6 @@ class _FontComboBox(DropDownComboBox):
 
 
 class TopBar(QFrame):
-    addTerminalClicked = Signal()
     sidebarToggleClicked = Signal()
     globalFontDelta = Signal(int)
     themeChanged = Signal(str)   # theme id
@@ -666,13 +666,6 @@ class TopBar(QFrame):
         self.app_update_btn.setMinimumWidth(self.APP_UPDATE_BTN_SIDE)
         self.app_update_btn.clicked.connect(self.appUpdateClicked)
         self.set_app_update_state()
-
-        self.add_terminal_btn = QToolButton(self)
-        self.add_terminal_btn.setObjectName("AddTerminalBtn")
-        self.add_terminal_btn.setText("+ Terminal")
-        self.add_terminal_btn.setToolTip("Add a terminal agent to this workspace")
-        self.add_terminal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.add_terminal_btn.clicked.connect(self.addTerminalClicked)
 
         def font_btn(text, tip, delta):
             b = QToolButton(self)
@@ -1199,13 +1192,12 @@ class TopBar(QFrame):
         # leftover to the stretch, so the row gets every pill it can afford
         # and the stretch absorbs what remains. Giving the stretch to the row
         # instead would left-anchor the whole cluster against the identity
-        # block and leave the gap on the right, beside Add Terminal.
+        # block and leave the gap on the right, beside Options.
         lay.addStretch(1)
         lay.addWidget(self._extras_scroll)
         lay.addSpacing(8)
         lay.addWidget(self.log_btn)
         lay.addWidget(self.options_btn)
-        lay.addWidget(self.add_terminal_btn)
 
     def _open_options(self) -> None:
         self.options_panel.toggle_under(self.options_btn)
@@ -4357,7 +4349,6 @@ class MainWindow(QMainWindow):
         self._taskbar_timer.setInterval(TASKBAR_BADGE_MS)
         self._taskbar_timer.timeout.connect(self._push_taskbar_badge)
 
-        self.top_bar.addTerminalClicked.connect(self._on_add_terminal_clicked)
         self.top_bar.sidebarToggleClicked.connect(self._toggle_sidebar)
         self.top_bar.globalFontDelta.connect(self._change_global_font)
         self.top_bar.themeChanged.connect(self._change_theme)
@@ -8943,6 +8934,7 @@ class MainWindow(QMainWindow):
         page.layoutChosen.connect(self.manager.set_layout)        # persist
         page.deleteRequested.connect(self._confirm_delete_workspace)
         page.openFolderRequested.connect(self._open_workspace_folder)
+        page.terminalRequested.connect(self._open_workspace_terminal)
         page.openRepoRequested.connect(self._open_workspace_repo)
         page.connectRepoRequested.connect(self._connect_workspace_repo)
         page.repoActivityRequested.connect(self._load_repo_activity)
@@ -9296,6 +9288,26 @@ class MainWindow(QMainWindow):
         elif ws:
             QMessageBox.warning(self, "AI Hive",
                                 f"Folder not found:\n{ws.project_path}")
+
+    def _open_workspace_terminal(self, ws_id: str) -> None:
+        """The header's terminal button: a plain Windows Terminal in the
+        workspace folder, for the user's own commands. It gets the agents'
+        environment, so a claude started in it is not taken for a nested
+        session, and the ignore-Ctrl+C flag is cleared first, or Ctrl+C
+        would reach nothing running in it."""
+        ws = self.manager.workspace(ws_id)
+        if ws is None:
+            return
+        if not os.path.isdir(ws.project_path):
+            QMessageBox.warning(self, "AI Hive",
+                                f"Folder not found:\n{ws.project_path}")
+            return
+        enable_ctrl_c_for_children()
+        why = fsopen.open_terminal(ws.project_path, env=agent_environment())
+        if why:
+            QMessageBox.warning(self, "AI Hive",
+                                f"Could not open a terminal in:\n"
+                                f"{ws.project_path}\n\n{why}")
 
     def _open_workspace_repo(self, ws_id: str) -> None:
         ws = self.manager.workspace(ws_id)

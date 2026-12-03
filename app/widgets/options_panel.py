@@ -9,7 +9,8 @@ to running out of room is to slide a control out of view with no affordance
 saying it did, so a setting could simply be missing. Settings do not need to be
 on the bar at all: they are read rarely and changed rarely. Only the things that
 must be GLANCEABLE (the usage pills) or are a primary action (the sidebar
-toggle, Add Terminal) earn permanent space.
+toggle) earn permanent space. New Agent moved to the workspace header, since
+an agent belongs to a workspace.
 
 THIS CLASS IS A DUMB CONTAINER, AND THAT IS THE POINT. It owns the window
 flags, the row scaffolding and the placement, and NOTHING else. Every control

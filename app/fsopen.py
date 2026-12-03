@@ -1,6 +1,8 @@
 """Open a file/folder through the OS shell — the single implementation shared by
 the terminal view (Ctrl+Click a path), the Agent/File Map (double-click a file),
 the sidebar file explorer (click a file), and the workspace folder button.
+It also opens a Windows Terminal in a folder (`open_terminal`), the workspace
+header's terminal button.
 
 Previously each call site carried its own copy of the "Qt openUrl, then fall
 back to os.startfile" dance; they are consolidated here so the fallback logic
@@ -11,6 +13,7 @@ it without cycles.
 """
 
 import os
+import shutil
 import subprocess
 
 from PySide6.QtCore import QUrl
@@ -119,3 +122,50 @@ def reveal_in_folder(path: str) -> None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path)))
     except OSError:
         pass
+
+
+# Windows process creation flags (subprocess only names some of them)
+CREATE_NEW_CONSOLE = 0x00000010
+DETACHED_PROCESS = 0x00000008
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
+def terminal_command(path: str, which=shutil.which) -> tuple:
+    """(argv, creationflags) that open a terminal in `path`: Windows
+    Terminal (`wt -d`) when it is installed, else a PowerShell console.
+
+    wt splits its command line on `;`, so a folder name holding one is
+    escaped. No `-w`: the user's own Windows Terminal setting decides
+    between a new window and a tab, as it does from the Start menu. No
+    CREATE_NEW_PROCESS_GROUP either: it sets the ignore-Ctrl+C flag every
+    process in the new terminal would inherit."""
+    folder = os.path.normpath(path)
+    wt = which("wt.exe") or which("wt")
+    if wt:
+        return [wt, "-d", folder.replace(";", r"\;")], DETACHED_PROCESS
+    shell = which("pwsh.exe") or which("powershell.exe") or "powershell.exe"
+    return [shell, "-NoLogo"], CREATE_NEW_CONSOLE
+
+
+def open_terminal(path: str, env=None, popen=None, which=shutil.which) -> str:
+    """Open a terminal in the folder `path`, detached from AI Hive. Returns
+    "" once it started, else why not. `env` is the environment it gets
+    (MainWindow passes one without Claude Code's nested-session markers).
+    It leaves any job AI Hive sits in when the job allows that, so closing
+    AI Hive never closes the user's terminal; a job that refuses breakaway
+    gets a plain start. `popen` and `which` are for tests."""
+    if not path or not os.path.isdir(path):
+        return f"Folder not found: {path}"
+    argv, flags = terminal_command(path, which)
+    popen = popen or subprocess.Popen
+    why = ""
+    for extra in (CREATE_BREAKAWAY_FROM_JOB, 0):
+        try:
+            # no std handles passed: the console fallback's shell reads
+            # its own new console, and one handed NUL would exit at once
+            popen(argv, cwd=path, env=env, close_fds=True,
+                  creationflags=flags | extra)
+            return ""
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            why = str(e) or type(e).__name__
+    return why
