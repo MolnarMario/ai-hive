@@ -2453,17 +2453,19 @@ def _muse_head(path: str) -> tuple[str, str]:
     return (root, prompt)
 
 
-def _muse_lock_holders(folder: str, sid: str, fresh: bool = False):
+def _muse_lock_holders(folder: str, sid: str, fresh: bool = False,
+                       recheck_unheld: bool = False):
     """Processes holding a session's .session.lock: a set (empty when no
     process has it open) or None when that can't be told. `fresh` skips
-    the caches."""
+    the caches, `recheck_unheld` only the one of locks nobody held."""
     import time
     if not fresh:
         cached = _MUSE_OWNERS.get(sid)
         if cached:
             return set(cached)
         unheld = _MUSE_UNHELD.get(sid)
-        if unheld and time.monotonic() - unheld[0] < _MUSE_UNHELD_S:
+        if (unheld and not recheck_unheld
+                and time.monotonic() - unheld[0] < _MUSE_UNHELD_S):
             return None if unheld[1] is None else set()
     from . import file_holders
     held = file_holders.holder_pids(os.path.join(folder, _MUSE_LOCK))
@@ -2496,6 +2498,9 @@ def latest_muse_session(cwd: str, started_at: float,
             owners = set()
     want = _muse_plain_path(cwd)
     import time
+    # past the grace a pick by folder and time is near: no cached "nobody
+    # holds it" may hide the card's own lock, or offer a lock held since
+    past_grace = time.time() - started_at >= _MUSE_OWNER_GRACE_S
     mine, candidates = [], []
     for day in _muse_day_dirs(started_at, time.time()):
         try:
@@ -2518,7 +2523,8 @@ def latest_muse_session(cwd: str, started_at: float,
                 continue        # muse named another folder: no probe
             if owners:
                 remembered = sid in _MUSE_OWNERS
-                held = _muse_lock_holders(folder, sid)
+                held = _muse_lock_holders(folder, sid,
+                                          recheck_unheld=past_grace)
                 if held and held & owners and remembered:
                     # a remembered owner is asked again before a pin
                     held = _muse_lock_holders(folder, sid, fresh=True)
@@ -2538,13 +2544,10 @@ def latest_muse_session(cwd: str, started_at: float,
                 candidates.append((abs(made - started_at), sid, path))
     if mine:
         _, sid, path = min(mine)
-    elif owners and time.time() - started_at < _MUSE_OWNER_GRACE_S:
+    elif owners and not past_grace:
         return ("", "")
     elif candidates:
         _, sid, path = min(candidates)
-        if owners and _muse_lock_holders(os.path.dirname(path), sid,
-                                         fresh=True):
-            return ("", "")     # held since it was last asked: not a guess
     else:
         return ("", "")
     _MUSE_PATHS[sid] = path

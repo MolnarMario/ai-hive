@@ -411,7 +411,33 @@ def test_muse_folder_mates_never_swap_sessions():
         check("muse-swap: ...then folder and launch time pick, never a "
               "session another process holds or one whose lock can't be "
               "read", c.spec.session_id == unheld_late, c.spec.session_id)
-        for card in (a, b, c):
+
+        # a slow muse whose lock was seen free just before the grace ran
+        # out: past it, that answer is asked again before any guess
+        cwd2 = tempfile.mkdtemp(prefix="muse-slow-", dir=SCRATCH_CWD)
+        d = mgr.add_terminal(ws.id, build_spec(AgentKind.MUSE, "S4",
+                                               cwd=cwd2, pty=True),
+                             autostart=False)
+        _recording(d, seen, notices)
+        d.start()
+        d.worker._set_state(WorkerState.RUNNING)
+        d.worker.job_process_ids = lambda: [4401]
+        d._session_started = time.time() - 1
+        slow = _muse_id(d._session_started + 0.4)
+        slow_lock = os.path.join(
+            str(_muse_session(slow, cwd2, prompt="Slow")), ".session.lock")
+        Path(slow_lock).write_text("", encoding="utf-8")
+        holders[slow_lock] = set()
+        free = _muse_id(d._session_started + 0.2)
+        _muse_session(free, cwd2, prompt="Closed, no lock")
+        mgr.refresh_model_effort()
+        holders[slow_lock] = {4401}
+        d._session_started -= transcripts._MUSE_OWNER_GRACE_S
+        mgr.refresh_model_effort()
+        check("muse-swap: past the grace a lock seen free is asked again, "
+              "so the card's own beats a guess",
+              d.spec.session_id == slow, (d.spec.session_id, slow, free))
+        for card in (a, b, c, d):
             card.worker._set_state(WorkerState.DEAD)
     finally:
         file_holders.holder_pids = real
