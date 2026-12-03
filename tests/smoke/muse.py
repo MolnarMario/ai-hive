@@ -300,6 +300,12 @@ def test_muse_session_reader_edges():
     _muse_session(just, cwd, prompt="Under a second old")
     check("muse-read: ...nor one from under a second before",
           transcripts.latest_muse_session(cwd, now, set()) == ("", ""))
+    late = _muse_id(now - 30)
+    check("muse-read: a session not on disk yet is a miss",
+          transcripts.latest_muse_title(late) == "")
+    _muse_session(late, cwd, prompt="Written after the miss")
+    check("muse-read: the resume check never answers from that miss",
+          transcripts.muse_session_exists(late))
     check("muse-read: a stopped card's title comes from its session",
           transcripts.latest_muse_title(old) == "Old one")
     check("muse-read: a launch time of zero adopts nothing",

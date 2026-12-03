@@ -2368,6 +2368,10 @@ def muse_session_path(session_id: str) -> str:
 
 
 def muse_session_exists(session_id: str) -> bool:
+    """Is this session on disk now? Asked before a resume, where a stale
+    "not found" from a poll would start the card fresh and drop its pin,
+    so it never answers from the miss cache."""
+    _MUSE_MISSES.pop(session_id, None)
     return bool(muse_session_path(session_id))
 
 
