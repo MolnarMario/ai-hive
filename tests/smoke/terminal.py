@@ -5560,6 +5560,119 @@ def test_header_tray_carries_the_card_actions():
     a.deleteLater()
 
 
+def test_remote_control_button():
+    """The tray's Remote control button types the provider's own
+    per-session command (Claude `/remote-control <name>`, agy
+    `/remote-control on`) through `nudge`, and only where the CLI has one:
+    Codex runs --no-daemon, so its daemon-wide /rc can't reach a card, and
+    Grok has none. It is refused, with the reason in its tooltip, whenever
+    the text would land in the wrong place: no live prompt, a task still
+    waiting for its Enter, or a draft the command would join."""
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+    from app import providers
+    from app.terminal_agent import TerminalAgent
+    from app.process_worker import AgentKind, build_spec
+    from app.widgets.terminal_card import TerminalCard
+
+    check("remote: Claude's command carries the agent's name",
+          providers.remote_control_command("claude", "Agent 8")
+          == "/remote-control Agent 8")
+    check("remote: a name can't add a line or a second command",
+          providers.remote_control_command("claude", "a\rb\n/clear; c")
+          == "/remote-control a b clear c",
+          providers.remote_control_command("claude", "a\rb\n/clear; c"))
+    check("remote: no name, the bare command",
+          providers.remote_control_command("claude", "") == "/remote-control")
+    agy = "C:/Users/u/AppData/Local/agy/bin/agy.exe"
+    check("remote: agy is switched on, never toggled",
+          providers.remote_control_command("gemini", "X", agy)
+          == "/remote-control on")
+    check("remote: the standalone gemini CLI has no such command",
+          providers.remote_control_command("gemini", "X", "gemini.cmd")
+          == "")
+    check("remote: Codex and Grok have no per-session command",
+          providers.remote_control_command("openai", "X") == ""
+          and providers.remote_control_command("grok", "X") == "")
+
+    QApplication.instance() or QApplication([])
+
+    def pump(ms):
+        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+
+    def card_for(kind, name, program=""):
+        spec = build_spec(kind, name, cwd=SCRATCH_CWD)
+        if program:
+            spec.program = program
+        agent = TerminalAgent(spec)
+        card = TerminalCard(agent)
+        card.resize(900, 300); card.show(); pump(40)
+        return agent, card
+
+    def offered(card):
+        ht = card.header_tools
+        ht._set_open(True); pump(10)
+        on = not card.btn_remote.isHidden()
+        ht._set_open(False)
+        return on
+
+    for kind, program, want in ((AgentKind.OPENAI, "", False),
+                                (AgentKind.GROK, "", False),
+                                (AgentKind.GEMINI, agy, True),
+                                (AgentKind.GEMINI, "gemini.cmd", False)):
+        agent, card = card_for(kind, "R", program)
+        check(f"remote: offered on a {kind.value} card ({program}) is {want}",
+              offered(card) is want)
+        card.detach(); card.close(); agent.deleteLater()
+
+    agent, card = card_for(AgentKind.CLAUDE, "Agent 8")
+    typed = []
+    state = {"running": False, "ready": True, "box_free": True}
+    agent.is_running = lambda: state["running"]
+    agent.prompt_ready = lambda: state["ready"]
+    agent.nudge = lambda text, *a, **k: typed.append(text) or True
+    # Claude's box must be recognized AND empty: a draft, a permission
+    # dialog or a menu all read as not free
+    card.terminal.prompt_box_free = lambda: state["box_free"]
+    check("remote: offered on a Claude card", offered(card))
+
+    ht = card.header_tools
+    ht._set_open(True); pump(10)
+    check("remote: off while the agent is stopped, saying why",
+          not card.btn_remote.isEnabled()
+          and "Start the agent" in card.btn_remote.toolTip(),
+          card.btn_remote.toolTip())
+    card._on_remote_control_clicked()
+    check("remote: a stopped agent gets nothing typed", typed == [])
+    ht._set_open(False)
+
+    state["running"] = True
+    state["box_free"] = False
+    ht._set_open(True); pump(10)
+    check("remote: off while a dialog or a draft holds the prompt",
+          not card.btn_remote.isEnabled()
+          and "question" in card.btn_remote.toolTip())
+    card._on_remote_control_clicked()
+    check("remote: nothing typed into a dialog", typed == [])
+
+    state["box_free"] = True
+    card._on_prompt_ready(True); pump(10)
+    check("remote: the open tray turns it on when the prompt frees up",
+          card.btn_remote.isEnabled())
+    check("remote: on at a free prompt, naming where and what it types",
+          card.btn_remote.isEnabled()
+          and "claude.ai/code" in card.btn_remote.toolTip()
+          and "/remote-control Agent 8" in card.btn_remote.toolTip(),
+          card.btn_remote.toolTip())
+    card.btn_remote.click(); pump(10)
+    check("remote: the click types the command through nudge",
+          typed == ["/remote-control Agent 8"], typed)
+    ht._set_open(False)
+
+    card.detach(); card.close()
+    agent.deleteLater()
+
+
 def test_restart_resets_the_agent_to_its_launch_defaults():
     """Restart reads like closing the card and opening a new agent of the same
     kind. The permission mode the user shifted into (which the manager writes

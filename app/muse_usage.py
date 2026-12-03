@@ -1,0 +1,192 @@
+"""Read the signed-in Muse Code (Meta) account's subscription allowance.
+
+Muse prints it itself: ``muse usage --json`` (muse 1.4.25) asks Meta for the
+allowance with Muse's own login and runs no model turn. AI Hive runs the real
+``muse-bin-<version>.exe`` (providers.resolve_muse) with no window, never the
+``muse.cmd`` launcher, whose PowerShell would also start Muse's self-update.
+It never reads or writes Muse's credentials. A failed read is data, not an
+exception, so the pill can say what happened without touching an agent.
+
+THE SHAPE (verified, muse 1.4.25)::
+
+    {"schemaVersion": 1,
+     "allowance": {"tier": "Muse Code Everyday Usage",
+                   "window": {"usedPercent": 8, "resetsAtMs": ...},
+                   "weekly": {"usedPercent": 2, "resetsAtMs": ...},
+                   "asOfMs": ..., "source": "mint"},
+     "reason": null, "hint": null}
+
+``allowance`` is null with a ``reason`` (e.g. ``server_sent_no_usage``)
+before the account has used anything in a new window. That one reads as 0%
+of the rolling window with no reset time, since nothing has been used. ``window`` is the short
+rolling window; muse does not say how long it is, so the pill gives it no
+length label. ``weekly`` is the 7-day one.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+from dataclasses import dataclass
+from datetime import datetime
+
+from .claude_usage import format_countdown, format_countdown_dh, pct_text
+
+
+@dataclass(frozen=True)
+class MuseLimit:
+    """One allowance window of the signed-in Muse account."""
+
+    percent: float
+    resets_at: float | None
+    kind: str           # "window" | "weekly"
+
+    def window_labels(self) -> tuple[str, str]:
+        """Compact pill prefix and period name for the tracker menu."""
+        if self.kind == "weekly":
+            return "7d", "weekly"
+        return "", ""
+
+
+@dataclass(frozen=True)
+class MuseUsage:
+    limit: MuseLimit | None = None
+    fetched_at: float = 0.0
+    plan: str = ""
+    error: str = ""
+    secondary_limit: MuseLimit | None = None
+
+    @property
+    def limits(self) -> tuple[MuseLimit, ...]:
+        return tuple(limit for limit in (self.limit, self.secondary_limit)
+                     if limit is not None)
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.limits) and not self.error
+
+
+def auth_path() -> str:
+    """Muse's login file (never read or written by AI Hive; its presence
+    only says whether there is a login to ask with). The launcher's rule:
+    MUSE_AUTH_PATH, else <XDG_CONFIG_HOME or ~/.config>/muse/auth.json."""
+    configured = os.environ.get("MUSE_AUTH_PATH", "").strip()
+    if configured:
+        return os.path.expanduser(configured)
+    config = (os.environ.get("XDG_CONFIG_HOME", "").strip()
+              or os.path.join(os.path.expanduser("~"), ".config"))
+    return os.path.join(config, "muse", "auth.json")
+
+
+def _number(value) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _parse_window(window, kind: str) -> MuseLimit | None:
+    if not isinstance(window, dict) or not _number(window.get("usedPercent")):
+        return None
+    reset = window.get("resetsAtMs")
+    resets_at = float(reset) / 1000.0 if _number(reset) and reset > 0 else None
+    if resets_at is not None:
+        try:
+            datetime.fromtimestamp(resets_at)
+        except (OverflowError, OSError, ValueError):
+            resets_at = None    # unrepresentable: the number still stands
+    percent = max(0.0, min(100.0, float(window["usedPercent"])))
+    return MuseLimit(percent=percent, resets_at=resets_at, kind=kind)
+
+
+# muse's `reason` when the account has used nothing yet in the new window
+NO_USAGE_YET = "server_sent_no_usage"
+
+
+def parse_usage(payload, now: float | None = None) -> MuseUsage:
+    """Read the tier and both windows from `muse usage --json`."""
+    now = time.time() if now is None else now
+    if not isinstance(payload, dict):
+        return MuseUsage(fetched_at=now, error="no-limits")
+    allowance = payload.get("allowance")
+    if not isinstance(allowance, dict):
+        reason = payload.get("reason")
+        if reason == NO_USAGE_YET:
+            # a healthy account that has used nothing in this window: a
+            # number (0%), not a failed read the pill would call unreadable
+            return MuseUsage(limit=MuseLimit(percent=0.0, resets_at=None,
+                                             kind="window"),
+                             fetched_at=now)
+        return MuseUsage(fetched_at=now, error=(
+            str(reason) if isinstance(reason, str) and reason
+            else "no-limits"))
+    primary = _parse_window(allowance.get("window"), "window")
+    weekly = _parse_window(allowance.get("weekly"), "weekly")
+    tier = allowance.get("tier")
+    return MuseUsage(limit=primary, secondary_limit=weekly, fetched_at=now,
+                     plan=tier if isinstance(tier, str) else "",
+                     error="" if primary or weekly else "no-limits")
+
+
+def _run_usage(exe: str, timeout: float) -> str:
+    """stdout of `muse usage --json`, "" when it failed. CREATE_NO_WINDOW:
+    the poll must never flash a console over the desktop."""
+    import subprocess
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW",
+                                          0x08000000)
+    res = subprocess.run([exe, "usage", "--json"], capture_output=True,
+                         text=True, encoding="utf-8", errors="replace",
+                         stdin=subprocess.DEVNULL, timeout=timeout, **kwargs)
+    return res.stdout if res.returncode == 0 else ""
+
+
+def fetch(timeout: float = 15.0) -> MuseUsage:
+    """Read the Muse allowance now (about a second). Never raises."""
+    from . import providers
+    now = time.time()
+    if not os.path.isfile(auth_path()):
+        return MuseUsage(fetched_at=now, error="no-auth")
+    exe = providers.resolve_muse()
+    # only the real binary: muse.cmd would run the launcher, and with it
+    # Muse's self-update, on every poll
+    if (not os.path.basename(exe).lower().startswith("muse-bin-")
+            or not os.path.isfile(exe)):
+        return MuseUsage(fetched_at=now, error="no-auth")
+    try:
+        out = _run_usage(exe, timeout)
+    except Exception as exc:  # noqa: BLE001 - a failed read is data
+        return MuseUsage(fetched_at=now, error=type(exc).__name__.lower())
+    try:
+        payload = json.loads(out) if out.strip() else None
+    except ValueError:
+        payload = None
+    if payload is None:
+        return MuseUsage(fetched_at=now, error="unreadable")
+    return parse_usage(payload, now)
+
+
+def format_limit(limit: MuseLimit, now: float | None = None,
+                 left: bool = False) -> str:
+    now = time.time() if now is None else now
+    head = ("limit reached" if limit.percent >= 100.0
+            else f"Muse {pct_text(limit.percent, left)}")
+    short, _ = limit.window_labels()
+    if short:
+        head = f"{short} {head}"
+    if limit.resets_at is None:
+        return head
+    until_reset = limit.resets_at - now
+    if until_reset <= 0:
+        return f"{head}, resets now"
+    try:
+        reset = datetime.fromtimestamp(limit.resets_at)
+    except (OverflowError, OSError, ValueError):
+        return head
+    if until_reset >= 86400:
+        return (f"{head}, resets in {format_countdown_dh(until_reset)}"
+                f" on {reset:%d %b at %H:%M}")
+    return f"{head}, resets in {format_countdown(until_reset)} at {reset:%H:%M}"

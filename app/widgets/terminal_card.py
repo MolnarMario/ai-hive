@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
                                QPlainTextEdit, QSizePolicy, QToolButton,
                                QToolTip, QVBoxLayout, QWidget)
 
-from .. import scheduled_send, transcripts, ui_theme
+from .. import providers, scheduled_send, transcripts, ui_theme
 from ..ansi_parser import AnsiSgrParser, CharStyle
 from ..process_worker import AI_KINDS, describe_pid
 from ..terminal_agent import (ANSWER_TEXT, BUSY_IDLE_MS, FOCUS_REPORTS,
@@ -544,7 +544,7 @@ class _ToolsTray(QFrame):
 
 class _HeaderTools(QWidget):
     """The card's action buttons (restart, the lane actions,
-    scheduled send, A- / A+ / maximize), collapsed to a narrow "⋯"
+    scheduled send, remote control, A- / A+ / maximize), collapsed to a narrow "⋯"
     strip until the pointer is over them.
 
     Laid out permanently they would cost ~300px of every header, and that
@@ -809,8 +809,8 @@ class TerminalCard(QFrame):
     # the lane chip's and the action tray's lane actions: agent id, "open" |
     # "refresh" (app/lanes.py) | "integrator" | "adopt" (Restart in own lane)
     # | "join" (Restart in another agent's lane)
-    # | "ship" (the integrator's Ship finished lanes) | "close_merged" (its
-    # Close merged agents)
+    # | "ship" (the integrator's Ship finished lanes) | "auto_ship" (its
+    # Auto-ship...) | "close_merged" (its Close merged agents)
     laneActionRequested = Signal(str, str)
 
     def __init__(self, agent: TerminalAgent, parent=None):
@@ -832,8 +832,9 @@ class TerminalCard(QFrame):
         self._lane_view = None
         # MainWindow's view of this agent's lane roles, asked when the action
         # tray or a menu opens or the lane chip repaints: callable(agent) ->
-        # dict with "integrator" (bool), "role", "adopt", "join", "ship" and
-        # "close_merged" ((label, enabled, tooltip) or absent).
+        # dict with "integrator" and "auto_ship_on" (bool), "role", "adopt",
+        # "join", "ship", "auto_ship" and "close_merged" ((label, enabled,
+        # tooltip) or absent).
         # Set by WorkspacePage; None when nothing provides it.
         self.integration_info = None
         self._task_full = ""    # untruncated current-task (the label elides it)
@@ -1178,6 +1179,11 @@ class TerminalCard(QFrame):
         self.btn_sched = tool("⏱", "CardScheduleSend",
                               "Send a message on a countdown",
                               self.header_tools)
+        # hands this session to the provider's own app or website
+        # (providers.REMOTE_CONTROL_COMMANDS); offered only where the CLI
+        # has a per-session command, its tooltip set as the tray opens
+        self.btn_remote = tool("⇄", "CardRemoteControl", "Remote control",
+                               self.header_tools)
         self.btn_font_dec = tool("A−", "CardFontDec", "Smaller font (Ctrl+-)",
                                  self.header_tools)
         self.btn_font_inc = tool("A+", "CardFontInc", "Larger font (Ctrl+=)",
@@ -1189,7 +1195,8 @@ class TerminalCard(QFrame):
         self.btn_max.setToolTip("Maximize (focus this agent)")
         self.btn_max.setCursor(Qt.CursorShape.PointingHandCursor)
         for _b in (self.btn_stop, self.btn_restart, self.btn_adopt,
-                   self.btn_join, self.btn_integrator, self.btn_reviewers, self.btn_sched, self.btn_font_dec, self.btn_font_inc,
+                   self.btn_join, self.btn_integrator, self.btn_reviewers, self.btn_sched, self.btn_remote,
+                   self.btn_font_dec, self.btn_font_inc,
                    self.btn_max):
             if _b is not None:
                 self.header_tools.add(_b)
@@ -1198,6 +1205,8 @@ class TerminalCard(QFrame):
         self.header_tools.withhold(self.btn_integrator, True)
         self.header_tools.withhold(self.btn_reviewers, True)
         self.header_tools.withhold(self.btn_sched, not self.is_pty)
+        self.header_tools.withhold(self.btn_remote,
+                                   not self.agent.remote_control_command())
         hl.addWidget(self.header_tools)
         # the usage chip sits between the collapsed tools and the close button,
         # so the strip that reveals them is the space to the chip's LEFT. The
@@ -1308,6 +1317,7 @@ class TerminalCard(QFrame):
             lambda: self.laneActionRequested.emit(self.agent.id, "reviewers"))
         self.btn_sched.clicked.connect(
             lambda: self.scheduleRequested.emit(self.agent.id, ""))
+        self.btn_remote.clicked.connect(self._on_remote_control_clicked)
         self.btn_max.clicked.connect(lambda: self.maximizeRequested.emit(self))
         self.btn_close.clicked.connect(self._on_close_clicked)
         self.btn_font_dec.clicked.connect(lambda: self._font_delta(-1))
@@ -1396,6 +1406,47 @@ class TerminalCard(QFrame):
                 label, enabled, tip = offer
                 btn.setEnabled(bool(enabled))
                 btn.setToolTip(f"{label}\n\n{tip}" if tip else label)
+        command = self.agent.remote_control_command()
+        if command:
+            why = self._remote_control_blocker()
+            where = providers.REMOTE_CONTROL_WHERE.get(
+                self.agent.spec.provider, "another device")
+            tip = (f"Remote control: continue this agent from {where}"
+                   f"\nTypes {command} into the agent")
+            self.btn_remote.setEnabled(not why)
+            self.btn_remote.setToolTip(f"{tip}\n\n{why}" if why else tip)
+
+    def _remote_control_blocker(self) -> str:
+        """Why the remote-control command can't be typed right now, or ""."""
+        agent = self.agent
+        if not agent.is_running() or agent.is_asleep():
+            return "Start the agent first (type in its terminal)."
+        if not agent.prompt_ready():
+            return "Wait for the agent's prompt to appear."
+        if agent.submit_in_flight() or agent.typed_text_left():
+            return "A message is still being sent."
+        # Claude's box must be recognizably on screen and empty: a
+        # permission dialog or menu would take the Enter as its answer.
+        # Other CLIs' boxes aren't recognized, so only a draft counts there.
+        if agent.spec.provider == "claude":
+            if not self.terminal.prompt_box_free():
+                return ("Answer the agent's question, or send or clear the "
+                        "text in its input box, first.")
+        elif self.terminal.input_box_has_text():
+            # typed after a draft, the command would join it as one message
+            return "Send or clear the text in the input box first."
+        return ""
+
+    def _on_remote_control_clicked(self) -> None:
+        why = self._remote_control_blocker()
+        if not why and not self.agent.start_remote_control():
+            why = "The agent did not take the command. Try again."
+        if why:
+            QToolTip.showText(self.btn_remote.mapToGlobal(
+                self.btn_remote.rect().bottomLeft()), why, self.btn_remote)
+        # The keyboard is NOT moved to the terminal: a key typed before the
+        # command's Enter goes out would be submitted as part of it. The CLI
+        # shows its link or QR code in the card either way.
 
     def _begin_reorder_drag(self) -> None:
         """Start a drag the WorkspacePage turns into a card reorder. Carries the
@@ -1725,8 +1776,13 @@ class TerminalCard(QFrame):
             self.lane_mark.hide()
             return
         view = self._lane_view
-        integrator = bool(self._integration().get("integrator"))
+        info = self._integration()
+        integrator = bool(info.get("integrator"))
         parts = ["integrator"] if integrator else []
+        # auto-ship armed (app/auto_ship.py): it may type into this agent
+        # while the user is away, so the chip says so
+        if integrator and info.get("auto_ship_on"):
+            parts.append("auto")
         if view is not None:
             if view.ahead:
                 parts.append(f"↑{view.ahead}")
@@ -1740,10 +1796,15 @@ class TerminalCard(QFrame):
         self.lane_mark.setText(" ".join(parts))
         self.lane_mark.set_icon_name("merge" if integrator else "lanes")
         tip = self._lane_tooltip(lane, view)
-        offer = self._integration().get("reviewers")
+        offer = info.get("reviewers")
         if offer:
             tip = f"{offer[0]}\n" + tip
-        if integrator:
+        if integrator and info.get("auto_ship_on"):
+            what = (info.get("auto_ship") or ("",))[0].rstrip("…")
+            tip = ("This agent is the workspace's integrator. Auto-ship is "
+                   "on: it ships on its own once the lanes you picked are "
+                   f"marked \"Task done\". {what}.\n\n" + tip)
+        elif integrator:
             tip = ("This agent is the workspace's integrator: when you ask "
                    "it to, it ships the lanes whose agent committed \"Task "
                    "done\".\n\n" + tip)
@@ -1827,7 +1888,8 @@ class TerminalCard(QFrame):
         # this agent only on that click (MainWindow._ship_lanes), and
         # closing the agents whose work is merged (_close_merged_agents)
         info = self._integration()
-        offers = [(info[key], key) for key in ("ship", "close_merged")
+        offers = [(info[key], key)
+                  for key in ("ship", "auto_ship", "close_merged")
                   if info.get(key)]
         for (label, enabled, tip), key in offers:
             act = QAction(label, menu)
@@ -1992,6 +2054,8 @@ class TerminalCard(QFrame):
             elif provider == "grok":
                 tip += ("\nFollows /model and the auto-approve toggle in "
                         "this terminal")
+            elif provider == "muse":
+                tip += "\nFollows the model used in Muse turns"
             else:
                 tip += "\nFollows /model, /effort and Shift+Tab in this terminal"
             self.model_label.setToolTip(tip)
@@ -2426,6 +2490,14 @@ class TerminalCard(QFrame):
     def _on_prompt_ready(self, ready: bool) -> None:
         if ready:
             self._end_boot_veil()
+        if self.header_tools.is_open():
+            # Remote control waits on the prompt box, and the frame that
+            # draws it arrives just after this signal: look a turn later
+            QTimer.singleShot(0, self, self._refresh_if_open)
+
+    def _refresh_if_open(self) -> None:
+        if self.header_tools.is_open():
+            self._refresh_actions()
 
     def _on_start_coming(self, _coming: bool) -> None:
         """The agent's held start became a wait (loader up) or ended without a

@@ -745,6 +745,17 @@ def main() -> int:
         # opt in to the plan-usage readout here, not in the factory: the smoke
         # suite shares create_main_window and must never hit the network
         window.start_usage_polling()
+        # ...and to Muse's own self-update, which its launcher does on every
+        # `muse` (at most hourly) and the muse-bin a card launches directly
+        # does not. Once per AI Hive launch, like the CLI gate above and
+        # under the same Options switch, and never in the suite: it updates
+        # a real CLI.
+        if ui.get("auto_update", False):
+            try:
+                from app import providers as _providers
+                _providers.start_muse_update()
+            except Exception:  # noqa: BLE001 - never worth a crash
+                pass
         # ...and to the Updates panel being able to ACT. Same opt-in rule again:
         # this one installs software and rewrites the user's own
         # ~/.claude/settings.json, so the runner is armed here and nowhere else.

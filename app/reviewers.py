@@ -37,6 +37,16 @@ prompt, not the /code-review skill: under -p the skill reports its
 findings in a UI tool and prints only a summary (measured, claude
 2.1.332).
 
+A reviewer that ran out of usage leaves a note beside the agent's
+reviewers file (<uid>.limit.json, write_limit_state): the base it
+reviewed and each limited reviewer's output. AI Hive reads it once a
+minute (app/review_limits.py) and, with Resume on limit reset on, types
+the same review command back into that agent once the limit has reset.
+Every run starts by removing the note, so a retry in flight or a review
+the user reran by hand is never nudged again. A failure that is not a
+limit (not installed, not signed in) leaves no note: waiting would not
+fix it.
+
 Stdlib-only and import-free at the top, like session_hook: the
 `aihive-review` shim runs this file as a script, and it must start fast.
 """
@@ -49,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 REVIEW_COMMAND = "aihive-review"
 # the agent's reviewers file (write_file), set per agent by the manager.
@@ -62,6 +73,28 @@ REVIEWERS_ENV = "AIHIVE_REVIEWERS"
 PROGRAMS_ENV = "AIHIVE_REVIEW_PROGRAMS"
 REVIEWERS_DIRNAME = "reviewers"     # <folder>/reviewers/<uid>.json
 FILE_VERSION = 1
+# <folder>/reviewers/<uid>.limit.json: a review stopped by a usage limit
+LIMIT_SUFFIX = ".limit.json"
+LIMIT_VERSION = 1
+# how much of a limited reviewer's output the note keeps (its reset time
+# is in the last lines)
+LIMIT_TEXT_CHARS = 2000
+# A reviewer's output that says it ran out of usage. Codex: "You've hit
+# your usage limit. ... try again at 3:42 PM." Claude -p: "You've hit your
+# session limit \xb7 resets 5pm (Europe/Budapest)", "You're out of usage
+# credits", or the older "Claude AI usage limit reached|<epoch>". Only a
+# failed reviewer's output is searched, and only a line that STARTS with
+# the error at its first column (after "ERROR:" or a status mark), as both
+# CLIs print it: a review's output carries the
+# diff and the commands it ran, and a repository that holds these words
+# (this one does) must not turn a crash into a wait.
+LIMIT_RE = re.compile(
+    r"^(?:(?:error|warning)\s*:\s*|[\u25a0\u26a0\u2717]\s*)?"
+    r"(?:claude\s+ai\s+)?"
+    r"(?:you['\u2019]ve\s+hit\s+your\b[^\n]{0,40}?\blimit"
+    r"|you['\u2019]re\s+out\s+of\s+usage\s+credits"
+    r"|usage\s+limit\s+(?:reached|exceeded)"
+    r"|(?:5|five)-hour\s+limit\s+reached)", re.I | re.M)
 
 # Who can review. Gemini (agy) and Grok have headless modes too, but no
 # read-only review AI Hive has verified, so they are not offered.
@@ -307,6 +340,84 @@ def read_file(path: str) -> tuple:
     return rs, labels, ""
 
 
+# ------------------------------------------------- the usage-limit note ---
+
+def limit_state_path(reviewers_path: str) -> str:
+    """The usage-limit note beside an agent's reviewers file, or ""."""
+    if not reviewers_path or not reviewers_path.endswith(".json"):
+        return ""
+    return reviewers_path[:-len(".json")] + LIMIT_SUFFIX
+
+
+def hit_limit(text: str) -> bool:
+    """Whether a failed reviewer's output says it ran out of usage."""
+    return bool(LIMIT_RE.search(text or ""))
+
+
+def limit_excerpt(text: str) -> str:
+    """The limit error lines of a reviewer's output, each with the line
+    after it (a wrapped reset time): all the note keeps, so a clock in the
+    diff the reviewer printed can't pass for the reset."""
+    lines = (text or "").splitlines()
+    keep = []
+    for i, line in enumerate(lines):
+        if LIMIT_RE.search(line):
+            keep.extend(lines[i:i + 2])
+    return "\n".join(keep)[-LIMIT_TEXT_CHARS:]
+
+
+def write_limit_state(path: str, base: str, limited: list,
+                      now: float | None = None,
+                      started: float | None = None,
+                      chain: int = 1) -> bool:
+    """Leave the note for AI Hive: `limited` is [(reviewer, label, output)]
+    for each reviewer the limit stopped. `started` is when the reviewers
+    started: a bare reset clock was printed between then and `now`, and
+    is read against it. False when it could not be written (the agent's
+    sandbox may not reach AI Hive's folder), which only means no
+    automatic retry."""
+    if not path:
+        return False
+    now = time.time() if now is None else now
+    data = {"version": LIMIT_VERSION, "base": base, "at": now,
+            "started": now if started is None else started,
+            # 1 for a review a limit stopped first; one more for each run
+            # that met the limit again while a note was still there
+            "chain": chain,
+            "reviewers": [{"provider": r["provider"], "model": r["model"],
+                           "effort": r["effort"], "label": name,
+                           "text": limit_excerpt(text)}
+                          for r, name, text in limited]}
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def _limit_chain(path: str) -> int:
+    """The chain count of the note a run starts with, 0 for none."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            n = json.load(f).get("chain", 1)
+    except (OSError, ValueError, AttributeError):
+        return 0
+    return n if isinstance(n, int) and 0 < n < 1000 else 1
+
+
+def clear_limit_state(path: str) -> None:
+    """Remove the note: this run replaces whatever it said."""
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 # -------------------------------------------------------------- shims ---
 
 def write_shims(bin_dir: str, python_exe: str = "") -> bool:
@@ -476,6 +587,10 @@ def main(args=None) -> int:
         return 1
     # the file's paths are the newest; the launch's fill any gap
     programs = {**_env_programs(), **labels.pop("programs", {})}
+    # this run answers whatever an earlier one left: no nudge while it runs
+    limit_path = limit_state_path(path)
+    chain = _limit_chain(limit_path) + 1
+    clear_limit_state(limit_path)
 
     def name(r):
         return labels.get((r["provider"], r["model"], r["effort"])) or label(r)
@@ -485,6 +600,7 @@ def main(args=None) -> int:
           + (". They run at once and each prints its findings below."
              if len(rs) > 1 else "."), flush=True)
     results, threads, procs = [], [], []
+    started = time.time()
     for r in rs:
         out = {"code": None, "text": ""}
         program = _program(r["provider"], programs)
@@ -510,14 +626,35 @@ def main(args=None) -> int:
         print(f"\n{REVIEW_COMMAND}: interrupted; every reviewer was "
               f"stopped and no review counts.", flush=True)
         return 130
-    failed = []
+    failed, limited = [], []
     for i, (r, out) in enumerate(results, 1):
         print(f"\n===== Reviewer {i} of {len(rs)}: {name(r)} "
               f"(exit {out['code']}) =====", flush=True)
         print(out["text"].rstrip(), flush=True)
         if out["code"] != 0:
             failed.append(name(r))
+            if hit_limit(out["text"]):
+                limited.append((r, name(r), out["text"]))
     print()
+    # only when a limit is all that stopped the review: a reviewer that is
+    # not installed fails the retry too, so the user has to act anyway
+    if failed and len(limited) == len(failed):
+        if write_limit_state(limit_path, base, limited, started=started,
+                             chain=chain):
+            print(f"{REVIEW_COMMAND}: {', '.join(failed)} ran out of usage, "
+                  f"so no review ran to the end. Do not count this review "
+                  f"as done and do not flag your work finished. Stop here "
+                  f"and tell the user. If AI Hive's Resume on limit reset "
+                  f"is on, AI Hive asks you to run {prompt_command(base)} "
+                  f"again once the limit has reset.")
+        else:
+            print(f"{REVIEW_COMMAND}: {', '.join(failed)} ran out of usage, "
+                  f"so no review ran to the end, and AI Hive could not be "
+                  f"told to run it again (its folder could not be written "
+                  f"from here). Do not count this review as done: tell the "
+                  f"user, and run {prompt_command(base)} again once the "
+                  f"limit has reset.")
+        return 1
     if failed:
         print(f"{REVIEW_COMMAND}: these reviewers did not finish: "
               f"{', '.join(failed)}. Their output is above (out of usage, "

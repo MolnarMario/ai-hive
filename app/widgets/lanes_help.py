@@ -38,7 +38,8 @@ _ROWS = (
      "a last line of just Task done. "
      "Nothing ships "
      "until you ask the integrator, or pick Ship finished lanes on its "
-     "lane chip."),
+     "lane chip, or turn on Auto-ship there to have it ship once every "
+     "lane, or the lanes you picked, is done."),
     ("Reviewers",
      "Who reviews: GPT-6.2-Sol at high effort unless you pick others. "
      "Reviewers beside the Lanes toggle sets them for the workspace's "

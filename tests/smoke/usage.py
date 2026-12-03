@@ -589,7 +589,8 @@ def test_usage_trackers_preference():
     check("usage-trackers: one checkable entry per known readout",
           all(a.isCheckable() for a in acts)
           and [a.text() for a in acts]
-          == [*USAGE_TRACKER_LABELS.values(), "Codex usage", "Grok usage"])
+          == [*USAGE_TRACKER_LABELS.values(), "Codex usage", "Grok usage",
+              "Muse usage"])
     check("usage-trackers: the entries start checked",
           all(a.isChecked() for a in acts))
 
@@ -636,6 +637,7 @@ def test_usage_trackers_preference():
            and not bar.usage_weekly_badge.isVisible())[-1])
     win._on_usage_tracker_toggled("codex_five_hour", False)
     win._on_usage_tracker_toggled("grok_primary", False)
+    win._on_usage_tracker_toggled("muse_primary", False)
     check("usage-trackers: the menu now shows every readout unchecked",
           not any(a.isChecked() for a in bar.build_tracker_menu().actions()))
 
@@ -2227,6 +2229,67 @@ def test_grok_usage_reads_plan_allowance():
             app.processEvents()
 
 
+def test_grok_expired_signin_names_the_fix():
+    """An expired Grok token is renewed only by a running Grok, never by AI
+    Hive, so a click re-reads the same expired file. The pill used to say
+    "unreadable, click to refresh" and the click seemed to do nothing
+    (reported live). It must name the fix, and keep re-reading the file on
+    the 2 s local recheck so the number lands as soon as an agent renews it.
+    """
+    from PySide6.QtWidgets import QApplication
+    from app import grok_usage as gk
+    from app import usage_poll as up
+    from app.widgets.grok_usage_badge import GrokUsageBadge
+
+    QApplication.instance() or QApplication([])
+    clock = [time.time()]
+    pill = GrokUsageBadge()
+    pill.mark_loading()
+    src = up.UsageSource(name="grok", fetch=lambda: None,
+                         agent_providers=("grok",), tracker_keys=("grok",))
+    poller = up.UsagePoller(src, pills=lambda: [pill], active=lambda: False,
+                            wanted=lambda: True, clock=lambda: clock[0])
+    poller._running = True              # as start() leaves it, minus the fetch
+
+    poller.deliver(gk.GrokUsage(error="expired"))
+    check("grok expired: at launch the pill keeps checking",
+          pill._loading and pill._text == "Grok usage, checking...", pill._text)
+    check("grok expired: ...and its tooltip says a Grok agent renews it",
+          "expired" in pill.toolTip() and "Grok agent" in pill.toolTip(),
+          pill.toolTip())
+    check("grok expired: the file is re-read in 2 s, not a cadence",
+          round(poller.next_poll_at() - clock[0])
+          == up.LOCAL_RECHECK_MS // 1000)
+
+    poller._fail.at -= up.STARTUP_PATIENCE_S   # no agent renewed it for 3 min
+    poller.deliver(gk.GrokUsage(error="expired"))
+    check("grok expired: the pill names the fix, not a click",
+          pill._text == "Grok sign-in expired, start a Grok agent to renew",
+          pill._text)
+    check("grok expired: ...its tooltip explains why a click cannot fix it",
+          "Only Grok itself renews" in pill.toolTip()
+          and "sign in again" in pill.toolTip(), pill.toolTip())
+    check("grok expired: the 2 s recheck keeps going past startup",
+          round(poller.next_poll_at() - clock[0])
+          == up.LOCAL_RECHECK_MS // 1000)
+
+    poller.deliver(gk.GrokUsage(error="http 500"))
+    check("grok expired: any other failure still offers the click",
+          pill._text == "Grok usage unreadable, click to refresh", pill._text)
+
+    poller.deliver(gk.GrokUsage(limit=gk.GrokLimit(12.0, clock[0] + 3600,
+                                                   "weekly"),
+                                fetched_at=clock[0]))
+    check("grok expired: a renewed token's reading replaces the pill",
+          pill._text.startswith("7d Grok 12% used"), pill._text)
+
+    poller.deliver(gk.GrokUsage(error="expired"))
+    check("grok expired: expiring after a reading keeps the number and the "
+          "tooltip names the fix",
+          pill._text.startswith("7d Grok 12% used")
+          and "Start any Grok agent" in pill.toolTip(), pill.toolTip())
+
+
 def test_usage_pills_show_left():
     """The Options switch "Show usage left" flips every usage pill from
     "21% used" to "79% left", and the ring with it. The red warning still
@@ -2323,5 +2386,176 @@ def test_usage_pills_show_left():
     check("usage-left: a session that predates the feature defaults it off",
           not win2._usage_left
           and not win2.top_bar.usage_badge._show_left)
+    win2.close()
+    app.processEvents()
+
+
+def test_usage_pills_compact():
+    """Options > "Compact usage pills" turns every usage pill into a short
+    capsule: the percent inside the ring, the window and the countdown
+    beside it, the provider told by colour alone (so even a loading or
+    can't-read capsule keeps its provider's ink). The tooltip keeps the full
+    line. A persisted UI preference, default off."""
+    import pathlib
+    import tempfile
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtGui import QColor
+    from app import claude_usage as cu, codex_usage as xu, ui_theme
+    from app.session_store import SessionStore
+    from app.widgets.ornaments import Palette, PlanUsageBadge
+    from app.widgets.codex_usage_badge import CodexUsageBadge
+    from app.widgets.grok_usage_badge import GrokUsageBadge
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    now = _time.time()
+    climit = cu.Limit("five_hour", "Session (5h)", "5h", 34.0, now + 18 * 60 + 30)
+
+    b = PlanUsageBadge(window="five_hour")
+    b.set_usage(cu.Usage(limits=(climit,), fetched_at=now))
+    full_w, full_text = b.width(), b._text
+    b.set_compact(True)
+    check("usage-compact: the line is window + countdown, percent in the ring",
+          b._text == "5h 18m" and b._c_num == "34"
+          and (b._c_label, b._c_value) == ("5h", "18m"), (b._text, b._c_num))
+    check("usage-compact: the pill is far narrower than the sentence",
+          b.width() * 2 < full_w, (b.width(), full_w))
+    check("usage-compact: the width is still the one formula over the text",
+          b.width() == b._measure_width(b._text), (b.width(),
+                                                    b._measure_width(b._text)))
+    check("usage-compact: the tooltip keeps the full wording",
+          "34% used" in b.toolTip() and "resets in" in b.toolTip(),
+          b.toolTip())
+    b.set_show_left(True)
+    check("usage-compact: Show usage left flips the ring's number",
+          b._c_num == "66" and b._text == "5h 18m", (b._c_num, b._text))
+    b.set_show_left(False)
+    repainted = []
+    orig_update = b.update
+    b.update = lambda *a: repainted.append(1)
+    b.set_usage(cu.Usage(limits=(cu.Limit("five_hour", "Session (5h)", "5h",
+                                          35.0, climit.resets_at),),
+                         fetched_at=now))
+    b.update = orig_update
+    check("usage-compact: a percent move under an unchanged line repaints",
+          b._c_num == "35" and b._text == "5h 18m" and repainted,
+          (b._c_num, b._text, repainted))
+    check("usage-compact: the X sits inside the right cap",
+          b.close_btn.x() + b._CLOSE_W <= b.width() - b._C_PAD_R + 1
+          and b.close_btn.x() > 0, (b.close_btn.x(), b.width()))
+    b.set_compact(False)
+    check("usage-compact: switching back restores the sentence and its width",
+          b._text.startswith("5h Claude 35% used, resets in ")
+          and b.width() == b._measure_width(b._text)
+          and b.width() >= full_w - 2, (b._text, b.width(), full_w))
+
+    week = PlanUsageBadge(window="weekly")
+    week.set_compact(True)
+    week.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
+                                             100.0, now + 86400 * 2 + 3700),),
+                            fetched_at=now))
+    check("usage-compact: a long countdown drops its minutes, a spent "
+          "window reads 100 in a red ring",
+          week._text == "7d 2d1h" and week._c_num == "100"
+          and week._color().name() == QColor(Palette.RED).name(),
+          (week._text, week._c_num))
+    near = PlanUsageBadge(window="weekly")
+    near.set_compact(True)
+    near.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
+                                             99.8, now + 86400 * 2 + 3700),),
+                            fetched_at=now))
+    used_num = near._c_num
+    near.set_show_left(True)
+    check("usage-compact: 99.8% is not rounded onto a spent window",
+          used_num == "99" and near._c_num == "1", (used_num, near._c_num))
+    near.set_show_left(False)
+    near.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
+                                             84.9, now + 86400 * 2 + 3700),),
+                            fetched_at=now))
+    hits = []
+    near.update = lambda *a: hits.append(1)
+    near.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
+                                             85.1, now + 86400 * 2 + 3700),),
+                            fetched_at=now))
+    del near.update
+    check("usage-compact: crossing into red under the same number repaints",
+          near._c_num == "85" and hits, (near._c_num, hits))
+    soon = PlanUsageBadge(window="weekly")
+    soon.set_compact(True)
+    soon.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
+                                             10.0, now + 3 * 3600 + 600),),
+                            fetched_at=now))
+    check("usage-compact: under ten hours the minutes come back",
+          soon._text == "7d 3h09m" or soon._text == "7d 3h10m", soon._text)
+
+    loading = PlanUsageBadge(window="weekly")
+    loading.set_compact(True)
+    loading.mark_loading()
+    ink = ui_theme.usage_pill_ink("claude")
+    check("usage-compact: loading names its window and keeps the Claude ink",
+          loading._text == "7d …" and loading._c_num == ""
+          and (not ink or loading._color().name() == QColor(ink).name()),
+          (loading._text, loading._color().name(), ink))
+    gpt = CodexUsageBadge()
+    gpt.set_compact(True)
+    gpt.mark_unreadable("boom")
+    grok = GrokUsageBadge(secondary=True)
+    grok.set_compact(True)
+    grok.mark_loading()
+    check("usage-compact: a pill with no window names its provider",
+          gpt._text == "GPT" and grok._text == "Grok …",
+          (gpt._text, grok._text))
+    from app import muse_usage as mu
+    from app.widgets.muse_usage_badge import MuseUsageBadge
+    muse = MuseUsageBadge()
+    muse.set_compact(True)
+    muse.set_usage(mu.MuseUsage(limit=mu.MuseLimit(
+        percent=8.0, resets_at=now + 80 * 60, kind="window"), fetched_at=now))
+    check("usage-compact: Muse's rolling window, which has no length "
+          "label, still names its provider",
+          muse._text.startswith("Muse 1h") and muse._c_num == "8",
+          muse._text)
+    gpt.set_usage(xu.CodexUsage(limit=xu.CodexLimit(51.0, now + 86 * 60,
+                                                    5 * 3600),
+                                fetched_at=now))
+    check("usage-compact: a GPT reading uses its window label",
+          gpt._text.startswith("5h 1h2") and gpt._c_num == "51", gpt._text)
+    full = PlanUsageBadge(window="five_hour")
+    full.mark_loading()
+    check("usage-compact: the full pill still greys while loading",
+          full._color().name() == QColor(Palette.TEXT_DIM).name())
+    for w in (b, week, near, soon, loading, gpt, grok, full):
+        w.grab()      # paints both modes' code paths without raising
+        w.deleteLater()
+
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="ai-hive-usage-compact-"))
+    store = SessionStore(path=tmp / "s.json")
+    win = create_main_window(store)
+    bar = win.top_bar
+    check("usage-compact: the switch defaults to off",
+          not win._usage_compact and not bar.usage_compact_btn.isChecked()
+          and not any(p._compact for p in bar._usage_pills.values()))
+    emitted = []
+    bar.usageCompactToggled.connect(emitted.append)
+    win._save_timer.stop()
+    bar.usage_compact_btn.click()
+    check("usage-compact: a click emits True, compacts every pill and saves",
+          emitted == [True] and win._usage_compact
+          and all(p._compact for p in bar._usage_pills.values())
+          and win._save_timer.isActive(), emitted)
+    check("usage-compact: the preference is persisted under ui",
+          win._session_payload()["ui"].get("usage_compact") is True)
+    win._save_session()
+    win.close()
+    app.processEvents()
+    win2 = create_main_window(store)
+    check("usage-compact: a reopened window restores the switch and the pills",
+          win2._usage_compact and win2.top_bar.usage_compact_btn.isChecked()
+          and all(p._compact for p in win2.top_bar._usage_pills.values()))
+    win2._restore_ui_state({"ui": {}})
+    check("usage-compact: a session that predates the feature defaults it off",
+          not win2._usage_compact
+          and not win2.top_bar.usage_badge._compact)
     win2.close()
     app.processEvents()

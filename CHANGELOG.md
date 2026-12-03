@@ -8,6 +8,27 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.71.0
+
+- Muse Code by Meta is now an agent you can pick in New Agent. Its cards
+  reopen the same conversation after a restart, show its first prompt and
+  model in the header, and its usage gets a pill in the top bar.
+- Options > Compact usage pills shrinks each usage pill to its percent,
+  window and countdown, for a small screen.
+- An expired Grok sign-in now says so on the Grok pill and tells you to
+  start a Grok agent to renew it, instead of asking for a click that
+  couldn't help.
+- Auto-ship on the integrator's lane chip: turn it on, hand out tasks and
+  walk away. Once every lane is done, or just the lanes you picked, and
+  stays done for a minute, the integrator is asked to ship them. It is
+  off until you turn it on.
+- A review stopped by a reviewer's usage limit now runs again by itself
+  once that limit resets (with Resume on limit reset on).
+- Remote control in a Claude or Gemini card's menu hands that
+  conversation to your phone or browser while the card keeps running.
+- The workspace header has a button that opens a Windows Terminal in the
+  workspace folder, and a + New Agent button.
+
 ## 0.70.0
 
 - New Agent now starts Claude on Opus 5.5 at High effort instead of the

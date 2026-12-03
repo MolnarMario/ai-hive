@@ -5934,6 +5934,471 @@ def test_ship_lanes_from_integrator_chip():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_auto_ship_plan():
+    """auto_ship.plan, the pure half of auto-ship: what it waits for in
+    each mode, what it leaves out, and that a flagged commit it already
+    asked about holds the next ship until it lands."""
+    from app import auto_ship, lanes
+
+    def lane(uid, done="", ahead=0, dirty=(), working=False, view=True,
+             exists=True, head="", error=""):
+        root = f"C:/lanes/{uid}"
+        v = (lanes.LaneView(uid=uid, branch=f"hive/{uid}", root=root,
+                            ahead=ahead, dirty=list(dirty), done=done,
+                            exists=exists, head=head or done, error=error)
+             if view else None)
+        return auto_ship.Lane(uids=(uid,), name=uid.upper(), root=root,
+                              view=v, working=working)
+
+    every = auto_ship.clean({"on": True})
+    check("auto-ship: off by default, and off plans nothing",
+          not auto_ship.is_on(auto_ship.clean(None))
+          and not auto_ship.plan([lane("a", done="1" * 40)],
+                                 auto_ship.clean(None)).ready)
+    check("auto-ship: a pick with nobody in it is off",
+          not auto_ship.is_on(auto_ship.clean(
+              {"on": True, "all": False, "uids": []})))
+    check("auto-ship: junk in a saved setting is dropped",
+          auto_ship.clean({"on": "yes", "uids": [3, "", "u1", "u1"],
+                           "sent": [["k"], ["k", "s"], 5]})
+          == {"on": False, "all": True, "uids": ["u1"],
+              "sent": [["k", "s"]]})
+    check("auto-ship: a scope that is not a bool loads off",
+          not auto_ship.is_on(auto_ship.clean(
+              {"on": True, "all": "false", "uids": ["u1"]})))
+    check("auto-ship: a saved setting of the wrong shape loads off, never "
+          "raises", auto_ship.clean({"on": True, "uids": 1, "sent": True})
+          == {"on": True, "all": True, "uids": [], "sent": []})
+    a, b, idle = (lane("a", done="1" * 40, ahead=2),
+                  lane("b", ahead=1), lane("c"))
+    p = auto_ship.plan([a, b, idle], every)
+    check("auto-ship: every lane waits for a lane with work that is not "
+          "done", not p.ready and p.waiting == ["B is not done yet"],
+          p.waiting)
+    b = lane("b", done="2" * 40, ahead=1)
+    p = auto_ship.plan([a, b, idle], every)
+    check("auto-ship: ...and leaves out a lane with no work, no commits "
+          "and an idle agent", p.ready
+          and [ln.name for ln in p.ship] == ["A", "B"], p.waiting)
+    p = auto_ship.plan([a, b, lane("c", working=True)], every)
+    check("auto-ship: an agent at work without a commit yet still holds "
+          "it", not p.ready and "C is not done yet" in p.waiting, p.waiting)
+    p = auto_ship.plan([a, lane("b", done="2" * 40, working=True)], every)
+    check("auto-ship: a done lane whose agent is still working holds it",
+          not p.ready and p.waiting == ["B is still working"], p.waiting)
+    p = auto_ship.plan([a, lane("b", view=False)], every)
+    check("auto-ship: a lane not read yet holds it", not p.ready, p.waiting)
+    p = auto_ship.plan([a, lane("b", done="2" * 40, exists=False)], every)
+    check("auto-ship: a missing lane folder holds it", not p.ready,
+          p.waiting)
+    p = auto_ship.plan([a, lane("b", exists=False)], every)
+    check("auto-ship: ...even one that reads as empty", not p.ready,
+          p.waiting)
+    p = auto_ship.plan([a, lane("b", error="git failed")], every)
+    check("auto-ship: a lane git could not read holds it", not p.ready,
+          p.waiting)
+    p = auto_ship.plan([a, lane("b", done="2" * 40, ahead=2,
+                                head="3" * 40)], every)
+    check("auto-ship: commits after a lane's Task done hold it",
+          not p.ready and any("after its" in w for w in p.waiting),
+          p.waiting)
+    check("auto-ship: nothing at all to ship is not ready",
+          not auto_ship.plan([idle], every).ready)
+
+    picked = auto_ship.clean({"on": True, "all": False, "uids": ["b"]})
+    p = auto_ship.plan([lane("a", ahead=3), b], picked)
+    check("auto-ship: picked lanes ship without waiting for the others",
+          p.ready and [ln.name for ln in p.ship] == ["B"], p.waiting)
+    p = auto_ship.plan([lane("a", done="1" * 40), lane("b", ahead=1)],
+                       picked)
+    check("auto-ship: ...and a done lane that was not picked ships nothing",
+          not p.ready and p.waiting == ["B is not done yet"], p.waiting)
+
+    sent = dict(every, sent=[[a.key, a.view.done]])
+    p = auto_ship.plan([a, b], sent)
+    check("auto-ship: a flagged commit already sent holds the ship until "
+          "it lands", not p.ready and any("not in the base yet" in w
+                                          for w in p.waiting), p.waiting)
+    check("auto-ship: a sent flag the lane still shows is kept",
+          auto_ship.prune_sent(sent, [a, b]) == sent["sent"])
+    check("auto-ship: a lane not read yet keeps its sent flag",
+          auto_ship.prune_sent(sent, [lane("a", view=False)])
+          == sent["sent"])
+    check("auto-ship: a missing folder or failed read keeps it too",
+          auto_ship.prune_sent(sent, [lane("a", exists=False)])
+          == sent["sent"]
+          and auto_ship.prune_sent(sent, [lane("a", error="x")])
+          == sent["sent"])
+    check("auto-ship: a landed or replaced flag, or a closed lane, is "
+          "forgotten",
+          auto_ship.prune_sent(sent, [lane("a", ahead=0)]) == []
+          and auto_ship.prune_sent(sent, [lane("a", done="9" * 40)]) == []
+          and auto_ship.prune_sent(sent, [b]) == [])
+    names = {"a": "Agent 3", "b": "Agent 4"}
+    check("auto-ship: the menu says what it waits for",
+          auto_ship.describe(None, names) == "off"
+          and auto_ship.describe(every, names) == "every lane"
+          and auto_ship.describe(auto_ship.clean(
+              {"on": True, "all": False, "uids": ["a", "b"]}), names)
+          == "Agent 3, Agent 4")
+
+
+def test_auto_ship_from_integrator_chip():
+    """The integrator chip's Auto-ship: the user's Ship finished lanes,
+    given ahead of time. It waits SETTLE_S after the last flag, then for a
+    lane read that began after the wait, never clears a draft, asks once
+    per flagged commit, ships only the picked lanes when the user picked,
+    and goes off with the integrator role."""
+    from PySide6.QtWidgets import QApplication
+    from app import auto_ship, lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.workspace_manager import WorkspaceManager
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-autoship-"))
+    work = _make_repo(tmp)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    made = []
+
+    def laned(name, uid):
+        lane = _lane_for(work, name, uid)
+        made.append(lane)
+        spec = build_spec(AgentKind.CLAUDE, name, cwd=lane["root"], pty=True)
+        spec.uid = uid
+        spec.lane = lane
+        return win.manager.add_terminal(ws.id, spec, autostart=False)
+
+    def menu_item(agent, prefix):
+        menu = win._pages[ws.id].card_for(agent.id)._lane_menu()
+        return next((act for act in menu.actions()
+                     if act.text().startswith(prefix)), None)
+
+    with _stub_starts():
+        a = laned("Agent A", "a0700a" + "0" * 26)
+        b = laned("Agent B", "a0700b" + "0" * 26)
+        i = laned("Integrator", "a070ee" + "0" * 26)
+        app.processEvents()
+        # the lane service's own polls would put the real, unflagged lanes
+        # back between the steps below
+        win.lane_service.blockSignals(True)
+        delivered, audit, told = [], [], []
+        i.nudge = lambda text: (delivered.append(text), True)[1]
+        win._store_audit = audit.append
+        win._lane_message = lambda title, text: told.append(text)
+        state = {"is_running": True, "prompt_ready": True,
+                 "is_busy": False, "is_waiting": False}
+        for attr in state:
+            setattr(i, attr, lambda k=attr: state[k])
+        a_busy = [False]
+        a.is_busy = lambda: a_busy[0]
+        answer = [None]
+        asked = []
+        win._ask_auto_ship = lambda name, cfg, rows: (
+            asked.append([(n, st) for _u, n, st in rows]), answer[0])[1]
+
+        def views(da="", db="", read=None):
+            read = time.time() if read is None else read
+            return {a.spec.uid: lanes.LaneView(
+                uid=a.spec.uid, branch=a.spec.lane["branch"],
+                root=a.spec.lane["root"], ahead=1, done=da, read_at=read),
+                b.spec.uid: lanes.LaneView(
+                uid=b.spec.uid, branch=b.spec.lane["branch"],
+                root=b.spec.lane["root"], ahead=1, done=db, read_at=read)}
+
+        def wait_out():
+            # the settle wait, passed without sleeping a minute
+            entry = win._auto_ship_pending[ws.id]
+            entry["since"] -= auto_ship.SETTLE_S
+            entry["wall"] -= auto_ship.SETTLE_S
+
+        check("auto-ship: no integrator, no Auto-ship item",
+              menu_item(i, "Auto-ship") is None)
+        win._toggle_integrator(ws.id, i)
+        check("auto-ship: a lane agent's chip has no Auto-ship item",
+              menu_item(a, "Auto-ship") is None)
+        act = menu_item(i, "Auto-ship")
+        check("auto-ship: the integrator's chip offers it, off",
+              act is not None and act.isEnabled()
+              and act.text() == "Auto-ship (off)…", act and act.text())
+        win._on_lanes_changed(ws.id, views(da="1" * 40))
+        answer[0] = None
+        act.trigger()
+        check("auto-ship: the dialog lists the other lanes with their state",
+              asked == [[("Agent A", "done"), ("Agent B", "not done")]],
+              asked)
+        check("auto-ship: Cancel changes nothing",
+              not auto_ship.is_on(ws.auto_ship))
+        answer[0] = {"on": True, "all": True, "uids": []}
+        menu_item(i, "Auto-ship").trigger()
+        icard = win._pages[ws.id].card_for(i.id)
+        check("auto-ship: turned on for every lane, the chip says auto",
+              auto_ship.is_on(ws.auto_ship) and ws.auto_ship["all"]
+              and icard.lane_mark.text().startswith("integrator auto")
+              and menu_item(i, "Auto-ship").text()
+              == "Auto-ship (every lane)…"
+              and "Auto-ship is on" in icard.lane_mark.toolTip(),
+              (ws.auto_ship, icard.lane_mark.text()))
+        check("auto-ship: setting it is audited",
+              any(ln.startswith("AUTOSHIP-SET") for ln in audit), audit)
+        check("auto-ship: its timer runs while it is on",
+              win._auto_ship_timer.isActive())
+
+        win._on_lanes_changed(ws.id, views(da="1" * 40))
+        check("auto-ship: one lane still working ships nothing",
+              delivered == [] and ws.id not in win._auto_ship_pending)
+        win._on_lanes_changed(ws.id, views(da="1" * 40, db="2" * 40))
+        check("auto-ship: every lane done starts the wait, nothing typed",
+              delivered == [] and ws.id in win._auto_ship_pending
+              and any(ln.startswith("AUTOSHIP-SETTLE") for ln in audit),
+              audit[-2:])
+        win._check_auto_ship(ws.id)
+        check("auto-ship: ...and nothing goes in before the wait is over",
+              delivered == [])
+        wait_out()
+        poked = []
+        real_poke = win.lane_service.poke
+        win.lane_service.poke = lambda: poked.append(1)
+        win._check_auto_ship(ws.id)
+        check("auto-ship: after the wait it reads the lanes again first",
+              delivered == [] and poked == [1], (delivered, poked))
+        a_busy[0] = True
+        win._on_lanes_changed(ws.id, views(da="1" * 40, db="2" * 40))
+        check("auto-ship: a done agent that went back to work resets it",
+              delivered == [] and ws.id not in win._auto_ship_pending,
+              delivered)
+        a_busy[0] = False
+        a.turn_pending = lambda: True
+        win._on_lanes_changed(ws.id, views(da="1" * 40, db="2" * 40))
+        check("auto-ship: a quiet turn still open counts as working",
+              ws.id not in win._auto_ship_pending)
+        del a.turn_pending
+        win._on_lanes_changed(ws.id, views(da="1" * 40, db="2" * 40))
+        wait_out()
+        state["is_busy"] = True
+        win._on_lanes_changed(ws.id, views(da="1" * 40, db="2" * 40))
+        check("auto-ship: a busy integrator is waited for",
+              delivered == [] and any(ln.startswith("AUTOSHIP-WAIT")
+                                      for ln in audit), audit[-1:])
+        state["is_busy"] = False
+        i.turn_pending = lambda: True
+        win._check_auto_ship(ws.id)
+        check("auto-ship: an integrator turn still open is waited for",
+              delivered == [])
+        del i.turn_pending
+        term = icard.terminal
+        keyed = []
+        term.keyInput.connect(keyed.append)
+        term.feed("\x1b[2J\x1b[H❯\xa0half a thought")
+        win._check_auto_ship(ws.id)
+        check("auto-ship: text in the integrator's box is waited out, "
+              "never Backspaced", delivered == [] and keyed == [],
+              (delivered, keyed))
+        term.feed("\r\x1b[2K❯\xa0")
+        win._check_auto_ship(ws.id)
+        check("auto-ship: the wait over, a fresh read and a free integrator: "
+              "one request naming both lanes",
+              len(delivered) == 1 and a.spec.lane["branch"] in delivered[0]
+              and b.spec.lane["branch"] in delivered[0]
+              and "auto-ship" in delivered[0] and "\n" not in delivered[0]
+              and keyed == [], delivered)
+        check("auto-ship: the ask is audited",
+              any(ln.startswith("AUTOSHIP-ASK") for ln in audit)
+              and any(ln.startswith("LANE-SHIP ") and "auto=1" in ln
+                      for ln in audit), audit[-3:])
+        check("auto-ship: every lane stays on after a ship",
+              auto_ship.is_on(ws.auto_ship) and len(ws.auto_ship["sent"]) == 2,
+              ws.auto_ship)
+        delivered.clear()
+        win._on_lanes_changed(ws.id, views(da="1" * 40, db="2" * 40))
+        wait_out() if ws.id in win._auto_ship_pending else None
+        win._check_auto_ship(ws.id)
+        check("auto-ship: the same flagged commits are never asked about "
+              "twice", delivered == [], delivered)
+        win.lane_service.poke = real_poke
+
+        # picked lanes: B only, A's newer flag waits for the user
+        answer[0] = {"on": True, "all": False, "uids": [b.spec.uid]}
+        menu_item(i, "Auto-ship").trigger()
+        check("auto-ship: picked lanes show by name",
+              menu_item(i, "Auto-ship").text() == "Auto-ship (Agent B)…",
+              menu_item(i, "Auto-ship").text())
+        check("auto-ship: changing the setting keeps what was sent",
+              len(ws.auto_ship["sent"]) == 2, ws.auto_ship)
+        win._on_lanes_changed(ws.id, views(da="3" * 40, db="4" * 40))
+        wait_out()
+        win._on_lanes_changed(ws.id, views(da="3" * 40, db="4" * 40))
+        check("auto-ship: a picked lane ships alone",
+              len(delivered) == 1 and b.spec.lane["branch"] in delivered[0]
+              and a.spec.lane["branch"] not in delivered[0], delivered)
+        check("auto-ship: ...leaves the pick, and an empty pick is off",
+              not auto_ship.is_on(ws.auto_ship)
+              and "auto" not in icard.lane_mark.text().split(),
+              (ws.auto_ship, icard.lane_mark.text()))
+        check("auto-ship: nothing armed, the timer stops",
+              not win._auto_ship_timer.isActive())
+
+        # a click on Ship finished lanes counts as asked, too, and takes a
+        # picked lane out of the pick
+        answer[0] = {"on": True, "all": False,
+                     "uids": [a.spec.uid, b.spec.uid]}
+        menu_item(i, "Auto-ship").trigger()
+        win._on_lanes_changed(ws.id, views(da="3" * 40))
+        delivered.clear()
+        win._confirm_ship = lambda agent, done: True
+        win._ship_lanes(ws.id, i)
+        check("auto-ship: a ship by click is remembered as sent",
+              len(delivered) == 1
+              and [auto_ship.lane_key(a.spec.lane["root"]), "3" * 40]
+              in ws.auto_ship["sent"], ws.auto_ship)
+        check("auto-ship: ...and a picked lane it shipped leaves the pick",
+              ws.auto_ship["uids"] == [b.spec.uid] and ws.auto_ship["on"],
+              ws.auto_ship)
+
+        # an auto-ship waiting for a woken integrator goes unsent once the
+        # user changes the setting
+        from PySide6.QtCore import QTimer as _QTimer
+        win._ship_waking[i.spec.uid] = {
+            "ws_id": ws.id, "agent": i, "sid": i.spec.session_id,
+            "done": [], "only": frozenset({b.spec.uid}),
+            "woke_at": time.time(), "deadline": time.monotonic() + 60,
+            "timer": _QTimer(win),
+            "auto_gen": win._auto_ship_gen.get(ws.id, 0)}
+        answer[0] = {"on": False, "all": True, "uids": []}
+        menu_item(i, "Auto-ship").trigger()
+        win._ship_wake_tick(i.spec.uid)
+        check("auto-ship: turning it off cancels a request waiting for the "
+              "integrator to wake", i.spec.uid not in win._ship_waking
+              and told and "changed auto-ship" in told[-1], told[-1:])
+        told.clear()
+        # ...and one whose lanes stopped being ready while it woke goes
+        # unsent, quietly: the next look starts the wait again
+        a_busy[0] = True
+        sent_before = len(delivered)
+        win._ship_waking[i.spec.uid] = {
+            "ws_id": ws.id, "agent": i, "sid": i.spec.session_id,
+            "done": [], "only": frozenset({a.spec.uid}),
+            "woke_at": time.time(), "deadline": time.monotonic() + 60,
+            "timer": _QTimer(win),
+            "auto_gen": win._auto_ship_gen.get(ws.id, 0),
+            "auto_sig": ((auto_ship.lane_key(a.spec.lane["root"]),
+                          "3" * 40),),
+            "auto_sent": [], "auto_all": False, "auto_uids": [a.spec.uid]}
+        win._ship_wake_tick(i.spec.uid)
+        a_busy[0] = False
+        check("auto-ship: a lane back at work while the integrator woke "
+              "drops the request", i.spec.uid not in win._ship_waking
+              and len(delivered) == sent_before and told == []
+              and any(ln.startswith("AUTOSHIP-DROP") for ln in audit),
+              audit[-1:])
+        check("auto-ship: ...and puts the setting back, unsent",
+              ws.auto_ship["on"] and ws.auto_ship["uids"] == [a.spec.uid]
+              and ws.auto_ship["sent"] == [], ws.auto_ship)
+        # the integrator role toggled while it woke (which disarms auto-ship
+        # without the dialog): the wake never puts the old setting back
+        win._ship_waking[i.spec.uid] = {
+            "ws_id": ws.id, "agent": i, "sid": i.spec.session_id,
+            "done": [], "only": frozenset({a.spec.uid}),
+            "woke_at": time.time(), "deadline": time.monotonic() + 60,
+            "timer": _QTimer(win),
+            "auto_gen": win._auto_ship_gen.get(ws.id, 0),
+            "auto_sig": ((auto_ship.lane_key(a.spec.lane["root"]),
+                          "3" * 40),),
+            "auto_sent": [], "auto_all": False, "auto_uids": [a.spec.uid],
+            "auto_cfg": auto_ship.scope_of(ws.auto_ship)}
+        win.manager.set_integrator(ws.id, "")
+        win.manager.set_integrator(ws.id, i.id)
+        a_busy[0] = True
+        win._ship_wake_tick(i.spec.uid)
+        a_busy[0] = False
+        check("auto-ship: a role change while the integrator woke drops the "
+              "request and leaves auto-ship off",
+              i.spec.uid not in win._ship_waking
+              and not auto_ship.is_on(ws.auto_ship)
+              and told and "turned off" in told[-1], (ws.auto_ship, told[-1:]))
+        told.clear()
+        # an asleep integrator whose child is still stopping can't be woken
+        # yet: auto-ship waits, rather than record an ask it can't make
+        answer[0] = {"on": True, "all": True, "uids": []}
+        menu_item(i, "Auto-ship").trigger()
+        sent_now = list(ws.auto_ship["sent"])
+        sent_count = len(delivered)
+        i.is_asleep = lambda: True
+        win.lane_service.poke = lambda: None
+        win._on_lanes_changed(ws.id, views(da="5" * 40, db="6" * 40))
+        wait_out()
+        win._on_lanes_changed(ws.id, views(da="5" * 40, db="6" * 40))
+        check("auto-ship: an integrator still going to sleep is waited for",
+              len(delivered) == sent_count and told == []
+              and ws.auto_ship["sent"] == sent_now
+              and any("going to sleep" in ln for ln in audit), audit[-1:])
+        del i.is_asleep
+        win.lane_service.poke = real_poke
+        win._auto_ship_pending.pop(ws.id, None)
+
+        # persisted with the workspace, restored only with its integrator
+        answer[0] = {"on": True, "all": False, "uids": [a.spec.uid]}
+        menu_item(i, "Auto-ship").trigger()
+        saved = win.manager.to_session_dict()
+        wd = next(w for w in saved["workspaces"] if w["id"] == ws.id)
+        check("auto-ship: saved with the workspace",
+              wd["auto_ship"]["on"] and wd["auto_ship"]["uids"]
+              == [a.spec.uid], wd.get("auto_ship"))
+        mgr = WorkspaceManager()
+        ws2 = type(ws)(id="w2", name="x", project_path=str(work))
+        mgr._restore_auto_ship(ws2, wd)
+        check("auto-ship: a workspace restored without its integrator "
+              "loads it off", not auto_ship.is_on(ws2.auto_ship))
+        saved_lane = dict(b.spec.lane)
+        answer[0] = {"on": True, "all": False, "uids": [b.spec.uid]}
+        menu_item(i, "Auto-ship").trigger()
+        win.manager.clear_agent_lane(ws.id, b.id)
+        check("auto-ship: a picked lane that failed to be created turns it "
+              "off", not auto_ship.is_on(ws.auto_ship), ws.auto_ship)
+        b.spec.lane = saved_lane
+        # every lane, with a box still ticked from before: no stale pick is
+        # kept, so a lane that fails to be created leaves it on
+        answer[0] = {"on": True, "all": True, "uids": [b.spec.uid]}
+        menu_item(i, "Auto-ship").trigger()
+        check("auto-ship: every-lane mode keeps no picks",
+              ws.auto_ship["all"] and ws.auto_ship["uids"] == [],
+              ws.auto_ship)
+        win.manager.clear_agent_lane(ws.id, b.id)
+        check("auto-ship: ...so a lane that fails to be created leaves "
+              "every-lane mode on", auto_ship.is_on(ws.auto_ship),
+              ws.auto_ship)
+        b.spec.lane = saved_lane
+        answer[0] = {"on": True, "all": False, "uids": [a.spec.uid]}
+        menu_item(i, "Auto-ship").trigger()
+        win._close_agent(ws.id, a.id)
+        check("auto-ship: a closed agent leaves the pick, and an empty pick "
+              "is off", not auto_ship.is_on(ws.auto_ship)
+              and ws.auto_ship["uids"] == [], ws.auto_ship)
+        answer[0] = {"on": True, "all": True, "uids": []}
+        menu_item(i, "Auto-ship").trigger()
+        win.manager.set_auto_ship(ws.id, {**ws.auto_ship,
+                                          "sent": [["k", "s"]]})
+        win._toggle_integrator(ws.id, i)
+        check("auto-ship: stopping the integrator role turns it off",
+              not auto_ship.is_on(ws.auto_ship), ws.auto_ship)
+        check("auto-ship: ...but keeps what was already asked for",
+              ws.auto_ship["sent"] == [["k", "s"]], ws.auto_ship)
+        check("auto-ship: no message box was raised", told == [], told)
+        win.lane_service.blockSignals(False)
+        for agent in list(ws.agents):
+            win._close_agent(ws.id, agent.id)
+        win.lane_ops.drain(60)
+    win.close()
+    app.processEvents()
+    for lane in made:
+        if os.path.isdir(lane["root"]):
+            _drop_lane_folder(lane["root"])
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_ship_wakes_only_the_asleep_integrator():
     """Shipping needs one agent awake, the integrator. Ship finished lanes
     on an asleep integrator resumes its conversation and types the request

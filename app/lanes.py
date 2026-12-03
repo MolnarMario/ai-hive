@@ -74,7 +74,9 @@ lane's newest commit whose message has a line saying just "Task done"
 (`DONE_GREP`): the agent's flag that its slice of work is finished. A flag
 that came in by merging another lane's branch is that lane's, not this
 one's (`_own_flag`). The
-lane chip shows it, and the integrator ships it when the user asks.
+lane chip shows it, and the integrator ships it when the user asks, or
+when the user's Auto-ship sees every lane it waits for done
+(app/auto_ship.py).
 The integrator merges that commit, not the head, so a flagged lane's chip
 takes its conflicts from the flagged commit (`_ship_overlaps`), while the
 agent's own notices keep following its head, where it works.

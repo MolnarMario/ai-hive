@@ -43,10 +43,11 @@ SHOTS.mkdir(parents=True, exist_ok=True)
 # away from the sandbox's ~/.codex that the fixtures write. CLAUDE_CONFIG_DIR
 # and GROK_HOME (transcripts.grok_home) likewise, and GROK_AUTH_PATH
 # (grok_usage.auth_path), which would hand the usage fetch the real token.
+# MUSE_AUTH_PATH and XDG_CONFIG_HOME (muse_usage.auth_path) the same way.
 # No other provider home variable is read by the app.
 _PROFILE_VARS = ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA",
                  "CLAUDE_CONFIG_DIR", "CODEX_HOME", "GROK_HOME", "GROK_AUTH_PATH",
-                 "TEMP", "TMP")
+                 "MUSE_AUTH_PATH", "XDG_CONFIG_HOME", "TEMP", "TMP")
 _REAL_PROFILE = {k: os.environ.get(k) for k in _PROFILE_VARS}
 REAL_TMP = Path(tempfile.gettempdir()).resolve()
 SANDBOX_HOME = Path(tempfile.mkdtemp(prefix="ai-hive-home-"))
@@ -65,7 +66,7 @@ _SANDBOX_PROFILE = {
     "APPDATA": str(SANDBOX_HOME / "AppData" / "Roaming"),
     "LOCALAPPDATA": str(SANDBOX_HOME / "AppData" / "Local"),
     "CLAUDE_CONFIG_DIR": None, "CODEX_HOME": None, "GROK_HOME": None,
-    "GROK_AUTH_PATH": None,
+    "GROK_AUTH_PATH": None, "MUSE_AUTH_PATH": None, "XDG_CONFIG_HOME": None,
     "TEMP": str(SANDBOX_HOME / "tmp"), "TMP": str(SANDBOX_HOME / "tmp"),
 }
 for _d in ("APPDATA", "LOCALAPPDATA", "TEMP"):
@@ -124,7 +125,10 @@ class real_profile:
 
 _REAL_AI_ALLOWED = False
 REAL_AI_LAUNCHES = []   # (test-visible) every blocked launch, for the report
-_AI_CLI_STEMS = {"claude", "codex", "agy", "gemini", "grok"}
+_AI_CLI_STEMS = {"claude", "codex", "agy", "gemini", "grok", "muse"}
+# Muse cards launch the versioned binary behind muse.cmd
+# (providers.resolve_muse), found on the real PATH even in the sandbox
+_AI_CLI_PREFIXES = ("muse-bin-",)
 
 
 def _guard_real_ai_launches():
@@ -139,7 +143,9 @@ def _guard_real_ai_launches():
         def start(self):
             argv = [self.spec.program] + list(self.spec.effective_args())[:3]
             stems = {Path(str(a)).stem.lower() for a in argv}
-            if not _REAL_AI_ALLOWED and stems & _AI_CLI_STEMS:
+            if not _REAL_AI_ALLOWED and (
+                    stems & _AI_CLI_STEMS
+                    or any(s.startswith(_AI_CLI_PREFIXES) for s in stems)):
                 REAL_AI_LAUNCHES.append(f"{self.spec.name}: {argv[0]}")
                 return
             return real_start(self)

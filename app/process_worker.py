@@ -65,16 +65,18 @@ class AgentKind(str, Enum):
     OPENAI = "openai"
     GEMINI = "gemini"
     GROK = "grok"
+    MUSE = "muse"
     CUSTOM = "custom"
 
 
 # AI-agent kinds map 1:1 onto a provider key in app/providers.py.
 AI_KINDS = {AgentKind.CLAUDE: "claude", AgentKind.OPENAI: "openai",
-            AgentKind.GEMINI: "gemini", AgentKind.GROK: "grok"}
+            AgentKind.GEMINI: "gemini", AgentKind.GROK: "grok",
+            AgentKind.MUSE: "muse"}
 
 # Kinds that only make sense inside a real pseudo-console (interactive TUIs).
 PTY_ONLY_KINDS = {AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI,
-                  AgentKind.GROK}
+                  AgentKind.GROK, AgentKind.MUSE}
 
 
 @dataclass
@@ -101,7 +103,7 @@ class AgentSpec:
     line_ending: str = "\r\n"
     pty: bool = False  # run inside a real pseudo-console (ConPTY) if True
     # AI-agent configuration (empty for shells/scripts)
-    provider: str = ""       # provider key: "claude"|"openai"|"gemini"|"grok"
+    provider: str = ""       # "claude"|"openai"|"gemini"|"grok"|"muse"
     model: str = ""          # "" = provider default
     effort: str = ""         # "" = provider default (Claude: low..max)
     # Claude startup permission mode (a Shift+Tab mode). "" = omit the flag =
@@ -288,6 +290,16 @@ class AgentSpec:
                 # this terminal's exact conversation instead of starting an
                 # empty one or relying on a folder-wide "most recent" choice.
                 args += ["resume", self.session_id]
+        elif self.provider == "muse":
+            # Meta Muse Code (verified muse 1.4.25): like Codex, muse picks
+            # its own session id (the TUI takes no --session-id), and the
+            # card pins it once muse has written the session
+            # (transcripts.latest_muse_state). `muse resume <id>` reopens
+            # that exact session; root options may sit before it. A card
+            # with no pin starts fresh rather than `resume --last`, the
+            # folder's newest session, which may be a folder-mate's.
+            if self.resume and self.session_id:
+                args += ["resume", self.session_id]
         return args
 
     def to_dict(self) -> dict:
@@ -351,7 +363,7 @@ def build_spec(kind: AgentKind, name: str, role: str = "", cwd: str = "",
     PSReadLine, etc.) because a pseudo-console makes them behave like a true
     terminal; the piped-stdin invocations are only used in line mode.
 
-    AI-agent kinds (Claude/OpenAI/Gemini/Grok) route through app.providers so
+    AI-agent kinds (Claude/OpenAI/Gemini/Grok/Muse) route through app.providers so
     the model/effort selections become real CLI flags.
     """
     # Coerce to the real enum, because a plain str gets this far in practice

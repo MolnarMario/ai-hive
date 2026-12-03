@@ -6,8 +6,8 @@
 
 <p align="center">
   <b>Every coding agent in one window.</b><br>
-  A Windows desktop app that runs Claude Code, Codex, Gemini, Grok and plain
-  shells side by side, tells you which agent needs you, keeps them from
+  A Windows desktop app that runs Claude Code, Codex, Gemini, Grok, Muse and
+  plain shells side by side, tells you which agent needs you, keeps them from
   overwriting each other's work, and brings every conversation back after a
   restart.
 </p>
@@ -34,7 +34,7 @@ switching projects never pauses anything.
 ### See every agent at once
 
 - **Real terminals in a grid.** Each card runs Claude Code, Codex, Gemini,
-  Grok, PowerShell, cmd, a Python script or any command you give it, in a
+  Grok, Muse, PowerShell, cmd, a Python script or any command you give it, in a
   real ConPTY console. Interactive TUIs, Ctrl+C, colors and mouse all work.
 - **A status light per project.** The sidebar badge pulses amber while an
   agent works, stays green when they are idle, turns red on a crash and grey
@@ -58,7 +58,9 @@ switching projects never pauses anything.
   Two agents in one folder never swap or overwrite each other's chats.
   Grok cards are pinned the same way (grok `--session-id` and
   `--resume <id>`), and their headers show Grok's title, model, effort,
-  auto-approve state and context use.
+  auto-approve state and context use. Muse cards pin the session Muse
+  opened in their folder and reopen it with `muse resume <id>`; their
+  headers show its first prompt and model.
 - **Everything that was running comes back.** Agents that were stopped come
   back showing their last screen, and start again on the first keypress.
 - **Saves are atomic, with a backup**, and the session file is never
@@ -84,18 +86,28 @@ switching projects never pauses anything.
   review, with no restart. When you decide there is
   enough to ship, one click asks the integrator agent to merge the finished
   lanes into one branch, run the tests, get a review, fix what it finds and
-  merge a single pull request. Nothing ships until you click.
+  merge a single pull request. Nothing ships until you click, or until
+  you turn on **Auto-ship** on the integrator's chip: hand out tasks, walk
+  away, and the integrator ships once every lane is done, or once just
+  the lanes you picked are, after a minute's wait and a second look.
 - **Agent/File Map.** A diagram of which agent read or edited which file.
 
 ### Keep working while you're away
 
 - **Usage pills** in the top bar for Claude's 5-hour and 7-day windows,
-  Gemini and Codex, with the reset time. They turn red at 85%.
+  Gemini, Codex, Grok and Muse, with the reset time. They turn red at 85%.
+  Options > Compact usage pills shrinks each one to its percent, window
+  and countdown, for a small screen.
 - **Auto-continue after a limit resets.** Agents cut off by a spent plan
   limit continue by themselves when the window reopens, and again at the
-  next launch if the PC was off.
+  next launch if the PC was off. A review stopped by a reviewer's usage
+  limit runs again by itself once that limit resets.
 - **Scheduled messages.** Type a prompt and press Ctrl+Shift+Enter to send
   it in 20 minutes, or at 03:30. Chain agents while you sleep.
+- **Remote control.** `⇄` in a Claude or Gemini card's `⋯` hands that
+  conversation to your phone or browser (the CLI's own `/remote-control`):
+  carry on from the Claude app or claude.ai/code while the card keeps
+  running here.
 - **Keep the PC awake** while AI Hive is open, and **sleep inactive agents**
   to free memory. A sleeping agent wakes into the same conversation.
 
@@ -112,6 +124,9 @@ switching projects never pauses anything.
 - **A file explorer and repo menu** per workspace: recent pull requests and
   commits, Connect to repo, and a one-click **Sync with GitHub** for every
   workspace.
+- **A terminal of your own.** The button beside the workspace path opens a
+  new Windows Terminal in that folder, for anything you want to run
+  yourself.
 
 ### Make it yours
 
@@ -145,6 +160,7 @@ Agent CLIs (install the ones you use; AI Hive marks any it can't find as
 | **OpenAI Codex CLI** | `codex` | `npm install -g @openai/codex` (needs Node.js: `winget install OpenJS.NodeJS.LTS`) | run `codex` once and log in |
 | **Gemini** via Google's Antigravity CLI | `agy` | `irm https://antigravity.google/cli/install.ps1 \| iex` | run `agy` once and sign in with Google |
 | **Grok** via the xAI CLI (Grok Build) | `grok` | `irm https://x.ai/cli/install.ps1 \| iex` | run `grok` once and log in (may need a paid xAI plan) |
+| **Muse Code** by Meta | `muse` | Meta's Muse Code installer for Windows (puts `muse.cmd` in `%LOCALAPPDATA%\Programs\muse`) | run `muse` once and log in; Muse agents have no lanes |
 
 Optional, for the lane workflow:
 
@@ -204,7 +220,7 @@ Install AI Hive (https://github.com/MolnarMario/ai-hive) on this Windows machine
    - Python 3.13: `py -3.13 --version` or `python --version`.
      If missing: `winget install Python.Python.3.13`.
    - Git 2.38 or newer: `git --version`. If missing or older: `winget install Git.Git`.
-   - At least one agent CLI: `claude --version`, `codex --version`, `agy --version`, `grok --version`.
+   - At least one agent CLI: `claude --version`, `codex --version`, `agy --version`, `grok --version`, `muse --version`.
      If none, ask me which ones I want, then install them in PowerShell:
      Claude Code `irm https://claude.ai/install.ps1 | iex`,
      Codex `npm install -g @openai/codex` (needs Node.js: `winget install OpenJS.NodeJS.LTS`),
@@ -230,7 +246,8 @@ Install AI Hive (https://github.com/MolnarMario/ai-hive) on this Windows machine
 1. **Add a workspace.** Click **+** in the sidebar (or Ctrl+Shift+N) and pick
    a project folder. You can also paste a GitHub URL to clone it, or type a
    path that doesn't exist yet to create it.
-2. **Add agents.** Press **Ctrl+T**, pick **Claude Code**, choose model,
+2. **Add agents.** Press **Ctrl+T** (or **+ New Agent** in the workspace
+   header), pick **Claude Code**, choose model,
    effort and mode, set **Count** to 3 and click Create. To pick up an older
    conversation instead, choose it in the **Conversation** list.
 3. **Give each one a task** by typing into its card. Watch the sidebar
@@ -322,7 +339,7 @@ its folder and `%APPDATA%\AIHive`. Add `.aihive/` to a project's
 | Symptom | Fix |
 |---|---|
 | Double-clicking does nothing, or "The project venv is missing" | Run step 3 of [Install](#install) in the AI Hive folder. |
-| "CLI not detected" in the New Agent dialog | Install that CLI, open a new terminal and check `claude --version` (or `codex`, `agy`, `grok`). AI Hive also looks in the usual install folders; if it still can't find it, restart AI Hive so it gets the new PATH. |
+| "CLI not detected" in the New Agent dialog | Install that CLI, open a new terminal and check `claude --version` (or `codex`, `agy`, `grok`, `muse`). AI Hive also looks in the usual install folders; if it still can't find it, restart AI Hive so it gets the new PATH. |
 | An agent opens and asks you to log in | Each CLI uses its own sign-in. Log in once in the card, or in a normal terminal. |
 | A second AI Hive won't open | Only one copy can run. Look for it in the taskbar, or in Task Manager as `pythonw.exe`. |
 | Claude can't use a newer model | Your Claude Code is out of date. Use **⬇ Updates** to switch to the self-updating install, or reinstall with the native installer. |
@@ -406,7 +423,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-5614 checks drive the real app headlessly with real child processes, in up
+5837 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
@@ -426,12 +443,13 @@ app/
   terminal_agent.py     one agent: worker, buffer, lifecycle
   pty_worker.py         ConPTY engine (full-terminal cards)
   process_worker.py     QProcess engine and Job Object (line consoles)
-  providers.py          Claude, Codex, Gemini, Grok: models, flags, detection
+  providers.py          Claude, Codex, Gemini, Grok, Muse: models, flags, detection
   session_store.py      atomic session persistence and the save audit
   coordination.py       the shared board and agent prompts
   lanes.py, lane_ops.py, lane_service.py   agent lanes
   mcp_server.py         the log_activity MCP server (stdlib only)
-  claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py
+  claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,
+  muse_usage.py
   usage_poll.py                            usage pills
   self_update.py        updating AI Hive from GitHub
   widgets/              the Qt UI

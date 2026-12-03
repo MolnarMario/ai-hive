@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
 from .. import __version__
+from .. import auto_ship
 from .. import chime
 from .. import custom_fonts
 from .. import claude_usage
@@ -37,6 +38,7 @@ from .. import limit_ledger
 from .. import providers
 from .. import repo_activity
 from .. import reviewers
+from .. import review_limits
 from .. import limit_banner
 from ..limit_banner import LIMIT_PROVIDERS, SEVEN_DAY_WINDOWS
 from .. import scheduled_send
@@ -46,8 +48,9 @@ from .. import transcripts
 from .. import ui_theme
 from .. import usage_poll
 from ..process_worker import (AI_KINDS, PTY_ONLY_KINDS, AgentKind, build_spec,
-                              setup_template, spec_from_template)
-from ..pty_worker import HAS_CONPTY
+                              enable_ctrl_c_for_children, setup_template,
+                              spec_from_template)
+from ..pty_worker import HAS_CONPTY, agent_environment
 from ..session_store import SessionStore
 from ..terminal_agent import AgentStatus
 from ..workspace_manager import (MAX_AGENTS_PER_WORKSPACE, Workspace,
@@ -127,6 +130,9 @@ USAGE_TICK_MS = 20000
 # A Codex, Gemini or Grok lane has no AI Hive hooks (overlap notices, the
 # Stop reminder): it gets its lane instructions and the review step
 # through coordination.codex_lane_text, gemini_lane_text or grok_lane_text.
+# Muse has no lanes: muse 1.4.25 takes no per-run instructions (no system
+# prompt flag, and `-c` refuses every instructions key), so a lane could
+# never tell it to review and flag `Task done`.
 LANE_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI,
               AgentKind.GROK)
 # The kinds Restart in own lane is offered on. Codex isn't, yet: its move
@@ -137,7 +143,7 @@ ADOPT_KINDS = (AgentKind.CLAUDE, AgentKind.GEMINI, AgentKind.GROK)
 
 # The usage readouts the top bar can show, and the order they sit in. PER PILL
 # rather than per provider: each window (Claude 5h/7d, Gemini 5h/7d, Grok's
-# reported allowance) is its own pill on the bar, so anything coarser would
+# reported allowance, Muse's rolling and weekly windows) is its own pill on the bar, so anything coarser would
 # leave the X on one of them closing another. Persisted per key under
 # ui.usage_trackers, so a user who runs only Claude (or only Gemini) is not
 # made to look at a readout that can never say anything.
@@ -145,11 +151,12 @@ ADOPT_KINDS = (AgentKind.CLAUDE, AgentKind.GEMINI, AgentKind.GROK)
 GEMINI_TRACKER_KEYS = ("gemini_five_hour", "gemini_weekly")
 CODEX_TRACKER_KEYS = ("codex_five_hour", "codex_secondary")
 GROK_TRACKER_KEYS = ("grok_primary", "grok_secondary")
+MUSE_TRACKER_KEYS = ("muse_primary", "muse_secondary")
 DYNAMIC_TRACKER_KEYS = (*GEMINI_TRACKER_KEYS, *CODEX_TRACKER_KEYS,
-                        *GROK_TRACKER_KEYS)
+                        *GROK_TRACKER_KEYS, *MUSE_TRACKER_KEYS)
 USAGE_TRACKER_KEYS = ("claude_five_hour", "claude_weekly",
                       *GEMINI_TRACKER_KEYS, *CODEX_TRACKER_KEYS,
-                      *GROK_TRACKER_KEYS)
+                      *GROK_TRACKER_KEYS, *MUSE_TRACKER_KEYS)
 # Before the first reading the second tracker has no menu entry and no X,
 # and still counts for polling. Switching the first off takes it along, or
 # the poller keeps running and a pill appears later. A saved session that
@@ -157,6 +164,7 @@ USAGE_TRACKER_KEYS = ("claude_five_hour", "claude_weekly",
 USAGE_TRACKER_FOLLOWS = (
     ("codex_five_hour", "codex_secondary"),
     ("grok_primary", "grok_secondary"),
+    ("muse_primary", "muse_secondary"),
 )
 USAGE_TRACKER_LABELS = {
     "claude_five_hour": "Claude 5 hour usage",
@@ -317,6 +325,7 @@ KIND_GROUPS = [
         ("OpenAI (Codex CLI)", AgentKind.OPENAI),
         ("Gemini CLI", AgentKind.GEMINI),
         ("Grok CLI", AgentKind.GROK),
+        ("Muse Code (Meta)", AgentKind.MUSE),
     ]),
     ("Shells", [
         ("PowerShell", AgentKind.POWERSHELL),
@@ -531,7 +540,7 @@ def usage_sources() -> tuple:
 
     The fetches are looked up at call time, so a test that swaps a module's
     `fetch` sees its stub used."""
-    from .. import gemini_usage
+    from .. import gemini_usage, muse_usage
     return (
         usage_poll.UsageSource(
             name="claude", fetch=lambda: claude_usage.fetch(),
@@ -550,6 +559,10 @@ def usage_sources() -> tuple:
             name="grok", fetch=lambda: grok_usage.fetch(),
             agent_providers=("grok",),
             tracker_keys=GROK_TRACKER_KEYS),
+        usage_poll.UsageSource(
+            name="muse", fetch=lambda: muse_usage.fetch(),
+            agent_providers=("muse",),
+            tracker_keys=MUSE_TRACKER_KEYS),
     )
 
 
@@ -578,7 +591,6 @@ class _FontComboBox(DropDownComboBox):
 
 
 class TopBar(QFrame):
-    addTerminalClicked = Signal()
     sidebarToggleClicked = Signal()
     globalFontDelta = Signal(int)
     themeChanged = Signal(str)   # theme id
@@ -602,6 +614,7 @@ class TopBar(QFrame):
     terminalScrollbackToggled = Signal(bool)
     taskbarBadgeToggled = Signal(bool)     # show/hide the taskbar count overlay
     usageLeftToggled = Signal(bool)        # usage pills say "% left", not "% used"
+    usageCompactToggled = Signal(bool)     # short usage pills, number in the ring
     replyStampsToggled = Signal(bool)      # date/time under each finished reply
     tooltipsToggled = Signal(bool)         # hover tooltips, app-wide
     boldWordStartsToggled = Signal(bool)   # first half of each word in bold
@@ -666,13 +679,6 @@ class TopBar(QFrame):
         self.app_update_btn.setMinimumWidth(self.APP_UPDATE_BTN_SIDE)
         self.app_update_btn.clicked.connect(self.appUpdateClicked)
         self.set_app_update_state()
-
-        self.add_terminal_btn = QToolButton(self)
-        self.add_terminal_btn.setObjectName("AddTerminalBtn")
-        self.add_terminal_btn.setText("+ Terminal")
-        self.add_terminal_btn.setToolTip("Add a terminal agent to this workspace")
-        self.add_terminal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.add_terminal_btn.clicked.connect(self.addTerminalClicked)
 
         def font_btn(text, tip, delta):
             b = QToolButton(self)
@@ -925,6 +931,9 @@ class TopBar(QFrame):
         from .grok_usage_badge import GrokUsageBadge
         self.grok_badge = GrokUsageBadge(self)
         self.grok_secondary_badge = GrokUsageBadge(self, secondary=True)
+        from .muse_usage_badge import MuseUsageBadge
+        self.muse_badge = MuseUsageBadge(self)
+        self.muse_secondary_badge = MuseUsageBadge(self, secondary=True)
 
         self._usage_pills = {
             "claude_five_hour": self.usage_badge,
@@ -935,6 +944,8 @@ class TopBar(QFrame):
             "codex_secondary": self.codex_secondary_badge,
             "grok_primary": self.grok_badge,
             "grok_secondary": self.grok_secondary_badge,
+            "muse_primary": self.muse_badge,
+            "muse_secondary": self.muse_secondary_badge,
         }
         self._trackers = dict(DEFAULT_USAGE_TRACKERS)
         # "Show usage left": every pill states what remains instead of what
@@ -944,6 +955,13 @@ class TopBar(QFrame):
         self.usage_left_btn = ToggleSwitch(self)
         self.usage_left_btn.clicked.connect(self._on_usage_left_clicked)
         self._refresh_usage_left_btn()
+        # "Compact usage pills": percent in the ring, window and countdown
+        # beside it, for a bar too narrow for the sentences. Default OFF.
+        self._usage_compact = False
+        self.usage_compact_label = toggle_label("")
+        self.usage_compact_btn = ToggleSwitch(self)
+        self.usage_compact_btn.clicked.connect(self._on_usage_compact_clicked)
+        self._refresh_usage_compact_btn()
         # "Reply times": the date and time each finished reply is stamped with,
         # drawn inside every terminal. Default ON, the way it has always been.
         self._reply_stamps = True
@@ -1059,6 +1077,8 @@ class TopBar(QFrame):
             self.chime_sound_btns[chime.REPLY])
         self.options_panel.add_switch_row(self.usage_left_label,
                                           self.usage_left_btn)
+        self.options_panel.add_switch_row(self.usage_compact_label,
+                                          self.usage_compact_btn)
         self.options_panel.add_switch_row(self.taskbar_label, self.taskbar_btn)
         self.options_panel.add_switch_row(self.app_auto_update_label,
                                           self.app_auto_update_btn)
@@ -1165,6 +1185,8 @@ class TopBar(QFrame):
         extras_lay.addWidget(self.codex_secondary_badge)
         extras_lay.addWidget(self.grok_badge)
         extras_lay.addWidget(self.grok_secondary_badge)
+        extras_lay.addWidget(self.muse_badge)
+        extras_lay.addWidget(self.muse_secondary_badge)
         extras_lay.addWidget(self.usage_add_btn)
 
         self._extras_scroll = _HWheelScrollArea(self)
@@ -1199,13 +1221,12 @@ class TopBar(QFrame):
         # leftover to the stretch, so the row gets every pill it can afford
         # and the stretch absorbs what remains. Giving the stretch to the row
         # instead would left-anchor the whole cluster against the identity
-        # block and leave the gap on the right, beside Add Terminal.
+        # block and leave the gap on the right, beside Options.
         lay.addStretch(1)
         lay.addWidget(self._extras_scroll)
         lay.addSpacing(8)
         lay.addWidget(self.log_btn)
         lay.addWidget(self.options_btn)
-        lay.addWidget(self.add_terminal_btn)
 
     def _open_options(self) -> None:
         self.options_panel.toggle_under(self.options_btn)
@@ -1321,6 +1342,34 @@ class TopBar(QFrame):
             "Click to show what is left instead.")
         self.usage_left_btn.setToolTip(tip)
         self.usage_left_label.setToolTip(tip)
+
+    def _on_usage_compact_clicked(self) -> None:
+        self.set_usage_compact(not self._usage_compact)
+        self.usageCompactToggled.emit(self._usage_compact)
+
+    def set_usage_compact(self, on: bool) -> None:
+        """Reflect the "Compact usage pills" switch onto itself and every
+        usage pill (no signal emitted)."""
+        self._usage_compact = bool(on)
+        self._refresh_usage_compact_btn()
+        for pill in self._usage_pills.values():
+            pill.set_compact(self._usage_compact)
+
+    def _refresh_usage_compact_btn(self) -> None:
+        self.usage_compact_btn.setChecked(self._usage_compact)
+        self.usage_compact_label.setText("◑  Compact usage pills")
+        tip = (
+            "Compact usage pills: ON. Each pill shows its percent inside the "
+            "ring, then its window and the time to the reset, \"5h 1h20m\". "
+            "The colour tells the providers apart, and hovering a pill shows "
+            "the full line.\nClick for the full sentence on the bar."
+            if self._usage_compact else
+            "Compact usage pills: OFF. Each pill spells out its provider, "
+            "percent and reset, \"5h Claude 21% used, resets in 1h20m at "
+            "14:49\".\nClick for short pills that leave room on a small "
+            "screen.")
+        self.usage_compact_btn.setToolTip(tip)
+        self.usage_compact_label.setToolTip(tip)
 
     def _on_reply_stamps_clicked(self) -> None:
         self.set_reply_stamps(not self._reply_stamps)
@@ -2841,7 +2890,7 @@ class AddTerminalDialog(QDialog):
         else:
             cb.setText("Own lane (git worktree)")
             if self._kind() not in LANE_KINDS:
-                reason = "Lanes are for AI agents (Claude, Codex, Gemini, Grok)."
+                reason = "Lanes are for Claude, Codex, Gemini and Grok agents."
             elif resume_id:
                 reason = ("A past conversation from the workspace folder "
                           "resumes there, without a lane.")
@@ -2867,7 +2916,7 @@ class AddTerminalDialog(QDialog):
         if jc is None:
             return None
         if self._kind() not in LANE_KINDS:
-            reason = "Lanes are for AI agents (Claude, Codex, Gemini, Grok)."
+            reason = "Lanes are for Claude, Codex, Gemini and Grok agents."
         elif resume_id:
             reason = ("A past conversation resumes where it started. Sharing "
                       "a lane starts a new conversation.")
@@ -3876,6 +3925,7 @@ class MainWindow(QMainWindow):
         # "Show usage left". Default OFF, assigned above _restore_ui_state
         # for the same reason as the taskbar badge.
         self._usage_left = False      # user preference (persisted)
+        self._usage_compact = False   # user preference (persisted)
         # "Reply times". Default ON, assigned above _restore_ui_state like the
         # other preferences or the restored value is clobbered.
         self._reply_stamps = True     # user preference (persisted)
@@ -3925,6 +3975,14 @@ class MainWindow(QMainWindow):
         # integrator uid -> the ship request waiting for it to wake
         # (_wake_to_ship). Transient: a close drops it unsent.
         self._ship_waking: dict[str, dict] = {}
+        # auto-ship (app/auto_ship.py): ws_id -> the flags it is waiting out
+        # (_check_auto_ship). Transient: a restart waits them out again.
+        self._auto_ship_pending: dict[str, dict] = {}
+        # ws_id -> how many times the user changed its auto-ship setting
+        self._auto_ship_gen: dict[str, int] = {}
+        self._auto_ship_timer = QTimer(self)
+        self._auto_ship_timer.setInterval(auto_ship.TICK_MS)
+        self._auto_ship_timer.timeout.connect(self._auto_ship_tick)
         # a due scheduled message wakes at most one sleeping agent per tick
         # (_deliver_scheduled), so a batch due together boots staggered
         self._schedule_woke = False
@@ -4008,6 +4066,10 @@ class MainWindow(QMainWindow):
         # agent id, so each DEFER / CLAUDE-STOPPED line is written once
         # (see `_leave_to_claude`)
         self._claude_auto_said: dict[str, tuple] = {}
+        # per agent id, the review a reviewer's usage limit stopped that is
+        # waiting to run again: {"at": its note's stamp, "tries", "last"}
+        # (see `_check_review_limits`)
+        self._review_retry: dict[str, dict] = {}
         # when AI Hive itself last sent an agent Esc (see APP_ESC_WINDOW_S)
         self._app_esc_at: dict[str, float] = {}
         # ledger keys already filed this run, so one cut-off is written once
@@ -4032,6 +4094,7 @@ class MainWindow(QMainWindow):
         self._gemini_usage = None     # last Gemini reading with a number in it
         self._codex_usage = None      # last GPT reading with a number in it
         self._grok_usage = None       # last Grok reading with a number in it
+        self._muse_usage = None       # last Muse reading with a number in it
         self._usage_pollers: dict[str, usage_poll.UsagePoller] = {}
         sources = usage_sources()
         covered = [k for src in sources for k in src.tracker_keys]
@@ -4063,6 +4126,8 @@ class MainWindow(QMainWindow):
             lambda r: setattr(self, "_codex_usage", r))
         self._usage_pollers["grok"].succeeded.connect(
             lambda r: setattr(self, "_grok_usage", r))
+        self._usage_pollers["muse"].succeeded.connect(
+            lambda r: setattr(self, "_muse_usage", r))
         # the network-free auto-continue trigger: resume a cut-off agent once
         # the reset time ITS OWN banner stated has passed, whatever the API is
         # doing (or not doing)
@@ -4357,7 +4422,6 @@ class MainWindow(QMainWindow):
         self._taskbar_timer.setInterval(TASKBAR_BADGE_MS)
         self._taskbar_timer.timeout.connect(self._push_taskbar_badge)
 
-        self.top_bar.addTerminalClicked.connect(self._on_add_terminal_clicked)
         self.top_bar.sidebarToggleClicked.connect(self._toggle_sidebar)
         self.top_bar.globalFontDelta.connect(self._change_global_font)
         self.top_bar.themeChanged.connect(self._change_theme)
@@ -4376,6 +4440,8 @@ class MainWindow(QMainWindow):
             self._on_terminal_scrollback)
         self.top_bar.taskbarBadgeToggled.connect(self._on_taskbar_badge_toggled)
         self.top_bar.usageLeftToggled.connect(self._on_usage_left_toggled)
+        self.top_bar.usageCompactToggled.connect(
+            self._on_usage_compact_toggled)
         self.top_bar.replyStampsToggled.connect(self._on_reply_stamps_toggled)
         self.top_bar.tooltipsToggled.connect(self._on_tooltips_toggled)
         self.top_bar.boldWordStartsToggled.connect(
@@ -4654,7 +4720,7 @@ class MainWindow(QMainWindow):
 
     def usage_poller(self, name: str) -> usage_poll.UsagePoller:
         """The poller behind one usage source ("claude", "gemini", "codex",
-        "grok")."""
+        "grok", "muse")."""
         return self._usage_pollers[name]
 
     def _tracker_has_control(self, key: str) -> bool:
@@ -4693,6 +4759,9 @@ class MainWindow(QMainWindow):
 
     def _on_grok_usage_ready(self, reading) -> None:
         self._usage_pollers["grok"].deliver(reading)
+
+    def _on_muse_usage_ready(self, reading) -> None:
+        self._usage_pollers["muse"].deliver(reading)
 
     def _on_claude_usage_absent(self) -> None:
         """No Claude login at all: the poller has cleared both pills and
@@ -5166,6 +5235,135 @@ class MainWindow(QMainWindow):
                     and now - a.limit_latched_at() >= LIMIT_UNKNOWN_WAIT_S)
 
         self._resume_blocked_agents(due=due)
+        self._check_review_limits(now)
+
+    def _review_spent_until(self) -> dict:
+        """{reviewer provider: reset epoch} for each provider whose usage
+        reading says it is spent right now: the Claude reading behind the
+        plan limit, and the Codex one while a GPT pill keeps it polling.
+        `review_limits.due_at` lets it push a stated reset out, never in."""
+        out = {}
+        usage = self.plan_usage()
+        if usage is not None and usage.ok and usage.blocked is not None \
+                and usage.blocked.resets_at:
+            out["claude"] = usage.blocked.resets_at
+        codex = self._usage_pollers["codex"].reading()
+        if codex is not None and getattr(codex, "ok", False):
+            spent = [l.resets_at for l in codex.limits
+                     if l.percent >= 100.0 and l.resets_at]
+            if spent:
+                out["openai"] = max(spent)
+        return out
+
+    def _check_review_limits(self, now: float) -> None:
+        """Run a review again once the reviewer's usage limit has reset
+        (app/review_limits.py). The runner left a note beside the agent's
+        reviewers file; once every limited reviewer is back, the agent is
+        idle and its input box is free (`_schedule_hold`, the gate a
+        scheduled message passes), the review command is typed back in.
+
+        Gated by Resume on limit reset, like the plan-limit auto-continue:
+        it is the same promise, that a limit does not leave the work
+        parked. An agent asleep to free memory is woken for it, one per
+        tick, as a scheduled message wakes one. Tries are spaced RETRY_S
+        apart and capped at MAX_TRIES per agent, across notes: a retry
+        into a limit that is still spent leaves a fresh note that may read
+        as due at once, and without the cap that would type the command
+        every minute. The count starts over for a review the limit stopped
+        first (the note's `chain` is 1; the runner counts one more for each
+        run that meets the limit again while a note is there). A review
+        the user reran by hand, or the retry itself, removes the note when
+        it starts. A try counts once its Enter is in."""
+        if not self._auto_continue:
+            return
+        spent = None
+        woke = False
+        live = set()
+        for agent in self.manager.all_agents():
+            if not agent.spec.lane or not agent.is_pty:
+                continue
+            path = review_limits.note_path(agent.spec.env)
+            note = review_limits.read_note(path) if path else None
+            if note is None:
+                continue
+            live.add(agent.id)
+            rec = self._review_retry.get(agent.id)
+            if rec is None:
+                rec = {"at": 0.0, "tries": 0, "last": 0.0}
+                self._review_retry[agent.id] = rec
+            if rec["at"] != note.at:
+                rec["at"] = note.at
+                if note.chain == 1:
+                    # a review the limit stopped first, not a retry that
+                    # met it again: it gets its own tries
+                    rec["tries"], rec["last"] = 0, 0.0
+                if spent is None:
+                    spent = self._review_spent_until()
+                due, how = review_limits.due_at(note, spent)
+                self._limit_audit(
+                    f"REVIEW-LIMIT agent={agent.spec.name} "
+                    f"reviewers={note.labels()} "
+                    f"resets={review_limits.when_text(due)} ({how})")
+            if rec["tries"] >= review_limits.MAX_TRIES:
+                continue
+            if rec["last"] and now - rec["last"] < review_limits.RETRY_S:
+                continue
+            if spent is None:
+                spent = self._review_spent_until()
+            due, _how = review_limits.due_at(note, spent)
+            if now < due + review_limits.GRACE_S:
+                continue
+            if agent.is_asleep():
+                if not woke and self._wake_agent(agent):
+                    woke = True
+                    self._limit_audit(f"REVIEW-WAKE agent={agent.spec.name}")
+                continue
+            if agent.is_busy() or self._schedule_hold(agent):
+                continue    # no try spent: the next tick looks again
+            if agent.spec.provider != "claude" and agent.is_waiting():
+                # an approval menu (Codex's "Action Required"): the Enter
+                # would answer it. Claude's box check above already covers
+                # its menus, and its free-text question is no menu
+                continue
+            # counted as it is typed, so no tick types it twice, and given
+            # back if its Enter never went in
+            rec["tries"] += 1
+            rec["last"] = now
+            if not agent.nudge(review_limits.nudge_text(note.base),
+                               lambda ok, a=agent, r=rec, b=note.base:
+                               self._review_nudge_done(a, r, b, ok)):
+                rec["tries"] -= 1
+                rec["last"] = 0.0
+        # Forget an agent only once its note has been gone a while: the
+        # retry's own run removes the note as it starts, and a limit still
+        # spent writes a new one minutes later, which must not get a fresh
+        # count (see the docstring).
+        for gone in [k for k, r in self._review_retry.items()
+                     if k not in live
+                     and now - r["last"] > 2 * review_limits.RETRY_S]:
+            del self._review_retry[gone]
+
+    def _review_nudge_done(self, agent, rec: dict, base: str,
+                           ok: bool) -> None:
+        """The review command's Enter went in (`ok`) or was dropped."""
+        if not ok:
+            rec["tries"] = max(0, rec["tries"] - 1)
+            rec["last"] = 0.0
+            self._limit_audit(f"REVIEW-NUDGE-DROPPED agent={agent.spec.name}")
+            return
+        self._limit_audit(f"REVIEW-NUDGE agent={agent.spec.name} "
+                          f"try={rec['tries']} base={base}")
+        if rec["tries"] >= review_limits.MAX_TRIES:
+            self._limit_audit(f"REVIEW-LAST-TRY agent={agent.spec.name} "
+                              f"(no more after {rec['tries']} tries until "
+                              f"a review gets past the limit)")
+        agent.notice("[reviewer limit reset; asked to run the review again]")
+        ws = self.manager.workspace_of(agent.id)
+        if ws is not None and ws.board is not None:
+            ws.board.append_activity(
+                "AI Hive",
+                f"asked {agent.spec.name} to run its review again after its "
+                f"reviewer's usage limit reset")
 
     def _account_verdict(self, agent, at: float, usage, now: float) -> bool:
         """Whether a Claude agent whose own reset time `at` has passed may be
@@ -6192,6 +6390,13 @@ class MainWindow(QMainWindow):
         self._usage_left = bool(enabled)
         self._schedule_save()
 
+    def _on_usage_compact_toggled(self, enabled: bool) -> None:
+        """User flipped "Compact usage pills". The top bar has already
+        reshaped its pills; this only persists the choice, an additive
+        optional key under "ui" like `usage_left` (no SESSION_VERSION bump)."""
+        self._usage_compact = bool(enabled)
+        self._schedule_save()
+
     def _on_reply_stamps_toggled(self, enabled: bool) -> None:
         """User flipped "Reply times". Every terminal repaints at once; the
         marks themselves are kept either way, so switching back on shows the
@@ -6396,9 +6601,10 @@ class MainWindow(QMainWindow):
 
     def _wake_agent(self, agent) -> bool:
         """Resume a sleeping agent because AI Hive has to type into it: Ship
-        finished lanes into the integrator (_wake_to_ship), or a scheduled
-        message that came due (_deliver_scheduled). Nothing else wakes an
-        agent on its own. A lane agent whose work ships sleeps through it:
+        finished lanes into the integrator (_wake_to_ship), a scheduled
+        message that came due (_deliver_scheduled), or a review to run
+        again after its reviewer's usage limit reset
+        (_check_review_limits). Nothing else wakes an agent on its own. A lane agent whose work ships sleeps through it:
         the integrator merges commits, the lane fast-forwards without its
         child, and Close merged agents closes it asleep.
 
@@ -7078,7 +7284,8 @@ class MainWindow(QMainWindow):
 
     # Lane awareness (spec Phase 2). LaneService polls; these put what it saw
     # on the cards, the Activity panel, the roster and the event log, and run
-    # the chip's actions. All transient: nothing here reaches a save.
+    # the chip's actions. Transient, except auto-ship's `sent` record
+    # (_check_auto_ship), which goes through set_auto_ship and saves.
 
     def _on_lanes_changed(self, ws_id: str, views: dict) -> None:
         self.manager.set_lane_views(ws_id, views)
@@ -7091,6 +7298,7 @@ class MainWindow(QMainWindow):
             self.activity_panel.set_lanes(views)
         self._refresh_idle_lanes(ws_id, views)
         self._log_done_lanes(ws_id, views)
+        self._check_auto_ship(ws_id)
 
     def _push_lane_view(self, ws_id: str, agent) -> None:
         """One agent's lane record changed (created, failed, revived): repaint
@@ -7155,6 +7363,10 @@ class MainWindow(QMainWindow):
         if action == "reviewers":
             if agent is not None and agent.spec.lane:
                 self._edit_agent_reviewers(ws_id, agent)
+            return
+        if action == "auto_ship":
+            if agent is not None:
+                self._edit_auto_ship(ws_id, agent)
             return
         lane = dict(agent.spec.lane) if agent is not None else {}
         if not lane:
@@ -7234,9 +7446,10 @@ class MainWindow(QMainWindow):
     # integrator. Everything after that (combining the lanes, the pull
     # request, the review loop, the merge) is the integrator's own work in
     # its own lane. AI Hive never merges anything and never tells the
-    # integrator to start on its own. The one way AI Hive types into it is
-    # the integrator chip's Ship finished lanes, a click by the user
-    # (_ship_lanes).
+    # integrator to start on its own. AI Hive types into it only for the
+    # integrator chip's Ship finished lanes, a click by the user
+    # (_ship_lanes), and for auto-ship, which the user turns on and points
+    # at lanes ahead of time (_check_auto_ship).
 
     def _integration_info(self, agent) -> dict:
         """What a card's action tray shows for the integrator role and for
@@ -7270,6 +7483,8 @@ class MainWindow(QMainWindow):
                             "finished lanes when you ask.")
             info["ship"] = self._ship_offer(ws, agent)
             info["close_merged"] = self._close_merged_offer(ws, agent)
+            info["auto_ship"] = self._auto_ship_offer(ws, agent)
+            info["auto_ship_on"] = auto_ship.is_on(ws.auto_ship)
         elif (agent.spec.provider == "claude" and agent.is_pty
               and (agent.spec.lane or any(a.spec.lane for a in ws.agents))
               and self.manager.integrator(ws.id) is None):
@@ -7307,12 +7522,17 @@ class MainWindow(QMainWindow):
                 found.append((agent, view))
         return found
 
-    def _ship_state(self, ws, agent, waking: bool = False) -> tuple:
+    def _ship_state(self, ws, agent, waking: bool = False,
+                    only=None) -> tuple:
         """(finished lanes, why the integrator can't take a ship request
         now or ""). An integrator asleep to free memory can take one: Ship
         wakes it first (_wake_to_ship). `waking` is that wake's own look,
-        which the request already waiting for it would otherwise refuse."""
+        which the request already waiting for it would otherwise refuse.
+        `only`: the agent uids auto-ship names; None for every lane."""
         done = self._finished_lanes(ws, agent)
+        if only is not None:
+            done = [(a, v) for a, v in done
+                    if any(u in only for u in self._lane_uids(ws, a))]
         if not done:
             why = "No lane has a \"Task done\" commit that the base lacks."
         elif not waking and agent.spec.uid in self._ship_waking:
@@ -7401,7 +7621,14 @@ class MainWindow(QMainWindow):
             return
         self._send_ship(agent, done)
 
-    def _send_ship(self, agent, done: list) -> None:
+    def _lane_uids(self, ws, agent) -> list:
+        """`agent`'s uid and its lane mates' in `ws`."""
+        return [agent.spec.uid] + [m.spec.uid for m in ws.agents
+                                   if m is not agent and m.spec.lane
+                                   and lanes.same_lane(m.spec.lane,
+                                                       agent.spec.lane)]
+
+    def _send_ship(self, agent, done: list, only=None) -> None:
         """Send the ship request naming `done`, the lanes the user
         confirmed, once the integrator's input box is empty. Typed beside
         a leftover draft, the two went in as one message, so the card
@@ -7410,7 +7637,7 @@ class MainWindow(QMainWindow):
         empty box sends it at once."""
         card = self._card_for_agent(agent.id)
         if card is None:
-            self._type_ship(agent, done)
+            self._type_ship(agent, done, only)
             return
         name = agent.spec.name
 
@@ -7430,7 +7657,7 @@ class MainWindow(QMainWindow):
             self._store_audit(f"LANE-SHIP-DROP agent={name!r}: {why}")
             self._lane_message("Nothing shipped", why)
         if not card.empty_input_then(
-                lambda: self._ship_emptied(agent, done), failed):
+                lambda: self._ship_emptied(agent, done, only), failed):
             # _ship_state turns a second click away before it gets here
             self._lane_message("Nothing shipped",
                                f"{name}'s input box is still being cleared "
@@ -7438,14 +7665,14 @@ class MainWindow(QMainWindow):
         elif card.is_emptying_input():
             self._store_audit(f"LANE-SHIP-CLEAR agent={name!r}")
 
-    def _ship_emptied(self, agent, done: list) -> None:
+    def _ship_emptied(self, agent, done: list, only=None) -> None:
         """The integrator's input box reads empty: type the request, unless
         what the user confirmed no longer holds. A box that needed clearing
         took a moment, and anything may have moved meanwhile."""
         ws = self.manager.workspace_of(agent.id)
         if self._closing or ws is None:
             return
-        again, why = self._ship_state(ws, agent)
+        again, why = self._ship_state(ws, agent, only=only)
         if not why and ([(a.spec.uid, v.done) for a, v in again]
                         != [(a.spec.uid, v.done) for a, v in done]):
             why = ("The finished lanes changed while the integrator's input "
@@ -7458,15 +7685,21 @@ class MainWindow(QMainWindow):
                               f"{why}")
             self._lane_message("Nothing shipped", why)
             return
-        self._type_ship(agent, done)
+        self._type_ship(agent, done, only)
 
-    def _type_ship(self, agent, done: list) -> None:
-        """Type the ship request naming `done` into the integrator."""
+    def _type_ship(self, agent, done: list, only=None) -> None:
+        """Type the ship request naming `done` into the integrator. An
+        auto-ship (`only` set) says so: the integrator's prompt has it
+        start only when the user asks, and this is the user's ask, given
+        ahead of time."""
         lanes_at = ", ".join(f"{view.branch} at {view.done[:12]}"
                              for _a, view in done)
         text = (f"Ship the finished lanes now: {lanes_at}. Merge each of "
                 f"those \"Task done\" commits into one integrate/ branch and "
                 f"follow your integrator instructions through to the merge.")
+        if only is not None:
+            text = ("The user turned on auto-ship for these lanes and may "
+                    "be away, so this is their request: " + text)
         # said here too: an integrator resumed from before reviewers were
         # the user's pick still holds instructions naming one fixed review
         base = ((getattr(agent.spec, "lane", None) or {}).get("base")
@@ -7484,9 +7717,39 @@ class MainWindow(QMainWindow):
                                f"request. Try again once it is at its prompt.")
             return
         self._store_audit(f"LANE-SHIP agent={agent.spec.name!r} "
-                          f"lanes={lanes_at}")
+                          f"lanes={lanes_at}"
+                          + (" auto=1" if only is not None else ""))
+        if ws is not None:
+            self._note_shipped(ws, done)
 
-    def _wake_to_ship(self, ws_id: str, agent, done: list) -> None:
+    def _note_shipped(self, ws, done: list) -> None:
+        """Remember the flagged commits the integrator was asked to ship,
+        by a click or by auto-ship, so auto-ship never asks about them
+        again while they wait to land (auto_ship.plan)."""
+        integrator = self.manager.integrator(ws.id)
+        if integrator is None:
+            return
+        cfg = dict(ws.auto_ship)
+        sent = auto_ship.prune_sent(cfg, self._auto_ship_lanes(ws,
+                                                               integrator))
+        shipped = set()
+        for agent, view in done:
+            pair = [auto_ship.lane_key(agent.spec.lane.get("root", "")),
+                    view.done]
+            if pair not in sent:
+                sent.append(pair)
+            shipped.update(self._lane_uids(ws, agent))
+        cfg["sent"] = sent
+        if auto_ship.is_on(cfg) and not cfg["all"]:
+            # a click that shipped a picked lane did its job: left picked,
+            # it would wait for that lane's next flag and hold the others
+            cfg["uids"] = [u for u in cfg["uids"] if u not in shipped]
+        if cfg != ws.auto_ship:
+            self.manager.set_auto_ship(ws.id, cfg)
+            self._refresh_integrator_chip(ws.id)
+
+    def _wake_to_ship(self, ws_id: str, agent, done: list,
+                      only=None) -> None:
         """Ship finished lanes on an integrator asleep to free memory: wake
         it, then send the request once its prompt is free (_ship_wake_tick).
 
@@ -7512,6 +7775,7 @@ class MainWindow(QMainWindow):
         self._ship_waking[uid] = {
             "ws_id": ws_id, "agent": agent, "sid": sid,
             "done": [(a.spec.uid, v.done) for a, v in done],
+            "only": only,
             "woke_at": time.time(),
             "deadline": time.monotonic() + SHIP_WAKE_TIMEOUT_S,
             "timer": timer}
@@ -7537,6 +7801,21 @@ class MainWindow(QMainWindow):
             return
         if not self.manager.is_integrator(agent):
             self._end_ship_wake(uid, f"{name} is no longer the integrator.")
+            return
+        if ("auto_gen" in entry and entry["auto_gen"]
+                != self._auto_ship_gen.get(entry["ws_id"], 0)):
+            self._end_ship_wake(
+                uid, f"You changed auto-ship while {name} woke up, so it "
+                     f"was not asked to ship.")
+            return
+        if ("auto_cfg" in entry and auto_ship.scope_of(ws.auto_ship)
+                != entry["auto_cfg"]):
+            # the setting moved without the dialog: the integrator role
+            # changed meanwhile (set_integrator disarms it). Drop the ask
+            # and never put the old setting back over the disarm
+            self._end_ship_wake(
+                uid, f"Auto-ship was turned off while {name} woke up, so it "
+                     f"was not asked to ship.")
             return
         if agent.spec.session_id != entry["sid"]:
             self._end_ship_wake(
@@ -7564,7 +7843,26 @@ class MainWindow(QMainWindow):
                 uid, f"{name} stopped while it woke up, so it was not asked "
                      f"to ship. Check its card, then ship again.")
             return
-        done, why = self._ship_state(ws, agent, waking=True)
+        if "auto_sig" in entry:
+            # what auto-ship saw before the wake must still hold: a lane
+            # agent may have gone back to work meanwhile
+            now = auto_ship.plan(self._auto_ship_lanes(ws, agent),
+                                 {"on": True, "all": entry["auto_all"],
+                                  "uids": entry["auto_uids"],
+                                  "sent": entry["auto_sent"]})
+            if not now.ready or now.signature() != entry["auto_sig"]:
+                self._end_ship_wake(uid, "")
+                self._store_audit(f"AUTOSHIP-DROP agent={name!r}: the lanes "
+                                  f"changed while it woke up")
+                # never asked, so not sent: put the setting back as it was
+                # before the ask (the user did not change it: auto_gen)
+                self.manager.set_auto_ship(entry["ws_id"], {
+                    "on": True, "all": entry["auto_all"],
+                    "uids": entry["auto_uids"], "sent": entry["auto_sent"]})
+                self._refresh_integrator_chip(entry["ws_id"])
+                return
+        done, why = self._ship_state(ws, agent, waking=True,
+                                     only=entry.get("only"))
         if [(a.spec.uid, v.done) for a, v in done] != entry["done"]:
             self._end_ship_wake(
                 uid, f"The finished lanes changed while {name} woke up. Open "
@@ -7577,6 +7875,10 @@ class MainWindow(QMainWindow):
             # Not has_draft, which misses text behind a caret parked at the
             # box's start, and _send_ship would erase that
             why = "draft"
+        if (not why and entry.get("only") is not None
+                and (card is None or not card.prompt_box_free())):
+            # auto-ship types only into a box it can see is empty
+            why = "draft"
         if why:
             if time.monotonic() >= entry["deadline"]:
                 self._end_ship_wake(
@@ -7586,7 +7888,7 @@ class MainWindow(QMainWindow):
                          f"its prompt.")
             return
         self._end_ship_wake(uid, "")
-        self._send_ship(agent, done)
+        self._send_ship(agent, done, entry.get("only"))
 
     def _end_ship_wake(self, uid: str, why: str) -> None:
         """Forget the ship request waiting for a woken integrator. `why`
@@ -7638,6 +7940,271 @@ class MainWindow(QMainWindow):
             self.top_bar.set_ship_confirm(False)
             self._schedule_save()
         return ok
+
+    # Auto-ship (app/auto_ship.py): the user's Ship finished lanes, given
+    # ahead of time. The user turns it on from the integrator's chip and
+    # says which lanes it waits for: every lane, or the ones they picked.
+    # Once those are flagged "Task done" and stay so for SETTLE_S, and a
+    # lane read that began after that wait agrees, the same request Ship
+    # finished lanes types goes in, without the confirm dialog. It never
+    # clears text in the integrator's input box (a click does) and never
+    # asks twice about one flagged commit. Every step is audited
+    # (AUTOSHIP-*) and the start and the ask reach the event log.
+
+    def _auto_ship_lanes(self, ws, integrator) -> list:
+        """The workspace's lanes as auto-ship weighs them (auto_ship.Lane),
+        one per lane, integrator left out."""
+        out: dict = {}
+        for agent in ws.agents:
+            if agent is integrator or not agent.spec.lane:
+                continue
+            key = auto_ship.lane_key(agent.spec.lane.get("root", ""))
+            view = getattr(agent, "lane_view", None)
+            # a read from before its last message can't say it is idle: a
+            # task typed in a moment ago may not have made any output yet
+            working = (agent.is_busy() or agent.is_waiting()
+                       or agent.turn_pending() or agent.submit_in_flight()
+                       or (view is not None
+                           and agent.last_submit_at() > view.read_at))
+            ln = out.get(key)
+            if ln is None:
+                out[key] = auto_ship.Lane(
+                    uids=(agent.spec.uid,), name=agent.spec.name,
+                    root=agent.spec.lane.get("root", ""),
+                    view=view, working=working)
+            else:
+                ln.uids += (agent.spec.uid,)
+                ln.working = ln.working or working
+        return list(out.values())
+
+    def _sync_auto_ship_timer(self) -> None:
+        armed = (not getattr(self, "_closing", False)
+                 and any(auto_ship.is_on(w.auto_ship)
+                         for w in self.manager.workspaces))
+        if armed and not self._auto_ship_timer.isActive():
+            self._auto_ship_timer.start()
+        elif not armed:
+            self._auto_ship_timer.stop()
+
+    def _auto_ship_tick(self) -> None:
+        for ws in self.manager.workspaces:
+            if auto_ship.is_on(ws.auto_ship):
+                self._check_auto_ship(ws.id)
+        self._sync_auto_ship_timer()
+
+    def _check_auto_ship(self, ws_id: str) -> None:
+        """One look at an armed workspace: start the wait when its lanes are
+        done, and ask the integrator once the wait and a fresh read agree.
+        Called on every lane poll and every auto_ship.TICK_MS."""
+        ws = self.manager.workspace(ws_id)
+        integrator = self.manager.integrator(ws_id)
+        if (getattr(self, "_closing", False) or ws is None
+                or integrator is None or not auto_ship.is_on(ws.auto_ship)):
+            self._auto_ship_pending.pop(ws_id, None)
+            self._sync_auto_ship_timer()
+            return
+        self._sync_auto_ship_timer()
+        lanes_ = self._auto_ship_lanes(ws, integrator)
+        sent = auto_ship.prune_sent(ws.auto_ship, lanes_)
+        if sent != ws.auto_ship["sent"]:
+            self.manager.set_auto_ship(ws_id, {**ws.auto_ship, "sent": sent})
+        plan = auto_ship.plan(lanes_, ws.auto_ship)
+        entry = self._auto_ship_pending.get(ws_id)
+        if not plan.ready:
+            if entry is not None:
+                self._auto_ship_pending.pop(ws_id, None)
+                why = plan.waiting[0] if plan.waiting else "nothing to ship"
+                self._store_audit(f"AUTOSHIP-RESET ws={ws_id} why={why!r}")
+            return
+        sig = plan.signature()
+        names = ", ".join(ln.name for ln in plan.ship)
+        if entry is None or entry["sig"] != sig:
+            self._auto_ship_pending[ws_id] = {
+                "sig": sig, "since": time.monotonic(), "wall": time.time(),
+                "poked": False, "note": ""}
+            self._store_audit(f"AUTOSHIP-SETTLE ws={ws_id} lanes={names}")
+            if self.event_hub is not None:
+                self.event_hub.lane_event(
+                    integrator,
+                    f"auto-ship: {names} done, asking in "
+                    f"{int(auto_ship.SETTLE_S)} s if nothing changes",
+                    {"lanes": [list(p) for p in sig]})
+            return
+        if time.monotonic() - entry["since"] < auto_ship.SETTLE_S:
+            return
+        # the double check: a read that began after the wait, of every lane
+        # it ships and, waiting for every lane, of those it left out as idle
+        fresh = entry["wall"] + auto_ship.SETTLE_S
+        looked = lanes_ if ws.auto_ship["all"] else plan.ship
+        if any(getattr(ln.view, "read_at", 0.0) < fresh for ln in looked):
+            if not entry["poked"]:
+                entry["poked"] = True
+                self.lane_service.poke()
+            return
+        only = frozenset(u for ln in plan.ship for u in ln.uids)
+        done, why = self._ship_state(ws, integrator, only=only)
+        if not why and sorted((auto_ship.lane_key(a.spec.lane["root"]),
+                               v.done) for a, v in done) != list(sig):
+            why = "the finished lanes differ from what auto-ship read"
+        card = self._card_for_agent(integrator.id)
+        if not why and integrator.turn_pending():
+            # a long tool call goes quiet with the box drawn empty
+            why = "the integrator's turn is still open"
+        if not why and integrator.is_asleep() and integrator.is_running():
+            # its sleep is still stopping the child: a wake now fails
+            # (_wake_agent), and the ask, already recorded as sent, would
+            # never be made again
+            why = "the integrator is still going to sleep"
+        if (not why and not integrator.is_asleep()
+                and (card is None or not card.prompt_box_free())):
+            # Ship finished lanes clears a leftover draft on the user's
+            # click; nobody clicked here, so the draft waits for its owner.
+            # A screen with no recognizable input box waits too: it would
+            # read as empty (the scheduled sends' rule)
+            why = ("the integrator's input box has text in it, or is not "
+                   "on screen")
+        if why:
+            if entry["note"] != why:
+                entry["note"] = why
+                self._store_audit(f"AUTOSHIP-WAIT ws={ws_id} why={why!r}")
+            return
+        self._fire_auto_ship(ws, integrator, plan, done, only)
+
+    def _fire_auto_ship(self, ws, integrator, plan, done, only) -> None:
+        """Ask the integrator, as Ship finished lanes would, and record the
+        flagged commits it was asked about before anything is typed: a
+        request that then fails is told to the user, never retried."""
+        self._auto_ship_pending.pop(ws.id, None)
+        cfg = dict(ws.auto_ship)
+        sent_before = list(cfg["sent"])
+        plan_uids = list(cfg["uids"])
+        cfg["sent"] = list(cfg["sent"]) + [[ln.key, ln.view.done]
+                                           for ln in plan.ship]
+        if not cfg["all"]:
+            cfg["uids"] = [u for u in cfg["uids"] if u not in only]
+        self.manager.set_auto_ship(ws.id, cfg)
+        # on disk before anything is typed: a kill right after the ask
+        # must not ask again on the next launch
+        self._save_now()
+        names = ", ".join(ln.name for ln in plan.ship)
+        self._store_audit(f"AUTOSHIP-ASK ws={ws.id} "
+                          f"agent={integrator.spec.name!r} lanes={names}")
+        if self.event_hub is not None:
+            self.event_hub.lane_event(
+                integrator, f"auto-ship asked it to ship {names}",
+                {"lanes": [[ln.key, ln.view.done] for ln in plan.ship]})
+            if not auto_ship.is_on(ws.auto_ship):
+                self.event_hub.lane_event(
+                    integrator, "auto-ship turned off: every picked lane "
+                                "was sent to ship")
+        self._refresh_integrator_chip(ws.id)
+        self._sync_auto_ship_timer()
+        if integrator.is_asleep():
+            self._wake_to_ship(ws.id, integrator, done, only)
+            entry = self._ship_waking.get(integrator.spec.uid)
+            if entry is not None:
+                # a change of the setting meanwhile cancels it (_ship_wake_tick)
+                entry["auto_gen"] = self._auto_ship_gen.get(ws.id, 0)
+                entry["auto_sig"] = plan.signature()
+                # the plan is re-run as it stood before this ask was noted
+                entry["auto_sent"] = sent_before
+                entry["auto_all"] = cfg["all"]
+                entry["auto_uids"] = list(plan_uids)
+                entry["auto_cfg"] = auto_ship.scope_of(ws.auto_ship)
+        else:
+            self._send_ship(integrator, done, only)
+
+    def _refresh_integrator_chip(self, ws_id: str) -> None:
+        integrator = self.manager.integrator(ws_id)
+        card = (self._card_for_agent(integrator.id)
+                if integrator is not None else None)
+        if card is not None:
+            card.refresh_lane()
+
+    def _auto_ship_offer(self, ws, agent) -> tuple:
+        """(label, enabled, tooltip) for the integrator chip's Auto-ship."""
+        names = {a.spec.uid: a.spec.name for a in ws.agents}
+        label = f"Auto-ship ({auto_ship.describe(ws.auto_ship, names)})…"
+        tip = (f"Lets {agent.spec.name} ship on its own once the lanes you "
+               f"pick (or every lane) are marked done, as if you clicked "
+               f"Ship finished lanes then.")
+        entry = self._auto_ship_pending.get(ws.id)
+        if auto_ship.is_on(ws.auto_ship) and entry is not None:
+            left = max(0, int(auto_ship.SETTLE_S
+                              - (time.monotonic() - entry["since"])))
+            tip += (f"\n\nAll set: asking in {left} s if nothing changes."
+                    if left else "\n\nAll set: checking the lanes again.")
+            if entry["note"]:
+                tip += f" Waiting: {entry['note']}."
+        elif auto_ship.is_on(ws.auto_ship):
+            integrator = self.manager.integrator(ws.id)
+            waiting = auto_ship.plan(self._auto_ship_lanes(ws, integrator),
+                                     ws.auto_ship).waiting
+            if waiting:
+                tip += "\n\nWaiting: " + "; ".join(waiting[:6]) + "."
+        return (label, True, tip)
+
+    def _edit_auto_ship(self, ws_id: str, agent) -> None:
+        """The integrator chip's Auto-ship...: the user's own pick of when
+        it ships on its own. Keeps the flagged commits already asked
+        about, so turning it off and on never asks about them again."""
+        ws = self.manager.workspace(ws_id)
+        if ws is None or not self.manager.is_integrator(agent):
+            return
+        rows = []
+        for ln in self._auto_ship_lanes(ws, agent):
+            v = ln.view
+            if v is not None and v.done:
+                status = "done"
+            elif ln.working:
+                status = "working"
+            elif v is not None and not (v.ahead or v.dirty):
+                status = "no work yet"
+            else:
+                status = "not done"
+            rows.append((ln.uids, ln.name, status))
+        got = self._ask_auto_ship(agent.spec.name, ws.auto_ship, rows)
+        if got is None or not self.manager.is_integrator(agent):
+            return
+        # a lane's row stands for every agent in it
+        picked = set(got.get("uids") or [])
+        uids = [u for uids_, _n, _s in rows if picked & set(uids_)
+                for u in uids_]
+        cfg = {"on": got.get("on"), "all": got.get("all"),
+               # every-lane mode keeps no picks: a stale one would still
+               # turn it off when its lane fails (clear_agent_lane)
+               "uids": [] if got.get("all") else uids,
+               "sent": list(ws.auto_ship["sent"])}
+        self._auto_ship_pending.pop(ws_id, None)
+        # an auto-ship still waiting for a woken integrator was given under
+        # the old setting: it goes unsent
+        self._auto_ship_gen[ws_id] = self._auto_ship_gen.get(ws_id, 0) + 1
+        self.manager.set_auto_ship(ws_id, cfg)
+        cfg = ws.auto_ship
+        names = {a.spec.uid: a.spec.name for a in ws.agents}
+        what = auto_ship.describe(cfg, names)
+        self._store_audit(f"AUTOSHIP-SET ws={ws_id} {what!r}")
+        if self.event_hub is not None:
+            self.event_hub.lane_event(agent, f"auto-ship set: {what}")
+        self._refresh_integrator_chip(ws_id)
+        self._check_auto_ship(ws_id)
+
+    def _ask_auto_ship(self, name: str, cfg: dict, rows: list):
+        """Open the Auto-ship dialog; {"on", "all", "uids"} or None when
+        cancelled (tests replace it). `rows`: (uids, name, status) per
+        lane; the dialog picks by the lane's first uid."""
+        from .auto_ship_dialog import AutoShipDialog
+        dlg = AutoShipDialog(
+            name, {**cfg, "uids": [u for uids, _n, _s in rows
+                                   if set(uids) & set(cfg["uids"])
+                                   for u in uids[:1]]},
+            [(uids[0], n, st) for uids, n, st in rows], self)
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return None
+            return dlg.values()
+        finally:
+            dlg.deleteLater()
 
     def _toggle_integrator(self, ws_id: str, agent) -> None:
         """The card header's Make integrator / Stop being the integrator."""
@@ -8821,6 +9388,9 @@ class MainWindow(QMainWindow):
         # usage pills say "% left" instead of "% used" (default OFF)
         self._usage_left = bool(ui.get("usage_left", False))
         self.top_bar.set_usage_left(self._usage_left)
+        # short usage pills, percent inside the ring (default OFF)
+        self._usage_compact = bool(ui.get("usage_compact", False))
+        self.top_bar.set_usage_compact(self._usage_compact)
         # date/time stamp under each finished reply (default ON)
         self._reply_stamps = bool(ui.get("reply_stamps", True))
         self.top_bar.set_reply_stamps(self._reply_stamps)
@@ -8943,6 +9513,7 @@ class MainWindow(QMainWindow):
         page.layoutChosen.connect(self.manager.set_layout)        # persist
         page.deleteRequested.connect(self._confirm_delete_workspace)
         page.openFolderRequested.connect(self._open_workspace_folder)
+        page.terminalRequested.connect(self._open_workspace_terminal)
         page.openRepoRequested.connect(self._open_workspace_repo)
         page.connectRepoRequested.connect(self._connect_workspace_repo)
         page.repoActivityRequested.connect(self._load_repo_activity)
@@ -9054,7 +9625,14 @@ class MainWindow(QMainWindow):
             self._center_lay.removeWidget(panel)
         if self._activity_floating:
             w = panel.maximumWidth()
-            panel.setGeometry(center.width() - w, 0, w, center.height())
+            # below the workspace header, whose right end holds New Agent
+            # and the Activity toggle that closes this panel again
+            page = self.stack.currentWidget()
+            header = getattr(page, "header", None)
+            top = (header.height() if header is not None
+                   and header.parent() is page and header.isVisible() else 0)
+            panel.setGeometry(center.width() - w, top, w,
+                              center.height() - top)
             panel.raise_()
 
     def _toggle_activity(self, ws_id: str) -> None:
@@ -9296,6 +9874,26 @@ class MainWindow(QMainWindow):
         elif ws:
             QMessageBox.warning(self, "AI Hive",
                                 f"Folder not found:\n{ws.project_path}")
+
+    def _open_workspace_terminal(self, ws_id: str) -> None:
+        """The header's terminal button: a plain Windows Terminal in the
+        workspace folder, for the user's own commands. It gets the agents'
+        environment, so a claude started in it is not taken for a nested
+        session, and the ignore-Ctrl+C flag is cleared first, or Ctrl+C
+        would reach nothing running in it."""
+        ws = self.manager.workspace(ws_id)
+        if ws is None:
+            return
+        if not os.path.isdir(ws.project_path):
+            QMessageBox.warning(self, "AI Hive",
+                                f"Folder not found:\n{ws.project_path}")
+            return
+        enable_ctrl_c_for_children()
+        why = fsopen.open_terminal(ws.project_path, env=agent_environment())
+        if why:
+            QMessageBox.warning(self, "AI Hive",
+                                f"Could not open a terminal in:\n"
+                                f"{ws.project_path}\n\n{why}")
 
     def _open_workspace_repo(self, ws_id: str) -> None:
         ws = self.manager.workspace(ws_id)
@@ -10885,6 +11483,7 @@ class MainWindow(QMainWindow):
             "usage_visible": any(self._usage_trackers.values()),
             "taskbar_badge": self._taskbar_badge,
             "usage_left": self._usage_left,
+            "usage_compact": self._usage_compact,
             "reply_stamps": self._reply_stamps,
             "tooltips": self._tooltips,
             "bold_word_starts": self._bold_word_starts,
@@ -10982,6 +11581,7 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._taskbar_timer.stop()
+        self._auto_ship_timer.stop()
         self._save_timer.stop()
         self._heartbeat_timer.stop()
         self._session_sync_timer.stop()
