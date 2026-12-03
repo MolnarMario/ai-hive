@@ -784,6 +784,19 @@ class UsagePillBadge(QWidget):
     _FILL_ALPHA, _BORDER_ALPHA = 30, 140          # a live reading
     _FILL_ALPHA_DIM, _BORDER_ALPHA_DIM = 18, 90   # loading or stale
 
+    # COMPACT mode (Options > "Compact usage pills"), for a bar that has no
+    # room for six sentences. The pill becomes a capsule: a bigger ring with
+    # the percent INSIDE it, then the window ("5h", dimmer) and the countdown.
+    # The provider is the colour alone, and "resets in" / the wall clock move
+    # to the tooltip, which keeps the full line. The ring sits concentric
+    # with the capsule's left cap, so the left padding is what centres it.
+    _C_RING = 20        # compact ring diameter (holds a 3-digit number)
+    _C_PAD_R = 8        # compact right padding
+    _C_GAP = 5          # compact ring -> text gap
+    _C_NUM_PX = 8       # the number inside the ring
+    _C_LABEL_ALPHA = 150    # the window label, a step quieter than the value
+    _C_DIM_TEXT_ALPHA = 120  # compact text while loading or stale
+
     # At or above this the pill turns red whatever the provider: "wrap up",
     # because being cut off mid-task is the thing we're avoiding. Below it a
     # pill wears its provider's ink (`ui_theme.usage_pill_ink`), so three
@@ -815,7 +828,13 @@ class UsagePillBadge(QWidget):
         self._painted_stale = False  # so a tick repaints only on a change
         self._label = False         # prefix the window name (multi-limit plans)
         self._show_left = False     # "79% left" instead of "21% used"
-        self._unreadable = ""       # last error, when we have NO reading at all
+        self._compact = False       # Options > "Compact usage pills"
+        # compact mode's two runs of text and the ring's number; `_text` stays
+        # the joined line, so every width rule below measures it unchanged
+        self._c_label = ""
+        self._c_value = ""
+        self._c_num = ""
+        self._unreadable = ""     # last error, when we have NO reading at all
         self._loading = False       # a fetch is in flight and we have nothing yet
         # the error of the last failed try, while the poller is still retrying
         # at startup: the pill keeps its "checking..." line and only the
@@ -971,6 +990,20 @@ class UsagePillBadge(QWidget):
         self._refresh_text()
         self.update()     # the ring sweep changes even if the text width doesn't
 
+    def set_compact(self, on: bool) -> None:
+        """Options > "Compact usage pills": the short capsule instead of the
+        sentence (see `_C_RING`). Only the bar line changes; the tooltip keeps
+        the full wording, so nothing is lost, only moved under the pointer."""
+        on = bool(on)
+        if on == self._compact:
+            return
+        self._compact = on
+        self._sized_for = None      # same data, new geometry: re-measure
+        self._heal_key = None
+        self._refresh_text()
+        self._place_close_btn()
+        self.update()
+
     def tick(self) -> None:
         """Re-render the countdown from the clock alone (no network). Repaints
         only when the visible string or the stale state actually changes, so
@@ -992,6 +1025,9 @@ class UsagePillBadge(QWidget):
 
     # -- rendering -------------------------------------------------------
     def _refresh_text(self) -> None:
+        if self._compact:
+            self._refresh_compact_text()
+            return
         if self._loading:
             text = self._loading_text()
         elif self._limit is not None:
@@ -1001,6 +1037,68 @@ class UsagePillBadge(QWidget):
         else:
             text = ""
         self._set_text(text)
+
+    def _refresh_compact_text(self) -> None:
+        """Compact mode's line: window label + countdown, with the percent in
+        the ring. The number is NOT part of `_text`, so a percent that moves
+        under an unchanged countdown repaints here; `_set_text` alone would
+        see the same line and skip it."""
+        label = value = num = ""
+        if self._loading:
+            label, value = self._compact_label(), "…"
+        elif self._limit is not None:
+            label, value = self._compact_label(), self._compact_countdown()
+            used = max(0.0, min(100.0, self._limit.percent))
+            num = f"{(100.0 - used) if self._show_left else used:.0f}"
+        elif self._unreadable:
+            label = self._compact_label()
+        num_moved = num != self._c_num
+        self._c_label, self._c_value, self._c_num = label, value, num
+        self._set_text(" ".join(t for t in (label, value) if t))
+        if num_moved:
+            self.update()
+
+    # the provider's name, for a compact pill that has no window to name
+    _COMPACT_NAMES = {"claude": "Claude", "gemini": "Gemini", "codex": "GPT",
+                      "grok": "Grok"}
+
+    def _compact_label(self) -> str:
+        """The window this pill tracks, as short as it goes: "5h", "7d",
+        "mo". A pill that cannot name its window (no reading yet, or a
+        provider that did not say) names its provider instead, so a grey
+        loading or can't-read capsule is never an anonymous blank."""
+        lim = self._limit
+        short = ""
+        if lim is not None:
+            short = getattr(lim, "short", "") or ""
+            if not short and hasattr(lim, "window_labels"):
+                short = lim.window_labels()[0]
+        if short == "Monthly":
+            short = "mo"
+        if short:
+            return short
+        window = getattr(self, "window", None)
+        if window == "weekly":
+            return "7d"
+        if window == "five_hour":
+            return "5h"
+        return self._COMPACT_NAMES.get(self._PROVIDER or "", "")
+
+    def _compact_countdown(self) -> str:
+        """Time to the reset, minutes only where they matter: "18m",
+        "1h26m", then "22h" and "6d23h" past ten hours, where a minute digit
+        is noise that only widens the pill."""
+        from .. import claude_usage
+
+        resets_at = getattr(self._limit, "resets_at", None)
+        if resets_at is None:
+            return ""
+        left = resets_at - time.time()
+        if left <= 0:
+            return "now"
+        if left >= 10 * 3600:
+            return claude_usage.format_countdown_dh(left)
+        return claude_usage.format_countdown(left)
 
     def _loading_tip(self, reading: str) -> str:
         """The loading tooltip, plus the failure a startup retry is working
@@ -1069,7 +1167,22 @@ class UsagePillBadge(QWidget):
 
     def _chrome_width(self) -> int:
         """Everything in the width that is not the text itself."""
-        return self._PAD * 2 + self._RING + self._GAP + self._TEXT_SLACK
+        pad_l, ring, gap, pad_r, _radius = self._geom()
+        if self._compact and not self._text:
+            # a bare ring (a reading with no window and no reset): no gap,
+            # and the right cap mirrors the left so the ring sits centred
+            return pad_l * 2 + ring
+        return pad_l + ring + gap + pad_r + self._TEXT_SLACK
+
+    def _geom(self) -> tuple[float, int, int, int, float]:
+        """(left pad, ring, ring->text gap, right pad, corner radius) for the
+        current mode. Compact is a capsule whose ring is concentric with its
+        left cap."""
+        if not self._compact:
+            return self._PAD, self._RING, self._GAP, self._PAD, self._RADIUS
+        h = self.height()
+        return ((h - self._C_RING) / 2.0, self._C_RING, self._C_GAP,
+                self._C_PAD_R, h / 2.0)
 
     def _text_font(self) -> QFont:
         """The pill's text font: the widget's own family (so it follows the
@@ -1117,7 +1230,11 @@ class UsagePillBadge(QWidget):
     # -- interaction -----------------------------------------------------
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.close_btn.move(int(self.width() - self._PAD - self._CLOSE_W),
+        self._place_close_btn()
+
+    def _place_close_btn(self) -> None:
+        pad_r = self._geom()[3]
+        self.close_btn.move(int(self.width() - pad_r - self._CLOSE_W),
                             int((self.height() - self._CLOSE_W) / 2))
 
     def enterEvent(self, event):
@@ -1143,11 +1260,16 @@ class UsagePillBadge(QWidget):
         super().mousePressEvent(event)
 
     def _color(self) -> QColor:
+        ink = ui_theme.usage_pill_ink(self._PROVIDER) if self._PROVIDER else None
         if self._loading or self._limit is None or self.is_stale():
+            # a compact pill has no name on it, so its colour IS its name:
+            # it stays in its provider's ink and `paintEvent` fades it
+            # instead of greying it out
+            if self._compact and ink:
+                return QColor(ink)
             return QColor(Palette.TEXT_DIM)
         if self._limit.percent >= self._RED:
             return QColor(Palette.RED)
-        ink = ui_theme.usage_pill_ink(self._PROVIDER) if self._PROVIDER else None
         return QColor(ink or Palette.GREEN)
 
     def paintEvent(self, event):
@@ -1167,10 +1289,16 @@ class UsagePillBadge(QWidget):
         pen = QPen(border)
         pen.setWidthF(self._BORDER_W)
         p.setPen(pen)
-        p.drawRoundedRect(rect, self._RADIUS, self._RADIUS)
+        pad_l, ring_d, gap, pad_r, radius = self._geom()
+        p.drawRoundedRect(rect, radius, radius)
+        # compact keeps the provider's ink in every state (see `_color`), so
+        # a reading that cannot be trusted fades instead of going grey
+        ink = QColor(color)
+        if self._compact and dim:
+            ink.setAlpha(self._C_DIM_TEXT_ALPHA)
         # percent ring: faint full track + a filled sweep from 12 o'clock
-        top = (self.height() - self._RING) / 2.0
-        ring = QRectF(self._PAD, top, self._RING, self._RING)
+        top = (self.height() - ring_d) / 2.0
+        ring = QRectF(pad_l, top, ring_d, ring_d)
         track = QColor(color)
         track.setAlpha(55)
         tp = QPen(track)
@@ -1188,32 +1316,54 @@ class UsagePillBadge(QWidget):
             bang = self._text_font()
             bang.setBold(True)
             p.setFont(bang)
-            p.setPen(color)
+            p.setPen(ink)
             p.drawText(ring, int(Qt.AlignmentFlag.AlignCenter), "!")
         else:
             span = int(self._ring_percent() / 100.0 * 360 * 16)
         if span:
-            ap = QPen(color)
+            ap = QPen(ink)
             ap.setWidthF(2.2)
             ap.setCapStyle(Qt.PenCapStyle.RoundCap)
             p.setPen(ap)
             p.drawArc(ring, 90 * 16, -span)   # clockwise from 12 o'clock
+        if self._compact and self._c_num:
+            num = self._text_font()
+            num.setBold(True)
+            # "100" is the one number that needs a size down to sit inside
+            num.setPixelSize(self._C_NUM_PX - (1 if len(self._c_num) > 2 else 0))
+            p.setFont(num)
+            p.setPen(ink)
+            p.drawText(ring, int(Qt.AlignmentFlag.AlignCenter), self._c_num)
         p.setFont(self._text_font())
-        p.setPen(color)
-        text_x = self._PAD + self._RING + self._GAP
+        p.setPen(ink)
+        text_x = pad_l + ring_d + gap
         # the pill is sized for this exact string, so the elide is insurance
         # only (a subclass could yet hand us something longer than it measured)
-        avail = self.width() - text_x - self._PAD
-        advance = p.fontMetrics().horizontalAdvance(self._text)
+        avail = self.width() - text_x - pad_r
+        fm = p.fontMetrics()
+        advance = fm.horizontalAdvance(self._text)
         if advance > avail:
             self._heal_width(advance)
-        elided = p.fontMetrics().elidedText(self._text,
-                                            Qt.TextElideMode.ElideRight,
-                                            int(max(0, avail)))
-        p.drawText(QRectF(text_x, 0, max(0, avail), self.height()),
-                   int(Qt.AlignmentFlag.AlignLeft
-                       | Qt.AlignmentFlag.AlignVCenter),
-                   elided)
+        align = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        if self._compact and self._c_label and advance <= avail:
+            # two runs: the window label a step quieter than the countdown,
+            # which is what tells "5h" (the window) from "18m" (the time left)
+            # without a word or a glyph between them
+            quiet = QColor(ink)
+            quiet.setAlpha(int(ink.alpha() * self._C_LABEL_ALPHA / 255))
+            p.setPen(quiet)
+            p.drawText(QRectF(text_x, 0, max(0, avail), self.height()), align,
+                       self._c_label)
+            if self._c_value:
+                vx = text_x + fm.horizontalAdvance(self._c_label + " ")
+                p.setPen(ink)
+                p.drawText(QRectF(vx, 0, max(0, text_x + avail - vx),
+                                  self.height()), align, self._c_value)
+        else:
+            elided = fm.elidedText(self._text, Qt.TextElideMode.ElideRight,
+                                   int(max(0, avail)))
+            p.drawText(QRectF(text_x, 0, max(0, avail), self.height()), align,
+                       elided)
         if self._hovering:
             self._paint_close_scrim(p, color, dim)
         p.end()
@@ -1281,7 +1431,8 @@ class UsagePillBadge(QWidget):
             int(round(ground.red() * (1 - a) + color.red() * a)),
             int(round(ground.green() * (1 - a) + color.green() * a)),
             int(round(ground.blue() * (1 - a) + color.blue() * a)))
-        x1 = self.width() - self._PAD - self._CLOSE_W
+        _pad_l, _ring, _gap, pad_r, radius = self._geom()
+        x1 = self.width() - pad_r - self._CLOSE_W
         x0 = max(0.0, x1 - self._FADE_W)
         clear = QColor(blend)
         clear.setAlpha(0)
@@ -1291,7 +1442,7 @@ class UsagePillBadge(QWidget):
         outline = QPainterPath()
         outline.addRoundedRect(QRectF(0.5, 0.5, self.width() - 1,
                                       self.height() - 1),
-                               self._RADIUS, self._RADIUS)
+                               radius, radius)
         p.save()
         p.setClipPath(outline)
         p.setPen(Qt.PenStyle.NoPen)

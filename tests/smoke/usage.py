@@ -2325,3 +2325,143 @@ def test_usage_pills_show_left():
           and not win2.top_bar.usage_badge._show_left)
     win2.close()
     app.processEvents()
+
+
+def test_usage_pills_compact():
+    """Options > "Compact usage pills" turns every usage pill into a short
+    capsule: the percent inside the ring, the window and the countdown
+    beside it, the provider told by colour alone (so even a loading or
+    can't-read capsule keeps its provider's ink). The tooltip keeps the full
+    line. A persisted UI preference, default off."""
+    import pathlib
+    import tempfile
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    from PySide6.QtGui import QColor
+    from app import claude_usage as cu, codex_usage as xu, ui_theme
+    from app.session_store import SessionStore
+    from app.widgets.ornaments import Palette, PlanUsageBadge
+    from app.widgets.codex_usage_badge import CodexUsageBadge
+    from app.widgets.grok_usage_badge import GrokUsageBadge
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    now = _time.time()
+    climit = cu.Limit("five_hour", "Session (5h)", "5h", 34.0, now + 18 * 60 + 30)
+
+    b = PlanUsageBadge(window="five_hour")
+    b.set_usage(cu.Usage(limits=(climit,), fetched_at=now))
+    full_w, full_text = b.width(), b._text
+    b.set_compact(True)
+    check("usage-compact: the line is window + countdown, percent in the ring",
+          b._text == "5h 18m" and b._c_num == "34"
+          and (b._c_label, b._c_value) == ("5h", "18m"), (b._text, b._c_num))
+    check("usage-compact: the pill is far narrower than the sentence",
+          b.width() * 2 < full_w, (b.width(), full_w))
+    check("usage-compact: the width is still the one formula over the text",
+          b.width() == b._measure_width(b._text), (b.width(),
+                                                    b._measure_width(b._text)))
+    check("usage-compact: the tooltip keeps the full wording",
+          "34% used" in b.toolTip() and "resets in" in b.toolTip(),
+          b.toolTip())
+    b.set_show_left(True)
+    check("usage-compact: Show usage left flips the ring's number",
+          b._c_num == "66" and b._text == "5h 18m", (b._c_num, b._text))
+    b.set_show_left(False)
+    repainted = []
+    orig_update = b.update
+    b.update = lambda *a: repainted.append(1)
+    b.set_usage(cu.Usage(limits=(cu.Limit("five_hour", "Session (5h)", "5h",
+                                          35.0, climit.resets_at),),
+                         fetched_at=now))
+    b.update = orig_update
+    check("usage-compact: a percent move under an unchanged line repaints",
+          b._c_num == "35" and b._text == "5h 18m" and repainted,
+          (b._c_num, b._text, repainted))
+    check("usage-compact: the X sits inside the right cap",
+          b.close_btn.x() + b._CLOSE_W <= b.width() - b._C_PAD_R + 1
+          and b.close_btn.x() > 0, (b.close_btn.x(), b.width()))
+    b.set_compact(False)
+    check("usage-compact: switching back restores the sentence and its width",
+          b._text.startswith("5h Claude 35% used, resets in ")
+          and b.width() == b._measure_width(b._text)
+          and b.width() >= full_w - 2, (b._text, b.width(), full_w))
+
+    week = PlanUsageBadge(window="weekly")
+    week.set_compact(True)
+    week.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
+                                             100.0, now + 86400 * 2 + 3700),),
+                            fetched_at=now))
+    check("usage-compact: a long countdown drops its minutes, a spent "
+          "window reads 100 in a red ring",
+          week._text == "7d 2d1h" and week._c_num == "100"
+          and week._color().name() == QColor(Palette.RED).name(),
+          (week._text, week._c_num))
+    soon = PlanUsageBadge(window="weekly")
+    soon.set_compact(True)
+    soon.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
+                                             10.0, now + 3 * 3600 + 600),),
+                            fetched_at=now))
+    check("usage-compact: under ten hours the minutes come back",
+          soon._text == "7d 3h09m" or soon._text == "7d 3h10m", soon._text)
+
+    loading = PlanUsageBadge(window="weekly")
+    loading.set_compact(True)
+    loading.mark_loading()
+    ink = ui_theme.usage_pill_ink("claude")
+    check("usage-compact: loading names its window and keeps the Claude ink",
+          loading._text == "7d …" and loading._c_num == ""
+          and (not ink or loading._color().name() == QColor(ink).name()),
+          (loading._text, loading._color().name(), ink))
+    gpt = CodexUsageBadge()
+    gpt.set_compact(True)
+    gpt.mark_unreadable("boom")
+    grok = GrokUsageBadge(secondary=True)
+    grok.set_compact(True)
+    grok.mark_loading()
+    check("usage-compact: a pill with no window names its provider",
+          gpt._text == "GPT" and grok._text == "Grok …",
+          (gpt._text, grok._text))
+    gpt.set_usage(xu.CodexUsage(limit=xu.CodexLimit(51.0, now + 86 * 60,
+                                                    5 * 3600),
+                                fetched_at=now))
+    check("usage-compact: a GPT reading uses its window label",
+          gpt._text.startswith("5h 1h2") and gpt._c_num == "51", gpt._text)
+    full = PlanUsageBadge(window="five_hour")
+    full.mark_loading()
+    check("usage-compact: the full pill still greys while loading",
+          full._color().name() == QColor(Palette.TEXT_DIM).name())
+    for w in (b, week, soon, loading, gpt, grok, full):
+        w.grab()      # paints both modes' code paths without raising
+        w.deleteLater()
+
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="ai-hive-usage-compact-"))
+    store = SessionStore(path=tmp / "s.json")
+    win = create_main_window(store)
+    bar = win.top_bar
+    check("usage-compact: the switch defaults to off",
+          not win._usage_compact and not bar.usage_compact_btn.isChecked()
+          and not any(p._compact for p in bar._usage_pills.values()))
+    emitted = []
+    bar.usageCompactToggled.connect(emitted.append)
+    win._save_timer.stop()
+    bar.usage_compact_btn.click()
+    check("usage-compact: a click emits True, compacts every pill and saves",
+          emitted == [True] and win._usage_compact
+          and all(p._compact for p in bar._usage_pills.values())
+          and win._save_timer.isActive(), emitted)
+    check("usage-compact: the preference is persisted under ui",
+          win._session_payload()["ui"].get("usage_compact") is True)
+    win._save_session()
+    win.close()
+    app.processEvents()
+    win2 = create_main_window(store)
+    check("usage-compact: a reopened window restores the switch and the pills",
+          win2._usage_compact and win2.top_bar.usage_compact_btn.isChecked()
+          and all(p._compact for p in win2.top_bar._usage_pills.values()))
+    win2._restore_ui_state({"ui": {}})
+    check("usage-compact: a session that predates the feature defaults it off",
+          not win2._usage_compact
+          and not win2.top_bar.usage_badge._compact)
+    win2.close()
+    app.processEvents()

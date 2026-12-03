@@ -91,6 +91,8 @@ switching projects never pauses anything.
 
 - **Usage pills** in the top bar for Claude's 5-hour and 7-day windows,
   Gemini and Codex, with the reset time. They turn red at 85%.
+  Options > Compact usage pills shrinks each one to its percent, window
+  and countdown, for a small screen.
 - **Auto-continue after a limit resets.** Agents cut off by a spent plan
   limit continue by themselves when the window reopens, and again at the
   next launch if the PC was off.
