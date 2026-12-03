@@ -2477,7 +2477,13 @@ class TerminalCard(QFrame):
         if ready:
             self._end_boot_veil()
         if self.header_tools.is_open():
-            self._refresh_actions()   # Remote control waits on the prompt
+            # Remote control waits on the prompt box, and the frame that
+            # draws it arrives just after this signal: look a turn later
+            QTimer.singleShot(0, self, self._refresh_if_open)
+
+    def _refresh_if_open(self) -> None:
+        if self.header_tools.is_open():
+            self._refresh_actions()
 
     def _on_start_coming(self, _coming: bool) -> None:
         """The agent's held start became a wait (loader up) or ended without a

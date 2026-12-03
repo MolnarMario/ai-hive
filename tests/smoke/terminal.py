@@ -5656,7 +5656,7 @@ def test_remote_control_button():
     check("remote: nothing typed into a dialog", typed == [])
 
     state["box_free"] = True
-    card._on_prompt_ready(True)
+    card._on_prompt_ready(True); pump(10)
     check("remote: the open tray turns it on when the prompt frees up",
           card.btn_remote.isEnabled())
     check("remote: on at a free prompt, naming where and what it types",
