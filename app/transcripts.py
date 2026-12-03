@@ -2330,6 +2330,12 @@ _MUSE_OWNERS: dict[str, frozenset] = {}
 # could read, so a closed lock is not probed again on every poll tick
 _MUSE_UNHELD: dict[str, tuple[float, object]] = {}
 _MUSE_UNHELD_S = 5.0
+# the polls run on the GUI thread and a probe takes 10 to 60 ms, so probes
+# share a budget per second; one over it waits for a later tick, and the
+# lock it would have read counts as unreadable until then
+_MUSE_PROBE_BUDGET_S = 0.08
+_MUSE_PROBE_WINDOW_S = 1.0
+_muse_probe_spent = [0.0, 0.0]      # [window start (monotonic), seconds]
 
 
 def muse_data_root() -> str:
@@ -2472,8 +2478,14 @@ def _muse_lock_holders(folder: str, sid: str, fresh: bool = False,
         if (unheld and unheld[0] >= unheld_since
                 and time.monotonic() - unheld[0] < _MUSE_UNHELD_S):
             return None if unheld[1] is None else set()
+    now = time.monotonic()
+    if now - _muse_probe_spent[0] >= _MUSE_PROBE_WINDOW_S:
+        _muse_probe_spent[:] = [now, 0.0]
+    if _muse_probe_spent[1] >= _MUSE_PROBE_BUDGET_S:
+        return None                 # over budget: ask on a later tick
     from . import file_holders
     held = file_holders.holder_pids(os.path.join(folder, _MUSE_LOCK))
+    _muse_probe_spent[1] += time.monotonic() - now
     if held:
         _MUSE_OWNERS[sid] = frozenset(held)
         _MUSE_UNHELD.pop(sid, None)
@@ -2510,6 +2522,7 @@ def latest_muse_session(cwd: str, started_at: float,
     grace_end = (time.monotonic()
                  - (time.time() - started_at - _MUSE_OWNER_GRACE_S))
     mine, candidates = [], []
+    unsure = False      # a lock that couldn't be read: maybe the card's own
     for day in _muse_day_dirs(started_at, time.time()):
         try:
             names = os.listdir(day)
@@ -2545,14 +2558,15 @@ def latest_muse_session(cwd: str, started_at: float,
                     continue        # another process's session
                 if held is None and os.path.exists(
                         os.path.join(folder, _MUSE_LOCK)):
-                    # a lock nobody could read may be a folder-mate's:
-                    # the fallback below must never guess it
+                    # a lock nobody could read may be a folder-mate's or
+                    # the card's own: no guess until it is read
+                    unsure = True
                     continue
             if ours:
                 candidates.append((abs(made - started_at), sid, path))
     if mine:
         _, sid, path = min(mine)
-    elif owners and not past_grace:
+    elif owners and (unsure or not past_grace):
         return ("", "")
     elif candidates:
         _, sid, path = min(candidates)

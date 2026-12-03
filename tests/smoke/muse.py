@@ -60,6 +60,7 @@ def _forget_muse_caches():
     transcripts._MUSE_TAILS.clear()
     transcripts._MUSE_OWNERS.clear()
     transcripts._MUSE_UNHELD.clear()
+    transcripts._muse_probe_spent[:] = [0.0, 0.0]
 
 
 def _recording(agent, seen: dict, notices: list):
@@ -408,9 +409,14 @@ def test_muse_folder_mates_never_swap_sessions():
         unheld_late = _muse_id(c._session_started + 1)
         _muse_session(unheld_late, cwd, prompt="No lock, later")
         mgr.refresh_model_effort()
+        check("muse-swap: a lock that can't be read holds back any guess",
+              c.spec.session_id == "", c.spec.session_id)
+        holders[unread_lock] = {888}            # read now: a folder-mate's
+        transcripts._MUSE_UNHELD.pop(unread, None)
+        mgr.refresh_model_effort()
         check("muse-swap: ...then folder and launch time pick, never a "
-              "session another process holds or one whose lock can't be "
-              "read", c.spec.session_id == unheld_late, c.spec.session_id)
+              "session another process holds",
+              c.spec.session_id == unheld_late, c.spec.session_id)
 
         # a slow muse whose lock was seen free just before the grace ran
         # out: past it, that answer is asked again before any guess
@@ -440,6 +446,19 @@ def test_muse_folder_mates_never_swap_sessions():
         check("muse-swap: past the grace a lock seen free is asked again, "
               "so the card's own beats a guess",
               d.spec.session_id == slow, (d.spec.session_id, slow, free))
+
+        # probes past the per-second budget wait for a later tick
+        _forget_muse_caches()
+        transcripts._muse_probe_spent[:] = [
+            time.monotonic(), transcripts._MUSE_PROBE_BUDGET_S]
+        lock = os.path.join(str(Path(slow_lock).parent), ".session.lock")
+        check("muse-swap: a probe over the budget is put off",
+              transcripts._muse_lock_holders(
+                  str(Path(slow_lock).parent), slow) is None)
+        transcripts._muse_probe_spent[0] -= transcripts._MUSE_PROBE_WINDOW_S
+        check("muse-swap: ...and runs in the next window",
+              transcripts._muse_lock_holders(
+                  str(Path(lock).parent), slow) == {4401})
         for card in (a, b, c, d):
             card.worker._set_state(WorkerState.DEAD)
     finally:
