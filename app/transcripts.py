@@ -2526,7 +2526,7 @@ def latest_muse_session(cwd: str, started_at: float,
     grace_end = (time.monotonic()
                  - (time.time() - started_at - _MUSE_OWNER_GRACE_S))
     mine, candidates = [], []
-    unsure = False      # a lock that couldn't be read: maybe the card's own
+    unsure = []         # locks that couldn't be read: maybe the card's own
     for day in _muse_day_dirs(started_at, time.time()):
         try:
             names = os.listdir(day)
@@ -2564,7 +2564,10 @@ def latest_muse_session(cwd: str, started_at: float,
                         os.path.join(folder, _MUSE_LOCK)):
                     # a lock nobody could read may be a folder-mate's or
                     # the card's own: no guess until it is read
-                    unsure = True
+                    if ours:
+                        unsure.append((abs(made - started_at), sid, path))
+                    else:
+                        unsure.append(None)     # unnamed yet: still waits
                     continue
             if ours:
                 candidates.append((abs(made - started_at), sid, path))
@@ -2574,8 +2577,10 @@ def latest_muse_session(cwd: str, started_at: float,
         return ("", "")
     elif unsure and time.time() - started_at < _MUSE_UNSURE_MAX_S:
         return ("", "")
-    elif candidates:
-        _, sid, path = min(candidates)
+    elif candidates or any(unsure):
+        # past the cap an unreadable lock is matched as before locks
+        # were asked
+        _, sid, path = min(candidates + [u for u in unsure if u])
     else:
         return ("", "")
     _MUSE_PATHS[sid] = path

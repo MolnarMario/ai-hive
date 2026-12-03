@@ -473,6 +473,19 @@ def test_muse_folder_mates_never_swap_sessions():
         check("muse-swap: ...and runs in the next window",
               transcripts._muse_lock_holders(
                   str(Path(lock).parent), slow) == {4401})
+
+        # a lone card whose only lock never reads still pins past the cap
+        cwd3 = tempfile.mkdtemp(prefix="muse-lone-", dir=SCRATCH_CWD)
+        lone_start = time.time() - transcripts._MUSE_UNSURE_MAX_S - 1
+        lone = _muse_id(lone_start + 0.5)
+        lone_lock = os.path.join(
+            str(_muse_session(lone, cwd3, prompt="Lone")), ".session.lock")
+        Path(lone_lock).write_text("", encoding="utf-8")
+        holders[lone_lock] = None
+        check("muse-swap: a lone session whose lock never reads is matched "
+              "by folder and time past the cap",
+              transcripts.latest_muse_session(
+                  cwd3, lone_start, set(), {4501})[0] == lone)
         for card in (a, b, c, d):
             card.worker._set_state(WorkerState.DEAD)
     finally:
