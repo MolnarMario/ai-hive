@@ -399,3 +399,22 @@ def test_muse_usage_pill():
         finally:
             win.close()
             app.processEvents()
+
+
+
+def test_muse_program_path_with_spaces():
+    """A default Muse card has no flags, so its argv is the program alone.
+    winpty splits a bare string at spaces, so a program path in a profile
+    folder with a space in its name must reach it as a list."""
+    from app import pty_worker
+
+    folder = Path(tempfile.mkdtemp(prefix="muse spaced ", dir=SCRATCH_CWD))
+    exe = folder / "muse-bin-1.4.25-R1.exe"
+    exe.write_bytes(b"")
+    check("muse: a lone program path reaches winpty whole",
+          pty_worker.spawn_command([str(exe)]) == [str(exe)])
+    check("muse: a program with flags is a list as before",
+          pty_worker.spawn_command([str(exe), "--model", "m"])
+          == [str(exe), "--model", "m"])
+    check("muse: a lone command line that is no file stays a string",
+          pty_worker.spawn_command(["cmd /c echo"]) == "cmd /c echo")
