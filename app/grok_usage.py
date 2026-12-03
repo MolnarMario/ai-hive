@@ -373,8 +373,12 @@ def _plan_name(settings: dict | None) -> str:
 
 RENEW_GAP_S = 3600.0
 RENEW_TIMEOUT_S = 30.0
+RENEW_MISS_GAP_S = 60.0
 _renew_lock = threading.Lock()
-_renew_state = {"at": 0.0, "ok": None}
+# "at" is wall time, for the tooltip; "mono" is what the cooldown measures,
+# so a clock set backwards cannot park the renewal for hours. "missed" is
+# the last time grok could not be started at all.
+_renew_state = {"at": 0.0, "mono": None, "ok": None, "missed": None}
 
 
 def last_renewal() -> tuple[float, bool | None]:
@@ -384,43 +388,87 @@ def last_renewal() -> tuple[float, bool | None]:
         return _renew_state["at"], _renew_state["ok"]
 
 
-def _run_grok_models(timeout: float) -> None:
+def _renew_env() -> dict:
+    """The environment for the renewal. The child runs in Grok's own folder,
+    so a relative GROK_AUTH_PATH or GROK_HOME is made absolute first:
+    otherwise Grok would renew a different file from the one read here."""
+    env = dict(os.environ)
+    for var in ("GROK_AUTH_PATH", "GROK_HOME"):
+        value = env.get(var, "").strip()
+        if value:
+            env[var] = str(Path(value).expanduser().absolute())
+    return env
+
+
+def _run_grok_models(timeout: float) -> bool:
     """Run ``grok models`` hidden. Its output is not read: only its side
-    effect, Grok rewriting its own ``auth.json``, matters. Never raises."""
+    effect, Grok rewriting its own ``auth.json``, matters. False when grok
+    could not be started. Never raises.
+
+    The child goes in a kill-on-close Job Object (``WinJob``), so a timeout
+    and AI Hive exiting mid-run both end its whole tree."""
     from . import providers
 
     exe = providers.resolve_program("grok")
     if not exe or not os.path.isfile(exe):
-        return
+        return False
     folder = auth_path().parent
     kwargs = {}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW",
                                           0x08000000)
     try:
-        subprocess.run([exe, "models"], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       cwd=str(folder) if folder.is_dir() else None,
-                       timeout=timeout, **kwargs)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
+        proc = subprocess.Popen(
+            [exe, "models"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=str(folder) if folder.is_dir() else None,
+            env=_renew_env(), **kwargs)
+    except (OSError, ValueError):
+        return False
+    job = None
+    if os.name == "nt":
+        from .process_worker import WinJob
+        job = WinJob()
+        job.assign(proc.pid)
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if job is None or not job.terminate_tree():
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        if job is not None:
+            job.close()
+    return True
 
 
 # the test suite swaps this for a stub, so it never starts a real grok
 _renew_runner = _run_grok_models
 
 
-def _renew_if_due(now: float) -> bool:
-    """Ask Grok to renew an expired token, at most once per RENEW_GAP_S.
-    True when it ran (the caller re-reads the credentials)."""
+def _renew_if_due() -> bool:
+    """Ask Grok to renew an expired token, at most once per RENEW_GAP_S
+    after a launch that happened. True when it ran (the caller re-reads the
+    credentials). A grok that could not start costs no cooldown, so one
+    installed meanwhile is tried on the next poll."""
+    mono = time.monotonic()
     with _renew_lock:
-        if _renew_state["at"] and now - _renew_state["at"] < RENEW_GAP_S:
+        last, missed = _renew_state["mono"], _renew_state.get("missed")
+        if last is not None and mono - last < RENEW_GAP_S:
             return False
-        _renew_state["at"] = now
-    _renew_runner(RENEW_TIMEOUT_S)
+        # the expired file is re-read every 2 s: look for grok once a minute
+        if missed is not None and mono - missed < RENEW_MISS_GAP_S:
+            return False
+    if not _renew_runner(RENEW_TIMEOUT_S):
+        with _renew_lock:
+            _renew_state["missed"] = mono
+        return False
     ok = _credentials()[3] == ""
     with _renew_lock:
-        _renew_state["ok"] = ok
+        _renew_state.update(at=time.time(), mono=mono, ok=ok)
     return True
 
 
@@ -430,7 +478,7 @@ def fetch(timeout: float = 6.0, renew: bool = False) -> GrokUsage:
     ``renew`` lets an expired token be renewed by running Grok (see
     RENEWAL in the module docstring). Only the app's poller passes it."""
     token, user_id, email, error = _credentials()
-    if error == "expired" and renew and _renew_if_due(time.time()):
+    if error == "expired" and renew and _renew_if_due():
         token, user_id, email, error = _credentials()
     now = time.time()
     if error:

@@ -2333,17 +2333,29 @@ def test_grok_expired_token_is_renewed_hourly():
             path = Path(tmp) / "auth.json"
             os.environ["GROK_AUTH_PATH"] = str(path)
             gk.urllib.request.urlopen = fake_open
-            gk._renew_state.update(at=0.0, ok=None)
+            gk._renew_state.update(at=0.0, mono=None, ok=None, missed=None)
             path.write_text(body("2020-01-01T00:00:00Z"), encoding="utf-8")
 
             def renews(timeout):        # what grok does: rewrite its own file
                 runs.append(timeout)
                 path.write_text(body("2099-01-01T00:00:00Z"), encoding="utf-8")
+                return True
 
             gk._renew_runner = renews
             plain = gk.fetch()
             check("grok renew: a plain fetch never launches grok",
                   plain.error == "expired" and runs == [], (plain, runs))
+
+            gk._renew_runner = lambda timeout: False    # grok not installed
+            missing = gk.fetch(renew=True)
+            check("grok renew: a grok that cannot start costs no hourly "
+                  "cooldown and reports no renewal",
+                  missing.error == "expired" and gk._renew_state["mono"] is None
+                  and gk.last_renewal() == (0.0, None), gk._renew_state)
+            gk._renew_runner = renews
+            check("grok renew: ...and it looks for grok again after a minute",
+                  gk.fetch(renew=True).error == "expired" and runs == [], runs)
+            gk._renew_state["missed"] -= gk.RENEW_MISS_GAP_S + 1
             grok_src = [s for s in usage_sources() if s.name == "grok"][0]
             renewed = grok_src.fetch()
             check("grok renew: the app's poll has grok renew an expired token "
@@ -2359,8 +2371,8 @@ def test_grok_expired_token_is_renewed_hourly():
                   "launch grok again",
                   again.error == "expired" and len(runs) == 1, (again, runs))
 
-            gk._renew_state["at"] -= gk.RENEW_GAP_S + 1
-            gk._renew_runner = lambda timeout: runs.append(timeout)
+            gk._renew_state["mono"] -= gk.RENEW_GAP_S + 1
+            gk._renew_runner = lambda timeout: (runs.append(timeout), True)[1]
             failed = gk.fetch(renew=True)
             check("grok renew: an hour later it asks again",
                   len(runs) == 2 and failed.error == "expired", runs)
@@ -2368,6 +2380,14 @@ def test_grok_expired_token_is_renewed_hourly():
                   "failure", gk.last_renewal()[1] is False, gk.last_renewal())
             check("grok renew: the token never reaches the launch",
                   all("secret" not in repr(r) for r in runs), runs)
+            os.environ["GROK_AUTH_PATH"] = "rel/grok/auth.json"
+            env_path = gk._renew_env()["GROK_AUTH_PATH"]
+            os.environ["GROK_AUTH_PATH"] = str(path)
+            check("grok renew: a relative auth path reaches grok absolute, "
+                  "since grok runs in another folder",
+                  Path(env_path).is_absolute()
+                  and env_path.replace("\\", "/").endswith("rel/grok/auth.json"),
+                  env_path)
 
             from PySide6.QtWidgets import QApplication
             QApplication.instance() or QApplication([])
