@@ -402,24 +402,31 @@ def _renew_env() -> dict:
 
 def _renew_exe() -> str:
     """The grok to run for a renewal nobody asked for: Grok's own install
-    first, then PATH, never a ``grok.exe`` in AI Hive's working folder
-    (Windows' ``which`` looks there first, and that folder may be a
-    project the user has not vetted). "" when there is none."""
+    first, then the absolute PATH folders. Never AI Hive's working folder
+    or a relative PATH entry: Windows' ``which`` looks in the working
+    folder first, and that folder may be a project the user has not
+    vetted. "" when there is none."""
     from . import providers
 
     for guess in providers.PROVIDERS["grok"].fallback_paths:
         path = os.path.expandvars(guess)
         if os.path.isfile(path):
             return path
-    exe = providers.resolve_program("grok")
-    if not exe or not os.path.isfile(exe):
-        return ""
+    name = "grok.exe" if os.name == "nt" else "grok"
     try:
-        if Path(exe).resolve().parent == Path.cwd().resolve():
-            return ""
+        here = os.path.normcase(os.path.abspath(os.getcwd()))
     except OSError:
-        return ""
-    return exe
+        here = ""
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip().strip('"')
+        if not folder or not os.path.isabs(folder):
+            continue
+        if os.path.normcase(os.path.abspath(folder)) == here:
+            continue
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            return path
+    return ""
 
 
 def _run_grok_models(timeout: float) -> bool:

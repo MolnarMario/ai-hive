@@ -2392,14 +2392,21 @@ def test_grok_expired_token_is_renewed_hourly():
             planted = Path(tmp) / "planted"
             planted.mkdir()
             (planted / "grok.exe").write_bytes(b"MZ")
-            here = os.getcwd()
+            vetted = Path(tmp) / "vetted"
+            vetted.mkdir()
+            (vetted / "grok.exe").write_bytes(b"MZ")
+            here, old_path = os.getcwd(), os.environ.get("PATH", "")
             os.chdir(planted)
             try:
+                os.environ["PATH"] = os.pathsep.join(
+                    [".", str(planted), str(vetted)])
                 picked = gk._renew_exe()
             finally:
                 os.chdir(here)
-            check("grok renew: a grok.exe in the working folder is never run",
-                  not picked or Path(picked).parent != planted, picked)
+                os.environ["PATH"] = old_path
+            check("grok renew: a grok.exe in the working folder is never run, "
+                  "and a real one further down PATH still is",
+                  picked and Path(picked).parent == vetted, picked)
             check("grok renew: the suite guards the real renewal launch",
                   getattr(real_runner, "__name__", "") == "renew"
                   and real_runner.__module__ != gk.__name__, real_runner)
