@@ -5320,6 +5320,11 @@ class MainWindow(QMainWindow):
                 continue
             if agent.is_busy() or self._schedule_hold(agent):
                 continue    # no try spent: the next tick looks again
+            if agent.spec.provider != "claude" and agent.is_waiting():
+                # an approval menu (Codex's "Action Required"): the Enter
+                # would answer it. Claude's box check above already covers
+                # its menus, and its free-text question is no menu
+                continue
             # counted as it is typed, so no tick types it twice, and given
             # back if its Enter never went in
             rec["tries"] += 1

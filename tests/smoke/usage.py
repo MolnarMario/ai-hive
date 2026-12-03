@@ -2283,6 +2283,12 @@ def test_grok_expired_signin_names_the_fix():
     check("grok expired: a renewed token's reading replaces the pill",
           pill._text.startswith("7d Grok 12% used"), pill._text)
 
+    poller.deliver(gk.GrokUsage(error="expired"))
+    check("grok expired: expiring after a reading keeps the number and the "
+          "tooltip names the fix",
+          pill._text.startswith("7d Grok 12% used")
+          and "Start any Grok agent" in pill.toolTip(), pill.toolTip())
+
 
 def test_usage_pills_show_left():
     """The Options switch "Show usage left" flips every usage pill from

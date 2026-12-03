@@ -3478,6 +3478,11 @@ def test_review_restarts_after_reviewer_limit_resets():
         check("review restart: a busy agent is not typed into",
               typed() == "")
         a._busy = False
+        a._waiting = True
+        win._check_review_limits(now)
+        check("review restart: a non-Claude agent on an approval menu is not "
+              "typed into (the Enter would answer it)", typed() == "")
+        a._waiting = False
         win._usage = cu.Usage(limits=(cu.Limit(
             key="five_hour", label=cu._LABELS["five_hour"],
             short=cu._SHORT["five_hour"], percent=100.0,

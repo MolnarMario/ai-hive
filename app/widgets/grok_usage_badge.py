@@ -86,5 +86,10 @@ class GrokUsageBadge(UsagePillBadge):
             lines.append(
                 f"Updated {format_since(time.time() - self._usage.fetched_at)}")
         lines.extend(self._failure_lines())
+        if self._fail_error == "expired":
+            # the sign-in ran out while AI Hive stayed open: the old number
+            # stays, and only a running Grok renews the token
+            lines.append("The Grok sign-in has expired. Start any Grok agent "
+                         "to renew it.")
         lines.append("Click to refresh")
         return "\n".join(lines)
