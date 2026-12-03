@@ -1079,6 +1079,11 @@ class WorkspaceManager(QObject):
                     title = transcripts.latest_codex_title(spec.session_id)
                     if title:
                         a.set_ai_title(title)
+                elif spec.provider == "muse" and not a.is_running():
+                    # a running one gets it from refresh_model_effort
+                    title = transcripts.latest_muse_title(spec.session_id)
+                    if title:
+                        a.set_ai_title(title)
                 elif spec.provider == "grok":
                     title, _m, _e, _mode, used, window = (
                         transcripts.latest_grok_state(spec.session_id))
@@ -1141,6 +1146,20 @@ class WorkspaceManager(QObject):
                         a.set_ai_title(summary)
                     if used and window:
                         a.set_token_usage(used, window)
+                elif spec.provider == "muse":
+                    # Muse, like Codex, picks its own session id: match the
+                    # session by folder and launch time, then keep it pinned
+                    excluded = self.sibling_session_ids(a)
+                    sid, model, title = transcripts.latest_muse_state(
+                        spec.cwd, spec.session_id, a._session_started,
+                        excluded)
+                    if sid and sid != spec.session_id:
+                        spec.session_id = sid
+                        changed = True
+                    if model:
+                        a.set_live_model(model, "", "")
+                    if title:
+                        a.set_ai_title(title)
                 elif spec.provider == "grok":
                     # grok rewrites summary.json as the model, effort or
                     # title moves (/model), events.jsonl on an auto-approve

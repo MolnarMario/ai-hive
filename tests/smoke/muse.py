@@ -1,0 +1,346 @@
+"""Muse Code (Meta) agents: the provider, launch flags, session pinning,
+the card header and the usage pill. Fixtures follow what muse 1.4.25
+writes; nothing here starts a real muse."""
+
+import json
+import os
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from .harness import SCRATCH_CWD, check
+
+
+def _muse_id(when: float) -> str:
+    """A UUIDv7 the way muse mints session ids: 48 bits of ms first."""
+    ms = int(when * 1000)
+    tail = uuid.uuid4().hex
+    raw = f"{ms:012x}7{tail[:3]}8{tail[4:19]}"
+    return (f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:32]}")
+
+
+def _muse_session(sid: str, cwd: str, prompt: str = "",
+                  model: str = "") -> Path:
+    """A session folder under the sandbox's ~/.local/share/muse, in the
+    local-date folder of the id's time, with the rows AI Hive reads: the
+    metadata row naming the workspace (\\\\?\\-prefixed, as a TUI start
+    writes it), a run start with its prompt, and the model in use."""
+    from app import transcripts
+    made = transcripts.muse_id_time(sid)
+    day = time.strftime("%Y/%m/%d", time.localtime(made)).split("/")
+    folder = Path(transcripts.muse_data_root(), "sessions", *day, sid)
+    folder.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"retained_frame": "session_permission_transaction", "children": []},
+        {"sequence": 3, "payload_type": "runtime.session.metadata",
+         "payload": {"kind": "metadata", "record": {
+             "workspace_root": "\\\\?\\" + cwd, "provider_id": "meta"}}},
+    ]
+    if model:
+        rows.append({"sequence": 13, "payload_type": "run.model.configured",
+                     "payload": {"kind": "run_model", "record": {
+                         "provider_id": "meta", "model_id": model}}})
+    if prompt:
+        rows.append({"sequence": 16, "payload_type": "runtime.session",
+                     "payload": {"kind": "run", "run_id": "r1", "event": {
+                         "kind": "started", "prompt": prompt}}})
+    with open(folder / "session.jsonl", "w", encoding="utf-8",
+              newline="\n") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+    return folder
+
+
+def _forget_muse_caches():
+    from app import transcripts
+    transcripts._MUSE_PATHS.clear()
+    transcripts._MUSE_MISSES.clear()
+    transcripts._MUSE_HEADS.clear()
+    transcripts._MUSE_TAILS.clear()
+
+
+def _recording(agent, seen: dict, notices: list):
+    """Stub `agent`'s worker: a start records the argv and the program it
+    would launch and looks STARTING. Nothing is spawned."""
+    from app.process_worker import WorkerState
+
+    def start():
+        seen[agent.spec.name] = agent.spec.effective_args()
+        seen[agent.spec.name + ":program"] = agent.spec.program
+        agent.worker._set_state(WorkerState.STARTING)
+    agent.worker.start = start
+    real_notice = agent.notice
+
+    def notice(text):
+        notices.append((agent.spec.name, text))
+        real_notice(text)
+    agent.notice = notice
+
+
+def test_muse_provider_and_launch_flags():
+    """Muse is an AI agent kind of its own: the New Agent dialog lists it,
+    it launches the muse-bin-<version>.exe its launcher would run (never
+    muse.cmd, whose cmd.exe would take Ctrl+C), and its model and effort
+    become --model and --reasoning-effort. A token muse doesn't take never
+    reaches it. It gets no lane: muse has no way to receive lane rules."""
+    from app import providers
+    from app.process_worker import AI_KINDS, PTY_ONLY_KINDS, AgentKind, build_spec
+    from app.widgets import main_window as mw
+
+    check("muse: an AI kind that always runs in a pseudo-console",
+          AI_KINDS.get(AgentKind.MUSE) == "muse"
+          and AgentKind.MUSE in PTY_ONLY_KINDS)
+    listed = [kind for _g, entries in mw.KIND_GROUPS for _l, kind in entries]
+    check("muse: the New Agent dialog offers it",
+          AgentKind.MUSE in listed)
+    check("muse: no lanes for Muse", AgentKind.MUSE not in mw.LANE_KINDS
+          and AgentKind.MUSE not in mw.ADOPT_KINDS)
+
+    with tempfile.TemporaryDirectory(prefix="ai-hive-muse-") as tmp:
+        exe = Path(tmp, "muse-bin-1.4.25-R9361.1.exe")
+        exe.write_bytes(b"")
+        Path(tmp, ".muse-version").write_text("1.4.25-R9361.1\n",
+                                              encoding="utf-8")
+        check("muse: the launcher's .muse-version names the binary",
+              providers.muse_binary(tmp) == str(exe),
+              providers.muse_binary(tmp))
+        Path(tmp, ".muse-version").write_text("..\\evil\n", encoding="utf-8")
+        check("muse: a version that isn't one names nothing",
+              providers.muse_binary(tmp) == "")
+        Path(tmp, ".muse-version").write_text("1.4.26-R1\n",
+                                              encoding="utf-8")
+        check("muse: a version whose binary is missing names nothing",
+              providers.muse_binary(tmp) == "")
+
+    spec = build_spec(AgentKind.MUSE, "M", cwd=SCRATCH_CWD,
+                      model="muse-spark-1.3", effort="low")
+    check("muse: model and effort become muse flags",
+          spec.args == ["--model", "muse-spark-1.3",
+                        "--reasoning-effort", "low"], spec.args)
+    spec = build_spec(AgentKind.MUSE, "M", cwd=SCRATCH_CWD, effort="turbo")
+    check("muse: an effort muse doesn't take is dropped", spec.args == [],
+          spec.args)
+    check("muse: the dialog's effort list is muse's own tokens",
+          providers.get("muse").efforts[1:]
+          == ("none", "minimal", "low", "medium", "high", "xhigh", "max",
+              "ultra"))
+    spec.session_id = "01a239ba-72e1-7bd3-940c-6963ca325271"
+    check("muse: an unarmed start never resumes", "resume"
+          not in spec.effective_args())
+    spec.resume = True
+    check("muse: a resume reopens the pinned session",
+          spec.effective_args()[-2:] == ["resume", spec.session_id])
+    spec.session_id = ""
+    check("muse: a resume with no pin starts fresh, never `resume --last`",
+          spec.effective_args() == [])
+
+
+def test_muse_cards_are_pinned():
+    """Muse mints its own session id, so a card finds its session the way a
+    Codex card does: the session muse created in the card's folder closest
+    to the launch, never a folder-mate's. The pin is saved, a restore
+    reopens it with `muse resume <id>`, a pin muse never wrote starts
+    fresh, and Restart is a new conversation. The header follows the
+    session's model and its first prompt."""
+    from PySide6.QtWidgets import QApplication
+    from app import transcripts
+    from app.process_worker import AgentKind, WorkerState, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    _forget_muse_caches()
+    # a folder of its own: muse sessions another test wrote in the shared
+    # scratch folder, seconds ago, would be candidates too
+    cwd = tempfile.mkdtemp(prefix="muse-pins-", dir=SCRATCH_CWD)
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Muse pins", cwd)
+    seen, notices = {}, []
+    a = mgr.add_terminal(ws.id, build_spec(AgentKind.MUSE, "M1",
+                                           cwd=cwd, pty=True),
+                         autostart=False)
+    _recording(a, seen, notices)
+    a.start()
+    check("muse-pin: a fresh start has no pin until muse writes one",
+          a.spec.session_id == "" and "resume" not in seen["M1"], seen["M1"])
+    check("muse-pin: ...and never launches the .cmd launcher",
+          not seen["M1:program"].lower().endswith((".cmd", ".bat")),
+          seen["M1:program"])
+    a.worker._set_state(WorkerState.RUNNING)
+
+    other = _muse_id(a._session_started + 1)
+    _muse_session(other, os.path.join(cwd, "elsewhere"),
+                  prompt="not mine")
+    mine = _muse_id(a._session_started + 0.5)
+    _muse_session(mine, cwd, prompt="Fix the login form",
+                  model="muse-spark-1.3")
+    dirty = []
+    mgr.dirty.connect(lambda: dirty.append(1))
+    mgr.refresh_model_effort()
+    check("muse-pin: the poll pins the session muse opened in this folder",
+          a.spec.session_id == mine and dirty, (a.spec.session_id, mine))
+    check("muse-pin: the header shows the session's model",
+          a.live_model()[0] == "Muse Spark 1.3", a.live_model())
+    check("muse-pin: ...and its first prompt as the title",
+          a.ai_title() == "Fix the login form", a.ai_title())
+    check("muse-pin: a pinned card may sleep", a.can_sleep())
+
+    # a folder-mate started at the same moment never takes M1's session
+    b = mgr.add_terminal(ws.id, build_spec(AgentKind.MUSE, "M2",
+                                           cwd=cwd, pty=True),
+                         autostart=False)
+    _recording(b, seen, notices)
+    b.start()
+    b._session_started = a._session_started
+    b.worker._set_state(WorkerState.RUNNING)
+    mgr.refresh_model_effort()
+    check("muse-pin: a folder-mate never takes another card's session",
+          b.spec.session_id == "", b.spec.session_id)
+    theirs = _muse_id(a._session_started + 2)
+    _muse_session(theirs, cwd, prompt="Second")
+    mgr.refresh_model_effort()
+    check("muse-pin: ...and gets its own once muse writes it",
+          b.spec.session_id == theirs and a.spec.session_id == mine,
+          (b.spec.session_id, a.spec.session_id))
+
+    saved = a.spec.to_dict()
+    check("muse-pin: the pin is saved with the card",
+          saved.get("session_id") == mine and saved.get("kind") == "muse")
+
+    # restore: muse resume <id>
+    a.worker._set_state(WorkerState.DEAD)
+    a.spec.resume, a._verify_resume_target = True, True
+    seen.clear()
+    a.start()
+    check("muse-pin: a restore reopens its own session",
+          seen["M1"][-2:] == ["resume", mine] and a.spec.session_id == mine,
+          seen["M1"])
+
+    # a pin muse never wrote starts fresh, and says so
+    a.worker._set_state(WorkerState.DEAD)
+    ghost = _muse_id(time.time() - 86400 * 3)
+    a.spec.session_id = ghost
+    a.spec.resume, a._verify_resume_target = True, True
+    seen.clear()
+    a.start()
+    check("muse-pin: a pin with no saved session starts fresh",
+          "resume" not in seen["M1"] and a.spec.session_id == "", seen["M1"])
+    check("muse-pin: ...and says so on its card",
+          any(n == "M1" and "no saved conversation" in t
+              for n, t in notices), notices)
+
+    # Restart is a new conversation: no pin, no resume
+    a.spec.session_id = mine
+    restarted = []
+    a.worker.restart = lambda: restarted.append(a.spec.effective_args())
+    a.restart()
+    check("muse-pin: Restart starts a new session",
+          restarted and "resume" not in restarted[0]
+          and a.spec.session_id == "", restarted)
+    _forget_muse_caches()
+
+
+def test_muse_session_reader_edges():
+    """The reader takes what muse writes and nothing else: an id that is
+    not a UUIDv7 has no time, a \\\\?\\ workspace root matches the plain
+    folder, a session created well before the launch is never adopted, and
+    a stopped card's title still comes from its session."""
+    from app import transcripts
+
+    _forget_muse_caches()
+    cwd = tempfile.mkdtemp(prefix="muse-read-", dir=SCRATCH_CWD)
+    check("muse-read: a UUIDv7 carries its creation time",
+          abs(transcripts.muse_id_time(_muse_id(1796264850.145))
+              - 1796264850.145) < 0.002)
+    check("muse-read: anything else has none",
+          transcripts.muse_id_time("deadbeef-0000-4000-8000-000000000000")
+          == 0.0 and transcripts.muse_id_time("") == 0.0)
+    check("muse-read: model ids read as names",
+          transcripts.muse_model_display("muse-wonder-1.0")
+          == "Muse Wonder 1.0"
+          and transcripts.muse_model_display("other-model") == "other-model")
+    now = time.time()
+    old = _muse_id(now - 600)
+    _muse_session(old, cwd, prompt="Old one")
+    check("muse-read: a session from before the launch is never adopted",
+          transcripts.latest_muse_session(cwd, now, set())
+          == ("", ""))
+    check("muse-read: a stopped card's title comes from its session",
+          transcripts.latest_muse_title(old) == "Old one")
+    check("muse-read: a launch time of zero adopts nothing",
+          transcripts.latest_muse_session(cwd, 0.0) == ("", ""))
+    _forget_muse_caches()
+
+
+def test_muse_usage_pill():
+    """Muse's pill reads `muse usage --json`: the rolling window and the
+    weekly one, with their resets. An allowance muse doesn't send is no
+    number at all, and no login means no pill, without running muse."""
+    from PySide6.QtWidgets import QApplication
+    from app import muse_usage as mu
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    now = time.time()
+    payload = {"schemaVersion": 1, "allowance": {
+        "tier": "Muse Code Everyday Usage",
+        "window": {"usedPercent": 8, "resetsAtMs": int((now + 3900) * 1000)},
+        "weekly": {"usedPercent": 2,
+                   "resetsAtMs": int((now + 3 * 86400 + 900) * 1000)},
+        "asOfMs": int(now * 1000), "source": "mint"},
+        "reason": None, "hint": None}
+    usage = mu.parse_usage(payload, now)
+    check("muse usage: both windows are read",
+          usage.ok and usage.limit.percent == 8.0
+          and usage.secondary_limit.percent == 2.0
+          and usage.plan == "Muse Code Everyday Usage", usage)
+    check("muse usage: the rolling window reads with its reset",
+          mu.format_limit(usage.limit, now).startswith(
+              "Muse 8% used, resets in 1h"),
+          mu.format_limit(usage.limit, now))
+    check("muse usage: the weekly one says so",
+          mu.format_limit(usage.secondary_limit, now).startswith(
+              "7d Muse 2% used, resets in 3d"))
+    empty = mu.parse_usage({"schemaVersion": 1, "allowance": None,
+                            "reason": "server_sent_no_usage"}, now)
+    check("muse usage: no allowance yet is no number, with muse's reason",
+          not empty.limits and empty.error == "server_sent_no_usage")
+    check("muse usage: a junk payload is no number",
+          not mu.parse_usage([], now).limits
+          and not mu.parse_usage({"allowance": {"window": {
+              "usedPercent": "8"}}}, now).limits)
+
+    ran = []
+    real_run = mu._run_usage
+    mu._run_usage = lambda *a, **k: ran.append(a) or ""
+    try:
+        check("muse usage: the sandbox has no Muse login",
+              not os.path.isfile(mu.auth_path()), mu.auth_path())
+        check("muse usage: no login reads as no-auth without running muse",
+              mu.fetch().error == "no-auth" and not ran)
+    finally:
+        mu._run_usage = real_run
+
+    with tempfile.TemporaryDirectory(prefix="ai-hive-muse-usage-") as tmp:
+        win = create_main_window(SessionStore(path=Path(tmp) / "s.json"))
+        try:
+            win.resize(2400, 900)
+            win.show()
+            bar = win.top_bar
+            first, second = bar.muse_badge, bar.muse_secondary_badge
+            win._on_muse_usage_ready(usage)
+            check("muse usage: the rolling window shows on the bar",
+                  first.isVisible() and first._text.startswith("Muse 8% used")
+                  and "Muse (Muse Code Everyday Usage)" in first.toolTip(),
+                  first._text)
+            names = [a.text() for a in bar.build_tracker_menu().actions()
+                     if a.text().startswith("Muse ")]
+            check("muse usage: both windows can be picked in the menu",
+                  names == ["Muse usage", "Muse weekly usage"], names)
+            win._on_muse_usage_ready(mu.MuseUsage(error="unreadable"))
+            check("muse usage: a failed poll keeps the number shown",
+                  first.isVisible() and first._text.startswith("Muse 8%"))
+        finally:
+            win.close()
+            app.processEvents()

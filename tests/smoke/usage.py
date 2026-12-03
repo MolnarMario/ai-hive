@@ -589,7 +589,8 @@ def test_usage_trackers_preference():
     check("usage-trackers: one checkable entry per known readout",
           all(a.isCheckable() for a in acts)
           and [a.text() for a in acts]
-          == [*USAGE_TRACKER_LABELS.values(), "Codex usage", "Grok usage"])
+          == [*USAGE_TRACKER_LABELS.values(), "Codex usage", "Grok usage",
+              "Muse usage"])
     check("usage-trackers: the entries start checked",
           all(a.isChecked() for a in acts))
 
@@ -636,6 +637,7 @@ def test_usage_trackers_preference():
            and not bar.usage_weekly_badge.isVisible())[-1])
     win._on_usage_tracker_toggled("codex_five_hour", False)
     win._on_usage_tracker_toggled("grok_primary", False)
+    win._on_usage_tracker_toggled("muse_primary", False)
     check("usage-trackers: the menu now shows every readout unchecked",
           not any(a.isChecked() for a in bar.build_tracker_menu().actions()))
 

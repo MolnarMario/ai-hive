@@ -360,6 +360,10 @@ PROVIDER_INK_ON_LIGHT: dict[str, str] = {
 # Gemini blue and the GPT title ink, on vellum as well as on the dark bars.
 GROK_PILL_INK = "#e4b3f5"
 GROK_PILL_INK_ON_LIGHT = "#6e2a78"
+# Muse's pill only, on the same terms: a teal, because Meta's own blue would
+# sit on top of Gemini's.
+MUSE_PILL_INK = "#6fd6e8"
+MUSE_PILL_INK_ON_LIGHT = "#0b6b7a"
 
 
 def usage_pill_ink(provider: str) -> str | None:
@@ -371,12 +375,14 @@ def usage_pill_ink(provider: str) -> str | None:
     near-white agent name on the dark skins). On a light skin that ink is
     written for an ultramarine running-head and vanishes on the vellum bar,
     so the pill falls back to the chrome's body ink there. Grok wears its
-    own orchid, darker on a light bar."""
+    own orchid and Muse a teal, darker on a light bar."""
     light = bool(getattr(ACTIVE_THEME, "light", False))
     if provider == "codex":
         return Palette.TEXT if light else Palette.CARDHEAD_FG
     if provider == "grok":
         return GROK_PILL_INK_ON_LIGHT if light else GROK_PILL_INK
+    if provider == "muse":
+        return MUSE_PILL_INK_ON_LIGHT if light else MUSE_PILL_INK
     return (PROVIDER_INK_ON_LIGHT if light else PROVIDER_INK).get(provider)
 
 
