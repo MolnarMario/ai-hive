@@ -602,6 +602,7 @@ class TopBar(QFrame):
     terminalScrollbackToggled = Signal(bool)
     taskbarBadgeToggled = Signal(bool)     # show/hide the taskbar count overlay
     usageLeftToggled = Signal(bool)        # usage pills say "% left", not "% used"
+    usageCompactToggled = Signal(bool)     # short usage pills, number in the ring
     replyStampsToggled = Signal(bool)      # date/time under each finished reply
     tooltipsToggled = Signal(bool)         # hover tooltips, app-wide
     boldWordStartsToggled = Signal(bool)   # first half of each word in bold
@@ -944,6 +945,13 @@ class TopBar(QFrame):
         self.usage_left_btn = ToggleSwitch(self)
         self.usage_left_btn.clicked.connect(self._on_usage_left_clicked)
         self._refresh_usage_left_btn()
+        # "Compact usage pills": percent in the ring, window and countdown
+        # beside it, for a bar too narrow for the sentences. Default OFF.
+        self._usage_compact = False
+        self.usage_compact_label = toggle_label("")
+        self.usage_compact_btn = ToggleSwitch(self)
+        self.usage_compact_btn.clicked.connect(self._on_usage_compact_clicked)
+        self._refresh_usage_compact_btn()
         # "Reply times": the date and time each finished reply is stamped with,
         # drawn inside every terminal. Default ON, the way it has always been.
         self._reply_stamps = True
@@ -1059,6 +1067,8 @@ class TopBar(QFrame):
             self.chime_sound_btns[chime.REPLY])
         self.options_panel.add_switch_row(self.usage_left_label,
                                           self.usage_left_btn)
+        self.options_panel.add_switch_row(self.usage_compact_label,
+                                          self.usage_compact_btn)
         self.options_panel.add_switch_row(self.taskbar_label, self.taskbar_btn)
         self.options_panel.add_switch_row(self.app_auto_update_label,
                                           self.app_auto_update_btn)
@@ -1321,6 +1331,34 @@ class TopBar(QFrame):
             "Click to show what is left instead.")
         self.usage_left_btn.setToolTip(tip)
         self.usage_left_label.setToolTip(tip)
+
+    def _on_usage_compact_clicked(self) -> None:
+        self.set_usage_compact(not self._usage_compact)
+        self.usageCompactToggled.emit(self._usage_compact)
+
+    def set_usage_compact(self, on: bool) -> None:
+        """Reflect the "Compact usage pills" switch onto itself and every
+        usage pill (no signal emitted)."""
+        self._usage_compact = bool(on)
+        self._refresh_usage_compact_btn()
+        for pill in self._usage_pills.values():
+            pill.set_compact(self._usage_compact)
+
+    def _refresh_usage_compact_btn(self) -> None:
+        self.usage_compact_btn.setChecked(self._usage_compact)
+        self.usage_compact_label.setText("◑  Compact usage pills")
+        tip = (
+            "Compact usage pills: ON. Each pill shows its percent inside the "
+            "ring, then its window and the time to the reset, \"5h 1h20m\". "
+            "The colour tells the providers apart, and hovering a pill shows "
+            "the full line.\nClick for the full sentence on the bar."
+            if self._usage_compact else
+            "Compact usage pills: OFF. Each pill spells out its provider, "
+            "percent and reset, \"5h Claude 21% used, resets in 1h20m at "
+            "14:49\".\nClick for short pills that leave room on a small "
+            "screen.")
+        self.usage_compact_btn.setToolTip(tip)
+        self.usage_compact_label.setToolTip(tip)
 
     def _on_reply_stamps_clicked(self) -> None:
         self.set_reply_stamps(not self._reply_stamps)
@@ -3876,6 +3914,7 @@ class MainWindow(QMainWindow):
         # "Show usage left". Default OFF, assigned above _restore_ui_state
         # for the same reason as the taskbar badge.
         self._usage_left = False      # user preference (persisted)
+        self._usage_compact = False   # user preference (persisted)
         # "Reply times". Default ON, assigned above _restore_ui_state like the
         # other preferences or the restored value is clobbered.
         self._reply_stamps = True     # user preference (persisted)
@@ -4376,6 +4415,8 @@ class MainWindow(QMainWindow):
             self._on_terminal_scrollback)
         self.top_bar.taskbarBadgeToggled.connect(self._on_taskbar_badge_toggled)
         self.top_bar.usageLeftToggled.connect(self._on_usage_left_toggled)
+        self.top_bar.usageCompactToggled.connect(
+            self._on_usage_compact_toggled)
         self.top_bar.replyStampsToggled.connect(self._on_reply_stamps_toggled)
         self.top_bar.tooltipsToggled.connect(self._on_tooltips_toggled)
         self.top_bar.boldWordStartsToggled.connect(
@@ -6190,6 +6231,13 @@ class MainWindow(QMainWindow):
         its pills; this only persists the choice, as an additive optional
         key under "ui" like `taskbar_badge` (no SESSION_VERSION bump)."""
         self._usage_left = bool(enabled)
+        self._schedule_save()
+
+    def _on_usage_compact_toggled(self, enabled: bool) -> None:
+        """User flipped "Compact usage pills". The top bar has already
+        reshaped its pills; this only persists the choice, an additive
+        optional key under "ui" like `usage_left` (no SESSION_VERSION bump)."""
+        self._usage_compact = bool(enabled)
         self._schedule_save()
 
     def _on_reply_stamps_toggled(self, enabled: bool) -> None:
@@ -8821,6 +8869,9 @@ class MainWindow(QMainWindow):
         # usage pills say "% left" instead of "% used" (default OFF)
         self._usage_left = bool(ui.get("usage_left", False))
         self.top_bar.set_usage_left(self._usage_left)
+        # short usage pills, percent inside the ring (default OFF)
+        self._usage_compact = bool(ui.get("usage_compact", False))
+        self.top_bar.set_usage_compact(self._usage_compact)
         # date/time stamp under each finished reply (default ON)
         self._reply_stamps = bool(ui.get("reply_stamps", True))
         self.top_bar.set_reply_stamps(self._reply_stamps)
@@ -10885,6 +10936,7 @@ class MainWindow(QMainWindow):
             "usage_visible": any(self._usage_trackers.values()),
             "taskbar_badge": self._taskbar_badge,
             "usage_left": self._usage_left,
+            "usage_compact": self._usage_compact,
             "reply_stamps": self._reply_stamps,
             "tooltips": self._tooltips,
             "bold_word_starts": self._bold_word_starts,
