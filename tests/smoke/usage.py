@@ -2265,7 +2265,8 @@ def test_grok_expired_signin_names_the_fix():
           pill._text == "Grok sign-in expired, start a Grok agent to renew",
           pill._text)
     check("grok expired: ...its tooltip explains why a click cannot fix it",
-          "Only Grok itself renews" in pill.toolTip(), pill.toolTip())
+          "Only Grok itself renews" in pill.toolTip()
+          and "sign in again" in pill.toolTip(), pill.toolTip())
     check("grok expired: the 2 s recheck keeps going past startup",
           round(poller.next_poll_at() - clock[0])
           == up.LOCAL_RECHECK_MS // 1000)
