@@ -432,7 +432,10 @@ def test_muse_folder_mates_never_swap_sessions():
         _muse_session(free, cwd2, prompt="Closed, no lock")
         mgr.refresh_model_effort()
         holders[slow_lock] = {4401}
+        # the grace ran out a second ago, after that "free" answer
         d._session_started -= transcripts._MUSE_OWNER_GRACE_S
+        seen_at, answer = transcripts._MUSE_UNHELD[slow]
+        transcripts._MUSE_UNHELD[slow] = (seen_at - 2, answer)
         mgr.refresh_model_effort()
         check("muse-swap: past the grace a lock seen free is asked again, "
               "so the card's own beats a guess",
