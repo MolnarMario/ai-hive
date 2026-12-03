@@ -3329,6 +3329,15 @@ def test_review_limit_reset_times():
     check("review limit: a review that ran past the clock does not roll it "
           "to tomorrow",
           hm(rl.codex_reset_at("Try again at 1:05 PM.", at)) == "12-03 13:05")
+    real = ("ERROR: You’ve hit your usage limit. Upgrade to Pro "
+            "(https://chatgpt.com/explore/pro), visit https://chatgpt.com/"
+            "settings/usage to purchase more credits or try again at "
+            "5:47 AM.")      # codex 0.172.0, read off a real review
+    from app import reviewers as _rv
+    check("review limit: the real Codex message is a limit, read as the "
+          "next 5:47 AM", _rv.hit_limit(real)
+          and hm(rl.codex_reset_at(real, at)) == "12-04 05:47"
+          and hm(rl.codex_reset_at(real, at - 9 * 3600)) == "12-03 05:47")
     check("review limit: Codex dated clock",
           hm(rl.codex_reset_at("Try again at Dec 5th, 2026 3:42 PM.", at))
           == "12-05 15:42")

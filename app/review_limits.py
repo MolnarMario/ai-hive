@@ -149,13 +149,19 @@ def codex_reset_at(text: str, written_at: float) -> float | None:
         # (rolling to tomorrow would lose a day; a time in the past only
         # means a retry now, which is cheap). A review that ran across
         # midnight is the one case where the stop's day is the next one.
+        # And a clock hours before the stop can only be tomorrow's, should
+        # a CLI ever leave the date off one (no review runs that long).
         day = datetime.datetime.fromtimestamp(written_at).date()
         try:
             got = limit_banner.wall_epoch(day.year, day.month, day.day,
                                           hour, minute)
         except (OverflowError, ValueError):
             return None
-        return got - 86400 if got - written_at > 18 * 3600 else got
+        if got - written_at > 18 * 3600:
+            return got - 86400
+        if written_at - got > 6 * 3600:
+            return got + 86400
+        return got
     found = None
     for m in _TRY_IN_RE.finditer(text or ""):
         found = m
