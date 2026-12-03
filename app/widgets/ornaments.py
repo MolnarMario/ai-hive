@@ -1360,7 +1360,8 @@ class UsagePillBadge(QWidget):
             # "100" is the one number that needs a size down to sit inside
             num.setPixelSize(self._C_NUM_PX - (1 if len(self._c_num) > 2 else 0))
             p.setFont(num)
-            p.setPen(ring_ink)
+            # opaque even when stale: the arc fades, the reading must not
+            p.setPen(QColor(ring_color))
             p.drawText(ring, int(Qt.AlignmentFlag.AlignCenter), self._c_num)
         p.setFont(self._text_font())
         p.setPen(ink)
