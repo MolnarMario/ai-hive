@@ -5941,11 +5941,11 @@ def test_auto_ship_plan():
     from app import auto_ship, lanes
 
     def lane(uid, done="", ahead=0, dirty=(), working=False, view=True,
-             exists=True):
+             exists=True, head="", error=""):
         root = f"C:/lanes/{uid}"
         v = (lanes.LaneView(uid=uid, branch=f"hive/{uid}", root=root,
                             ahead=ahead, dirty=list(dirty), done=done,
-                            exists=exists)
+                            exists=exists, head=head or done, error=error)
              if view else None)
         return auto_ship.Lane(uids=(uid,), name=uid.upper(), root=root,
                               view=v, working=working)
@@ -5963,6 +5963,9 @@ def test_auto_ship_plan():
                            "sent": [["k"], ["k", "s"], 5]})
           == {"on": False, "all": True, "uids": ["u1"],
               "sent": [["k", "s"]]})
+    check("auto-ship: a saved setting of the wrong shape loads off, never "
+          "raises", auto_ship.clean({"on": True, "uids": 1, "sent": True})
+          == {"on": True, "all": True, "uids": [], "sent": []})
     a, b, idle = (lane("a", done="1" * 40, ahead=2),
                   lane("b", ahead=1), lane("c"))
     p = auto_ship.plan([a, b, idle], every)
@@ -5985,6 +5988,17 @@ def test_auto_ship_plan():
     p = auto_ship.plan([a, lane("b", done="2" * 40, exists=False)], every)
     check("auto-ship: a missing lane folder holds it", not p.ready,
           p.waiting)
+    p = auto_ship.plan([a, lane("b", exists=False)], every)
+    check("auto-ship: ...even one that reads as empty", not p.ready,
+          p.waiting)
+    p = auto_ship.plan([a, lane("b", error="git failed")], every)
+    check("auto-ship: a lane git could not read holds it", not p.ready,
+          p.waiting)
+    p = auto_ship.plan([a, lane("b", done="2" * 40, ahead=2,
+                                head="3" * 40)], every)
+    check("auto-ship: commits after a lane's Task done hold it",
+          not p.ready and any("after its" in w for w in p.waiting),
+          p.waiting)
     check("auto-ship: nothing at all to ship is not ready",
           not auto_ship.plan([idle], every).ready)
 
@@ -6006,6 +6020,11 @@ def test_auto_ship_plan():
           auto_ship.prune_sent(sent, [a, b]) == sent["sent"])
     check("auto-ship: a lane not read yet keeps its sent flag",
           auto_ship.prune_sent(sent, [lane("a", view=False)])
+          == sent["sent"])
+    check("auto-ship: a missing folder or failed read keeps it too",
+          auto_ship.prune_sent(sent, [lane("a", exists=False)])
+          == sent["sent"]
+          and auto_ship.prune_sent(sent, [lane("a", error="x")])
           == sent["sent"])
     check("auto-ship: a landed or replaced flag, or a closed lane, is "
           "forgotten",
@@ -6209,7 +6228,12 @@ def test_auto_ship_from_integrator_chip():
         check("auto-ship: nothing armed, the timer stops",
               not win._auto_ship_timer.isActive())
 
-        # a click on Ship finished lanes counts as asked, too
+        # a click on Ship finished lanes counts as asked, too, and takes a
+        # picked lane out of the pick
+        answer[0] = {"on": True, "all": False,
+                     "uids": [a.spec.uid, b.spec.uid]}
+        menu_item(i, "Auto-ship").trigger()
+        win._on_lanes_changed(ws.id, views(da="3" * 40))
         delivered.clear()
         win._confirm_ship = lambda agent, done: True
         win._ship_lanes(ws.id, i)
@@ -6217,6 +6241,26 @@ def test_auto_ship_from_integrator_chip():
               len(delivered) == 1
               and [auto_ship.lane_key(a.spec.lane["root"]), "3" * 40]
               in ws.auto_ship["sent"], ws.auto_ship)
+        check("auto-ship: ...and a picked lane it shipped leaves the pick",
+              ws.auto_ship["uids"] == [b.spec.uid] and ws.auto_ship["on"],
+              ws.auto_ship)
+
+        # an auto-ship waiting for a woken integrator goes unsent once the
+        # user changes the setting
+        from PySide6.QtCore import QTimer as _QTimer
+        win._ship_waking[i.spec.uid] = {
+            "ws_id": ws.id, "agent": i, "sid": i.spec.session_id,
+            "done": [], "only": frozenset({b.spec.uid}),
+            "woke_at": time.time(), "deadline": time.monotonic() + 60,
+            "timer": _QTimer(win),
+            "auto_gen": win._auto_ship_gen.get(ws.id, 0)}
+        answer[0] = {"on": False, "all": True, "uids": []}
+        menu_item(i, "Auto-ship").trigger()
+        win._ship_wake_tick(i.spec.uid)
+        check("auto-ship: turning it off cancels a request waiting for the "
+              "integrator to wake", i.spec.uid not in win._ship_waking
+              and told and "changed auto-ship" in told[-1], told[-1:])
+        told.clear()
 
         # persisted with the workspace, restored only with its integrator
         answer[0] = {"on": True, "all": False, "uids": [a.spec.uid]}
@@ -6231,6 +6275,15 @@ def test_auto_ship_from_integrator_chip():
         mgr._restore_auto_ship(ws2, wd)
         check("auto-ship: a workspace restored without its integrator "
               "loads it off", not auto_ship.is_on(ws2.auto_ship))
+        saved_lane = dict(b.spec.lane)
+        answer[0] = {"on": True, "all": False, "uids": [b.spec.uid]}
+        menu_item(i, "Auto-ship").trigger()
+        win.manager.clear_agent_lane(ws.id, b.id)
+        check("auto-ship: a picked lane that failed to be created turns it "
+              "off", not auto_ship.is_on(ws.auto_ship), ws.auto_ship)
+        b.spec.lane = saved_lane
+        answer[0] = {"on": True, "all": False, "uids": [a.spec.uid]}
+        menu_item(i, "Auto-ship").trigger()
         win._close_agent(ws.id, a.id)
         check("auto-ship: a closed agent leaves the pick, and an empty pick "
               "is off", not auto_ship.is_on(ws.auto_ship)

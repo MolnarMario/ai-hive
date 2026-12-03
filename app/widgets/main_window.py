@@ -3929,6 +3929,8 @@ class MainWindow(QMainWindow):
         # auto-ship (app/auto_ship.py): ws_id -> the flags it is waiting out
         # (_check_auto_ship). Transient: a restart waits them out again.
         self._auto_ship_pending: dict[str, dict] = {}
+        # ws_id -> how many times the user changed its auto-ship setting
+        self._auto_ship_gen: dict[str, int] = {}
         self._auto_ship_timer = QTimer(self)
         self._auto_ship_timer.setInterval(auto_ship.TICK_MS)
         self._auto_ship_timer.timeout.connect(self._auto_ship_tick)
@@ -7532,14 +7534,21 @@ class MainWindow(QMainWindow):
         cfg = dict(ws.auto_ship)
         sent = auto_ship.prune_sent(cfg, self._auto_ship_lanes(ws,
                                                                integrator))
+        shipped = set()
         for agent, view in done:
             pair = [auto_ship.lane_key(agent.spec.lane.get("root", "")),
                     view.done]
             if pair not in sent:
                 sent.append(pair)
-        if sent != cfg["sent"]:
-            cfg["sent"] = sent
+            shipped.update(self._lane_uids(ws, agent))
+        cfg["sent"] = sent
+        if auto_ship.is_on(cfg) and not cfg["all"]:
+            # a click that shipped a picked lane did its job: left picked,
+            # it would wait for that lane's next flag and hold the others
+            cfg["uids"] = [u for u in cfg["uids"] if u not in shipped]
+        if cfg != ws.auto_ship:
             self.manager.set_auto_ship(ws.id, cfg)
+            self._refresh_integrator_chip(ws.id)
 
     def _wake_to_ship(self, ws_id: str, agent, done: list,
                       only=None) -> None:
@@ -7595,6 +7604,12 @@ class MainWindow(QMainWindow):
         if not self.manager.is_integrator(agent):
             self._end_ship_wake(uid, f"{name} is no longer the integrator.")
             return
+        if ("auto_gen" in entry and entry["auto_gen"]
+                != self._auto_ship_gen.get(entry["ws_id"], 0)):
+            self._end_ship_wake(
+                uid, f"You changed auto-ship while {name} woke up, so it "
+                     f"was not asked to ship.")
+            return
         if agent.spec.session_id != entry["sid"]:
             self._end_ship_wake(
                 uid, f"{name} could not resume its conversation and started "
@@ -7634,6 +7649,10 @@ class MainWindow(QMainWindow):
             # out, not erased like a box left over from before (_send_ship).
             # Not has_draft, which misses text behind a caret parked at the
             # box's start, and _send_ship would erase that
+            why = "draft"
+        if (not why and entry.get("only") is not None
+                and (card is None or not card.prompt_box_free())):
+            # auto-ship types only into a box it can see is empty
             why = "draft"
         if why:
             if time.monotonic() >= entry["deadline"]:
@@ -7715,13 +7734,18 @@ class MainWindow(QMainWindow):
             if agent is integrator or not agent.spec.lane:
                 continue
             key = auto_ship.lane_key(agent.spec.lane.get("root", ""))
-            working = agent.is_busy() or agent.is_waiting()
+            view = getattr(agent, "lane_view", None)
+            # a read from before its last message can't say it is idle: a
+            # task typed in a moment ago may not have made any output yet
+            working = (agent.is_busy() or agent.is_waiting()
+                       or (view is not None
+                           and agent.last_submit_at() > view.read_at))
             ln = out.get(key)
             if ln is None:
                 out[key] = auto_ship.Lane(
                     uids=(agent.spec.uid,), name=agent.spec.name,
                     root=agent.spec.lane.get("root", ""),
-                    view=getattr(agent, "lane_view", None), working=working)
+                    view=view, working=working)
             else:
                 ln.uids += (agent.spec.uid,)
                 ln.working = ln.working or working
@@ -7795,11 +7819,14 @@ class MainWindow(QMainWindow):
                                v.done) for a, v in done) != list(sig):
             why = "the finished lanes differ from what auto-ship read"
         card = self._card_for_agent(integrator.id)
-        if (not why and not integrator.is_asleep() and card is not None
-                and card.input_box_has_text()):
+        if (not why and not integrator.is_asleep()
+                and (card is None or not card.prompt_box_free())):
             # Ship finished lanes clears a leftover draft on the user's
-            # click; nobody clicked here, so the draft waits for its owner
-            why = "text is waiting in the integrator's input box"
+            # click; nobody clicked here, so the draft waits for its owner.
+            # A screen with no recognizable input box waits too: it would
+            # read as empty (the scheduled sends' rule)
+            why = ("the integrator's input box has text in it, or is not "
+                   "on screen")
         if why:
             if entry["note"] != why:
                 entry["note"] = why
@@ -7818,6 +7845,9 @@ class MainWindow(QMainWindow):
         if not cfg["all"]:
             cfg["uids"] = [u for u in cfg["uids"] if u not in only]
         self.manager.set_auto_ship(ws.id, cfg)
+        # on disk before anything is typed: a kill right after the ask
+        # must not ask again on the next launch
+        self._save_now()
         names = ", ".join(ln.name for ln in plan.ship)
         self._store_audit(f"AUTOSHIP-ASK ws={ws.id} "
                           f"agent={integrator.spec.name!r} lanes={names}")
@@ -7833,6 +7863,10 @@ class MainWindow(QMainWindow):
         self._sync_auto_ship_timer()
         if integrator.is_asleep():
             self._wake_to_ship(ws.id, integrator, done, only)
+            entry = self._ship_waking.get(integrator.spec.uid)
+            if entry is not None:
+                # a change of the setting meanwhile cancels it (_ship_wake_tick)
+                entry["auto_gen"] = self._auto_ship_gen.get(ws.id, 0)
         else:
             self._send_ship(integrator, done, only)
 
@@ -7895,6 +7929,9 @@ class MainWindow(QMainWindow):
         cfg = {"on": got.get("on"), "all": got.get("all"),
                "uids": uids, "sent": list(ws.auto_ship["sent"])}
         self._auto_ship_pending.pop(ws_id, None)
+        # an auto-ship still waiting for a woken integrator was given under
+        # the old setting: it goes unsent
+        self._auto_ship_gen[ws_id] = self._auto_ship_gen.get(ws_id, 0) + 1
         self.manager.set_auto_ship(ws_id, cfg)
         cfg = ws.auto_ship
         names = {a.spec.uid: a.spec.name for a in ws.agents}

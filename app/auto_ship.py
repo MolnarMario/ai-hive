@@ -48,8 +48,13 @@ def clean(raw=None) -> dict:
     `uids` are the picked agents' spec.uid; `sent` the [lane key, sha]
     pairs already asked about."""
     raw = raw if isinstance(raw, dict) else {}
-    uids = [u for u in raw.get("uids") or [] if isinstance(u, str) and u]
-    sent = [[k, s] for k, s in (p for p in raw.get("sent") or []
+    # a hand-edited or damaged session must not stop the window opening
+    got_uids = raw.get("uids")
+    got_sent = raw.get("sent")
+    uids = [u for u in (got_uids if isinstance(got_uids, list) else [])
+            if isinstance(u, str) and u]
+    sent = [[k, s] for k, s in (p for p in (got_sent if isinstance(
+                got_sent, list) else [])
                                 if isinstance(p, (list, tuple))
                                 and len(p) == 2)
             if isinstance(k, str) and isinstance(s, str) and k and s]
@@ -97,9 +102,15 @@ class Plan:
         return tuple(sorted((ln.key, ln.view.done) for ln in self.ship))
 
 
+def _readable(view) -> bool:
+    """A read that says what the lane holds: a missing folder or a failed
+    git read says nothing, so it neither empties a lane nor clears a flag."""
+    return view is not None and view.exists and not view.error
+
+
 def _has_work(lane: Lane) -> bool:
     v = lane.view
-    return (lane.working or v is None
+    return (lane.working or not _readable(v)
             or bool(v.done or v.ahead or v.dirty))
 
 
@@ -120,10 +131,17 @@ def plan(lanes_: list, cfg) -> Plan:
             out.waiting.append(f"{ln.name}: its lane has not been read yet")
         elif not v.exists:
             out.waiting.append(f"{ln.name}: its lane folder is missing")
+        elif v.error:
+            out.waiting.append(f"{ln.name}: its lane could not be read")
         elif not v.done:
             out.waiting.append(f"{ln.name} is not done yet")
         elif ln.working:
             out.waiting.append(f"{ln.name} is still working")
+        elif v.head and v.head != v.done:
+            # commits after the flag: a new task under way. Ship finished
+            # lanes can still ship the flagged snapshot on a click.
+            out.waiting.append(f"{ln.name} has commits after its "
+                               f"\"Task done\"")
         elif (ln.key, v.done) in sent:
             out.waiting.append(f"{ln.name}: the work already sent to the "
                                f"integrator is not in the base yet")
@@ -135,14 +153,16 @@ def plan(lanes_: list, cfg) -> Plan:
 def prune_sent(cfg: dict, lanes_: list) -> list:
     """`sent` without the pairs that no longer hold anything back: the lane
     is gone, or it was read and no longer shows that flag (the base has it,
-    or a newer flag replaced it). A lane not read yet keeps its pairs."""
+    or a newer flag replaced it). A lane not read yet, or whose read failed
+    (folder missing, git error), keeps its pairs: a repair can bring the
+    same flag back."""
     by_key = {ln.key: ln for ln in lanes_}
     keep = []
     for k, s in cfg.get("sent") or []:
         ln = by_key.get(k)
         if ln is None:
             continue
-        if ln.view is not None and ln.view.done != s:
+        if _readable(ln.view) and ln.view.done != s:
             continue
         keep.append([k, s])
     return keep
