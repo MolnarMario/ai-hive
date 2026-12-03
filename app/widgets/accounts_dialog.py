@@ -8,9 +8,11 @@ read off the GUI thread. The user can:
 * Add account: a new folder (accounts.Registry.add), then a console window
   with that CLI's own sign-in, which the user drives. AI Hive never sees or
   handles the login.
-* Sign in: the same console, offered only to an account with no login yet.
-  Signing in over a login revokes it on the provider's side (Codex), and a
-  running agent on it would fail its next refresh.
+* Sign in: the same console, offered only to an added account with no
+  login yet, and refused while its console is open (accounts.start_login
+  asks the CLI itself first). Signing in over a login revokes it on the
+  provider's side (Codex), and a running agent on it would fail its next
+  refresh. A main login is signed in from its own CLI.
 * Use for new agents: where New Agent's Account picker starts.
 * Move agents here: picked agents of that provider stop and start again on
   this account, resuming their own conversations
@@ -128,10 +130,9 @@ class AccountsDialog(QDialog):
         lay.addWidget(buttons)
 
         self._login_seen: dict = {}
-        # accounts whose sign-in console this dialog opened: a second one
-        # for the same account would sign in over the first (Refresh
-        # forgets them, for a console closed without signing in)
-        self._signing_in: set = set()
+        # (provider, account id) -> plan named by its usage reading, for a
+        # CLI whose files don't keep one (Grok)
+        self.usage_plans: dict = {}
         self._poll = QTimer(self)
         self._poll.setInterval(LOGIN_POLL_MS)
         self._poll.timeout.connect(self._poll_logins)
@@ -213,7 +214,8 @@ class AccountsDialog(QDialog):
                 if st is None:
                     who, plan = CHECKING, ""
                 elif st.signed_in:
-                    who, plan = st.who or "signed in", st.plan
+                    who = st.who or "signed in"
+                    plan = st.plan or self.usage_plans.get((key, acc.id), "")
                 else:
                     who, plan = st.note or "not signed in", ""
                 usage = self.usages.get((key, acc.id), CHECKING
@@ -290,7 +292,8 @@ class AccountsDialog(QDialog):
         signed = st is not None and st.signed_in
         b = sec.buttons
         b["add"].setEnabled(installed)
-        b["login"].setEnabled(acc is not None and installed and st is not None
+        b["login"].setEnabled(acc is not None and not acc.is_main
+                              and installed and st is not None
                               and not signed)
         b["active"].setEnabled(acc is not None
                                and acc.id != self.registry.active(key))
@@ -342,18 +345,9 @@ class AccountsDialog(QDialog):
         return acc
 
     def sign_in(self, acc) -> bool:
-        key = (acc.provider, acc.id)
-        if key in self._signing_in and not accounts.has_login(acc):
-            self._message(
-                "Sign in",
-                f"A sign-in window for \"{acc.label}\" is open already. "
-                f"Finish it there, or close it and press Refresh to start "
-                f"another.")
-            return False
         why = self._login(acc)
         ok = not why
         if ok:
-            self._signing_in.add(key)
             self._message(
                 "Sign in",
                 f"A console window opened with the {provider_name(acc.provider)}"
@@ -432,29 +426,34 @@ class AccountsDialog(QDialog):
         """Read every login (fast, files) and then every usage (network),
         both off the GUI thread."""
         self._installed.clear()
-        self._signing_in.clear()
         targets = [(key, acc) for key in self.sections
                    for acc in self.registry.accounts(key)]
         read_status = self._read_status
 
         def statuses():
-            return {(key, acc.id): read_status(acc) for key, acc in targets}
+            # the login files as they were when read, so a sign-in that
+            # lands while this runs still reads as a change afterwards
+            seen = {(acc.provider, acc.id): accounts.has_login(acc)
+                    for key, acc in targets if key in accounts.SWITCHABLE}
+            return ({(key, acc.id): read_status(acc) for key, acc in targets},
+                    seen)
         job = Job(statuses, self, name="ai-hive-accounts-status")
         job.finished.connect(self._on_statuses)
         self._status_job = job.start()
 
     def _on_statuses(self, result) -> None:
         self._status_job = None
+        seen = None
+        if isinstance(result, tuple) and len(result) == 2:
+            result, seen = result
         if isinstance(result, dict):
             self.statuses.update(result)
         for key, acc_id in list(self.usages):
             st = self.statuses.get((key, acc_id))
             if st is not None and not st.signed_in:
                 self.usages.pop((key, acc_id), None)
-        self._login_seen = {(acc.provider, acc.id): accounts.has_login(acc)
-                            for key in self.sections if key in
-                            accounts.SWITCHABLE
-                            for acc in self.registry.accounts(key)}
+        if isinstance(seen, dict):
+            self._login_seen = seen
         self._fill_tables()
         self._read_usages()
 
@@ -466,8 +465,12 @@ class AccountsDialog(QDialog):
         read_usage = self._read_usage
 
         def usages():
-            return {(key, acc.id): accounts.usage_text(read_usage(acc))
-                    for key, acc in targets}
+            out = {}
+            for key, acc in targets:
+                reading = read_usage(acc)
+                out[(key, acc.id)] = (accounts.usage_text(reading),
+                                      str(getattr(reading, "plan", "") or ""))
+            return out
         job = Job(usages, self, name="ai-hive-accounts-usage")
         job.finished.connect(self._on_usages)
         self._usage_job = job.start()
@@ -475,7 +478,10 @@ class AccountsDialog(QDialog):
     def _on_usages(self, result) -> None:
         self._usage_job = None
         if isinstance(result, dict):
-            self.usages.update(result)
+            for k, (text, plan) in result.items():
+                self.usages[k] = text
+                if plan:
+                    self.usage_plans[k] = plan
         self._fill_tables()
 
     def _poll_logins(self) -> None:

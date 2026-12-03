@@ -5255,13 +5255,18 @@ class MainWindow(QMainWindow):
                 # Claude's window, so only Claude's agents — see the
                 # cross-provider rule in `_resume_blocked_agents`. A Gemini
                 # latch always carries its own countdown anyway.
-                if (a.spec.provider == "claude" and a.is_limit_blocked()
+                if (a.spec.provider == "claude" and not a.spec.account
+                        and a.is_limit_blocked()
                         and a.limit_resets_at() is None):
                     a.set_limit_reset(usage.resets_at)
 
         account_clear = usage is not None and usage.blocked is None
 
         def due(a):
+            # The reading is Claude's MAIN login (app/accounts.py). An agent
+            # on another account goes by its own clock, and with none, the
+            # longest a window can last.
+            own = a.spec.provider == "claude" and bool(a.spec.account)
             # A 7-DAY window (weekly, and the Opus/Sonnet/Fable ones) is not
             # readable off a BARE clock: "resets 8pm" can be days away, and
             # `parse_reset_clock` can only ever resolve that to the next 8pm.
@@ -5271,8 +5276,11 @@ class MainWindow(QMainWindow):
             # cut-off waits for the account reading instead.
             if (a.limit_window() in SEVEN_DAY_WINDOWS
                     and not a.limit_reset_exact()):
-                return account_clear
-            at = a.limit_resets_at()
+                if not own:
+                    return account_clear
+                at = None   # a bare clock may be days early: wait it out
+            else:
+                at = a.limit_resets_at()
             if at is not None:
                 # ...and even a session clock gets slack: the banner names a
                 # minute, not an instant, and a nudge into a window that is
@@ -5280,7 +5288,7 @@ class MainWindow(QMainWindow):
                 if at + LIMIT_RESET_GRACE_S > now:
                     return False
                 # The clock says the window reopened. Ask the account too.
-                return self._account_verdict(a, at, usage, now)
+                return own or self._account_verdict(a, at, usage, now)
             # Still no clock from anywhere — screen silent, API unreachable.
             # A latch must never become permanent for want of a timestamp
             # (observed live: `resets=unknown` at 05:10 sat untouched for five
@@ -5308,6 +5316,15 @@ class MainWindow(QMainWindow):
             if spent:
                 out["openai"] = max(spent)
         return out
+
+    @staticmethod
+    def _review_spent_for(agent, spent: dict) -> dict:
+        """`spent` without the readings that are not this agent's reviewers'
+        own: a reviewer of the agent's provider inherits the agent's
+        account (app/accounts.py), and the readings are the main logins'."""
+        if not agent.spec.account:
+            return spent
+        return {k: v for k, v in spent.items() if k != agent.spec.provider}
 
     def _check_review_limits(self, now: float) -> None:
         """Run a review again once the reviewer's usage limit has reset
@@ -5353,7 +5370,8 @@ class MainWindow(QMainWindow):
                     rec["tries"], rec["last"] = 0, 0.0
                 if spent is None:
                     spent = self._review_spent_until()
-                due, how = review_limits.due_at(note, spent)
+                due, how = review_limits.due_at(
+                    note, self._review_spent_for(agent, spent))
                 self._limit_audit(
                     f"REVIEW-LIMIT agent={agent.spec.name} "
                     f"reviewers={note.labels()} "
@@ -5364,7 +5382,8 @@ class MainWindow(QMainWindow):
                 continue
             if spent is None:
                 spent = self._review_spent_until()
-            due, _how = review_limits.due_at(note, spent)
+            due, _how = review_limits.due_at(
+                note, self._review_spent_for(agent, spent))
             if now < due + review_limits.GRACE_S:
                 continue
             if agent.is_asleep():
@@ -9788,6 +9807,10 @@ class MainWindow(QMainWindow):
         if (uid in self._lane_pending or uid in self._lane_adopting
                 or uid in self._account_switching):
             return "This agent is already being moved."
+        if agent.status in (AgentStatus.STARTING, AgentStatus.STOPPING):
+            # a Restart under way starts its own child when the old one
+            # ends: a switch waiting on the same exit would start a second
+            return "Wait until this agent has started or stopped."
         if not self.manager.set_agent_account(ws_id, agent.id, account_id):
             return "This agent is gone."
         self._store_audit(f"ACCOUNT-SWITCH agent={agent.spec.name!r} "

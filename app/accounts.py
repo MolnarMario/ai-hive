@@ -214,7 +214,8 @@ class Registry:
         if not isinstance(data, dict):
             return reg
         seen = set()
-        for row in data.get("accounts") or []:
+        rows = data.get("accounts")
+        for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict):
                 continue
             acc_id, prov = row.get("id"), row.get("provider")
@@ -633,30 +634,107 @@ def login_env(account: Account, base_env: dict) -> dict:
     return env
 
 
+# (provider, account id) -> the sign-in console AI Hive opened, kept for
+# the whole run (not per dialog): a second console for the same account
+# would sign in over the first
+_LOGIN_PROCS: dict = {}
+
+# what `codex login status` / `claude auth status` print when there is no
+# login (codex 0.172, claude 2.1.335)
+_CODEX_SIGNED_OUT = "not logged in"
+
+
+def login_open(account: Account) -> bool:
+    """A sign-in console AI Hive opened for `account` is still open."""
+    proc = _LOGIN_PROCS.get((account.provider, account.id))
+    if proc is None:
+        return False
+    try:
+        running = proc.poll() is None
+    except Exception:  # noqa: BLE001 - a dead handle is a closed console
+        running = False
+    if not running:
+        _LOGIN_PROCS.pop((account.provider, account.id), None)
+    return running
+
+
+def cli_signed_in(account: Account, program: str, base_env: dict,
+                  runner=None):
+    """Ask the CLI itself, with the account's variables, whether it has a
+    login: True, False, or None when it can't tell. The files `has_login`
+    reads are not the whole story (Codex can keep its login in the OS
+    keyring, `cli_auth_credentials_store`). Claude and Codex only; the
+    others keep theirs in the file `account_env` pins."""
+    env = login_env(account, base_env)
+    if account.provider == "openai":
+        code, out = (runner or _run_env)([program, "login", "status"], env)
+        text = out.lower()
+        if _CODEX_SIGNED_OUT in text:
+            return False
+        return True if code == 0 and "logged in" in text else None
+    if account.provider == "claude":
+        code, out = (runner or _run_env)([program, "auth", "status"], env)
+        try:
+            data = json.loads(out)
+        except ValueError:
+            return None
+        if isinstance(data, dict) and isinstance(data.get("loggedIn"), bool):
+            return data["loggedIn"]
+        return None
+    return None
+
+
+def _run_env(argv: list, env: dict, timeout: float = 20.0) -> tuple[int, str]:
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True,
+                             errors="replace", stdin=subprocess.DEVNULL,
+                             timeout=timeout, env=env,
+                             creationflags=CREATE_NO_WINDOW
+                             if os.name == "nt" else 0)
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+    return res.returncode, (res.stdout or "") + (res.stderr or "")
+
+
 def start_login(account: Account, program: str, base_env: dict,
-                popen=None) -> str:
+                popen=None, runner=None) -> str:
     """Open a console window running the account's own sign-in. Returns ""
     or why not. AI Hive does not watch it: the dashboard reads the login
-    file again. The login file is looked at HERE, right before the launch,
-    not trusted from a status read seconds old: a sign-in over a login
-    revokes it (Codex), and every agent on it fails its next refresh."""
+    file again. Whether there is a login is asked HERE, right before the
+    launch, of the file and of the CLI itself, never trusted from a status
+    read seconds old: a sign-in over a login revokes it (Codex), and every
+    agent on it fails its next refresh. Only an account added here: the
+    main login belongs to the CLI, whose own settings AI Hive can't fully
+    see, so it is signed in from the CLI itself."""
     if account.provider not in LOGIN_ARGS:
         return "this provider signs in inside its own CLI"
+    if account.is_main:
+        return "sign the main login in from the CLI itself"
     if not program:
         return "its CLI was not found"
+    if login_open(account):
+        return ("its sign-in window is still open: finish it there, or "
+                "close it to start another")
     if has_login(account):
         return "it is signed in already"
+    cli = cli_signed_in(account, program, base_env, runner)
+    if cli is True:
+        return "it is signed in already"
+    if cli is None and account.provider in ("claude", "openai"):
+        return "AI Hive could not tell whether it is signed in"
     home = home_of(account)
     # a CLI installed but never run has no folder yet: the console starts
     # in the profile folder and the CLI makes its own
     cwd = home if os.path.isdir(home) else os.path.expanduser("~")
     try:
-        (popen or subprocess.Popen)(
+        proc = (popen or subprocess.Popen)(
             login_command(account, program),
             env=login_env(account, base_env), cwd=cwd,
             creationflags=CREATE_NEW_CONSOLE if os.name == "nt" else 0)
     except OSError as exc:
         return f"it could not start ({exc})"
+    if proc is not None and hasattr(proc, "poll"):
+        _LOGIN_PROCS[(account.provider, account.id)] = proc
     return ""
 
 

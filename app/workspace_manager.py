@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, Signal
 
+from . import accounts
 from . import auto_ship
 from . import coordination
 from . import lanes
@@ -1388,7 +1389,10 @@ class WorkspaceManager(QObject):
                 pid = a.worker.pid() or 0
             except Exception:
                 pid = 0
-            live = transcripts.grok_live_session(pid)
+            acc = (accounts.find_account("grok", a.spec.account)
+                   if a.spec.account else None)
+            live = transcripts.grok_live_session(
+                pid, acc.home if acc is not None else "")
             if (not live or live == a.spec.session_id
                     or any(o is not a and o.spec.session_id == live
                            for o in grok)):

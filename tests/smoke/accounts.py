@@ -233,6 +233,12 @@ def test_account_registry_and_launch_env():
               and reg.active("openai") == "a1"
               and reg.find("openai", "a1").label == "Codex Go")
         with open(path, "w", encoding="utf-8") as fh:
+            fh.write('{"accounts": 5, "active": {}}')
+        accounts._CACHE.clear()
+        check("registry: an accounts field that is not a list is no accounts",
+              accounts.load().accounts("openai") == [
+                  accounts.main_account("openai")])
+        with open(path, "w", encoding="utf-8") as fh:
             fh.write("{broken")
         accounts._CACHE.clear()
         check("registry: an unreadable file is just no accounts",
@@ -345,23 +351,69 @@ def test_account_login_console():
           cmd)
     seen = {}
 
+    class Proc:
+        running = True
+
+        def poll(self):
+            return None if self.running else 0
+
     def popen(line, **kw):
         seen.update(kw)
         seen["line"] = line
+        seen["proc"] = Proc()
+        return seen["proc"]
+
+    asked = []
+    cli = {"out": (0, "Not logged in")}
+
+    def runner(argv, env):
+        asked.append((argv, env))
+        return cli["out"]
     tmp = tempfile.mkdtemp(prefix="ai-hive-acc-login-")
     acc = accounts.Account("x1", "openai", "Go", tmp)
-    why = accounts.start_login(acc, "codex.exe", {"PATH": "p"}, popen=popen)
+    why = accounts.start_login(acc, "codex.exe", {"PATH": "p"}, popen=popen,
+                               runner=runner)
+    proc = seen.pop("proc", None)
     check("login: new console, own folder variable, base env kept",
           why == "" and seen["env"] == {"PATH": "p", "CODEX_HOME": tmp}
           and seen["creationflags"] == accounts.CREATE_NEW_CONSOLE
           and seen["cwd"] == tmp)
+    check("login: the CLI itself is asked first, on the account's folder",
+          asked and asked[0][0] == ["codex.exe", "login", "status"]
+          and asked[0][1].get("CODEX_HOME") == tmp)
     seen.clear()
+    why = accounts.start_login(acc, "codex.exe", {}, popen=popen,
+                               runner=runner)
+    check("login: no second console while the first is open",
+          why and not seen and accounts.login_open(acc))
+    proc.running = False
+    check("login: a closed console frees the account",
+          not accounts.login_open(acc))
+    cli["out"] = (0, "Logged in using ChatGPT")
+    why = accounts.start_login(acc, "codex.exe", {}, popen=popen,
+                               runner=runner)
+    check("login: refused when the CLI says it is signed in (keyring)",
+          why and not seen)
+    cli["out"] = (-1, "")
+    why = accounts.start_login(acc, "codex.exe", {}, popen=popen,
+                               runner=runner)
+    check("login: refused when the CLI can't say", why and not seen)
+    cli["out"] = (0, "Not logged in")
     Path(tmp, "auth.json").write_text("{}")
-    why = accounts.start_login(acc, "codex.exe", {}, popen=popen)
+    why = accounts.start_login(acc, "codex.exe", {}, popen=popen,
+                               runner=runner)
     check("login: refused over an existing login, looked at right before",
           why and not seen)
+    c = accounts.Account("c1", "claude", "C", tmp)
+    check("login: claude's auth status JSON is read",
+          accounts.cli_signed_in(c, "claude.exe", {}, runner=lambda a, e:
+                                 (0, '{"loggedIn": true}')) is True
+          and accounts.cli_signed_in(c, "claude.exe", {}, runner=lambda a, e:
+                                     (1, '{"loggedIn": false}')) is False
+          and accounts.cli_signed_in(c, "claude.exe", {}, runner=lambda a, e:
+                                     (0, "garbage")) is None)
     gone = accounts.Account("x2", "grok", "G", os.path.join(tmp, "missing"))
-    accounts.start_login(gone, "grok.exe", {}, popen=popen)
+    accounts.start_login(gone, "grok.exe", {}, popen=popen, runner=runner)
     check("login: a missing folder starts the console in the profile",
           seen.get("cwd") == os.path.expanduser("~"))
     check("login: grok pins its auth file over an inherited override",
@@ -370,12 +422,14 @@ def test_account_login_console():
           and seen["env"].get("GROK_HOME") == gone.home)
     check("login: launch and sign-in build the same variables",
           accounts.login_env(gone, {}) == accounts.account_env(gone))
-    main = accounts.main_account("muse")
     seen.clear()
-    if not accounts.has_login(main):
-        accounts.start_login(main, "muse.exe", {"A": "1"}, popen=popen)
-        check("login: the main login sets no folder variable",
-              seen["env"] == {"A": "1"} and "login" in seen["line"])
+    check("login: the main login is signed in from its own CLI",
+          accounts.start_login(accounts.main_account("muse"), "muse.exe",
+                               {}, popen=popen, runner=runner) != ""
+          and not seen)
+    check("login: the main login sets no folder variable",
+          accounts.login_env(accounts.main_account("muse"), {"A": "1"})
+          == {"A": "1"})
     check("login: gemini has no sign-in here",
           accounts.start_login(accounts.main_account("gemini"), "agy",
                                {}, popen=popen) != "")
@@ -500,6 +554,15 @@ def test_switch_agent_account_flow():
               and not win._account_switching)
         check("switch: a stopped agent resumes its conversation next start",
               agent.spec.resume is True)
+        agent.status = AgentStatus.STOPPING
+        check("switch: refused while a restart is stopping the agent",
+              win._switch_agent_account(ws.id, agent, "") != ""
+              and agent.spec.account == acc.id)
+        spent = {"claude": 5.0, "openai": 6.0}
+        check("switch: a reviewer on the agent's account ignores the main "
+              "login's reading",
+              win._review_spent_for(agent, spent) == {"openai": 6.0}
+              if agent.spec.provider == "claude" else True)
 
         # a running agent: stubs stand in for the child
         state = {"running": True}
@@ -627,14 +690,23 @@ def test_accounts_dialog():
             if acc.provider == "gemini":
                 return accounts.Status(True)
             return accounts.Status(acc.is_main, who="me@example.com"
-                                   if acc.is_main else "", plan="pro")
+                                   if acc.is_main else "",
+                                   plan="" if acc.provider == "grok"
+                                   else "pro")
+
+        def usage(acc):
+            if acc.provider == "grok":
+                from app import grok_usage
+                return grok_usage.GrokUsage(fetched_at=0.0, plan="SuperGrok",
+                                            error="no-limits")
+            return None
 
         dlg = AccountsDialog(
             lambda p: [(w, a, "WS") for w, a in agents.get(p, [])],
             lambda ws, a, acc_id: switches.append((a.spec.name, acc_id))
             or "", lambda acc: logins.append(acc.id) or "",
             registry=reg, status_reader=status,
-            usage_reader=lambda acc: None, detected=lambda k: True)
+            usage_reader=usage, detected=lambda k: True)
         dlg._message = lambda *a, **k: None
         deadline = time.monotonic() + 10
         while (dlg._status_job is not None or dlg._usage_job is not None) \
@@ -649,6 +721,11 @@ def test_accounts_dialog():
               t.rowCount() == 1 and t.item(0, 1).text() == "me@example.com"
               and t.item(0, 2).text() == "pro")
         check("dashboard: agent count shown", t.item(0, 4).text() == "2")
+        check("dashboard: grok's plan comes from its usage reading",
+              dlg.sections["grok"].table.item(0, 2).text() == "SuperGrok")
+        dlg.select("claude", "")
+        check("dashboard: the main login is not signed in from here",
+              not dlg.sections["claude"].buttons["login"].isEnabled())
         check("dashboard: gemini says one login per Windows user",
               dlg.sections["gemini"].table is None
               and "one Google login" in dlg.sections["gemini"].status.text())
@@ -662,8 +739,6 @@ def test_accounts_dialog():
               and logins == [acc.id] and t.rowCount() == 2)
         check("dashboard: the new account is not signed in yet",
               dlg.sections["claude"].buttons["login"].isEnabled())
-        check("dashboard: no second sign-in window for the same account",
-              not dlg.sign_in(acc) and logins == [acc.id])
 
         dlg._pick_agents = lambda a, rows: [(w, ag) for w, ag, _n in rows
                                             if not ag.is_busy()]
@@ -681,3 +756,21 @@ def test_accounts_dialog():
         dlg.close()
     finally:
         _clear_registry()
+
+
+def test_account_grok_live_session_in_its_own_folder():
+    """An extra Grok account keeps its own active_sessions.json: a /new on
+    it is followed there, not in the main folder."""
+    import json
+    from app import transcripts
+
+    home = tempfile.mkdtemp(prefix="ai-hive-acc-grok-")
+    sid = "019a0000-0000-7000-8000-000000000001"
+    with open(os.path.join(home, "active_sessions.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump([{"pid": 4242, "session_id": sid}], fh)
+    check("grok live session: read from the account's own folder",
+          transcripts.grok_live_session(4242, home) == sid
+          or not transcripts.is_grok_session_id(sid))
+    check("grok live session: the main folder knows nothing of it",
+          transcripts.grok_live_session(4242) != sid)
