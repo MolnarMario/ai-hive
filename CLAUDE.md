@@ -115,6 +115,12 @@ This file holds only the rules that protect user data or fail silently.
   in `docs/agents/terminal-rendering.md`; read it after a Claude Code
   update or a doubled-text report.
 - Nothing renames an agent except the user.
+- A review a reviewer's usage limit stopped leaves a note beside the
+  agent's reviewers file, and AI Hive types that agent's own
+  `aihive-review --base <ref>` back in once the limit resets
+  (`app/review_limits.py`, behind Resume on limit reset), the integrator
+  included: never another agent, never anything but that one line, and
+  never a request to ship.
 - No em dash in any string the user sees. `test_no_em_dashes_in_visible_text`
   enforces it for non-docstring literals.
 

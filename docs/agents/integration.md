@@ -43,7 +43,9 @@ one's findings. The user can change them while an agent works (a reviewer
 out of usage, say), and the next run uses the new list. Never run a
 reviewer's CLI yourself instead, and never pick your own reviewer. When
 `aihive-review` says a reviewer did not finish, the review is not done:
-tell the user, who can pick other reviewers, then run it again. If
+tell the user, who can pick other reviewers, then run it again. When the
+reason is a usage limit, AI Hive (with Resume on limit reset on) types
+the same command back in once the limit resets: just run it. If
 `aihive-review` is not found (an AI Hive from before reviewers were the
 user's pick), run the review your own instructions name.
 
