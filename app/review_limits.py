@@ -79,6 +79,7 @@ class Note:
     at: float           # when the review stopped
     limited: tuple      # ({provider, model, effort, label, text}, ...)
     started: float = 0.0    # when the reviewers started (0: unknown, use at)
+    chain: int = 1      # 1: a fresh stop; more: a run that met it again
 
     def labels(self) -> str:
         return ", ".join(r["label"] for r in self.limited)
@@ -110,6 +111,9 @@ def read_note(path: str) -> Note | None:
                 and _EPOCH_MIN < v < _EPOCH_MAX)
     if not epoch(at) or not epoch(started) or started > at:
         return None
+    chain = data.get("chain", 1)
+    if not isinstance(chain, int) or isinstance(chain, bool) or chain < 1:
+        chain = 1
     items = data.get("reviewers")
     if not isinstance(items, list):
         return None
@@ -128,7 +132,7 @@ def read_note(path: str) -> Note | None:
     if not limited:
         return None
     return Note(base=base, at=float(at), limited=tuple(limited),
-                started=float(started))
+                started=float(started), chain=chain)
 
 
 def codex_reset_at(text: str, started: float,

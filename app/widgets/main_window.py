@@ -5205,8 +5205,9 @@ class MainWindow(QMainWindow):
         apart and capped at MAX_TRIES per agent, across notes: a retry
         into a limit that is still spent leaves a fresh note that may read
         as due at once, and without the cap that would type the command
-        every minute. The count starts over once a tick finds no note (a
-        review ran to the end, or failed for another reason). A review
+        every minute. The count starts over for a review the limit stopped
+        first (the note's `chain` is 1; the runner counts one more for each
+        run that meets the limit again while a note is there). A review
         the user reran by hand, or the retry itself, removes the note when
         it starts. A try counts once its Enter is in."""
         if not self._auto_continue:
@@ -5228,6 +5229,10 @@ class MainWindow(QMainWindow):
                 self._review_retry[agent.id] = rec
             if rec["at"] != note.at:
                 rec["at"] = note.at
+                if note.chain == 1:
+                    # a review the limit stopped first, not a retry that
+                    # met it again: it gets its own tries
+                    rec["tries"], rec["last"] = 0, 0.0
                 if spent is None:
                     spent = self._review_spent_until()
                 due, how = review_limits.due_at(note, spent)

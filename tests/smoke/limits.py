@@ -3298,7 +3298,13 @@ def test_review_limit_note_from_the_runner():
         data = _json.loads(Path(note).read_text(encoding="utf-8"))
         check("review limit: both reviewers limited -> both in the note, "
               "with when they started", len(data["reviewers"]) == 2
-              and data["started"] <= data["at"], data)
+              and data["started"] <= data["at"] and data["chain"] == 1, data)
+        reviewers.main(["--base", "origin/main"])
+        data = _json.loads(Path(note).read_text(encoding="utf-8"))
+        check("review limit: a run that meets the limit again while a note "
+              "is there continues its chain", data["chain"] == 2, data)
+        check("review limit: a diff context line is not an error line",
+              not reviewers.hit_limit(" Usage limit reached · wrapping up"))
         outputs.update(openai=(1, "crash"), claude=(0, "NO FINDINGS"))
         reviewers.main(["--base", "origin/main"])
         check("review limit: a run that is not a limit clears an older note",
@@ -3443,9 +3449,9 @@ def test_review_restarts_after_reviewer_limit_resets():
     note_file.parent.mkdir(parents=True, exist_ok=True)
     now = _time.time()
 
-    def note(at, text, provider="openai"):
+    def note(at, text, provider="openai", chain=1):
         note_file.write_text(_json.dumps({
-            "version": 1, "base": "origin/main", "at": at,
+            "version": 1, "base": "origin/main", "at": at, "chain": chain,
             "reviewers": [{"provider": provider, "model": "m",
                            "effort": "high", "label": "R",
                            "text": text}]}), encoding="utf-8")
@@ -3499,7 +3505,7 @@ def test_review_restarts_after_reviewer_limit_resets():
               typed().count(want) == rl.MAX_TRIES - 1, typed())
         writes.clear()
         last = now + rl.MAX_TRIES * (rl.RETRY_S + 1)
-        note(now, "Try again in 5 minutes.")         # the retry hit it again
+        note(now, "Try again in 5 minutes.", chain=2)   # the retry hit it again
         win._check_review_limits(last + rl.RETRY_S + 1)
         check("review restart: a retry that meets the limit again does not "
               "start a fresh count", typed() == "")
@@ -3510,8 +3516,20 @@ def test_review_restarts_after_reviewer_limit_resets():
         pump(900)
         check("review restart: once a note has been gone a while, a new "
               "stop gets its tries again", want in typed())
+        for i in range(2, rl.MAX_TRIES + 1):
+            win._check_review_limits(last + 3 * rl.RETRY_S + 700
+                                     + i * (rl.RETRY_S + 1))
+            pump(900)
+        writes.clear()
+        fresh = last + 3 * rl.RETRY_S + 700 + (rl.MAX_TRIES + 1) * (
+            rl.RETRY_S + 1)
+        note(fresh - 600, "Try again in 5 minutes.")   # a fresh review, chain 1
+        win._check_review_limits(fresh)
+        pump(900)
+        check("review restart: a fresh review stopped soon after the last "
+              "try still gets its own tries", want in typed())
         note_file.unlink()
-        win._check_review_limits(last + 6 * rl.RETRY_S)
+        win._check_review_limits(fresh + 3 * rl.RETRY_S)
         check("review restart: a removed note forgets the agent",
               a.id not in win._review_retry)
     finally:

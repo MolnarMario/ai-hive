@@ -84,11 +84,12 @@ LIMIT_TEXT_CHARS = 2000
 # session limit \xb7 resets 5pm (Europe/Budapest)", "You're out of usage
 # credits", or the older "Claude AI usage limit reached|<epoch>". Only a
 # failed reviewer's output is searched, and only a line that STARTS with
-# the error (after "ERROR:" or a status mark): a review's output carries the
+# the error at its first column (after "ERROR:" or a status mark), as both
+# CLIs print it: a review's output carries the
 # diff and the commands it ran, and a repository that holds these words
 # (this one does) must not turn a crash into a wait.
 LIMIT_RE = re.compile(
-    r"^[ \t]*(?:(?:error|warning)\s*:\s*|[\u25a0\u26a0\u2717]\s*)?"
+    r"^(?:(?:error|warning)\s*:\s*|[\u25a0\u26a0\u2717]\s*)?"
     r"(?:claude\s+ai\s+)?"
     r"(?:you['\u2019]ve\s+hit\s+your\b[^\n]{0,40}?\blimit"
     r"|you['\u2019]re\s+out\s+of\s+usage\s+credits"
@@ -367,7 +368,8 @@ def limit_excerpt(text: str) -> str:
 
 def write_limit_state(path: str, base: str, limited: list,
                       now: float | None = None,
-                      started: float | None = None) -> bool:
+                      started: float | None = None,
+                      chain: int = 1) -> bool:
     """Leave the note for AI Hive: `limited` is [(reviewer, label, output)]
     for each reviewer the limit stopped. `started` is when the reviewers
     started: a bare reset clock was printed between then and `now`, and
@@ -379,6 +381,9 @@ def write_limit_state(path: str, base: str, limited: list,
     now = time.time() if now is None else now
     data = {"version": LIMIT_VERSION, "base": base, "at": now,
             "started": now if started is None else started,
+            # 1 for a review a limit stopped first; one more for each run
+            # that met the limit again while a note was still there
+            "chain": chain,
             "reviewers": [{"provider": r["provider"], "model": r["model"],
                            "effort": r["effort"], "label": name,
                            "text": limit_excerpt(text)}
@@ -391,6 +396,16 @@ def write_limit_state(path: str, base: str, limited: list,
         return True
     except OSError:
         return False
+
+
+def _limit_chain(path: str) -> int:
+    """The chain count of the note a run starts with, 0 for none."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            n = json.load(f).get("chain", 1)
+    except (OSError, ValueError, AttributeError):
+        return 0
+    return n if isinstance(n, int) and 0 < n < 1000 else 1
 
 
 def clear_limit_state(path: str) -> None:
@@ -574,6 +589,7 @@ def main(args=None) -> int:
     programs = {**_env_programs(), **labels.pop("programs", {})}
     # this run answers whatever an earlier one left: no nudge while it runs
     limit_path = limit_state_path(path)
+    chain = _limit_chain(limit_path) + 1
     clear_limit_state(limit_path)
 
     def name(r):
@@ -623,7 +639,8 @@ def main(args=None) -> int:
     # only when a limit is all that stopped the review: a reviewer that is
     # not installed fails the retry too, so the user has to act anyway
     if failed and len(limited) == len(failed):
-        if write_limit_state(limit_path, base, limited, started=started):
+        if write_limit_state(limit_path, base, limited, started=started,
+                             chain=chain):
             print(f"{REVIEW_COMMAND}: {', '.join(failed)} ran out of usage, "
                   f"so no review ran to the end. Do not count this review "
                   f"as done and do not flag your work finished. Stop here "
