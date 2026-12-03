@@ -746,13 +746,15 @@ def main() -> int:
         # suite shares create_main_window and must never hit the network
         window.start_usage_polling()
         # ...and to Muse's own hourly self-update, which its launcher does
-        # and the muse-bin a card launches directly does not. Never in the
-        # suite: it updates a real CLI.
-        try:
-            from app import providers as _providers
-            _providers.start_muse_update()
-        except Exception:  # noqa: BLE001 - an update is never worth a crash
-            pass
+        # and the muse-bin a card launches directly does not. Under the
+        # same Options switch as the gate above, and never in the suite: it
+        # updates a real CLI.
+        if ui.get("auto_update", False):
+            try:
+                from app import providers as _providers
+                _providers.start_muse_update()
+            except Exception:  # noqa: BLE001 - never worth a crash
+                pass
         # ...and to the Updates panel being able to ACT. Same opt-in rule again:
         # this one installs software and rewrites the user's own
         # ~/.claude/settings.json, so the runner is armed here and nowhere else.

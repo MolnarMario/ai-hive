@@ -296,6 +296,10 @@ def test_muse_session_reader_edges():
     _muse_session(recent, cwd, prompt="Left by a Restart")
     check("muse-read: ...not even one from seconds before (a quick Restart)",
           transcripts.latest_muse_session(cwd, now, set()) == ("", ""))
+    just = _muse_id(now - 0.3)
+    _muse_session(just, cwd, prompt="Under a second old")
+    check("muse-read: ...nor one from under a second before",
+          transcripts.latest_muse_session(cwd, now, set()) == ("", ""))
     check("muse-read: a stopped card's title comes from its session",
           transcripts.latest_muse_title(old) == "Old one")
     check("muse-read: a launch time of zero adopts nothing",

@@ -2438,10 +2438,10 @@ def latest_muse_session(cwd: str, started_at: float,
         for sid in names:
             made = muse_id_time(sid)
             # the id says when without opening anything. muse stamps it
-            # on this machine's clock after the spawn, so a second of
-            # slack is plenty, and a session from before the launch (the
-            # one a quick Restart just left) is never adopted
-            if not made or sid in excluded or made < started_at - 1:
+            # on this machine's clock after the spawn, which AI Hive
+            # stamps first, so no slack: a session from before the launch
+            # (the one a quick Restart just left) is never adopted
+            if not made or sid in excluded or made < started_at:
                 continue
             path = os.path.join(day, sid, "session.jsonl")
             root, _prompt = _muse_head(path)
