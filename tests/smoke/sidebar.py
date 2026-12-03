@@ -1681,9 +1681,16 @@ def test_open_workspace_terminal():
           why == "" and "wt" in calls[0][0]
           and calls[-1][0].lower().endswith("powershell.exe"), (why, calls))
     calls.clear()
-    rel = os.path.relpath(folder)
-    fsopen.open_terminal(rel, popen=lambda argv, **kw: calls.append(
-        (argv, kw["cwd"])), which=wt_which)
+    # relative to the folder's parent, so a checkout on another drive than
+    # the temp folder still has a relative path to test
+    here = os.getcwd()
+    os.chdir(os.path.dirname(folder))
+    try:
+        fsopen.open_terminal(os.path.basename(folder),
+                             popen=lambda argv, **kw: calls.append(
+                                 (argv, kw["cwd"])), which=wt_which)
+    finally:
+        os.chdir(here)
     check("terminal: a relative folder reaches wt as an absolute path",
           calls and calls[0][0][-1] == os.path.normpath(folder)
           and calls[0][1] == os.path.normpath(folder), calls)
