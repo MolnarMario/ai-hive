@@ -166,7 +166,10 @@ def codex_reset_at(text: str, started: float,
                                           hour, minute)
         except (OverflowError, ValueError):
             return None
-        return got + 86400 if started - got > 6 * 3600 else got
+        if started - got > 6 * 3600:
+            # tomorrow's date with the same clock, not +86400 (a DST night)
+            return limit_banner.next_wall_clock(hour, minute, started)
+        return got
     found = None
     for m in _TRY_IN_RE.finditer(text or ""):
         found = m
@@ -218,6 +221,8 @@ def due_at(note: Note, spent_until: dict | None = None) -> tuple:
     for item in note.limited:
         stated = reviewer_reset_at(item, note)
         reading = spent_until.get(item["provider"])
+        if reading and reading <= note.at:
+            reading = None      # a window that ended before this stop
         known = [t for t in (stated, reading) if t]
         if known:
             t = max(known)

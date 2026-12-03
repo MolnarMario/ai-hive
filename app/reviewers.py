@@ -353,6 +353,18 @@ def hit_limit(text: str) -> bool:
     return bool(LIMIT_RE.search(text or ""))
 
 
+def limit_excerpt(text: str) -> str:
+    """The limit error lines of a reviewer's output, each with the line
+    after it (a wrapped reset time): all the note keeps, so a clock in the
+    diff the reviewer printed can't pass for the reset."""
+    lines = (text or "").splitlines()
+    keep = []
+    for i, line in enumerate(lines):
+        if LIMIT_RE.search(line):
+            keep.extend(lines[i:i + 2])
+    return "\n".join(keep)[-LIMIT_TEXT_CHARS:]
+
+
 def write_limit_state(path: str, base: str, limited: list,
                       now: float | None = None,
                       started: float | None = None) -> bool:
@@ -369,7 +381,7 @@ def write_limit_state(path: str, base: str, limited: list,
             "started": now if started is None else started,
             "reviewers": [{"provider": r["provider"], "model": r["model"],
                            "effort": r["effort"], "label": name,
-                           "text": (text or "")[-LIMIT_TEXT_CHARS:]}
+                           "text": limit_excerpt(text)}
                           for r, name, text in limited]}
     try:
         tmp = path + ".tmp"
@@ -610,14 +622,21 @@ def main(args=None) -> int:
     print()
     # only when a limit is all that stopped the review: a reviewer that is
     # not installed fails the retry too, so the user has to act anyway
-    if failed and len(limited) == len(failed) and write_limit_state(
-            limit_path, base, limited, started=started):
-        print(f"{REVIEW_COMMAND}: {', '.join(failed)} ran out of usage, so "
-              f"no review ran to the end. Do not count this review as done "
-              f"and do not flag your work finished. Stop here and tell the "
-              f"user. If AI Hive's Resume on limit reset is on, AI Hive "
-              f"asks you to run {prompt_command(base)} again once the "
-              f"limit has reset.")
+    if failed and len(limited) == len(failed):
+        if write_limit_state(limit_path, base, limited, started=started):
+            print(f"{REVIEW_COMMAND}: {', '.join(failed)} ran out of usage, "
+                  f"so no review ran to the end. Do not count this review "
+                  f"as done and do not flag your work finished. Stop here "
+                  f"and tell the user. If AI Hive's Resume on limit reset "
+                  f"is on, AI Hive asks you to run {prompt_command(base)} "
+                  f"again once the limit has reset.")
+        else:
+            print(f"{REVIEW_COMMAND}: {', '.join(failed)} ran out of usage, "
+                  f"so no review ran to the end, and AI Hive could not be "
+                  f"told to run it again (its folder could not be written "
+                  f"from here). Do not count this review as done: tell the "
+                  f"user, and run {prompt_command(base)} again once the "
+                  f"limit has reset.")
         return 1
     if failed:
         print(f"{REVIEW_COMMAND}: these reviewers did not finish: "

@@ -3310,6 +3310,13 @@ def test_review_limit_note_from_the_runner():
         else:
             os.environ[reviewers.REVIEWERS_ENV] = saved[2]
         shutil.rmtree(tmp, ignore_errors=True)
+    from app import review_limits as _rl
+    mixed = ("+    \"Try again at 3:42 PM.\"\n"
+             "ERROR: You’ve hit your usage limit. Try again later.\n")
+    check("review limit: a clock in the printed diff is not kept as the "
+          "reset", "3:42" not in reviewers.limit_excerpt(mixed)
+          and _rl.codex_reset_at(reviewers.limit_excerpt(mixed), 1.7e9)
+          is None)
     check("review limit: the detector does not take a plain failure for a "
           "limit", not reviewers.hit_limit("Error: not logged in")
           and reviewers.hit_limit("Claude AI usage limit reached|1764800000")
