@@ -809,8 +809,8 @@ class TerminalCard(QFrame):
     # the lane chip's and the action tray's lane actions: agent id, "open" |
     # "refresh" (app/lanes.py) | "integrator" | "adopt" (Restart in own lane)
     # | "join" (Restart in another agent's lane)
-    # | "ship" (the integrator's Ship finished lanes) | "close_merged" (its
-    # Close merged agents)
+    # | "ship" (the integrator's Ship finished lanes) | "auto_ship" (its
+    # Auto-ship...) | "close_merged" (its Close merged agents)
     laneActionRequested = Signal(str, str)
 
     def __init__(self, agent: TerminalAgent, parent=None):
@@ -832,8 +832,9 @@ class TerminalCard(QFrame):
         self._lane_view = None
         # MainWindow's view of this agent's lane roles, asked when the action
         # tray or a menu opens or the lane chip repaints: callable(agent) ->
-        # dict with "integrator" (bool), "role", "adopt", "join", "ship" and
-        # "close_merged" ((label, enabled, tooltip) or absent).
+        # dict with "integrator" and "auto_ship_on" (bool), "role", "adopt",
+        # "join", "ship", "auto_ship" and "close_merged" ((label, enabled,
+        # tooltip) or absent).
         # Set by WorkspacePage; None when nothing provides it.
         self.integration_info = None
         self._task_full = ""    # untruncated current-task (the label elides it)
@@ -1775,8 +1776,13 @@ class TerminalCard(QFrame):
             self.lane_mark.hide()
             return
         view = self._lane_view
-        integrator = bool(self._integration().get("integrator"))
+        info = self._integration()
+        integrator = bool(info.get("integrator"))
         parts = ["integrator"] if integrator else []
+        # auto-ship armed (app/auto_ship.py): it may type into this agent
+        # while the user is away, so the chip says so
+        if integrator and info.get("auto_ship_on"):
+            parts.append("auto")
         if view is not None:
             if view.ahead:
                 parts.append(f"↑{view.ahead}")
@@ -1790,10 +1796,15 @@ class TerminalCard(QFrame):
         self.lane_mark.setText(" ".join(parts))
         self.lane_mark.set_icon_name("merge" if integrator else "lanes")
         tip = self._lane_tooltip(lane, view)
-        offer = self._integration().get("reviewers")
+        offer = info.get("reviewers")
         if offer:
             tip = f"{offer[0]}\n" + tip
-        if integrator:
+        if integrator and info.get("auto_ship_on"):
+            what = (info.get("auto_ship") or ("",))[0].rstrip("…")
+            tip = ("This agent is the workspace's integrator. Auto-ship is "
+                   "on: it ships on its own once the lanes you picked are "
+                   f"marked \"Task done\". {what}.\n\n" + tip)
+        elif integrator:
             tip = ("This agent is the workspace's integrator: when you ask "
                    "it to, it ships the lanes whose agent committed \"Task "
                    "done\".\n\n" + tip)
@@ -1877,7 +1888,8 @@ class TerminalCard(QFrame):
         # this agent only on that click (MainWindow._ship_lanes), and
         # closing the agents whose work is merged (_close_merged_agents)
         info = self._integration()
-        offers = [(info[key], key) for key in ("ship", "close_merged")
+        offers = [(info[key], key)
+                  for key in ("ship", "auto_ship", "close_merged")
                   if info.get(key)]
         for (label, enabled, tip), key in offers:
             act = QAction(label, menu)

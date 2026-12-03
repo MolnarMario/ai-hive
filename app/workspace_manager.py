@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, Signal
 
+from . import auto_ship
 from . import coordination
 from . import lanes
 from . import providers
@@ -143,6 +144,10 @@ class Workspace:
     # by role: "lane" (every implementer) and "integrator". A role that is
     # missing uses reviewers.DEFAULT_REVIEWERS. A card may override its own.
     reviewers: dict = field(default_factory=dict)
+    # auto-ship (app/auto_ship.py): the integrator ships on its own once the
+    # lanes the user named are done. Only the user sets it; it goes off
+    # with the integrator role.
+    auto_ship: dict = field(default_factory=auto_ship.clean)
 
 
 class WorkspaceManager(QObject):
@@ -579,6 +584,12 @@ class WorkspaceManager(QObject):
             # made integrator while its lane was being created, and the
             # creation failed: an integrator without a lane can't branch
             ws.integrator_uid = ""
+            ws.auto_ship = auto_ship.disarmed(ws.auto_ship)
+        elif agent.spec.uid in ws.auto_ship["uids"]:
+            # a picked lane that never came to be: shipping the other picks
+            # without it is not what the user asked for, so it goes off
+            ws.auto_ship = auto_ship.clean(
+                {**ws.auto_ship, "on": False})
         self._apply_coordination(ws, agent)
         self._rearm(ws, agent)
         self._touch(ws_id)
@@ -652,8 +663,30 @@ class WorkspaceManager(QObject):
         if uid == ws.integrator_uid:
             return True
         ws.integrator_uid = uid
+        # armed for one integrator, never handed to the next; what was
+        # already asked for stays asked for
+        ws.auto_ship = auto_ship.disarmed(ws.auto_ship)
         for agent in ws.agents:
             self._apply_coordination(ws, agent)
+        self._touch(ws_id)
+        return True
+
+    def set_auto_ship(self, ws_id: str, cfg) -> bool:
+        """The workspace's auto-ship setting (app/auto_ship.py), from the
+        user's Auto-ship dialog or from MainWindow recording what it asked
+        the integrator for. Off without an integrator. Persisted."""
+        ws = self.workspace(ws_id)
+        if ws is None:
+            return False
+        cfg = auto_ship.clean(cfg)
+        if self.integrator(ws_id) is None:
+            cfg = auto_ship.disarmed(cfg)
+        present = {a.spec.uid for a in ws.agents}
+        cfg["uids"] = [u for u in cfg["uids"] if u in present]
+        cfg = auto_ship.clean(cfg)
+        if cfg == ws.auto_ship:
+            return True
+        ws.auto_ship = cfg
         self._touch(ws_id)
         return True
 
@@ -762,6 +795,12 @@ class WorkspaceManager(QObject):
         ws.agents.remove(agent)
         if ws.integrator_uid and ws.integrator_uid == agent.spec.uid:
             ws.integrator_uid = ""      # the role goes with the card
+            ws.auto_ship = auto_ship.disarmed(ws.auto_ship)
+        elif agent.spec.uid in ws.auto_ship["uids"]:
+            # a closed agent leaves the pick; an empty pick turns it off
+            cfg = dict(ws.auto_ship)
+            cfg["uids"] = [u for u in cfg["uids"] if u != agent.spec.uid]
+            ws.auto_ship = auto_ship.clean(cfg)
         self.terminalRemoved.emit(ws_id, agent_id)
         self.terminalCountChanged.emit(ws_id, len(ws.agents))
         self._recompute(ws_id)
@@ -1638,6 +1677,16 @@ class WorkspaceManager(QObject):
                 if agent.spec.uid == uid:
                     self._apply_coordination(ws, agent)
 
+    def _restore_auto_ship(self, ws: Workspace, wd: dict) -> None:
+        """Auto-ship as saved, kept only with its integrator, its pick only
+        with the agents that came back."""
+        cfg = auto_ship.clean(wd.get("auto_ship"))
+        if not ws.integrator_uid:
+            cfg = auto_ship.disarmed(cfg)
+        present = {a.spec.uid for a in ws.agents}
+        cfg["uids"] = [u for u in cfg["uids"] if u in present]
+        ws.auto_ship = auto_ship.clean(cfg)
+
     def _audit(self, message: str) -> None:
         """Best-effort line into session.log; forensics must never break the
         save they observe (the same rule `MainWindow._limit_audit` follows).
@@ -1688,6 +1737,9 @@ class WorkspaceManager(QObject):
                     # only puts the default reviewers back
                     "reviewers": {role: [dict(r) for r in rs]
                                   for role, rs in w.reviewers.items()},
+                    # additive like "lanes": an older build drops it, which
+                    # only turns auto-ship off
+                    "auto_ship": auto_ship.clean(w.auto_ship),
                 }
                 for w in self._workspaces
             ],
@@ -1814,6 +1866,7 @@ class WorkspaceManager(QObject):
                 self.terminalAdded.emit(ws.id, agent)
             if with_integrator:
                 self._restore_integrator(ws, wd)
+            self._restore_auto_ship(ws, wd)
             self.terminalCountChanged.emit(ws.id, len(ws.agents))
             self._recompute(ws.id, folder_ok=here)
         # restore the sidebar layout (order + categories); absent on <v4 -> all
