@@ -20,6 +20,18 @@ TOKEN HANDLING. The bearer token is re-read on every call. AI Hive never
 refreshes it, never writes the auth file, and never logs or persists the
 token. An expired ``expires_at`` returns ``error="expired"`` and sends no
 request, the same rule as Claude's readout.
+
+RENEWAL. Only Grok renews its token, and only while it runs, so after a
+break with no Grok agent the pill had nothing to read until the user
+started one. ``fetch(renew=True)`` (the app's poller only) then runs
+``grok models`` once, hidden: the lightest command that makes an
+authenticated call, so Grok's own refresher rewrites ``auth.json`` (one
+model-list request, no prompt, no plan usage, about 1 s, and it leaves no
+background service). At most once per ``RENEW_GAP_S``: a running Grok keeps
+the token valid, so in ordinary use this never fires, and a refresh session
+that has died too only prints "You are not authenticated" (measured: no
+browser, no prompt), so retrying it often would gain nothing. AI Hive
+still never touches the file itself.
 """
 
 from __future__ import annotations
@@ -27,6 +39,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -357,9 +371,67 @@ def _plan_name(settings: dict | None) -> str:
     return name.strip() if isinstance(name, str) else ""
 
 
-def fetch(timeout: float = 6.0) -> GrokUsage:
-    """Fetch the current Grok plan usage. Never raises."""
+RENEW_GAP_S = 3600.0
+RENEW_TIMEOUT_S = 30.0
+_renew_lock = threading.Lock()
+_renew_state = {"at": 0.0, "ok": None}
+
+
+def last_renewal() -> tuple[float, bool | None]:
+    """When AI Hive last asked Grok to renew its sign-in, and whether the
+    token was valid afterwards. ``(0.0, None)`` when it never has."""
+    with _renew_lock:
+        return _renew_state["at"], _renew_state["ok"]
+
+
+def _run_grok_models(timeout: float) -> None:
+    """Run ``grok models`` hidden. Its output is not read: only its side
+    effect, Grok rewriting its own ``auth.json``, matters. Never raises."""
+    from . import providers
+
+    exe = providers.resolve_program("grok")
+    if not exe or not os.path.isfile(exe):
+        return
+    folder = auth_path().parent
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW",
+                                          0x08000000)
+    try:
+        subprocess.run([exe, "models"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       cwd=str(folder) if folder.is_dir() else None,
+                       timeout=timeout, **kwargs)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+
+# the test suite swaps this for a stub, so it never starts a real grok
+_renew_runner = _run_grok_models
+
+
+def _renew_if_due(now: float) -> bool:
+    """Ask Grok to renew an expired token, at most once per RENEW_GAP_S.
+    True when it ran (the caller re-reads the credentials)."""
+    with _renew_lock:
+        if _renew_state["at"] and now - _renew_state["at"] < RENEW_GAP_S:
+            return False
+        _renew_state["at"] = now
+    _renew_runner(RENEW_TIMEOUT_S)
+    ok = _credentials()[3] == ""
+    with _renew_lock:
+        _renew_state["ok"] = ok
+    return True
+
+
+def fetch(timeout: float = 6.0, renew: bool = False) -> GrokUsage:
+    """Fetch the current Grok plan usage. Never raises.
+
+    ``renew`` lets an expired token be renewed by running Grok (see
+    RENEWAL in the module docstring). Only the app's poller passes it."""
     token, user_id, email, error = _credentials()
+    if error == "expired" and renew and _renew_if_due(time.time()):
+        token, user_id, email, error = _credentials()
     now = time.time()
     if error:
         return GrokUsage(fetched_at=now, error=error)

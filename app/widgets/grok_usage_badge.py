@@ -56,20 +56,32 @@ class GrokUsageBadge(UsagePillBadge):
             return "Grok sign-in expired, start a Grok agent to renew"
         return "Grok usage unreadable, click to refresh"
 
+    @staticmethod
+    def _renew_line() -> str:
+        """What AI Hive's own renewal (grok_usage RENEWAL) last did."""
+        at, ok = grok_usage.last_renewal()
+        if not at:
+            return ""
+        ago = format_since(time.time() - at)
+        if ok:
+            return f"\nAI Hive had Grok renew it {ago}."
+        return (f"\nAI Hive asked Grok to renew it {ago}, without success. "
+                "It asks again once an hour.")
+
     def _build_tooltip(self) -> str:
         if self._loading and self._load_error == "expired":
             return ("Reading Grok usage...\n"
                     "The Grok sign-in has expired. Starting any Grok agent "
                     "renews it (sign in again if Grok asks), and the number "
-                    "shows up within seconds of that.")
+                    "shows up within seconds of that." + self._renew_line())
         if self._loading:
             return self._loading_tip("Reading Grok usage...")
         if self._limit is None and self._unreadable == "expired":
             return ("Grok usage could not be read.\n"
                     "The Grok sign-in has expired. Only Grok itself renews "
                     "it, so start any Grok agent (and sign in again if Grok "
-                    "asks). The pill picks it up within seconds.\n"
-                    "Click to check again now.")
+                    "asks). The pill picks it up within seconds."
+                    + self._renew_line() + "\nClick to check again now.")
         if self._limit is None and self._unreadable:
             return ("Grok usage could not be read.\n"
                     f"Last attempt failed: {self._unreadable}\n"
@@ -90,6 +102,6 @@ class GrokUsageBadge(UsagePillBadge):
             # the sign-in ran out while AI Hive stayed open: the old number
             # stays, and only a running Grok renews the token
             lines.append("The Grok sign-in has expired. Start any Grok agent "
-                         "to renew it.")
+                         "to renew it." + self._renew_line())
         lines.append("Click to refresh")
         return "\n".join(lines)

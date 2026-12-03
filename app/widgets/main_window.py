@@ -556,7 +556,7 @@ def usage_sources() -> tuple:
             agent_providers=("openai",),
             tracker_keys=CODEX_TRACKER_KEYS),
         usage_poll.UsageSource(
-            name="grok", fetch=lambda: grok_usage.fetch(),
+            name="grok", fetch=lambda: grok_usage.fetch(renew=True),
             agent_providers=("grok",),
             tracker_keys=GROK_TRACKER_KEYS),
         usage_poll.UsageSource(
