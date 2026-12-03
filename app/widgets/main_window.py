@@ -7756,7 +7756,7 @@ class MainWindow(QMainWindow):
             # a read from before its last message can't say it is idle: a
             # task typed in a moment ago may not have made any output yet
             working = (agent.is_busy() or agent.is_waiting()
-                       or agent.turn_pending()
+                       or agent.turn_pending() or agent.submit_in_flight()
                        or (view is not None
                            and agent.last_submit_at() > view.read_at))
             ln = out.get(key)
@@ -7840,6 +7840,9 @@ class MainWindow(QMainWindow):
                                v.done) for a, v in done) != list(sig):
             why = "the finished lanes differ from what auto-ship read"
         card = self._card_for_agent(integrator.id)
+        if not why and integrator.turn_pending():
+            # a long tool call goes quiet with the box drawn empty
+            why = "the integrator's turn is still open"
         if (not why and not integrator.is_asleep()
                 and (card is None or not card.prompt_box_free())):
             # Ship finished lanes clears a leftover draft on the user's

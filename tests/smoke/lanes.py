@@ -6184,6 +6184,11 @@ def test_auto_ship_from_integrator_chip():
               delivered == [] and any(ln.startswith("AUTOSHIP-WAIT")
                                       for ln in audit), audit[-1:])
         state["is_busy"] = False
+        i.turn_pending = lambda: True
+        win._check_auto_ship(ws.id)
+        check("auto-ship: an integrator turn still open is waited for",
+              delivered == [])
+        del i.turn_pending
         term = icard.terminal
         keyed = []
         term.keyInput.connect(keyed.append)
