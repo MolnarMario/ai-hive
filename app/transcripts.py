@@ -2517,8 +2517,9 @@ def latest_muse_session(cwd: str, started_at: float,
             if root and not ours:
                 continue        # muse named another folder: no probe
             if owners:
+                remembered = sid in _MUSE_OWNERS
                 held = _muse_lock_holders(folder, sid)
-                if held and held & owners and sid in _MUSE_OWNERS:
+                if held and held & owners and remembered:
                     # a remembered owner is asked again before a pin
                     held = _muse_lock_holders(folder, sid, fresh=True)
                 if held and held & owners:
@@ -2541,6 +2542,9 @@ def latest_muse_session(cwd: str, started_at: float,
         return ("", "")
     elif candidates:
         _, sid, path = min(candidates)
+        if owners and _muse_lock_holders(os.path.dirname(path), sid,
+                                         fresh=True):
+            return ("", "")     # held since it was last asked: not a guess
     else:
         return ("", "")
     _MUSE_PATHS[sid] = path
