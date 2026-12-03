@@ -1306,6 +1306,22 @@ class TerminalAgent(QObject):
     def kill(self) -> None:
         self.worker.kill()
 
+    def session_owner_pids(self) -> set[int]:
+        """The processes of this card's current run: its child and
+        everything in its Job Object. A CLI that names its own session is
+        matched to the session one of these holds open, so a folder-mate
+        started a moment later can never take it (Muse:
+        transcripts.latest_muse_session). Empty when unknown. Never
+        raises."""
+        try:
+            pids = set(self.worker.job_process_ids() or ())
+            child = self.worker.pid()
+            if child:
+                pids.add(int(child))
+            return pids
+        except Exception:
+            return set()
+
     # ---- sleep (Options > Free up RAM) -----------------------------------
     # Every running agent is a whole CLI process, 150 to 300 MB for Claude,
     # and a hive keeps them all alive. A sleeping agent has no child: its

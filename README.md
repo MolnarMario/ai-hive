@@ -58,8 +58,9 @@ switching projects never pauses anything.
   Two agents in one folder never swap or overwrite each other's chats.
   Grok cards are pinned the same way (grok `--session-id` and
   `--resume <id>`), and their headers show Grok's title, model, effort,
-  auto-approve state and context use. Muse cards pin the session Muse
-  opened in their folder and reopen it with `muse resume <id>`; their
+  auto-approve state and context use. Muse cards pin the session their
+  own Muse process holds open, so several started at once in one folder
+  each keep their own, and reopen it with `muse resume <id>`; their
   headers show its first prompt and model.
 - **Everything that was running comes back.** Agents that were stopped come
   back showing their last screen, and start again on the first keypress.

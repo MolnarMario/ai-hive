@@ -1190,13 +1190,16 @@ class WorkspaceManager(QObject):
                     # Muse, like Codex, picks its own session id: match the
                     # session by folder and launch time, then keep it pinned.
                     # Muse ids are unique across folders, so every other
-                    # Muse card's pin is out, however its folder is spelled
+                    # Muse card's pin is out, however its folder is spelled.
+                    # The card's own processes settle which session is its
+                    # (transcripts.latest_muse_session)
                     excluded = {o.spec.session_id for o in self.all_agents()
                                 if o is not a and o.spec.provider == "muse"
                                 and o.spec.session_id}
                     sid, model, title = transcripts.latest_muse_state(
                         spec.cwd, spec.session_id, a._session_started,
-                        excluded)
+                        excluded,
+                        () if spec.session_id else a.session_owner_pids())
                     if sid and sid != spec.session_id:
                         spec.session_id = sid
                         changed = True
