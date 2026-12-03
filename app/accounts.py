@@ -676,7 +676,8 @@ def fetch_usage(account: Account):
             return codex_usage.fetch(home=home)
         if account.provider == "grok":
             from . import grok_usage
-            return grok_usage.fetch(home=home)
+            return (grok_usage.fetch_account(home) if home
+                    else grok_usage.fetch())
         if account.provider == "muse":
             from . import muse_usage
             return muse_usage.fetch(config_home=home)

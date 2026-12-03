@@ -328,7 +328,7 @@ def test_account_usage_readers_take_a_folder():
     check("usage: empty folders read as no login without a request",
           claude_usage.fetch(config_dir=tmp).error == "no-auth"
           and codex_usage.fetch(home=tmp).error == "no-auth"
-          and grok_usage.fetch(home=tmp).error == "no-auth"
+          and grok_usage.fetch_account(tmp).error == "no-auth"
           and muse_usage.fetch(config_home=tmp).error == "no-auth")
 
 

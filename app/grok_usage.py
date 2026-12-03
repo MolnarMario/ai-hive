@@ -361,9 +361,9 @@ def _plan_name(settings: dict | None) -> str:
     return name.strip() if isinstance(name, str) else ""
 
 
-def fetch(timeout: float = 6.0, home: str = "") -> GrokUsage:
+def fetch(timeout: float = 6.0) -> GrokUsage:
     """Fetch the current Grok plan usage. Never raises."""
-    token, user_id, email, error = _credentials(home)
+    token, user_id, email, error = _credentials()
     now = time.time()
     if error:
         return GrokUsage(fetched_at=now, error=error)
@@ -402,3 +402,25 @@ def format_limit(limit: GrokLimit, now: float | None = None,
         return (f"{head}, resets in {format_countdown_dh(until_reset)}"
                 f" on {reset:%d %b at %H:%M}")
     return f"{head}, resets in {format_countdown(until_reset)} at {reset:%H:%M}"
+
+
+def fetch_account(home: str, timeout: float = 6.0) -> GrokUsage:
+    """`fetch` for an extra account's own GROK_HOME (app/accounts.py), read
+    by Accounts and integrations. Kept apart from `fetch`, the top bar's
+    reading of the main login: nothing here ever starts Grok for an
+    account's token. Never raises."""
+    token, user_id, email, error = _credentials(home)
+    now = time.time()
+    if error:
+        return GrokUsage(fetched_at=now, error=error)
+    credits, credits_err = _get(CREDITS_URL, token, user_id, email, timeout)
+    monthly, monthly_err = _get(MONTHLY_URL, token, user_id, email, timeout)
+    if credits is None and monthly is None:
+        return GrokUsage(fetched_at=now, error=credits_err or monthly_err)
+    settings, _settings_err = _get(SETTINGS_URL, token, user_id, email, timeout)
+    reading = parse_billing(credits or {}, monthly or {}, _plan_name(settings),
+                            now)
+    if not reading.ok and (credits_err or monthly_err):
+        return GrokUsage(fetched_at=now, plan=reading.plan,
+                         error=credits_err or monthly_err)
+    return reading
