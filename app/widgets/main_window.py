@@ -2147,6 +2147,9 @@ class AddTerminalDialog(QDialog):
         self._gemini_check = None       # None, "running" or "done"
         self._resume_job = None         # the read in flight
         self._count = 1
+        # the user chose Model / Effort by hand (_follow_resume_pick)
+        self._model_picked = False
+        self._effort_picked = False
         self._max_count = max(1, max_count)
         self._repo_root = repo_root
         self._live_lane_roots = self._supplier(live_lane_roots)
@@ -2330,6 +2333,17 @@ class AddTerminalDialog(QDialog):
             lambda _i: self._set_count(self._count))
         self.resume_combo.currentIndexChanged.connect(
             lambda _i: self._refresh_lane_check())
+        self.resume_combo.currentIndexChanged.connect(
+            lambda _i: self._follow_resume_pick())
+        # a pick the user made by hand is theirs: _follow_resume_pick keeps it
+        self.model_combo.activated.connect(
+            lambda _i: setattr(self, "_model_picked", True))
+        # High is the start effort for Opus only: another model the user
+        # picks starts on its own saved effort (Default)
+        self.model_combo.activated.connect(
+            lambda _i: self._follow_resume_pick())
+        self.effort_combo.activated.connect(
+            lambda _i: setattr(self, "_effort_picked", True))
         if self.join_combo is not None:
             self.join_combo.currentIndexChanged.connect(
                 lambda _i: self._refresh_lane_check())
@@ -2453,6 +2467,7 @@ class AddTerminalDialog(QDialog):
             self._name_claude_default(
                 self.model_combo, self._claude_default_model(), "/model",
                 "--model", "run /model in a terminal and choose Default")
+            self._model_picked = False
 
     def _ensure_gemini_checked(self, detected: bool) -> None:
         """Ask `agy models` which models the signed-in plan includes, once per
@@ -2540,7 +2555,8 @@ class AddTerminalDialog(QDialog):
         for tok in prov.efforts:
             self.effort_combo.addItem(tok.capitalize() if tok else "Default", tok)
         if prov.key == "claude":
-            self._name_effort_default()
+            self._effort_picked = False
+            self._follow_resume_pick()
         # Ultracode isn't a launch flag (claude --effort only takes
         # low/medium/high/xhigh/max); it's an in-session mode. Show it, greyed
         # out, so users know to enable it manually in the terminal.
@@ -2550,6 +2566,45 @@ class AddTerminalDialog(QDialog):
             model = self.effort_combo.model()
             item = model.item(self.effort_combo.count() - 1)
             item.setEnabled(False)  # visible but non-selectable
+
+    def _follow_resume_pick(self) -> None:
+        """Claude starts a fresh conversation on Opus 5.5 at High
+        (providers.CLAUDE_START_*): the CLI's own default on Opus 5.5 is
+        xhigh, more than most tasks need. A resumed conversation starts on
+        Default instead, so claude restores the model it was saved with
+        rather than being switched by a flag nobody asked for. A Model or
+        Effort the user picked by hand stays. High is the start effort for
+        Opus only: a model the user picked by hand starts on its own saved
+        effort (Default), since claude saves /effort per model."""
+        if self._kind() != AgentKind.CLAUDE:
+            return
+        fresh = not self._resume_id()
+        if not self._model_picked:
+            self.model_combo.setCurrentIndex(max(0, self.model_combo.findData(
+                providers.CLAUDE_START_MODEL if fresh else "")))
+        if not self._effort_picked:
+            on_start = (fresh and self.model_combo.currentData()
+                        == providers.CLAUDE_START_MODEL)
+            self.effort_combo.setCurrentIndex(max(0, self.effort_combo.findData(
+                providers.CLAUDE_START_EFFORT if on_start else "")))
+        self._name_effort_default()
+
+    def repeat_pick(self) -> tuple:
+        """(model, effort) for Ctrl+Shift+T to repeat. That always starts a
+        new conversation, so a resume's automatic Default becomes the fresh
+        start pick again; a hand pick is kept. () for a non-AI agent."""
+        if not self._is_ai():
+            return ()
+        model = self.model_combo.currentData() or ""
+        effort = (self.effort_combo.currentData() or ""
+                  if not self.effort_combo.isHidden() else "")
+        if self._kind() == AgentKind.CLAUDE and self._resume_id():
+            if not self._model_picked:
+                model = providers.CLAUDE_START_MODEL
+            if not self._effort_picked:
+                effort = (providers.CLAUDE_START_EFFORT
+                          if model == providers.CLAUDE_START_MODEL else "")
+        return model, effort
 
     def _name_effort_default(self) -> None:
         """Name the effort Default for the model picked above it. claude
@@ -3490,10 +3545,7 @@ class NewWorkspaceDialog(QDialog):
             return
         got = self.ask_reviewers(
             "Reviewers: new workspace", MainWindow.REVIEWERS_INTRO,
-            [("lane", "Implementers (every lane agent)",
-              self.reviewers.get("lane"), None),
-             ("integrator", "Integrator", self.reviewers.get("integrator"),
-              None)])
+            MainWindow.reviewer_sections(self.reviewers))
         if got is not None:
             self.reviewers = {role: rs for role, rs in got.items()
                               if rs and not reviewers.is_default(rs)}
@@ -7705,11 +7757,21 @@ class MainWindow(QMainWindow):
         return dlg.values()
 
     REVIEWERS_INTRO = (
-        "A lane agent runs its reviewers on everything its lane adds before "
-        "it marks the work done; the integrator runs its own on the pull "
-        "request before it merges. Several reviewers each review the same "
-        "changes, at once. A change applies at each agent's next review, "
-        "with no restart.")
+        "Reviewers check the work before it ships. Each one you add reviews "
+        "the same changes, at the same time. A change here applies at the "
+        "next review, with no restart.")
+
+    @staticmethod
+    def reviewer_sections(lists: dict) -> list:
+        """The workspace Reviewers dialog's two sections, from its
+        {role: list}."""
+        return [
+            ("lane", "Implementers", lists.get("lane"), None,
+             "Every lane agent runs these on its work before it marks it "
+             "done."),
+            ("integrator", "Integrator", lists.get("integrator"), None,
+             "The integrator runs these on its pull request before it "
+             "merges.")]
 
     def _edit_workspace_reviewers(self, ws_id: str) -> None:
         ws = self.manager.workspace(ws_id)
@@ -7717,10 +7779,7 @@ class MainWindow(QMainWindow):
             return
         got = self._ask_reviewers(
             f"Reviewers: {ws.name}", self.REVIEWERS_INTRO,
-            [("lane", "Implementers (every lane agent)",
-              ws.reviewers.get("lane"), None),
-             ("integrator", "Integrator", ws.reviewers.get("integrator"),
-              None)])
+            self.reviewer_sections(ws.reviewers))
         if got is None:
             return
         for role in reviewers.ROLES:
@@ -7739,11 +7798,15 @@ class MainWindow(QMainWindow):
         inherited = self.manager.workspace_reviewers(ws_id, role)
         got = self._ask_reviewers(
             f"Reviewers: {agent.spec.name}",
-            f"Who reviews {agent.spec.name}'s work"
-            + (" (the integrator's pull requests)" if role == "integrator"
-               else "") + ". " + self.REVIEWERS_INTRO,
+            (f"Who reviews {agent.spec.name}'s pull requests before it "
+             "merges them." if role == "integrator" else
+             f"Who reviews {agent.spec.name}'s work before it marks it "
+             "done.")
+            + " Several reviewers each review the same changes, at the "
+            "same time. A change applies at its next review, with no "
+            "restart.",
             [("agent", agent.spec.name, list(agent.spec.reviewers),
-              inherited)])
+              inherited, f"Only {agent.spec.name} uses them.")])
         if got is None or self.manager.agent(ws_id, agent.id) is None:
             return
         self.manager.set_agent_reviewers(ws_id, agent.id, got.get("agent"))
@@ -10078,6 +10141,12 @@ class MainWindow(QMainWindow):
                 self._last_agent_setup = setup_template(
                     spec, lane=dialog.wants_lane() or revive is not None
                     or join is not None)
+                # asked of the dialog, not spec.resume: starting the agent
+                # already cleared that
+                pick = dialog.repeat_pick()
+                if pick:
+                    (self._last_agent_setup["model"],
+                     self._last_agent_setup["effort"]) = pick
                 self._schedule_save()
         # opening a terminal is for typing into it right away
         if first is not None:

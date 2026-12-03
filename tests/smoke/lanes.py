@@ -6943,6 +6943,70 @@ def test_repeat_last_agent():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_repeat_after_resume_starts_on_opus_high():
+    """A resumed Claude conversation starts on Default so claude keeps the
+    model it was saved with, but Ctrl+Shift+T after it opens a NEW
+    conversation, so it repeats the fresh Opus/High start. Starting the
+    agent clears spec.resume, so the window asks the dialog instead."""
+    import json
+    import uuid
+    from PySide6.QtWidgets import QApplication, QDialog
+    from app import session_sync
+    from app.session_store import SessionStore
+    from app.widgets.main_window import AddTerminalDialog
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-repeat-resume-"))
+    work = tmp / "plain"
+    work.mkdir()
+    proj = (Path(os.path.expanduser("~")) / ".claude" / "projects"
+            / session_sync.transcripts.encode_project_dir(str(work)))
+    proj.mkdir(parents=True, exist_ok=True)
+    sid = str(uuid.uuid4())
+    (proj / f"{sid}.jsonl").write_text(json.dumps(
+        {"type": "user", "message": {"role": "user",
+         "content": "pick me up"}}) + "\n", encoding="utf-8")
+    store = SessionStore(path=tmp / "session.json")
+    win = create_main_window(store)
+    win._save_timer.stop()
+    mgr = win.manager
+    ws = mgr.create_workspace("Plain", str(work))
+    orig_exec = AddTerminalDialog.exec
+
+    def fake_exec(dlg):
+        resume_list_loaded(dlg)
+        dlg.resume_combo.setCurrentIndex(dlg.resume_combo.findData(sid))
+        return QDialog.DialogCode.Accepted
+
+    from app import providers as _providers
+    orig_detected = _providers.detected
+    _providers.detected = lambda key: True
+    AddTerminalDialog.exec = fake_exec
+    try:
+        with _stub_starts() as starts:
+            mgr.set_active(ws.id)
+            win._on_add_terminal_clicked(ws.id)
+            app.processEvents()
+            args = starts.calls[0][2] if starts.calls else []
+            check("repeat-resume: the resume launched without --model",
+                  "--resume" in args and "--model" not in args
+                  and "--effort" not in args, args)
+            setup = win._last_agent_setup
+            check("repeat-resume: Ctrl+Shift+T repeats Opus/High",
+                  (setup.get("model"), setup.get("effort"))
+                  == ("opus", "high"), setup)
+            for agent in list(ws.agents):
+                win._close_agent(ws.id, agent.id)
+    finally:
+        AddTerminalDialog.exec = orig_exec
+        _providers.detected = orig_detected
+    win.close()
+    app.processEvents()
+    shutil.rmtree(proj, ignore_errors=True)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_lane_prompt_review_approval_follows_the_allowed_bases():
     """Regression: the lane prompt said the unchained review was
     pre-approved for every base, but session_hook.LANE_REVIEW_COMMANDS
@@ -7572,6 +7636,94 @@ def test_lane_menu_copies_branch_name():
         if os.path.isdir(lane["root"]):
             _drop_lane_folder(lane["root"])
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_reviewers_dialog_choice_grays_and_keeps_values():
+    """The Reviewers dialog (app/widgets/reviewers_dialog.py): a card left
+    on the workspace's list shows its own list disabled (it used to look
+    editable while it could not be touched), picking its own enables it,
+    a lone row has no remove button, and Reset goes back to the
+    workspace's list."""
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.main_window import MainWindow
+    from app.widgets.reviewers_dialog import ReviewersDialog
+    QApplication.instance() or QApplication([])
+    inh = [{"provider": "openai", "model": "", "effort": "high"}]
+    dlg = ReviewersDialog("Reviewers: A", "intro",
+                          [("agent", "A", [], inh, "Only A uses them.")])
+    editor, same = dlg.editors["agent"], dlg.inherit["agent"]
+    check("reviewers dialog: the workspace's list is picked, own is grayed",
+          same.isChecked() and not editor.isEnabled()
+          and dlg.values() == {"agent": None})
+    own = next(b for b in same.group().buttons() if b is not same)
+    own.setChecked(True)
+    row = editor.rows[0]
+    check("reviewers dialog: its own enables the rows, a lone row can't go",
+          editor.isEnabled() and row.remove.isHidden()
+          and dlg.values()["agent"][0]["provider"] == "openai")
+    editor._add_default()
+    check("reviewers dialog: a second row adds the other CLI, both removable",
+          [r.value()["provider"] for r in editor.rows] == ["openai", "claude"]
+          and not any(r.remove.isHidden() for r in editor.rows))
+    dlg.reset()
+    check("reviewers dialog: Reset goes back to the workspace's list",
+          same.isChecked() and dlg.values() == {"agent": None}
+          and len(editor.rows) == 1 and not editor.isEnabled())
+    ws = ReviewersDialog("Reviewers: W", MainWindow.REVIEWERS_INTRO,
+                         MainWindow.reviewer_sections({"lane": inh}))
+    check("reviewers dialog: a workspace has both roles and no choice",
+          set(ws.editors) == {"lane", "integrator"} and not ws.inherit
+          and ws.values()["lane"][0]["effort"] == "high")
+    # the real theme, whatever an earlier test in this process left: its
+    # padding is what makes full lists tall
+    from app import ui_theme
+    app = QApplication.instance()
+    old_qss = app.styleSheet()
+    app.setStyleSheet(ui_theme.build_qss())
+    try:
+        big = ReviewersDialog("Reviewers: W", MainWindow.REVIEWERS_INTRO,
+                              MainWindow.reviewer_sections({}))
+        big.show()
+        QApplication.processEvents()
+        for _ in range(3):      # the user fills both lists, dialog open
+            for ed in big.editors.values():
+                ed._add_default()
+                QApplication.processEvents()
+        QApplication.processEvents()
+        avail = big.screen().availableGeometry()
+        lane = big.editors["lane"]
+        check("reviewers dialog: four reviewers in both lists keep Save on "
+              "the screen",
+              len(lane.rows) == 4 and not lane.add_btn.isEnabled()
+              and big.frameGeometry().bottom() <= avail.bottom()
+              and big._scroll.minimumHeight() <= big._room(),
+              (big.frameGeometry(), avail))
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        cli = lane.rows[0].provider
+        before = cli.currentData()
+        QApplication.sendEvent(cli, QWheelEvent(
+            QPointF(5, 5), QPointF(cli.mapToGlobal(QPoint(5, 5))),
+            QPoint(0, 0), QPoint(0, -120), Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase,
+            False))
+        check("reviewers dialog: the wheel over a picker scrolls, it never "
+              "changes the reviewer",
+              cli.currentData() == before, (before, cli.currentData()))
+        lane._remove(lane.rows[-1])
+        QApplication.processEvents()
+        QApplication.processEvents()
+        want = min(big._body.sizeHint().height(), big._room())
+        check("reviewers dialog: a removed row frees its space and the add "
+              "button comes back",
+              lane.add_btn.isEnabled()
+              and big._scroll.minimumHeight() == want,
+              (big._scroll.minimumHeight(), want))
+        big.close()
+    finally:
+        app.setStyleSheet(old_qss)
+    for d in (dlg, ws, big):
+        d.deleteLater()
 
 
 def test_reviewers_pick_persist_and_reach_the_runner():
