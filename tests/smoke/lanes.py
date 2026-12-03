@@ -6168,6 +6168,11 @@ def test_auto_ship_from_integrator_chip():
               delivered == [] and ws.id not in win._auto_ship_pending,
               delivered)
         a_busy[0] = False
+        a.turn_pending = lambda: True
+        win._on_lanes_changed(ws.id, views(da="1" * 40, db="2" * 40))
+        check("auto-ship: a quiet turn still open counts as working",
+              ws.id not in win._auto_ship_pending)
+        del a.turn_pending
         win._on_lanes_changed(ws.id, views(da="1" * 40, db="2" * 40))
         wait_out()
         state["is_busy"] = True
@@ -6261,6 +6266,26 @@ def test_auto_ship_from_integrator_chip():
               "integrator to wake", i.spec.uid not in win._ship_waking
               and told and "changed auto-ship" in told[-1], told[-1:])
         told.clear()
+        # ...and one whose lanes stopped being ready while it woke goes
+        # unsent, quietly: the next look starts the wait again
+        a_busy[0] = True
+        sent_before = len(delivered)
+        win._ship_waking[i.spec.uid] = {
+            "ws_id": ws.id, "agent": i, "sid": i.spec.session_id,
+            "done": [], "only": frozenset({a.spec.uid}),
+            "woke_at": time.time(), "deadline": time.monotonic() + 60,
+            "timer": _QTimer(win),
+            "auto_gen": win._auto_ship_gen.get(ws.id, 0),
+            "auto_sig": ((auto_ship.lane_key(a.spec.lane["root"]),
+                          "3" * 40),),
+            "auto_sent": [], "auto_all": False, "auto_uids": [a.spec.uid]}
+        win._ship_wake_tick(i.spec.uid)
+        a_busy[0] = False
+        check("auto-ship: a lane back at work while the integrator woke "
+              "drops the request", i.spec.uid not in win._ship_waking
+              and len(delivered) == sent_before and told == []
+              and any(ln.startswith("AUTOSHIP-DROP") for ln in audit),
+              audit[-1:])
 
         # persisted with the workspace, restored only with its integrator
         answer[0] = {"on": True, "all": False, "uids": [a.spec.uid]}
@@ -6290,9 +6315,13 @@ def test_auto_ship_from_integrator_chip():
               and ws.auto_ship["uids"] == [], ws.auto_ship)
         answer[0] = {"on": True, "all": True, "uids": []}
         menu_item(i, "Auto-ship").trigger()
+        win.manager.set_auto_ship(ws.id, {**ws.auto_ship,
+                                          "sent": [["k", "s"]]})
         win._toggle_integrator(ws.id, i)
         check("auto-ship: stopping the integrator role turns it off",
               not auto_ship.is_on(ws.auto_ship), ws.auto_ship)
+        check("auto-ship: ...but keeps what was already asked for",
+              ws.auto_ship["sent"] == [["k", "s"]], ws.auto_ship)
         check("auto-ship: no message box was raised", told == [], told)
         win.lane_service.blockSignals(False)
         for agent in list(ws.agents):

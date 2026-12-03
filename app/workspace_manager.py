@@ -584,7 +584,7 @@ class WorkspaceManager(QObject):
             # made integrator while its lane was being created, and the
             # creation failed: an integrator without a lane can't branch
             ws.integrator_uid = ""
-            ws.auto_ship = auto_ship.clean(None)
+            ws.auto_ship = auto_ship.disarmed(ws.auto_ship)
         elif agent.spec.uid in ws.auto_ship["uids"]:
             # a picked lane that never came to be: shipping the other picks
             # without it is not what the user asked for, so it goes off
@@ -663,8 +663,9 @@ class WorkspaceManager(QObject):
         if uid == ws.integrator_uid:
             return True
         ws.integrator_uid = uid
-        # armed for one integrator, never handed to the next
-        ws.auto_ship = auto_ship.clean(None)
+        # armed for one integrator, never handed to the next; what was
+        # already asked for stays asked for
+        ws.auto_ship = auto_ship.disarmed(ws.auto_ship)
         for agent in ws.agents:
             self._apply_coordination(ws, agent)
         self._touch(ws_id)
@@ -679,7 +680,7 @@ class WorkspaceManager(QObject):
             return False
         cfg = auto_ship.clean(cfg)
         if self.integrator(ws_id) is None:
-            cfg = auto_ship.clean(None)
+            cfg = auto_ship.disarmed(cfg)
         present = {a.spec.uid for a in ws.agents}
         cfg["uids"] = [u for u in cfg["uids"] if u in present]
         cfg = auto_ship.clean(cfg)
@@ -794,7 +795,7 @@ class WorkspaceManager(QObject):
         ws.agents.remove(agent)
         if ws.integrator_uid and ws.integrator_uid == agent.spec.uid:
             ws.integrator_uid = ""      # the role goes with the card
-            ws.auto_ship = auto_ship.clean(None)
+            ws.auto_ship = auto_ship.disarmed(ws.auto_ship)
         elif agent.spec.uid in ws.auto_ship["uids"]:
             # a closed agent leaves the pick; an empty pick turns it off
             cfg = dict(ws.auto_ship)
@@ -1658,7 +1659,7 @@ class WorkspaceManager(QObject):
         with the agents that came back."""
         cfg = auto_ship.clean(wd.get("auto_ship"))
         if not ws.integrator_uid:
-            cfg = auto_ship.clean(None)
+            cfg = auto_ship.disarmed(cfg)
         present = {a.spec.uid for a in ws.agents}
         cfg["uids"] = [u for u in cfg["uids"] if u in present]
         ws.auto_ship = auto_ship.clean(cfg)

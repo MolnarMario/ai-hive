@@ -67,6 +67,12 @@ def clean(raw=None) -> dict:
     return cfg
 
 
+def disarmed(cfg) -> dict:
+    """`cfg` turned off, keeping `sent`: a ship still in flight when the
+    integrator role moves must not be asked for again once it is back on."""
+    return clean({**clean(cfg), "on": False, "uids": []})
+
+
 def is_on(cfg) -> bool:
     return bool(isinstance(cfg, dict) and cfg.get("on"))
 

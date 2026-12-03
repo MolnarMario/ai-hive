@@ -7636,6 +7636,18 @@ class MainWindow(QMainWindow):
                 uid, f"{name} stopped while it woke up, so it was not asked "
                      f"to ship. Check its card, then ship again.")
             return
+        if "auto_sig" in entry:
+            # what auto-ship saw before the wake must still hold: a lane
+            # agent may have gone back to work meanwhile
+            now = auto_ship.plan(self._auto_ship_lanes(ws, agent),
+                                 {"on": True, "all": entry["auto_all"],
+                                  "uids": entry["auto_uids"],
+                                  "sent": entry["auto_sent"]})
+            if not now.ready or now.signature() != entry["auto_sig"]:
+                self._end_ship_wake(uid, "")
+                self._store_audit(f"AUTOSHIP-DROP agent={name!r}: the lanes "
+                                  f"changed while it woke up")
+                return
         done, why = self._ship_state(ws, agent, waking=True,
                                      only=entry.get("only"))
         if [(a.spec.uid, v.done) for a, v in done] != entry["done"]:
@@ -7738,6 +7750,7 @@ class MainWindow(QMainWindow):
             # a read from before its last message can't say it is idle: a
             # task typed in a moment ago may not have made any output yet
             working = (agent.is_busy() or agent.is_waiting()
+                       or agent.turn_pending()
                        or (view is not None
                            and agent.last_submit_at() > view.read_at))
             ln = out.get(key)
@@ -7806,9 +7819,11 @@ class MainWindow(QMainWindow):
             return
         if time.monotonic() - entry["since"] < auto_ship.SETTLE_S:
             return
-        # the double check: a read of every lane that began after the wait
+        # the double check: a read that began after the wait, of every lane
+        # it ships and, waiting for every lane, of those it left out as idle
         fresh = entry["wall"] + auto_ship.SETTLE_S
-        if any(getattr(ln.view, "read_at", 0.0) < fresh for ln in plan.ship):
+        looked = lanes_ if ws.auto_ship["all"] else plan.ship
+        if any(getattr(ln.view, "read_at", 0.0) < fresh for ln in looked):
             if not entry["poked"]:
                 entry["poked"] = True
                 self.lane_service.poke()
@@ -7840,6 +7855,8 @@ class MainWindow(QMainWindow):
         request that then fails is told to the user, never retried."""
         self._auto_ship_pending.pop(ws.id, None)
         cfg = dict(ws.auto_ship)
+        sent_before = list(cfg["sent"])
+        plan_uids = list(cfg["uids"])
         cfg["sent"] = list(cfg["sent"]) + [[ln.key, ln.view.done]
                                            for ln in plan.ship]
         if not cfg["all"]:
@@ -7867,6 +7884,11 @@ class MainWindow(QMainWindow):
             if entry is not None:
                 # a change of the setting meanwhile cancels it (_ship_wake_tick)
                 entry["auto_gen"] = self._auto_ship_gen.get(ws.id, 0)
+                entry["auto_sig"] = plan.signature()
+                # the plan is re-run as it stood before this ask was noted
+                entry["auto_sent"] = sent_before
+                entry["auto_all"] = cfg["all"]
+                entry["auto_uids"] = list(plan_uids)
         else:
             self._send_ship(integrator, done, only)
 
