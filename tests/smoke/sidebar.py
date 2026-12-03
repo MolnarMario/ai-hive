@@ -1629,22 +1629,30 @@ def test_open_workspace_terminal():
 
     folder = tempfile.mkdtemp(prefix="aihive_wt_")
     wt_which = {"wt.exe": "C:/Apps/wt.exe"}.get
-    argv, flags = fsopen.terminal_command(folder, wt_which)
-    check("terminal: Windows Terminal opens with -d on the folder",
+    cmds = fsopen.terminal_commands(folder, wt_which)
+    (argv, flags), (shell, shell_flags) = cmds
+    check("terminal: Windows Terminal opens with -d on the folder, a "
+          "PowerShell console after it",
           argv == ["C:/Apps/wt.exe", "-d", os.path.normpath(folder)]
-          and flags == fsopen.DETACHED_PROCESS, (argv, flags))
-    argv, _ = fsopen.terminal_command("C:/a;b", wt_which)
+          and flags == fsopen.DETACHED_PROCESS
+          and shell[0].lower().endswith("powershell.exe")
+          and shell_flags == fsopen.CREATE_NEW_CONSOLE, cmds)
+    (argv, _), _ = fsopen.terminal_commands("C:/a;b", wt_which)
     check("terminal: a ';' in the folder is escaped for wt",
           argv[-1] == os.path.normpath("C:/a;b").replace(";", r"\;"), argv)
-    argv, flags = fsopen.terminal_command(folder, lambda name: None)
+    cmds = fsopen.terminal_commands(folder, lambda name: None)
     check("terminal: without wt, a PowerShell console opens instead",
-          argv[0].lower().endswith("powershell.exe")
-          and flags == fsopen.CREATE_NEW_CONSOLE, (argv, flags))
+          len(cmds) == 1 and cmds[0][0][0].lower().endswith("powershell.exe"),
+          cmds)
+    cmds = fsopen.terminal_commands(
+        folder, {"wt.exe": "C:/shims/wt.cmd"}.get)
+    check("terminal: a wt.cmd shim is never run (cmd.exe parses its args)",
+          len(cmds) == 1 and "wt" not in cmds[0][0][0].lower(), cmds)
 
     calls = []
 
     def popen(argv, **kw):
-        calls.append(kw)
+        calls.append(dict(kw, argv=argv))
         if kw["creationflags"] & fsopen.CREATE_BREAKAWAY_FROM_JOB:
             raise PermissionError("Access is denied")
 
@@ -1661,6 +1669,17 @@ def test_open_workspace_terminal():
           all(c["cwd"] == folder and c["env"] == {"X": "1"}
               and not c["creationflags"] & group
               and "stdin" not in c for c in calls), calls)
+    calls.clear()
+
+    def wt_refused(argv, **kw):
+        calls.append(argv)
+        if "wt" in argv[0]:
+            raise OSError("The file cannot be accessed by the system")
+
+    why = fsopen.open_terminal(folder, popen=wt_refused, which=wt_which)
+    check("terminal: a wt Windows refuses to start falls back to PowerShell",
+          why == "" and "wt" in calls[0][0]
+          and calls[-1][0].lower().endswith("powershell.exe"), (why, calls))
     calls.clear()
     check("terminal: a missing folder starts nothing",
           fsopen.open_terminal(os.path.join(folder, "gone"), popen=popen)

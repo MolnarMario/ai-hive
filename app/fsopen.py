@@ -130,21 +130,27 @@ DETACHED_PROCESS = 0x00000008
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 
 
-def terminal_command(path: str, which=shutil.which) -> tuple:
-    """(argv, creationflags) that open a terminal in `path`: Windows
-    Terminal (`wt -d`) when it is installed, else a PowerShell console.
+def terminal_commands(path: str, which=shutil.which) -> list:
+    """The (argv, creationflags) to try, in order, to open a terminal in
+    `path`: Windows Terminal (`wt -d`) when it is installed, then a
+    PowerShell console, which also covers a wt alias Windows refuses to
+    start.
 
-    wt splits its command line on `;`, so a folder name holding one is
-    escaped. No `-w`: the user's own Windows Terminal setting decides
-    between a new window and a tab, as it does from the Start menu. No
-    CREATE_NEW_PROCESS_GROUP either: it sets the ignore-Ctrl+C flag every
-    process in the new terminal would inherit."""
+    Only a wt.exe counts: a wt.cmd shim would run through cmd.exe, which
+    parses the folder name. wt splits its own command line on `;`, so a
+    folder name holding one is escaped. No `-w`: the user's own Windows
+    Terminal setting decides between a new window and a tab, as it does
+    from the Start menu. No CREATE_NEW_PROCESS_GROUP either: it sets the
+    ignore-Ctrl+C flag every process in the new terminal would inherit."""
     folder = os.path.normpath(path)
-    wt = which("wt.exe") or which("wt")
-    if wt:
-        return [wt, "-d", folder.replace(";", r"\;")], DETACHED_PROCESS
+    commands = []
+    wt = which("wt.exe")
+    if wt and wt.lower().endswith(".exe"):
+        commands.append(([wt, "-d", folder.replace(";", r"\;")],
+                         DETACHED_PROCESS))
     shell = which("pwsh.exe") or which("powershell.exe") or "powershell.exe"
-    return [shell, "-NoLogo"], CREATE_NEW_CONSOLE
+    commands.append(([shell, "-NoLogo"], CREATE_NEW_CONSOLE))
+    return commands
 
 
 def open_terminal(path: str, env=None, popen=None, which=shutil.which) -> str:
@@ -156,16 +162,16 @@ def open_terminal(path: str, env=None, popen=None, which=shutil.which) -> str:
     gets a plain start. `popen` and `which` are for tests."""
     if not path or not os.path.isdir(path):
         return f"Folder not found: {path}"
-    argv, flags = terminal_command(path, which)
     popen = popen or subprocess.Popen
     why = ""
-    for extra in (CREATE_BREAKAWAY_FROM_JOB, 0):
-        try:
-            # no std handles passed: the console fallback's shell reads
-            # its own new console, and one handed NUL would exit at once
-            popen(argv, cwd=path, env=env, close_fds=True,
-                  creationflags=flags | extra)
-            return ""
-        except (OSError, ValueError, subprocess.SubprocessError) as e:
-            why = str(e) or type(e).__name__
+    for argv, flags in terminal_commands(path, which):
+        for extra in (CREATE_BREAKAWAY_FROM_JOB, 0):
+            try:
+                # no std handles passed: the console fallback's shell reads
+                # its own new console, and one handed NUL would exit at once
+                popen(argv, cwd=path, env=env, close_fds=True,
+                      creationflags=flags | extra)
+                return ""
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                why = str(e) or type(e).__name__
     return why

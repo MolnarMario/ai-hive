@@ -519,6 +519,9 @@ class WorkspacePage(QWidget):
             (self.map_btn, "Map", ""),
             (self.activity_btn, "Activity", ""),
             (self.add_agent_btn, "＋ New Agent", "＋"))
+        # screen readers keep the full name while only the icon shows
+        for btn, full, _ in self._compact_labels:
+            btn.setAccessibleName(full.lstrip("＋ "))
         self._header_compact = False
         self._compact_extra = None   # px the labels add; None: measure again
         # kept for `_elide_path`: the space the path label may claim is the
