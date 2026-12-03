@@ -1047,7 +1047,7 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
 /* the workspace header's trash: header_icons paints the icon centred, so
    this only reserves its 14px box. The hover red reaches the icon through
    IconToolButton's hover_ink, not through `color`. */
-#WsTrash {{ padding: 3px 6px; min-width: 14px; min-height: 14px; }}
+#WsTrash, #WsTerminal {{ padding: 3px 6px; min-width: 14px; min-height: 14px; }}
 #GlobalFontBtn {{
     background: transparent; border: 1px solid {p.BORDER}; border-radius: 3px;
     padding: 2px 7px; color: {p.TEXT_DIM}; font-weight: 700;
@@ -1364,13 +1364,18 @@ QScrollArea {{ background: transparent; border: none; }}
     background: {p.BG_HOVER}; border: 1px solid {p.BORDER};
     border-radius: 3px; padding: 3px 8px 3px 28px; color: {p.TEXT};
 }}
-#HeaderOpenFolder, #HeaderChangeFolder, #HeaderReviewers {{
+#HeaderOpenFolder, #HeaderChangeFolder, #HeaderReviewers, #HeaderNewAgent {{
     background: {p.BG_HOVER}; border: 1px solid {p.BORDER};
     border-radius: 3px; padding: 3px 8px; color: {p.TEXT};
 }}
+/* a narrow header drops Map's and Activity's labels (WorkspacePage
+   _fit_header): the icon is then centred, so no room is reserved for it */
+#MapToggle[compact="true"], #ActivityToggle[compact="true"] {{
+    padding: 3px 6px; min-width: 14px;
+}}
 #GridButton:hover, #MapToggle:hover, #ActivityToggle:hover,
 #HeaderOpenFolder:hover, #HeaderChangeFolder:hover,
-#HeaderReviewers:hover {{ border-color: {p.ACCENT_BLUE}; }}
+#HeaderReviewers:hover, #HeaderNewAgent:hover {{ border-color: {p.ACCENT_BLUE}; }}
 #ActivityToggle:checked {{
     border-color: {p.ACCENT_BLUE}; color: {p.ACCENT_BLUE};
 }}

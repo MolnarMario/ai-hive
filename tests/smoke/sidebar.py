@@ -762,7 +762,7 @@ def test_workspace_header():
     buttons would otherwise be squeezed by."""
     from PySide6.QtGui import QFontMetrics
     from PySide6.QtWidgets import QApplication
-    from app.widgets.workspace_page import WorkspacePage
+    from app.widgets.workspace_page import PATH_MIN_W, WorkspacePage
     from app.workspace_manager import Workspace
 
     app = QApplication.instance() or QApplication([])
@@ -792,17 +792,28 @@ def test_workspace_header():
     gaps = [b.geometry().left() - a.geometry().right() - 1
             for a, b in zip(row, row[1:])]
     spacing = page._header_lay.spacing()
-    check("workspace header: every button from Delete to Activity sits one "
+    check("workspace header: every button from Delete to New Agent sits one "
           "layout spacing from the next",
-          len(row) == 8 and all(w.isVisible() for w in row)
+          len(row) == 9 and row[-1] is page.add_agent_btn
+          and all(w.isVisible() for w in row)
           and gaps == [spacing] * (len(row) - 1),
           (spacing, gaps, [w.isVisible() for w in row]))
     page.set_lanes_state(False, available=False)
     app.processEvents()
-    check("workspace header: the path gets exactly the width the row leaves "
+    check("workspace header: the path stays within the width the row leaves "
           "it when the lanes box is hidden",
-          page.path_label.width() == page._path_budget(),
+          page.path_label.width() <= page._path_budget(),
           (page.path_label.width(), page._path_budget()))
+    # the terminal button follows the path's text, not the far side of the
+    # gap between the path and the other buttons
+    gap = (page.terminal_btn.geometry().left()
+           - page.path_label.geometry().right() - 1)
+    check("workspace header: the terminal button sits right after the path",
+          order.index(page.terminal_btn) == order.index(page.path_label) + 1
+          and gap == spacing
+          and page.terminal_btn.geometry().right()
+          < page.delete_btn.geometry().left(),
+          (gap, spacing))
     page.hide()
 
     deleted = []
@@ -810,6 +821,14 @@ def test_workspace_header():
     page.delete_btn.click()
     check("workspace header: delete button emits deleteRequested(ws_id)",
           deleted == ["w1"], deleted)
+    opened, added = [], []
+    page.terminalRequested.connect(opened.append)
+    page.addRequested.connect(added.append)
+    page.terminal_btn.click()
+    page.add_agent_btn.click()
+    check("workspace header: the terminal button emits terminalRequested "
+          "and New Agent emits addRequested, both with the ws_id",
+          opened == ["w1"] and added == ["w1"], (opened, added))
 
     # a wide window has room for the full path plus every button
     page.resize(1600, 200)
@@ -839,6 +858,32 @@ def test_workspace_header():
     check("workspace header: the full path comes back once there is room "
           "again",
           page.path_label.text() == long_path, page.path_label.text())
+
+    # New Agent and the terminal button made the row wider: a header too
+    # narrow for every label shows Map, Activity and New Agent as icons, and
+    # its minimum is that compact row, so the splitter narrows the page
+    # instead of squeezing the sidebar off a laptop screen
+    labels = [b.text() for b, _, _ in page._compact_labels]
+    full_need = page._header_used() + PATH_MIN_W
+    page.resize(full_need - 40, 200)
+    app.processEvents()
+    check("workspace header: a narrow header drops the Map, Activity and "
+          "New Agent labels",
+          page._header_compact
+          and [b.text() for b, _, _ in page._compact_labels]
+          == ["", "", "＋"]
+          and page.header.minimumWidth() <= full_need - page._compact_extra,
+          ([b.text() for b, _, _ in page._compact_labels],
+           page.header.minimumWidth(), full_need))
+    check("workspace header: the compact row still fits its header",
+          page._header_used() + PATH_MIN_W <= page.header.width(),
+          (page._header_used(), page.header.width()))
+    page.resize(full_need + 10, 200)
+    app.processEvents()
+    check("workspace header: the labels come back once they fit",
+          not page._header_compact
+          and [b.text() for b, _, _ in page._compact_labels] == labels,
+          [b.text() for b, _, _ in page._compact_labels])
     page.deleteLater()
 
 
@@ -1567,6 +1612,115 @@ def test_fsopen_helpers():
           cmd.startswith('explorer /select,"') and '"/select' not in cmd)
     check("fsopen: reveal cmdline quotes the full spaced path",
           cmd.endswith(f'"{os.path.normpath(spaced)}"'))
+
+
+def test_open_workspace_terminal():
+    """The workspace header's terminal button opens a plain Windows Terminal
+    in the folder: `wt -d <folder>` when wt is installed, else a PowerShell
+    console there. It never starts with CREATE_NEW_PROCESS_GROUP (that makes
+    everything in it ignore Ctrl+C), leaves AI Hive's job when it may, and
+    gets the agents' environment, without Claude Code's nested markers."""
+    import os
+    import subprocess
+    import tempfile
+    import types
+    import app.fsopen as fsopen
+    from app.widgets import main_window as mw
+
+    folder = tempfile.mkdtemp(prefix="aihive_wt_")
+    wt_which = {"wt.exe": "C:/Apps/wt.exe"}.get
+    cmds = fsopen.terminal_commands(folder, wt_which)
+    (argv, flags), (shell, shell_flags) = cmds
+    check("terminal: Windows Terminal opens with -d on the folder, a "
+          "PowerShell console after it",
+          argv == ["C:/Apps/wt.exe", "-d", os.path.normpath(folder)]
+          and flags == fsopen.DETACHED_PROCESS
+          and shell[0].lower().endswith("powershell.exe")
+          and shell_flags == fsopen.CREATE_NEW_CONSOLE, cmds)
+    (argv, _), _ = fsopen.terminal_commands("C:/a;b", wt_which)
+    check("terminal: a ';' in the folder is escaped for wt",
+          argv[-1] == os.path.normpath("C:/a;b").replace(";", r"\;"), argv)
+    cmds = fsopen.terminal_commands(folder, lambda name: None)
+    check("terminal: without wt, a PowerShell console opens instead",
+          len(cmds) == 1 and cmds[0][0][0].lower().endswith("powershell.exe"),
+          cmds)
+    cmds = fsopen.terminal_commands(
+        folder, {"wt.exe": "C:/shims/wt.cmd"}.get)
+    check("terminal: a wt.cmd shim is never run (cmd.exe parses its args)",
+          len(cmds) == 1 and "wt" not in cmds[0][0][0].lower(), cmds)
+
+    calls = []
+
+    def popen(argv, **kw):
+        calls.append(dict(kw, argv=argv))
+        if kw["creationflags"] & fsopen.CREATE_BREAKAWAY_FROM_JOB:
+            raise PermissionError("Access is denied")
+
+    why = fsopen.open_terminal(folder, env={"X": "1"}, popen=popen,
+                               which=wt_which)
+    group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+    check("terminal: breakaway first, a plain start when the job refuses",
+          why == "" and len(calls) == 2
+          and calls[0]["creationflags"] & fsopen.CREATE_BREAKAWAY_FROM_JOB
+          and not calls[1]["creationflags"] & fsopen.CREATE_BREAKAWAY_FROM_JOB,
+          (why, calls))
+    check("terminal: started in the folder with the given env, no new "
+          "process group and no std handles",
+          all(c["cwd"] == folder and c["env"] == {"X": "1"}
+              and not c["creationflags"] & group
+              and "stdin" not in c for c in calls), calls)
+    calls.clear()
+
+    def wt_refused(argv, **kw):
+        calls.append(argv)
+        if "wt" in argv[0]:
+            raise OSError("The file cannot be accessed by the system")
+
+    why = fsopen.open_terminal(folder, popen=wt_refused, which=wt_which)
+    check("terminal: a wt Windows refuses to start falls back to PowerShell",
+          why == "" and "wt" in calls[0][0]
+          and calls[-1][0].lower().endswith("powershell.exe"), (why, calls))
+    calls.clear()
+    # relative to the folder's parent, so a checkout on another drive than
+    # the temp folder still has a relative path to test
+    here = os.getcwd()
+    os.chdir(os.path.dirname(folder))
+    try:
+        fsopen.open_terminal(os.path.basename(folder),
+                             popen=lambda argv, **kw: calls.append(
+                                 (argv, kw["cwd"])), which=wt_which)
+    finally:
+        os.chdir(here)
+    check("terminal: a relative folder reaches wt as an absolute path",
+          calls and calls[0][0][-1] == os.path.normpath(folder)
+          and calls[0][1] == os.path.normpath(folder), calls)
+    calls.clear()
+    check("terminal: a missing folder starts nothing",
+          fsopen.open_terminal(os.path.join(folder, "gone"), popen=popen)
+          and not calls)
+
+    # MainWindow's handler: the agents' env, Ctrl+C re-enabled first
+    seen, order = [], []
+    ws = types.SimpleNamespace(project_path=folder)
+    fake = types.SimpleNamespace(manager=types.SimpleNamespace(
+        workspace=lambda ws_id: ws if ws_id == "w1" else None))
+    orig_open, orig_ctrl = mw.fsopen.open_terminal, mw.enable_ctrl_c_for_children
+    os.environ["CLAUDECODE"] = "1"
+    try:
+        mw.fsopen.open_terminal = lambda path, env=None: (
+            order.append("open"), seen.append((path, env)), "")[-1]
+        mw.enable_ctrl_c_for_children = lambda: order.append("ctrl")
+        mw.MainWindow._open_workspace_terminal(fake, "w1")
+        mw.MainWindow._open_workspace_terminal(fake, "nope")
+    finally:
+        mw.fsopen.open_terminal = orig_open
+        mw.enable_ctrl_c_for_children = orig_ctrl
+        os.environ.pop("CLAUDECODE", None)
+    check("terminal: MainWindow opens it in the workspace folder, with "
+          "Ctrl+C re-enabled first and no CLAUDECODE in its env",
+          order == ["ctrl", "open"] and len(seen) == 1
+          and seen[0][0] == folder and "CLAUDECODE" not in seen[0][1],
+          (order, [p for p, _ in seen]))
 
 
 def test_filetypes_icons():

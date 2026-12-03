@@ -756,7 +756,7 @@ class UsagePillBadge(QWidget):
     blank for the 99% of the time nobody is hovering. What must NOT change is
     the width: the pills sit after the layout's stretch, so a pill that grew on
     hover would shove the whole right-hand cluster (recovery caption, LED
-    toggles, theme combo, font steppers, Add Terminal) sideways as the pointer
+    toggles, theme combo, font steppers, Options) sideways as the pointer
     crossed it. Overlaying keeps that property for free - `_measure_width`
     depends on the text alone, and hovering paints, it never re-measures.
 

@@ -2975,6 +2975,12 @@ def test_providers_grid_and_workspace():
     check("v2 activity: open panel leaves the window's minimum width alone",
           win.minimumSizeHint().width() <= min_before,
           (min_before, win.minimumSizeHint().width()))
+    # the header's right end holds New Agent and this panel's own toggle
+    page = win._pages[wa.id]
+    check("v2 activity: the floating panel starts below the workspace "
+          "header",
+          win.activity_panel.geometry().top() == page.header.height() > 0,
+          (win.activity_panel.geometry(), page.header.height()))
     win._toggle_activity(wa.id)
     pump(250)
 
@@ -5441,10 +5447,12 @@ def test_options_panel():
     check("options: every setting lives in the panel, not on the bar",
           all(panel.isAncestorOf(w) for w in moved),
           [type(w).__name__ for w in moved if not panel.isAncestorOf(w)])
-    check("options: the two essential actions stay pinned on the bar",
+    check("options: the essential actions stay pinned on the bar",
           bar.toggle_btn.parent() is bar
-          and bar.add_terminal_btn.parent() is bar
           and bar.options_btn.parent() is bar)
+    # New Agent moved to the workspace header: an agent belongs to one
+    check("options: the bar has no add-agent button",
+          not hasattr(bar, "add_terminal_btn"))
 
     # --- 2. the panel is a real popup, built once ------------------------
     # NOT a QMenu: a QWidgetAction DELETES its reparented widget on release,
@@ -5603,13 +5611,12 @@ def test_options_panel():
     # --- 8. one control per setting: no duplicate lives on the bar -------
     bar_buttons = [w for w in bar.findChildren(QToolButton)
                    if w.parent() is bar]
-    # the Log button is no setting: like Add Terminal it opens something (the
-    # event log window), so it belongs on the bar. So is the AI Hive update
-    # button beside the version badge: an action, not a preference.
-    check("options: the bar itself carries exactly five buttons",
-          set(bar_buttons) == {bar.toggle_btn, bar.add_terminal_btn,
-                               bar.options_btn, bar.log_btn,
-                               bar.app_update_btn},
+    # the Log button is no setting: it opens something (the event log
+    # window), so it belongs on the bar. So is the AI Hive update button
+    # beside the version badge: an action, not a preference.
+    check("options: the bar itself carries exactly four buttons",
+          set(bar_buttons) == {bar.toggle_btn, bar.options_btn,
+                               bar.log_btn, bar.app_update_btn},
           [w.objectName() for w in bar_buttons])
     bar.deleteLater()
 
@@ -5981,7 +5988,7 @@ def test_topbar_extras_grow_with_window():
     # would sit at its full width for every sample and "growth" could not be
     # observed at all.
     # ...and OFFSET by the bar's own minimum, because the pinned chrome (the
-    # sidebar toggle, the identity block, Options, Add Terminal) is served
+    # sidebar toggle, the identity block, Log, Options) is served
     # before the row is: sampling below that floor measures three windows that
     # all leave the row at its minimum, which says nothing about growth.
     natural = bar._extras.sizeHint().width()
@@ -6107,7 +6114,8 @@ def test_fullscreen_f11():
         check("fullscreen: the floating top bar leaves out the menu, logo, "
               "name, version and update button",
               not any(x.isVisible() for x in identity)
-              and bar.add_terminal_btn.isVisible(),
+              and bar.options_btn.isVisible()
+              and page_a.add_agent_btn.isVisible(),
               [x.isVisible() for x in identity])
         check("fullscreen: the top edge reveals in 750 ms",
               fullscreen.REVEAL_MS == 750, fullscreen.REVEAL_MS)

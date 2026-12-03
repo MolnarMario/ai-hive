@@ -118,6 +118,9 @@ switching projects never pauses anything.
 - **A file explorer and repo menu** per workspace: recent pull requests and
   commits, Connect to repo, and a one-click **Sync with GitHub** for every
   workspace.
+- **A terminal of your own.** The button beside the workspace path opens a
+  new Windows Terminal in that folder, for anything you want to run
+  yourself.
 
 ### Make it yours
 
@@ -236,7 +239,8 @@ Install AI Hive (https://github.com/MolnarMario/ai-hive) on this Windows machine
 1. **Add a workspace.** Click **+** in the sidebar (or Ctrl+Shift+N) and pick
    a project folder. You can also paste a GitHub URL to clone it, or type a
    path that doesn't exist yet to create it.
-2. **Add agents.** Press **Ctrl+T**, pick **Claude Code**, choose model,
+2. **Add agents.** Press **Ctrl+T** (or **+ New Agent** in the workspace
+   header), pick **Claude Code**, choose model,
    effort and mode, set **Count** to 3 and click Create. To pick up an older
    conversation instead, choose it in the **Conversation** list.
 3. **Give each one a task** by typing into its card. Watch the sidebar

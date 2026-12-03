@@ -16,9 +16,9 @@ TITLE = "Keyboard shortcuts"
 # (keys, what they do). The keys of every window QShortcut appear verbatim
 # (as QKeySequence.toString() spells them) in the first column.
 WINDOW_ROWS = (
-    ("Ctrl+T", "New terminal in the active workspace"),
+    ("Ctrl+T", "New agent in the active workspace"),
     ("Ctrl+Shift+T",
-     "New terminal in the active workspace, set up like the last one you "
+     "New agent in the active workspace, set up like the last one you "
      "opened (in any workspace), without the dialog"),
     ("Ctrl+Shift+N", "New workspace"),
     ("Ctrl+Tab",

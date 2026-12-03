@@ -298,7 +298,7 @@ class WorkspacePage(QWidget):
     closeRequested = Signal(str)        # agent id
     focusGained = Signal(object)        # TerminalCard
     scheduleRequested = Signal(str, str)  # agent id, text to prefill
-    addRequested = Signal(str)          # ws_id (empty slot clicked)
+    addRequested = Signal(str)          # ws_id (empty slot or + New Agent)
     layoutChosen = Signal(str, str)     # ws_id, layout
     deleteRequested = Signal(str)       # ws_id
     openFolderRequested = Signal(str)   # ws_id
@@ -313,6 +313,7 @@ class WorkspacePage(QWidget):
     laneActionRequested = Signal(str, str, str)  # ws_id, agent id, action
     lanesToggled = Signal(str, bool)    # ws_id, the header's ⎇ Lanes toggle
     reviewersRequested = Signal(str)    # ws_id, the header's Reviewers
+    terminalRequested = Signal(str)     # ws_id, open a Windows Terminal there
 
     def __init__(self, workspace: Workspace, parent=None):
         super().__init__(parent)
@@ -353,7 +354,7 @@ class WorkspacePage(QWidget):
         # THIS workspace has no agents; everything elsewhere is untouched
         self.empty = QLabel(
             "This workspace has no agents.\n\n"
-            "＋ Terminal (Ctrl+T) adds one, or pick a grid layout.\n"
+            "＋ New Agent (Ctrl+T) adds one, or pick a grid layout.\n"
             "Agents in your other workspaces are untouched and still\n"
             "running; see the workspace list in the sidebar.",
             self.body)
@@ -409,6 +410,17 @@ class WorkspacePage(QWidget):
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             return b
 
+        # a plain Windows Terminal in this folder, for the user's own
+        # commands; it sits right after the path it opens in. Not an agent:
+        # AI Hive neither tracks nor closes it.
+        self.terminal_btn = tool("", "Open new Windows Terminal in this folder",
+                                 "WsTerminal", "terminal")
+        self.terminal_btn.setAccessibleName("Open new Windows Terminal")
+        # the New Agent dialog for this workspace (Ctrl+T); it lived on the
+        # top bar, but an agent belongs to a workspace, so it sits here
+        self.add_agent_btn = tool("＋ New Agent",
+                                  "Add an agent to this workspace (Ctrl+T)",
+                                  "HeaderNewAgent")
         # delete sits LEFT of open/change — the sidebar used to duplicate both
         # open-folder and delete as hover buttons on the workspace row; both
         # actions now live here, once, next to the folder they act on.
@@ -485,7 +497,12 @@ class WorkspacePage(QWidget):
         self.lanes_box.hide()
 
         hl.addWidget(folder_icon)
-        hl.addWidget(self.path_label, 1)
+        hl.addWidget(self.path_label)
+        hl.addWidget(self.terminal_btn)
+        # the gap goes AFTER the terminal button, so it stays beside the
+        # path's text instead of drifting to the far side of the gap.
+        # `_path_budget` counts widgets only, so the stretch costs nothing.
+        hl.addStretch(1)
         hl.addWidget(self.delete_btn)
         hl.addWidget(repo_actions)
         hl.addWidget(self.lanes_box)
@@ -494,6 +511,19 @@ class WorkspacePage(QWidget):
         hl.addWidget(self.grid_button)
         hl.addWidget(self.map_btn)
         hl.addWidget(self.activity_btn)
+        hl.addWidget(self.add_agent_btn)
+        # (button, label, compact label): on a header too narrow for every
+        # label these drop to their icon (`_fit_header`), so New Agent and
+        # the terminal button never push the sidebar off a laptop screen
+        self._compact_labels = (
+            (self.map_btn, "Map", ""),
+            (self.activity_btn, "Activity", ""),
+            (self.add_agent_btn, "＋ New Agent", "＋"))
+        # screen readers keep the full name while only the icon shows
+        for btn, full, _ in self._compact_labels:
+            btn.setAccessibleName(full.lstrip("＋ "))
+        self._header_compact = False
+        self._compact_extra = None   # px the labels add; None: measure again
         # kept for `_elide_path`: the space the path label may claim is the
         # header's width minus every OTHER item in this same row
         self._header_lay = hl
@@ -502,6 +532,10 @@ class WorkspacePage(QWidget):
             lambda: self.deleteRequested.emit(self.workspace.id))
         self.open_btn.clicked.connect(
             lambda: self.openFolderRequested.emit(self.workspace.id))
+        self.terminal_btn.clicked.connect(
+            lambda: self.terminalRequested.emit(self.workspace.id))
+        self.add_agent_btn.clicked.connect(
+            lambda: self.addRequested.emit(self.workspace.id))
         self.repo_btn.clicked.connect(self._on_repo_clicked)
         self.repo_activity_btn.clicked.connect(self._show_repo_activity_menu)
         self.change_btn.clicked.connect(
@@ -693,27 +727,70 @@ class WorkspacePage(QWidget):
         match, so it never grows back even when the window widens (reported
         live: a wide window still showed "C:/Users…/ai-hive" with a large gap
         of empty space before the buttons)."""
+        self._fit_header()
         path = getattr(self, "_full_path", self.workspace.project_path)
         fm = QFontMetrics(self.path_label.font())
         self.path_label.setText(fm.elidedText(
             path, Qt.TextElideMode.ElideMiddle, self._path_budget()))
 
     def _path_budget(self) -> int:
-        """The width the header row leaves the path label. The row holds
-        widgets only, no spacer items. QBoxLayout puts no spacing beside a
+        """The width the header row leaves the path label. Its one spacer
+        item, the stretch after the terminal button, takes only what the
+        widgets leave, so it is not charged. QBoxLayout puts no spacing beside a
         hidden widget, so only the visible ones count: charging the hidden
         lanes box its 6px slot elided the path that much too early."""
-        hl = getattr(self, "_header_lay", None)
-        if hl is None:
+        if getattr(self, "_header_lay", None) is None:
             return max(PATH_MIN_W, self.path_label.width())
+        return max(PATH_MIN_W, self.width() - self._header_used())
+
+    def _header_used(self) -> int:
+        """The header row's width without the path label: margins, gaps and
+        every other visible widget at its size hint."""
+        hl = self._header_lay
         others = [hl.itemAt(i).widget() for i in range(hl.count())]
         others = [w for w in others if w is not None
                   and w is not self.path_label and not w.isHidden()]
         margins = hl.contentsMargins()
-        used = (margins.left() + margins.right()
+        return (margins.left() + margins.right()
                 + hl.spacing() * len(others)
                 + sum(w.sizeHint().width() for w in others))
-        return max(PATH_MIN_W, self.width() - used)
+
+    def _set_header_compact(self, on: bool) -> None:
+        self._header_compact = on
+        for btn, full, short in self._compact_labels:
+            btn.setText(short if on else full)
+            btn.setProperty("compact", on)
+            repolish(btn)
+
+    def _fit_header(self) -> None:
+        """Labels on Map, Activity and New Agent while the full row fits,
+        icons only when it doesn't. The header's minimum is the compact row,
+        so the splitter can narrow the page into compact mode instead of
+        squeezing the sidebar."""
+        if getattr(self, "_header_lay", None) is None:
+            return
+        if self._compact_extra is None:
+            was = self._header_compact
+            self._set_header_compact(False)
+            full = sum(b.sizeHint().width() for b, _, _ in self._compact_labels)
+            self._set_header_compact(True)
+            short = sum(b.sizeHint().width() for b, _, _ in self._compact_labels)
+            self._set_header_compact(was)
+            self._compact_extra = max(0, full - short)
+        compact_need = self._header_used() + PATH_MIN_W
+        if not self._header_compact:
+            compact_need -= self._compact_extra
+        if self.header.minimumWidth() != compact_need:
+            self.header.setMinimumWidth(compact_need)
+        compact = self.width() < compact_need + self._compact_extra
+        if compact != self._header_compact:
+            self._set_header_compact(compact)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        # a theme or font change gives the labels new widths
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange):
+            self._compact_extra = None
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
