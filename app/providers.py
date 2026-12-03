@@ -69,6 +69,43 @@ class Provider:
 RESUME_PROVIDERS = ("claude", "gemini", "grok")
 
 
+# The in-session command that hands a running conversation to the provider's
+# own app or website, typed by the card's Remote control button. Only
+# providers whose command acts on THIS session are listed:
+#   claude 2.1.335: `/remote-control [name]` (claude.ai/code and the Claude
+#     app). It runs at once, even mid-turn, and the name is what the app
+#     lists, so the agent's name goes with it. Typed again it offers to
+#     disconnect, which is the button's off switch.
+#   agy 1.5.22: `/remote-control [on|off]`. Bare, it toggles, so "on" keeps
+#     a second click from turning it off unseen.
+# Codex 0.172 is left out: its `/rc` and `codex remote-control` manage the
+# shared app-server daemon, and AI Hive runs each Codex agent with
+# --no-daemon (process_worker), so no Codex card is reachable that way.
+# Grok 1.x has no such command.
+REMOTE_CONTROL_COMMANDS = {
+    "claude": "/remote-control {name}",
+    "gemini": "/remote-control on",
+}
+
+# where each provider's remote session shows up, for the button's tooltip
+REMOTE_CONTROL_WHERE = {
+    "claude": "the Claude app or claude.ai/code",
+    "gemini": "your other devices",
+}
+
+
+def remote_control_command(key: str, name: str = "") -> str:
+    """The text that turns on remote control in a `key` session, or "" when
+    the provider has none. `name` is the session's name in the remote app;
+    it is flattened to one line of plain words so it can't submit early or
+    reach the CLI as a second command."""
+    template = REMOTE_CONTROL_COMMANDS.get(key, "")
+    if not template:
+        return ""
+    clean = " ".join(re.sub(r"[^\w .\-]", " ", name or "").split())[:60]
+    return template.format(name=clean).strip()
+
+
 # The models claude's own /model menu lists, in its order (claude 2.1.309).
 # The newest of each family goes by the CLI's alias, which resolves
 # client-side to the newest model the installed CLI knows; the version in its
