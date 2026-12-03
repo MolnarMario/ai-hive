@@ -6,8 +6,8 @@
 
 <p align="center">
   <b>Every coding agent in one window.</b><br>
-  A Windows desktop app that runs Claude Code, Codex, Gemini, Grok and plain
-  shells side by side, tells you which agent needs you, keeps them from
+  A Windows desktop app that runs Claude Code, Codex, Gemini, Grok, Muse and
+  plain shells side by side, tells you which agent needs you, keeps them from
   overwriting each other's work, and brings every conversation back after a
   restart.
 </p>
@@ -34,7 +34,7 @@ switching projects never pauses anything.
 ### See every agent at once
 
 - **Real terminals in a grid.** Each card runs Claude Code, Codex, Gemini,
-  Grok, PowerShell, cmd, a Python script or any command you give it, in a
+  Grok, Muse, PowerShell, cmd, a Python script or any command you give it, in a
   real ConPTY console. Interactive TUIs, Ctrl+C, colors and mouse all work.
 - **A status light per project.** The sidebar badge pulses amber while an
   agent works, stays green when they are idle, turns red on a crash and grey
@@ -58,7 +58,9 @@ switching projects never pauses anything.
   Two agents in one folder never swap or overwrite each other's chats.
   Grok cards are pinned the same way (grok `--session-id` and
   `--resume <id>`), and their headers show Grok's title, model, effort,
-  auto-approve state and context use.
+  auto-approve state and context use. Muse cards pin the session Muse
+  opened in their folder and reopen it with `muse resume <id>`; their
+  headers show its first prompt and model.
 - **Everything that was running comes back.** Agents that were stopped come
   back showing their last screen, and start again on the first keypress.
 - **Saves are atomic, with a backup**, and the session file is never
@@ -90,7 +92,7 @@ switching projects never pauses anything.
 ### Keep working while you're away
 
 - **Usage pills** in the top bar for Claude's 5-hour and 7-day windows,
-  Gemini and Codex, with the reset time. They turn red at 85%.
+  Gemini, Codex, Grok and Muse, with the reset time. They turn red at 85%.
   Options > Compact usage pills shrinks each one to its percent, window
   and countdown, for a small screen.
 - **Auto-continue after a limit resets.** Agents cut off by a spent plan
@@ -154,6 +156,7 @@ Agent CLIs (install the ones you use; AI Hive marks any it can't find as
 | **OpenAI Codex CLI** | `codex` | `npm install -g @openai/codex` (needs Node.js: `winget install OpenJS.NodeJS.LTS`) | run `codex` once and log in |
 | **Gemini** via Google's Antigravity CLI | `agy` | `irm https://antigravity.google/cli/install.ps1 \| iex` | run `agy` once and sign in with Google |
 | **Grok** via the xAI CLI (Grok Build) | `grok` | `irm https://x.ai/cli/install.ps1 \| iex` | run `grok` once and log in (may need a paid xAI plan) |
+| **Muse Code** by Meta | `muse` | Meta's Muse Code installer for Windows (puts `muse.cmd` in `%LOCALAPPDATA%\Programs\muse`) | run `muse` once and log in; Muse agents have no lanes |
 
 Optional, for the lane workflow:
 
@@ -213,7 +216,7 @@ Install AI Hive (https://github.com/MolnarMario/ai-hive) on this Windows machine
    - Python 3.13: `py -3.13 --version` or `python --version`.
      If missing: `winget install Python.Python.3.13`.
    - Git 2.38 or newer: `git --version`. If missing or older: `winget install Git.Git`.
-   - At least one agent CLI: `claude --version`, `codex --version`, `agy --version`, `grok --version`.
+   - At least one agent CLI: `claude --version`, `codex --version`, `agy --version`, `grok --version`, `muse --version`.
      If none, ask me which ones I want, then install them in PowerShell:
      Claude Code `irm https://claude.ai/install.ps1 | iex`,
      Codex `npm install -g @openai/codex` (needs Node.js: `winget install OpenJS.NodeJS.LTS`),
@@ -332,7 +335,7 @@ its folder and `%APPDATA%\AIHive`. Add `.aihive/` to a project's
 | Symptom | Fix |
 |---|---|
 | Double-clicking does nothing, or "The project venv is missing" | Run step 3 of [Install](#install) in the AI Hive folder. |
-| "CLI not detected" in the New Agent dialog | Install that CLI, open a new terminal and check `claude --version` (or `codex`, `agy`, `grok`). AI Hive also looks in the usual install folders; if it still can't find it, restart AI Hive so it gets the new PATH. |
+| "CLI not detected" in the New Agent dialog | Install that CLI, open a new terminal and check `claude --version` (or `codex`, `agy`, `grok`, `muse`). AI Hive also looks in the usual install folders; if it still can't find it, restart AI Hive so it gets the new PATH. |
 | An agent opens and asks you to log in | Each CLI uses its own sign-in. Log in once in the card, or in a normal terminal. |
 | A second AI Hive won't open | Only one copy can run. Look for it in the taskbar, or in Task Manager as `pythonw.exe`. |
 | Claude can't use a newer model | Your Claude Code is out of date. Use **⬇ Updates** to switch to the self-updating install, or reinstall with the native installer. |
@@ -436,12 +439,13 @@ app/
   terminal_agent.py     one agent: worker, buffer, lifecycle
   pty_worker.py         ConPTY engine (full-terminal cards)
   process_worker.py     QProcess engine and Job Object (line consoles)
-  providers.py          Claude, Codex, Gemini, Grok: models, flags, detection
+  providers.py          Claude, Codex, Gemini, Grok, Muse: models, flags, detection
   session_store.py      atomic session persistence and the save audit
   coordination.py       the shared board and agent prompts
   lanes.py, lane_ops.py, lane_service.py   agent lanes
   mcp_server.py         the log_activity MCP server (stdlib only)
-  claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py
+  claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,
+  muse_usage.py
   usage_poll.py                            usage pills
   self_update.py        updating AI Hive from GitHub
   widgets/              the Qt UI

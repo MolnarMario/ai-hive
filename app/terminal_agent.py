@@ -35,7 +35,7 @@ FOLDER_RECHECK_S = 3.0
 # The providers whose CLI resumes a pinned conversation id, so an agent of
 # theirs can be stopped to save memory and brought back exactly (see
 # TerminalAgent.can_sleep).
-SLEEP_PROVIDERS = ("claude", "gemini", "openai", "grok")
+SLEEP_PROVIDERS = ("claude", "gemini", "openai", "grok", "muse")
 
 
 class AgentStatus(Enum):
@@ -1144,6 +1144,18 @@ class TerminalAgent(QObject):
         if (self.spec.provider in ("claude", "gemini") and self.spec.resume
                 and self._verify_resume_target):
             self._recover_missing_resume_target()
+        if (self.spec.provider == "muse" and self.spec.resume
+                and self.spec.session_id and self._verify_resume_target
+                and not transcripts.muse_session_exists(self.spec.session_id)):
+            # `muse resume <id>` of a session muse never wrote fails
+            self.notice("[no saved conversation found for this agent; "
+                        "starting fresh]")
+            self.spec.resume = False
+            self.begin_fresh_screen()
+        if self.spec.provider == "muse" and not self.spec.custom_command:
+            # the launcher swaps muse-bin-<version>.exe on an update and
+            # deletes the old one, so the path baked at load can be gone
+            self.spec.program = providers.resolve_muse()
         self._resume_attempt = self.spec.resume  # for the fast-fail fallback
         self._dialog_watch = not self.spec.resume
         self._turn_open = False        # nothing asked yet, so nothing to stamp
@@ -1157,9 +1169,10 @@ class TerminalAgent(QObject):
         if (self.spec.provider in ("claude", "gemini", "grok")
                 and not self.spec.resume):
             self.spec.session_id = str(uuid.uuid4())
-        elif self.spec.provider == "openai" and not self.spec.resume:
-            # Codex creates its thread id itself; let the rollout poll bind the
-            # new id once Codex has written the session metadata.
+        elif (self.spec.provider in ("openai", "muse")
+              and not self.spec.resume):
+            # Codex and Muse create their session id themselves; the poll
+            # binds the new id once the CLI has written the session.
             self.spec.session_id = ""
         self._session_started = time.time()
         self._note_conversation(launch=True)
@@ -1303,7 +1316,7 @@ class TerminalAgent(QObject):
     def can_sleep(self) -> bool:
         """Would a later start bring this exact conversation back? Only for
         a CLI that resumes a pinned id: Claude (--resume), Antigravity
-        (--conversation), Codex (resume <id>) and Grok (--resume). A shell
+        (--conversation), Codex and Muse (resume <id>) and Grok (--resume). A shell
         has nothing to resume, so it never sleeps."""
         return (self.is_pty and bool(self.spec.session_id)
                 and self.spec.provider in SLEEP_PROVIDERS)
@@ -1479,8 +1492,10 @@ class TerminalAgent(QObject):
         # deliberate fresh session
         if self.spec.provider in ("claude", "gemini", "grok"):
             self.spec.session_id = str(uuid.uuid4())
-        elif self.spec.provider == "openai":
-            self.spec.session_id = ""  # Codex chooses its own new thread id
+        elif self.spec.provider in ("openai", "muse"):
+            self.spec.session_id = ""  # the CLI chooses its own new id
+        if self.spec.provider == "muse" and not self.spec.custom_command:
+            self.spec.program = providers.resolve_muse()   # as in start()
         self._session_started = time.time()
         self._note_conversation(launch=True)
         # a restart is a fresh conversation: the next reply worth stamping is
@@ -2395,6 +2410,10 @@ class TerminalAgent(QObject):
         if self.spec.provider == "grok":
             raw = chosen or transcripts.grok_user_defaults()[0]
             return transcripts.grok_model_display(raw)
+        if self.spec.provider == "muse":
+            # muse keeps no default model in its settings: until the
+            # session names one, Default shows no model chip
+            return transcripts.muse_model_display(chosen)
         return chosen
 
     def set_live_model(self, model: str, effort: str, mode: str = "") -> None:

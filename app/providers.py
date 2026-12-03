@@ -57,6 +57,9 @@ class Provider:
     native_flags: bool = False  # True → --model/--effort (Claude); else template
     base_cmd: str = ""         # template providers, e.g. "codex"
     model_flag: str = ""       # template, e.g. "--model {model}" / "-m {model}"
+    # template providers with a reasoning-effort flag (Muse): the flag that
+    # takes one of `efforts`, e.g. "--reasoning-effort"
+    effort_flag: str = ""
     fallback_paths: tuple = ()  # known install paths (env vars expanded) —
     # the app may run with a PATH older than the CLI's install
     note: str = ""
@@ -66,7 +69,9 @@ class Provider:
 # (claude verified 2.1.197; agy verified 1.0.16; grok verified 0.2.93).
 # Each resumes a pinned id instead once it has one (claude --resume, agy
 # --conversation, grok --resume, the last verified with grok 1.0.92).
-RESUME_PROVIDERS = ("claude", "gemini", "grok")
+# Muse resumes only a pinned id (`muse resume <id>`, muse 1.4.25): one with
+# no pin starts fresh (process_worker.AgentSpec.effective_args).
+RESUME_PROVIDERS = ("claude", "gemini", "grok", "muse")
 
 
 # The in-session command that hands a running conversation to the provider's
@@ -166,6 +171,26 @@ GROK_MODELS = (
     ("Grok 4.6", "grok-4.6"),
     ("Grok 4.5", "grok-4.5"),
 )
+
+# Muse Code's catalog as `muse exec --list-models` listed it on muse 1.4.25
+# (2026-12-03). Values are the --model ids; "" omits the flag and runs the
+# CLI's own default (muse-wonder-1.0 on that account).
+MUSE_MODELS = (
+    ("Default", ""),
+    ("Muse Wonder 1.0", "muse-wonder-1.0"),
+    ("Muse Ember 1.0", "muse-ember-1.0"),
+    ("Muse Spark 1.3", "muse-spark-1.3"),
+    ("Muse Spark 1.2", "muse-spark-1.2"),
+)
+# muse --reasoning-effort's tokens (muse 1.4.25 --help); "" omits the flag,
+# and muse then picks high, or Meta's top served tier up to max.
+MUSE_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh",
+                "max", "ultra")
+# Where Muse's Windows installer puts its launcher (verified 1.4.25):
+# muse.cmd runs .muse-launcher.ps1 in PowerShell, which updates and then
+# runs muse-bin-<version>.exe, the version named in .muse-version.
+MUSE_INSTALL_DIR = r"%LOCALAPPDATA%\Programs\muse"
+_MUSE_VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]*")
 
 # agy's launchable models as its /model picker shows them (agy 1.5.20).
 # Labels are also the --model values: agy takes the display name, and
@@ -305,6 +330,14 @@ PROVIDERS: dict[str, Provider] = {
         # be on the app's PATH (verified: %USERPROFILE%\.grok\bin\grok.exe)
         fallback_paths=(r"%USERPROFILE%\.grok\bin\grok.exe",),
         note="xAI Grok CLI (`grok`): interactive Grok agent."),
+    "muse": Provider(
+        key="muse", display="Muse Code (Meta)", exe_names=("muse",),
+        models=MUSE_MODELS, efforts=MUSE_EFFORTS,
+        base_cmd="muse", model_flag="--model {model}",
+        effort_flag="--reasoning-effort",
+        # the installer's folder may not be on the app's PATH yet
+        fallback_paths=(MUSE_INSTALL_DIR + r"\muse.cmd",),
+        note="Meta Muse Code CLI (`muse`): interactive Muse agent."),
 }
 
 AI_PROVIDER_KEYS = tuple(PROVIDERS.keys())
@@ -898,9 +931,108 @@ def gemini_available_models() -> tuple[tuple[str, str], ...]:
                  in gemini_model_choices() if state == GEMINI_OK)
 
 
+def muse_binary(folder: str) -> str:
+    """The muse-bin-<version>.exe Muse's launcher would run from `folder`,
+    "" when `folder` holds no usable install. The version comes from the
+    launcher's own .muse-version file, the same rule .muse-launcher.ps1
+    follows, so a muse updated since AI Hive started is found too."""
+    try:
+        with open(os.path.join(folder, ".muse-version"), "r",
+                  encoding="utf-8-sig") as fh:
+            version = fh.read().strip()
+    except (OSError, ValueError):
+        return ""
+    if not _MUSE_VERSION_RE.fullmatch(version):
+        return ""
+    exe = os.path.join(folder, f"muse-bin-{version}.exe")
+    return exe if os.path.isfile(exe) else ""
+
+
+def resolve_muse() -> str:
+    """The program a Muse card launches: the real muse-bin-<version>.exe
+    behind the muse.cmd launcher, else whatever `muse` resolves to.
+
+    Never the .cmd when the binary is there. Through it, cmd.exe and a
+    PowerShell sit between the card and muse: Ctrl+C reaches cmd.exe's
+    "Terminate batch job (Y/N)?" instead of muse, and the card's child is
+    PowerShell rather than muse. The launcher's update check is skipped,
+    but every `muse` the user runs still does it, and the next start here
+    picks up the new version from .muse-version."""
+    found = shutil.which("muse") or ""
+    folders = [os.path.dirname(found)] if found else []
+    folders.append(os.path.expandvars(MUSE_INSTALL_DIR))
+    for folder in folders:
+        exe = muse_binary(folder)
+        if exe:
+            return exe
+    if found:
+        return found
+    fallback = os.path.expandvars(MUSE_INSTALL_DIR + r"\muse.cmd")
+    return fallback if os.path.isfile(fallback) else "muse"
+
+
+def start_muse_update(now: float | None = None) -> bool:
+    """Run Muse's own background update, as its launcher would. Returns
+    True when one was started.
+
+    Cards launch muse-bin-<version>.exe directly (resolve_muse), so the
+    update check the launcher does on every `muse` never runs for them. This
+    does the launcher's Start-BackgroundUpdate instead (.muse-launcher.ps1,
+    launcher version 3): stamp .muse-update-checked-at, then a hidden
+    PowerShell runs the launcher with MUSE_INTERNAL_UPDATE=1, which updates
+    the launcher and the binary and exits. Same hourly interval
+    (MUSE_UPDATE_INTERVAL_SECONDS overrides it) and the same opt-out
+    (MUSE_NO_AUTO_UPDATE=1). The new binary sits beside the running one, so
+    nothing a card runs is touched; its next start picks it up. main.py
+    alone calls this: the smoke suite must never update a real CLI."""
+    import subprocess
+    import time
+    if os.environ.get("MUSE_NO_AUTO_UPDATE") == "1":
+        return False
+    found = shutil.which("muse") or ""
+    folders = [os.path.dirname(found)] if found else []
+    folders.append(os.path.expandvars(MUSE_INSTALL_DIR))
+    folder = next((f for f in folders if muse_binary(f)), "")
+    launcher = os.path.join(folder, ".muse-launcher.ps1") if folder else ""
+    if not launcher or not os.path.isfile(launcher):
+        return False
+    now = time.time() if now is None else now
+    raw = os.environ.get("MUSE_UPDATE_INTERVAL_SECONDS", "")
+    interval = int(raw) if raw.isdigit() else 3600
+    stamp = os.path.join(folder, ".muse-update-checked-at")
+    try:
+        with open(stamp, "r", encoding="utf-8") as fh:
+            previous = fh.read().strip()
+        if previous.isdigit() and now - int(previous) < interval:
+            return False
+    except OSError:
+        pass
+    try:
+        with open(stamp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(f"{int(now)}\n")
+        powershell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                                  "System32", "WindowsPowerShell", "v1.0",
+                                  "powershell.exe")
+        # its own hidden console: no window, and no Ctrl+C from ours
+        flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                 if os.name == "nt" else 0)
+        subprocess.Popen(
+            [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", launcher],
+            env={**os.environ, "MUSE_INTERNAL_UPDATE": "1"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, creationflags=flags,
+            close_fds=True)
+    except OSError:
+        return False
+    return True
+
+
 def resolve_program(key: str) -> str:
     if key == "claude":
         return resolve_claude()
+    if key == "muse":
+        return resolve_muse()
     p = PROVIDERS.get(key)
     if p is None:
         return ""
@@ -1049,7 +1181,7 @@ def build_invocation(key: str, model: str = "", effort: str = "",
             args += ["--permission-mode", permission_mode]
         return program, args + extra_args
 
-    # template provider (OpenAI/Gemini/custom)
+    # template provider (OpenAI/Grok/Muse/custom)
     if custom_command.strip():
         tokens = _split_command(custom_command)
         program = tokens[0] if tokens else resolve_program(key)
@@ -1062,6 +1194,10 @@ def build_invocation(key: str, model: str = "", effort: str = "",
             # ("Gemini 3.1 Pro (High)") must stay ONE argument, not four
             args += [t.format(model=model)
                      for t in _split_command(p.model_flag)]
+        # only a token the provider declares, so a stale value never
+        # reaches the CLI as an invalid flag
+        if effort and p.effort_flag and effort in p.efforts:
+            args += [p.effort_flag, effort]
     return program, args + extra_args
 
 

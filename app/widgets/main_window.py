@@ -128,6 +128,9 @@ USAGE_TICK_MS = 20000
 # A Codex, Gemini or Grok lane has no AI Hive hooks (overlap notices, the
 # Stop reminder): it gets its lane instructions and the review step
 # through coordination.codex_lane_text, gemini_lane_text or grok_lane_text.
+# Muse has no lanes: muse 1.4.25 takes no per-run instructions (no system
+# prompt flag, and `-c` refuses every instructions key), so a lane could
+# never tell it to review and flag `Task done`.
 LANE_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI,
               AgentKind.GROK)
 # The kinds Restart in own lane is offered on. Codex isn't, yet: its move
@@ -138,7 +141,7 @@ ADOPT_KINDS = (AgentKind.CLAUDE, AgentKind.GEMINI, AgentKind.GROK)
 
 # The usage readouts the top bar can show, and the order they sit in. PER PILL
 # rather than per provider: each window (Claude 5h/7d, Gemini 5h/7d, Grok's
-# reported allowance) is its own pill on the bar, so anything coarser would
+# reported allowance, Muse's rolling and weekly windows) is its own pill on the bar, so anything coarser would
 # leave the X on one of them closing another. Persisted per key under
 # ui.usage_trackers, so a user who runs only Claude (or only Gemini) is not
 # made to look at a readout that can never say anything.
@@ -146,11 +149,12 @@ ADOPT_KINDS = (AgentKind.CLAUDE, AgentKind.GEMINI, AgentKind.GROK)
 GEMINI_TRACKER_KEYS = ("gemini_five_hour", "gemini_weekly")
 CODEX_TRACKER_KEYS = ("codex_five_hour", "codex_secondary")
 GROK_TRACKER_KEYS = ("grok_primary", "grok_secondary")
+MUSE_TRACKER_KEYS = ("muse_primary", "muse_secondary")
 DYNAMIC_TRACKER_KEYS = (*GEMINI_TRACKER_KEYS, *CODEX_TRACKER_KEYS,
-                        *GROK_TRACKER_KEYS)
+                        *GROK_TRACKER_KEYS, *MUSE_TRACKER_KEYS)
 USAGE_TRACKER_KEYS = ("claude_five_hour", "claude_weekly",
                       *GEMINI_TRACKER_KEYS, *CODEX_TRACKER_KEYS,
-                      *GROK_TRACKER_KEYS)
+                      *GROK_TRACKER_KEYS, *MUSE_TRACKER_KEYS)
 # Before the first reading the second tracker has no menu entry and no X,
 # and still counts for polling. Switching the first off takes it along, or
 # the poller keeps running and a pill appears later. A saved session that
@@ -158,6 +162,7 @@ USAGE_TRACKER_KEYS = ("claude_five_hour", "claude_weekly",
 USAGE_TRACKER_FOLLOWS = (
     ("codex_five_hour", "codex_secondary"),
     ("grok_primary", "grok_secondary"),
+    ("muse_primary", "muse_secondary"),
 )
 USAGE_TRACKER_LABELS = {
     "claude_five_hour": "Claude 5 hour usage",
@@ -318,6 +323,7 @@ KIND_GROUPS = [
         ("OpenAI (Codex CLI)", AgentKind.OPENAI),
         ("Gemini CLI", AgentKind.GEMINI),
         ("Grok CLI", AgentKind.GROK),
+        ("Muse Code (Meta)", AgentKind.MUSE),
     ]),
     ("Shells", [
         ("PowerShell", AgentKind.POWERSHELL),
@@ -532,7 +538,7 @@ def usage_sources() -> tuple:
 
     The fetches are looked up at call time, so a test that swaps a module's
     `fetch` sees its stub used."""
-    from .. import gemini_usage
+    from .. import gemini_usage, muse_usage
     return (
         usage_poll.UsageSource(
             name="claude", fetch=lambda: claude_usage.fetch(),
@@ -551,6 +557,10 @@ def usage_sources() -> tuple:
             name="grok", fetch=lambda: grok_usage.fetch(),
             agent_providers=("grok",),
             tracker_keys=GROK_TRACKER_KEYS),
+        usage_poll.UsageSource(
+            name="muse", fetch=lambda: muse_usage.fetch(),
+            agent_providers=("muse",),
+            tracker_keys=MUSE_TRACKER_KEYS),
     )
 
 
@@ -919,6 +929,9 @@ class TopBar(QFrame):
         from .grok_usage_badge import GrokUsageBadge
         self.grok_badge = GrokUsageBadge(self)
         self.grok_secondary_badge = GrokUsageBadge(self, secondary=True)
+        from .muse_usage_badge import MuseUsageBadge
+        self.muse_badge = MuseUsageBadge(self)
+        self.muse_secondary_badge = MuseUsageBadge(self, secondary=True)
 
         self._usage_pills = {
             "claude_five_hour": self.usage_badge,
@@ -929,6 +942,8 @@ class TopBar(QFrame):
             "codex_secondary": self.codex_secondary_badge,
             "grok_primary": self.grok_badge,
             "grok_secondary": self.grok_secondary_badge,
+            "muse_primary": self.muse_badge,
+            "muse_secondary": self.muse_secondary_badge,
         }
         self._trackers = dict(DEFAULT_USAGE_TRACKERS)
         # "Show usage left": every pill states what remains instead of what
@@ -1168,6 +1183,8 @@ class TopBar(QFrame):
         extras_lay.addWidget(self.codex_secondary_badge)
         extras_lay.addWidget(self.grok_badge)
         extras_lay.addWidget(self.grok_secondary_badge)
+        extras_lay.addWidget(self.muse_badge)
+        extras_lay.addWidget(self.muse_secondary_badge)
         extras_lay.addWidget(self.usage_add_btn)
 
         self._extras_scroll = _HWheelScrollArea(self)
@@ -2871,7 +2888,7 @@ class AddTerminalDialog(QDialog):
         else:
             cb.setText("Own lane (git worktree)")
             if self._kind() not in LANE_KINDS:
-                reason = "Lanes are for AI agents (Claude, Codex, Gemini, Grok)."
+                reason = "Lanes are for Claude, Codex, Gemini and Grok agents."
             elif resume_id:
                 reason = ("A past conversation from the workspace folder "
                           "resumes there, without a lane.")
@@ -2897,7 +2914,7 @@ class AddTerminalDialog(QDialog):
         if jc is None:
             return None
         if self._kind() not in LANE_KINDS:
-            reason = "Lanes are for AI agents (Claude, Codex, Gemini, Grok)."
+            reason = "Lanes are for Claude, Codex, Gemini and Grok agents."
         elif resume_id:
             reason = ("A past conversation resumes where it started. Sharing "
                       "a lane starts a new conversation.")
@@ -4063,6 +4080,7 @@ class MainWindow(QMainWindow):
         self._gemini_usage = None     # last Gemini reading with a number in it
         self._codex_usage = None      # last GPT reading with a number in it
         self._grok_usage = None       # last Grok reading with a number in it
+        self._muse_usage = None       # last Muse reading with a number in it
         self._usage_pollers: dict[str, usage_poll.UsagePoller] = {}
         sources = usage_sources()
         covered = [k for src in sources for k in src.tracker_keys]
@@ -4094,6 +4112,8 @@ class MainWindow(QMainWindow):
             lambda r: setattr(self, "_codex_usage", r))
         self._usage_pollers["grok"].succeeded.connect(
             lambda r: setattr(self, "_grok_usage", r))
+        self._usage_pollers["muse"].succeeded.connect(
+            lambda r: setattr(self, "_muse_usage", r))
         # the network-free auto-continue trigger: resume a cut-off agent once
         # the reset time ITS OWN banner stated has passed, whatever the API is
         # doing (or not doing)
@@ -4686,7 +4706,7 @@ class MainWindow(QMainWindow):
 
     def usage_poller(self, name: str) -> usage_poll.UsagePoller:
         """The poller behind one usage source ("claude", "gemini", "codex",
-        "grok")."""
+        "grok", "muse")."""
         return self._usage_pollers[name]
 
     def _tracker_has_control(self, key: str) -> bool:
@@ -4725,6 +4745,9 @@ class MainWindow(QMainWindow):
 
     def _on_grok_usage_ready(self, reading) -> None:
         self._usage_pollers["grok"].deliver(reading)
+
+    def _on_muse_usage_ready(self, reading) -> None:
+        self._usage_pollers["muse"].deliver(reading)
 
     def _on_claude_usage_absent(self) -> None:
         """No Claude login at all: the poller has cleared both pills and

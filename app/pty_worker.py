@@ -46,6 +46,17 @@ def agent_environment() -> dict:
     return env
 
 
+def spawn_command(argv: list):
+    """What PtyProcess.spawn gets for `argv`. winpty shlex-splits a bare
+    string, so a program FILE alone (a default Muse card has no flags)
+    goes as a one-item list, or a path with a space in it (a profile
+    folder like "Jane Doe") is cut in two. A lone non-file stays a
+    string, as before, for a command line typed as one."""
+    if len(argv) > 1 or os.path.isfile(argv[0] or ""):
+        return list(argv)
+    return argv[0]
+
+
 def ensure_windowless_console() -> str:
     """Give a console-less AI Hive, the pythonw launch, a console with no
     window before any window of ours is shown. Returns what it did:
@@ -188,7 +199,7 @@ class PtyWorker(QObject):
         self._set_state(WorkerState.STARTING)
 
         argv = [self.spec.program] + list(self.spec.effective_args())
-        cmd = argv if len(argv) > 1 else argv[0]
+        cmd = spawn_command(argv)
         # spec.env carries per-agent launch markers (e.g. AIHIVE_AGENT_ID, which
         # attributes SessionStart-hook output to this exact agent). agent_env
         # strips the nested-session markers FIRST; spec.env is layered on top.

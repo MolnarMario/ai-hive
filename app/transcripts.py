@@ -2275,6 +2275,252 @@ def grok_live_session(pid: int) -> str:
     return ""
 
 
+# ---- Muse (Meta Muse Code CLI) ---------------------------------------------
+# muse 1.4.25 keeps one folder per session under
+# ~/.local/share/muse/sessions/YYYY/MM/DD/<session id>/, written from the
+# moment the TUI starts. session.jsonl is an append-only event log: an early
+# runtime.session.metadata row names the workspace_root (with a \\?\ prefix
+# on a TUI start), each `run` event of kind "started" carries the prompt, and
+# run_model / model_completed rows name the model in use. The id is a UUIDv7,
+# so its first 48 bits are the session's creation time in ms. The TUI takes
+# no --session-id and records no process id (only `resume` and `exec` write
+# a route_facts pid), so a card finds its session by folder and launch time,
+# as Codex cards do. `muse resume <id>` appends to the same folder. All
+# verified against real sessions.
+_MUSE_ID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{12}$")
+_MUSE_PATHS: dict[str, str] = {}
+# session id -> monotonic time a search for its folder last came up empty
+_MUSE_MISSES: dict[str, float] = {}
+_MUSE_MISS_S = 30.0
+# session.jsonl path -> (workspace_root, first prompt); both are fixed once
+# muse has written them, so a found pair is never read again
+_MUSE_HEADS: dict[str, tuple[str, str]] = {}
+# path -> (mtime_ns, size, model id read from the tail)
+_MUSE_TAILS: dict[str, tuple[int, int, str]] = {}
+_MUSE_HEAD_BYTES = 256 * 1024
+_MUSE_TAIL_BYTES = 65536
+_MUSE_MODEL_RE = re.compile(r'"model_id":"([A-Za-z0-9][A-Za-z0-9._:/-]*)"')
+
+
+def muse_data_root() -> str:
+    """Muse's data folder (sessions, index, plugins)."""
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "muse")
+
+
+def is_muse_session_id(value) -> bool:
+    return isinstance(value, str) and bool(_MUSE_ID_RE.match(value))
+
+
+def muse_id_time(session_id: str) -> float:
+    """When a Muse session was created, from its UUIDv7 id (epoch seconds),
+    0.0 for anything that is not one."""
+    if not is_muse_session_id(session_id):
+        return 0.0
+    return int(session_id.replace("-", "")[:12], 16) / 1000.0
+
+
+def _muse_day_dirs(*whens: float) -> list:
+    """The sessions/YYYY/MM/DD folders a session created at any of `whens`
+    can be in: the local and the UTC date, since the folder's date has not
+    been pinned to either."""
+    root = os.path.join(muse_data_root(), "sessions")
+    out = []
+    for when in whens:
+        if when <= 0:
+            continue
+        for stamp in (datetime.fromtimestamp(when),
+                      datetime.fromtimestamp(when, timezone.utc)):
+            path = os.path.join(root, *stamp.strftime("%Y/%m/%d").split("/"))
+            if path not in out:
+                out.append(path)
+    return out
+
+
+def muse_session_path(session_id: str) -> str:
+    """session.jsonl of one Muse session, "" when it is not on disk."""
+    if not is_muse_session_id(session_id):
+        return ""
+    path = _MUSE_PATHS.get(session_id, "")
+    if path and os.path.isfile(path):
+        return path
+    import time
+    missed = _MUSE_MISSES.get(session_id)
+    if missed is not None and time.monotonic() - missed < _MUSE_MISS_S:
+        return ""
+    made = muse_id_time(session_id)
+    for day in _muse_day_dirs(made, made + 86400.0, made - 86400.0):
+        candidate = os.path.join(day, session_id, "session.jsonl")
+        if os.path.isfile(candidate):
+            _MUSE_MISSES.pop(session_id, None)
+            _MUSE_PATHS[session_id] = candidate
+            return candidate
+    found = glob.glob(os.path.join(
+        muse_data_root(), "sessions", "*", "*", "*",
+        glob.escape(session_id), "session.jsonl"))
+    if found:
+        _MUSE_MISSES.pop(session_id, None)
+        _MUSE_PATHS[session_id] = found[0]
+        return found[0]
+    _MUSE_MISSES[session_id] = time.monotonic()
+    return ""
+
+
+def muse_session_exists(session_id: str) -> bool:
+    """Is this session on disk now? Asked before a resume, where a stale
+    "not found" from a poll would start the card fresh and drop its pin,
+    so it never answers from the miss cache."""
+    _MUSE_MISSES.pop(session_id, None)
+    return bool(muse_session_path(session_id))
+
+
+def _muse_plain_path(path: str) -> str:
+    """A path muse wrote, comparable with a card's cwd: the \\\\?\\ prefix
+    a TUI start records goes, case and separators are normalized."""
+    if path.startswith("\\\\?\\UNC\\"):
+        path = "\\\\" + path[8:]
+    elif path.startswith("\\\\?\\"):
+        path = path[4:]
+    return os.path.normcase(os.path.normpath(path)) if path else ""
+
+
+def _muse_head(path: str) -> tuple[str, str]:
+    """(workspace_root, first prompt) of a session.jsonl, blanks for what
+    muse has not written yet. Never raises."""
+    cached = _MUSE_HEADS.get(path)
+    if cached and cached[0] and cached[1]:
+        return cached
+    root = prompt = ""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(_MUSE_HEAD_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return cached or ("", "")
+    for line in head.splitlines():
+        if not root and '"workspace_root"' in line:
+            try:
+                rec = json.loads(line)
+                value = (((rec.get("payload") or {}).get("record") or {})
+                         .get("workspace_root"))
+            except (ValueError, AttributeError):
+                value = None
+            if isinstance(value, str):
+                root = value
+        if not prompt and '"prompt"' in line and '"started"' in line:
+            try:
+                event = ((json.loads(line).get("payload") or {})
+                         .get("event") or {})
+            except (ValueError, AttributeError):
+                event = {}
+            text = event.get("prompt") if event.get("kind") == "started" else ""
+            if isinstance(text, str) and text.strip():
+                prompt = _codex_summary_line(text)
+        if root and prompt:
+            break
+    _MUSE_HEADS[path] = (root, prompt)
+    return (root, prompt)
+
+
+def latest_muse_session(cwd: str, started_at: float,
+                        excluded: set | None = None) -> tuple[str, str]:
+    """(session id, session.jsonl) of the Muse session a card started at
+    `started_at` in `cwd`: the one muse created in that folder closest to
+    the launch, never one in `excluded` (the folder-mates' pins). ("", "")
+    until muse has written it."""
+    if not cwd or started_at <= 0:
+        return ("", "")
+    excluded = excluded or set()
+    want = _muse_plain_path(cwd)
+    import time
+    candidates = []
+    for day in _muse_day_dirs(started_at, time.time()):
+        try:
+            names = os.listdir(day)
+        except OSError:
+            continue
+        for sid in names:
+            made = muse_id_time(sid)
+            # the id says when without opening anything. muse stamps it
+            # on this machine's clock after the spawn, which AI Hive
+            # stamps first, so no slack: a session from before the launch
+            # (the one a quick Restart just left) is never adopted
+            if not made or sid in excluded or made < started_at:
+                continue
+            path = os.path.join(day, sid, "session.jsonl")
+            root, _prompt = _muse_head(path)
+            if root and _muse_plain_path(root) == want:
+                candidates.append((abs(made - started_at), sid, path))
+    if not candidates:
+        return ("", "")
+    _, sid, path = min(candidates)
+    _MUSE_PATHS[sid] = path
+    return (sid, path)
+
+
+def _muse_tail_model(path: str) -> str:
+    """The model id the session's newest records name. Never raises."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    cached = _MUSE_TAILS.get(path)
+    if cached and cached[:2] == (st.st_mtime_ns, st.st_size):
+        return cached[2]
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, st.st_size - _MUSE_TAIL_BYTES))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return cached[2] if cached else ""
+    found = _MUSE_MODEL_RE.findall(tail)
+    model = found[-1] if found else (cached[2] if cached else "")
+    if not model:
+        # a long turn can push the start's rows out of the tail
+        try:
+            with open(path, "rb") as fh:
+                head = fh.read(_MUSE_HEAD_BYTES).decode("utf-8", "replace")
+            found = _MUSE_MODEL_RE.findall(head)
+            model = found[-1] if found else ""
+        except OSError:
+            pass
+    _MUSE_TAILS[path] = (st.st_mtime_ns, st.st_size, model)
+    return model
+
+
+def muse_model_display(raw: str) -> str:
+    """'muse-spark-1.3' -> 'Muse Spark 1.3'; other ids stay as they are."""
+    token = (raw or "").strip()
+    m = re.match(r"(?i)^muse-([a-z]+)-(\d+(?:\.\d+)*)$", token)
+    if m:
+        return f"Muse {m.group(1).title()} {m.group(2)}"
+    return token
+
+
+def latest_muse_state(cwd: str, session_id: str, started_at: float,
+                      excluded: set | None = None) -> tuple[str, str, str]:
+    """(session id, model, title) of a running Muse card. A card with no
+    pin yet finds its session by folder and launch time
+    (latest_muse_session); a pinned one reads its own and only its own,
+    so a session file that is briefly unreadable never costs it the pin.
+    The title is the first prompt, which is also what muse's own session
+    list shows."""
+    if session_id:
+        sid, path = session_id, muse_session_path(session_id)
+    else:
+        sid, path = latest_muse_session(cwd, started_at, excluded)
+    if not path:
+        return (sid, "", "")
+    return (sid, muse_model_display(_muse_tail_model(path)),
+            _muse_head(path)[1])
+
+
+def latest_muse_title(session_id: str) -> str:
+    """The first prompt of a Muse session, "" before there is one."""
+    path = muse_session_path(session_id)
+    return _muse_head(path)[1] if path else ""
+
+
 def _parse_set_model(content: str) -> tuple[str, str]:
     """(model, effort) announced by a `/model` pick; ("", "") if this isn't one.
     The bold run around the name is the precise delimiter; the plain-text form

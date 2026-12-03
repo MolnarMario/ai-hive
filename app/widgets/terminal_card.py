@@ -2042,6 +2042,8 @@ class TerminalCard(QFrame):
             elif provider == "grok":
                 tip += ("\nFollows /model and the auto-approve toggle in "
                         "this terminal")
+            elif provider == "muse":
+                tip += "\nFollows the model used in Muse turns"
             else:
                 tip += "\nFollows /model, /effort and Shift+Tab in this terminal"
             self.model_label.setToolTip(tip)
