@@ -2397,6 +2397,27 @@ def test_usage_pills_compact():
           week._text == "7d 2d1h" and week._c_num == "100"
           and week._color().name() == QColor(Palette.RED).name(),
           (week._text, week._c_num))
+    near = PlanUsageBadge(window="weekly")
+    near.set_compact(True)
+    near.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
+                                             99.8, now + 86400 * 2 + 3700),),
+                            fetched_at=now))
+    used_num = near._c_num
+    near.set_show_left(True)
+    check("usage-compact: 99.8% is not rounded onto a spent window",
+          used_num == "99" and near._c_num == "1", (used_num, near._c_num))
+    near.set_show_left(False)
+    near.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
+                                             84.9, now + 86400 * 2 + 3700),),
+                            fetched_at=now))
+    hits = []
+    near.update = lambda *a: hits.append(1)
+    near.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
+                                             85.1, now + 86400 * 2 + 3700),),
+                            fetched_at=now))
+    del near.update
+    check("usage-compact: crossing into red under the same number repaints",
+          near._c_num == "85" and hits, (near._c_num, hits))
     soon = PlanUsageBadge(window="weekly")
     soon.set_compact(True)
     soon.set_usage(cu.Usage(limits=(cu.Limit("seven_day", "Weekly", "7d",
@@ -2431,7 +2452,7 @@ def test_usage_pills_compact():
     full.mark_loading()
     check("usage-compact: the full pill still greys while loading",
           full._color().name() == QColor(Palette.TEXT_DIM).name())
-    for w in (b, week, soon, loading, gpt, grok, full):
+    for w in (b, week, near, soon, loading, gpt, grok, full):
         w.grab()      # paints both modes' code paths without raising
         w.deleteLater()
 

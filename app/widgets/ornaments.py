@@ -794,7 +794,6 @@ class UsagePillBadge(QWidget):
     _C_PAD_R = 8        # compact right padding
     _C_GAP = 5          # compact ring -> text gap
     _C_NUM_PX = 8       # the number inside the ring
-    _C_LABEL_ALPHA = 150    # the window label, a step quieter than the value
     _C_DIM_TEXT_ALPHA = 120  # compact text while loading or stale
 
     # At or above this the pill turns red whatever the provider: "wrap up",
@@ -834,6 +833,7 @@ class UsagePillBadge(QWidget):
         self._c_label = ""
         self._c_value = ""
         self._c_num = ""
+        self._c_pct = None          # the raw percent the ring was drawn for
         self._unreadable = ""     # last error, when we have NO reading at all
         self._loading = False       # a fetch is in flight and we have nothing yet
         # the error of the last failed try, while the poller is still retrying
@@ -1048,15 +1048,28 @@ class UsagePillBadge(QWidget):
             label, value = self._compact_label(), "…"
         elif self._limit is not None:
             label, value = self._compact_label(), self._compact_countdown()
-            used = max(0.0, min(100.0, self._limit.percent))
-            num = f"{(100.0 - used) if self._show_left else used:.0f}"
+            num = self._compact_number()
         elif self._unreadable:
             label = self._compact_label()
-        num_moved = num != self._c_num
+        # the raw percent, not the rounded number: 84.9 -> 85.1 is the same
+        # "85" but crosses into red, and the ring's sweep moves with it too
+        pct = self._limit.percent if self._limit is not None else None
+        moved = num != self._c_num or pct != self._c_pct
         self._c_label, self._c_value, self._c_num = label, value, num
+        self._c_pct = pct
         self._set_text(" ".join(t for t in (label, value) if t))
-        if num_moved:
+        if moved:
             self.update()
+
+    def _compact_number(self) -> str:
+        """The ring's number, used or left. Never rounded onto the end of the
+        scale: "100" used (or "0" left) means the window IS spent, the state
+        the full pill spells "limit reached", so 99.8% reads 99 (1 left)."""
+        used = max(0.0, min(100.0, self._limit.percent))
+        n = round(100.0 - used if self._show_left else used)
+        if 0.0 < used < 100.0:
+            n = min(max(n, 1), 99)
+        return str(n)
 
     # the provider's name, for a compact pill that has no window to name
     _COMPACT_NAMES = {"claude": "Claude", "gemini": "Gemini", "codex": "GPT",
@@ -1280,6 +1293,15 @@ class UsagePillBadge(QWidget):
         color = self._color()
         self._painted_stale = self.is_stale()
         dim = self._loading or self._limit is None or self._painted_stale
+        # a compact pill's colour is its provider's name, so at 85% only the
+        # RING turns red: two providers' "5h" pills in the red must still be
+        # tellable apart (the full pill has its name written on it)
+        ring_color = color
+        ink_name = (ui_theme.usage_pill_ink(self._PROVIDER)
+                    if self._PROVIDER else None)
+        if (self._compact and ink_name and not dim
+                and self._limit.percent >= self._RED):
+            color = QColor(ink_name)
         rect = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
         fill = QColor(color)
         fill.setAlpha(self._FILL_ALPHA_DIM if dim else self._FILL_ALPHA)
@@ -1294,12 +1316,14 @@ class UsagePillBadge(QWidget):
         # compact keeps the provider's ink in every state (see `_color`), so
         # a reading that cannot be trusted fades instead of going grey
         ink = QColor(color)
+        ring_ink = QColor(ring_color)
         if self._compact and dim:
             ink.setAlpha(self._C_DIM_TEXT_ALPHA)
+            ring_ink.setAlpha(self._C_DIM_TEXT_ALPHA)
         # percent ring: faint full track + a filled sweep from 12 o'clock
         top = (self.height() - ring_d) / 2.0
         ring = QRectF(pad_l, top, ring_d, ring_d)
-        track = QColor(color)
+        track = QColor(ring_color)
         track.setAlpha(55)
         tp = QPen(track)
         tp.setWidthF(2.2)
@@ -1321,7 +1345,7 @@ class UsagePillBadge(QWidget):
         else:
             span = int(self._ring_percent() / 100.0 * 360 * 16)
         if span:
-            ap = QPen(ink)
+            ap = QPen(ring_ink)
             ap.setWidthF(2.2)
             ap.setCapStyle(Qt.PenCapStyle.RoundCap)
             p.setPen(ap)
@@ -1332,7 +1356,7 @@ class UsagePillBadge(QWidget):
             # "100" is the one number that needs a size down to sit inside
             num.setPixelSize(self._C_NUM_PX - (1 if len(self._c_num) > 2 else 0))
             p.setFont(num)
-            p.setPen(ink)
+            p.setPen(ring_ink)
             p.drawText(ring, int(Qt.AlignmentFlag.AlignCenter), self._c_num)
         p.setFont(self._text_font())
         p.setPen(ink)
@@ -1349,8 +1373,10 @@ class UsagePillBadge(QWidget):
             # two runs: the window label a step quieter than the countdown,
             # which is what tells "5h" (the window) from "18m" (the time left)
             # without a word or a glyph between them
-            quiet = QColor(ink)
-            quiet.setAlpha(int(ink.alpha() * self._C_LABEL_ALPHA / 255))
+            # the theme's own dim text, not a faded ink: a faded ink loses
+            # its contrast on the light themes
+            quiet = QColor(Palette.TEXT_DIM)
+            quiet.setAlpha(ink.alpha())
             p.setPen(quiet)
             p.drawText(QRectF(text_x, 0, max(0, avail), self.height()), align,
                        self._c_label)
