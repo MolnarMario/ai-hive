@@ -58,8 +58,11 @@ def clean(raw=None) -> dict:
                                 if isinstance(p, (list, tuple))
                                 and len(p) == 2)
             if isinstance(k, str) and isinstance(s, str) and k and s]
-    cfg = {"on": raw.get("on") is True,
-           "all": raw.get("all") is not False,
+    scope = raw.get("all", True)
+    cfg = {"on": raw.get("on") is True and isinstance(scope, bool),
+           # a scope that is not a plain bool never widens to every lane
+           # while armed: it loads off
+           "all": scope if isinstance(scope, bool) else True,
            "uids": list(dict.fromkeys(uids)),
            "sent": sent}
     if cfg["on"] and not cfg["all"] and not cfg["uids"]:

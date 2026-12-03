@@ -7647,6 +7647,12 @@ class MainWindow(QMainWindow):
                 self._end_ship_wake(uid, "")
                 self._store_audit(f"AUTOSHIP-DROP agent={name!r}: the lanes "
                                   f"changed while it woke up")
+                # never asked, so not sent: put the setting back as it was
+                # before the ask (the user did not change it: auto_gen)
+                self.manager.set_auto_ship(entry["ws_id"], {
+                    "on": True, "all": entry["auto_all"],
+                    "uids": entry["auto_uids"], "sent": entry["auto_sent"]})
+                self._refresh_integrator_chip(entry["ws_id"])
                 return
         done, why = self._ship_state(ws, agent, waking=True,
                                      only=entry.get("only"))

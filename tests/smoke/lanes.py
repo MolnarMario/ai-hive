@@ -5963,6 +5963,9 @@ def test_auto_ship_plan():
                            "sent": [["k"], ["k", "s"], 5]})
           == {"on": False, "all": True, "uids": ["u1"],
               "sent": [["k", "s"]]})
+    check("auto-ship: a scope that is not a bool loads off",
+          not auto_ship.is_on(auto_ship.clean(
+              {"on": True, "all": "false", "uids": ["u1"]})))
     check("auto-ship: a saved setting of the wrong shape loads off, never "
           "raises", auto_ship.clean({"on": True, "uids": 1, "sent": True})
           == {"on": True, "all": True, "uids": [], "sent": []})
@@ -6286,6 +6289,9 @@ def test_auto_ship_from_integrator_chip():
               and len(delivered) == sent_before and told == []
               and any(ln.startswith("AUTOSHIP-DROP") for ln in audit),
               audit[-1:])
+        check("auto-ship: ...and puts the setting back, unsent",
+              ws.auto_ship["on"] and ws.auto_ship["uids"] == [a.spec.uid]
+              and ws.auto_ship["sent"] == [], ws.auto_ship)
 
         # persisted with the workspace, restored only with its integrator
         answer[0] = {"on": True, "all": False, "uids": [a.spec.uid]}
