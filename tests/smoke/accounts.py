@@ -525,6 +525,7 @@ def test_switch_agent_account_flow():
     """Move agents here: a stopped agent just records the account; a
     running one is held, stopped, and started again resuming its own
     conversation; a working one, or an unknown account, is refused."""
+    import time
     from PySide6.QtWidgets import QApplication
     from app import accounts
     from app.session_store import SessionStore
@@ -588,7 +589,21 @@ def test_switch_agent_account_flow():
               win._switch_agent_account(ws.id, agent, "") != "")
         # parked on its plan limit's menu: the one most worth moving
         agent.is_limit_blocked = lambda: True
+        agent.stop_would_lose = lambda: "commands: ['npm test']"
+        check("switch: refused while a command runs in the agent",
+              win._switch_agent_account(ws.id, agent, "") != ""
+              and not stops)
+        agent.stop_would_lose = lambda: ""
+        card = win._card_for_agent(agent.id)
+        if card is not None:
+            real_text = card.input_box_has_text
+            card.input_box_has_text = lambda: True
+            check("switch: refused while a prompt is typed but not sent",
+                  win._switch_agent_account(ws.id, agent, "") != ""
+                  and not stops)
+            card.input_box_has_text = real_text
         agent.spec.resume = False
+        before = time.time()
         why = win._switch_agent_account(ws.id, agent, "")
         check("switch: a running agent stops, then starts again",
               why == "" and stops == [1] and released == [True]
@@ -596,6 +611,8 @@ def test_switch_agent_account_flow():
         check("switch: it resumes its own conversation",
               agent.spec.resume is True)
         check("switch: nothing left waiting", not win._account_switching)
+        check("switch: the old login's cut-off is not swept back on",
+              win._account_switched_at.get(agent.spec.uid, 0) >= before)
     finally:
         _clear_registry()
         win.close()
@@ -734,6 +751,13 @@ def test_accounts_dialog():
 
         dlg._ask_label = lambda title, current: "Work"
         acc = dlg.add_account("claude")
+        check("dashboard: sign in is off while its check runs",
+              dlg._login_job is None
+              or not dlg.sections["claude"].buttons["login"].isEnabled())
+        deadline = time.monotonic() + 10
+        while dlg._login_job is not None and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
         check("dashboard: add makes the account and opens its sign-in",
               acc is not None and reg.find("claude", acc.id) is not None
               and logins == [acc.id] and t.rowCount() == 2)

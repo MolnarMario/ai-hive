@@ -1388,6 +1388,22 @@ class TerminalAgent(QObject):
             return "plan limit"
         if self.turn_pending():
             return "turn open"
+        return self._hold_in_child(now)
+
+    def stop_would_lose(self, now: float | None = None) -> str:
+        """`_sleep_hold` for the stop that moves this agent to another login
+        (MainWindow._switch_agent_account). Parked on a plan limit's menu,
+        the limit, its question and the cut turn are what is being left, so
+        only what runs in the child counts."""
+        now = time.time() if now is None else now
+        try:
+            if self._limit_blocked:
+                return self._hold_in_child(now)
+            return self._sleep_hold(now)
+        except Exception as exc:    # a stop can't be taken back
+            return f"check failed: {exc!r}"
+
+    def _hold_in_child(self, now: float) -> str:
         if self.pending_scheduled():
             return "scheduled message"
         ids = self.worker.job_process_ids()

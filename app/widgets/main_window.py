@@ -4047,6 +4047,9 @@ class MainWindow(QMainWindow):
         # uid -> (agent, status slot) while an account switch waits for the
         # agent to stop (_switch_agent_account)
         self._account_switching: dict = {}
+        # agent uid -> when it last moved to another login: a cut-off its
+        # conversation recorded before that was the old login's
+        self._account_switched_at: dict = {}
         # uids of agents Restart in another agent's lane is moving: {uid:
         # the lane record they join}. Read by _continue_adopt.
         self._lane_joining: dict = {}
@@ -5274,13 +5277,13 @@ class MainWindow(QMainWindow):
             # reset is exact (a dated clock, which the CLI prints for anything
             # >24 h out, or the transcript's quotaLimits epoch), such a
             # cut-off waits for the account reading instead.
+            # An agent on another account has no reading to wait for, and
+            # its bare clock is less than 24 h out (the CLI dates anything
+            # later), so it goes by that clock.
             if (a.limit_window() in SEVEN_DAY_WINDOWS
-                    and not a.limit_reset_exact()):
-                if not own:
-                    return account_clear
-                at = None   # a bare clock may be days early: wait it out
-            else:
-                at = a.limit_resets_at()
+                    and not a.limit_reset_exact() and not own):
+                return account_clear
+            at = a.limit_resets_at()
             if at is not None:
                 # ...and even a session clock gets slack: the banner names a
                 # minute, not an instant, and a nudge into a window that is
@@ -5654,6 +5657,8 @@ class MainWindow(QMainWindow):
                 continue
             if info["at"] < self._launched_at - LIMIT_SWEEP_SLACK_S:
                 continue        # startup recovery's call, already made
+            if info["at"] <= self._account_switched_at.get(spec.uid, 0.0):
+                continue        # the old login's, which a switch left
             key = tuple(limit_ledger.key_of(spec.cwd, spec.session_id,
                                             info["resets_at"] or 0.0,
                                             info["at"]))
@@ -9766,7 +9771,8 @@ class MainWindow(QMainWindow):
             except RuntimeError:        # closed: WA_DeleteOnClose freed it
                 pass
         dlg = AccountsDialog(self._account_agents, self._switch_agent_account,
-                             self._start_account_login, self)
+                             self._start_account_login, self,
+                             on_login=self._audit_account_login)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self._accounts_dialog = dlg
         dlg.show()
@@ -9776,15 +9782,18 @@ class MainWindow(QMainWindow):
         return [(ws.id, a, ws.name) for ws in self.manager.workspaces()
                 for a in ws.agents if a.spec.provider == provider]
 
-    def _start_account_login(self, account) -> str:
-        """The account's own CLI sign-in in a console window: "" or why not
-        (tests replace it: the suite never starts an AI CLI)."""
+    @staticmethod
+    def _start_account_login(account) -> str:
+        """The account's own CLI sign-in in a console window: "" or why not.
+        Runs OFF the GUI thread (its login check asks the CLI), so it touches
+        nothing of the window; `_audit_account_login` reports it after."""
         program = providers.resolve_program(account.provider)
-        why = accounts.start_login(account, program, agent_environment())
+        return accounts.start_login(account, program, agent_environment())
+
+    def _audit_account_login(self, account, why: str) -> None:
         self._store_audit(f"ACCOUNT-LOGIN provider={account.provider} "
                           f"account={account.id or 'main'} "
                           f"{why or 'started'}")
-        return why
 
     def _switch_agent_account(self, ws_id: str, agent, account_id: str) -> str:
         """Move `agent` onto another login of its provider. A stopped agent
@@ -9811,6 +9820,18 @@ class MainWindow(QMainWindow):
             # a Restart under way starts its own child when the old one
             # ends: a switch waiting on the same exit would start a second
             return "Wait until this agent has started or stopped."
+        if agent.is_running():
+            # the stop would lose what lives only in the child: a command
+            # it runs, a sub-agent, a typed but unsent prompt (the sleep
+            # path's checks, a plan limit's menu aside)
+            card = self._card_for_agent(agent.id)
+            if card is not None and card.input_box_has_text():
+                return ("Send or clear what is typed in this agent's box "
+                        "first.")
+            hold = agent.stop_would_lose()
+            if hold:
+                return f"This agent still has work going ({hold})."
+        self._account_switched_at[agent.spec.uid] = time.time()
         if not self.manager.set_agent_account(ws_id, agent.id, account_id):
             return "This agent is gone."
         self._store_audit(f"ACCOUNT-SWITCH agent={agent.spec.name!r} "

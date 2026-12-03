@@ -70,7 +70,8 @@ class _Section:
 
 class AccountsDialog(QDialog):
     def __init__(self, agents, switch, login, parent=None, registry=None,
-                 status_reader=None, usage_reader=None, detected=None):
+                 status_reader=None, usage_reader=None, detected=None,
+                 on_login=None):
         super().__init__(parent)
         self.setObjectName("AccountsDialog")
         self.setWindowTitle("Accounts and integrations")
@@ -78,6 +79,11 @@ class AccountsDialog(QDialog):
         self._agents = agents
         self._switch = switch
         self._login = login
+        # GUI-thread report of a sign-in attempt: (account, "" or why)
+        self._on_login = on_login
+        self._login_job = None
+        # a Refresh started later wins: results of an older one are dropped
+        self._gen = 0
         self.registry = registry or accounts.Registry.load()
         self._read_status = status_reader or accounts.status
         self._read_usage = usage_reader or accounts.fetch_usage
@@ -293,6 +299,7 @@ class AccountsDialog(QDialog):
         b = sec.buttons
         b["add"].setEnabled(installed)
         b["login"].setEnabled(acc is not None and not acc.is_main
+                              and self._login_job is None
                               and installed and st is not None
                               and not signed)
         b["active"].setEnabled(acc is not None
@@ -345,7 +352,24 @@ class AccountsDialog(QDialog):
         return acc
 
     def sign_in(self, acc) -> bool:
-        why = self._login(acc)
+        """Start the sign-in off the GUI thread: it first asks the CLI
+        whether the account has a login, which can take seconds. One at a
+        time, and Sign in stays off meanwhile."""
+        if self._login_job is not None:
+            return False
+        login = self._login
+        job = Job(lambda: login(acc), self, name="ai-hive-accounts-login")
+        job.finished.connect(lambda why, a=acc: self._signed_in(a, why))
+        self._login_job = job.start()
+        self._sync_buttons(acc.provider)
+        return True
+
+    def _signed_in(self, acc, why) -> None:
+        self._login_job = None
+        why = why if isinstance(why, str) else "the sign-in check failed"
+        if self._on_login is not None:
+            self._on_login(acc, why)
+        self._sync_buttons(acc.provider)
         ok = not why
         if ok:
             self._message(
@@ -359,7 +383,6 @@ class AccountsDialog(QDialog):
             self._message("Sign in",
                           f"Not signed in: {why}.")
             self.refresh()
-        return ok
 
     def forget(self, acc) -> bool:
         users = [a for _ws, a, _n in self._agents(acc.provider)
@@ -426,6 +449,8 @@ class AccountsDialog(QDialog):
         """Read every login (fast, files) and then every usage (network),
         both off the GUI thread."""
         self._installed.clear()
+        self._gen += 1
+        gen = self._gen
         targets = [(key, acc) for key in self.sections
                    for acc in self.registry.accounts(key)]
         read_status = self._read_status
@@ -438,10 +463,12 @@ class AccountsDialog(QDialog):
             return ({(key, acc.id): read_status(acc) for key, acc in targets},
                     seen)
         job = Job(statuses, self, name="ai-hive-accounts-status")
-        job.finished.connect(self._on_statuses)
+        job.finished.connect(lambda r, g=gen: self._on_statuses(r, g))
         self._status_job = job.start()
 
-    def _on_statuses(self, result) -> None:
+    def _on_statuses(self, result, gen=None) -> None:
+        if gen is not None and gen != self._gen:
+            return
         self._status_job = None
         seen = None
         if isinstance(result, tuple) and len(result) == 2:
@@ -455,9 +482,9 @@ class AccountsDialog(QDialog):
         if isinstance(seen, dict):
             self._login_seen = seen
         self._fill_tables()
-        self._read_usages()
+        self._read_usages(gen)
 
-    def _read_usages(self) -> None:
+    def _read_usages(self, gen=None) -> None:
         targets = [(key, acc) for key in self.sections
                    for acc in self.registry.accounts(key)
                    if (st := self.statuses.get((key, acc.id))) is not None
@@ -472,10 +499,12 @@ class AccountsDialog(QDialog):
                                       str(getattr(reading, "plan", "") or ""))
             return out
         job = Job(usages, self, name="ai-hive-accounts-usage")
-        job.finished.connect(self._on_usages)
+        job.finished.connect(lambda r, g=gen: self._on_usages(r, g))
         self._usage_job = job.start()
 
-    def _on_usages(self, result) -> None:
+    def _on_usages(self, result, gen=None) -> None:
+        if gen is not None and gen != self._gen:
+            return
         self._usage_job = None
         if isinstance(result, dict):
             for k, (text, plan) in result.items():

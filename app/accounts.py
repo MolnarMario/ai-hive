@@ -174,6 +174,10 @@ def login_file(account: Account) -> str:
     """The file whose presence means this account has a login. Only its
     presence and the non-secret fields `status` names are ever read."""
     home = home_of(account)
+    if account.provider == "grok" and account.is_main:
+        # the main login honours GROK_AUTH_PATH, as grok itself does
+        from . import grok_usage
+        return str(grok_usage.auth_path())
     return {
         "claude": os.path.join(home, ".credentials.json"),
         "openai": os.path.join(home, "auth.json"),
