@@ -1424,8 +1424,15 @@ class TerminalCard(QFrame):
             return "Wait for the agent's prompt to appear."
         if agent.submit_in_flight() or agent.typed_text_left():
             return "A message is still being sent."
-        # typed after a draft, the command would join it as one message
-        if self.terminal.input_box_has_text():
+        # Claude's box must be recognizably on screen and empty: a
+        # permission dialog or menu would take the Enter as its answer.
+        # Other CLIs' boxes aren't recognized, so only a draft counts there.
+        if agent.spec.provider == "claude":
+            if not self.terminal.prompt_box_free():
+                return ("Answer the agent's question, or send or clear the "
+                        "text in its input box, first.")
+        elif self.terminal.input_box_has_text():
+            # typed after a draft, the command would join it as one message
             return "Send or clear the text in the input box first."
         return ""
 
@@ -1436,10 +1443,9 @@ class TerminalCard(QFrame):
         if why:
             QToolTip.showText(self.btn_remote.mapToGlobal(
                 self.btn_remote.rect().bottomLeft()), why, self.btn_remote)
-            return
-        # the CLI answers in the terminal (a link, a QR code, or a prompt
-        # that wants a key), so the keyboard goes there
-        self.terminal.setFocus()
+        # The keyboard is NOT moved to the terminal: a key typed before the
+        # command's Enter goes out would be submitted as part of it. The CLI
+        # shows its link or QR code in the card either way.
 
     def _begin_reorder_drag(self) -> None:
         """Start a drag the WorkspacePage turns into a card reorder. Carries the
@@ -2470,6 +2476,8 @@ class TerminalCard(QFrame):
     def _on_prompt_ready(self, ready: bool) -> None:
         if ready:
             self._end_boot_veil()
+        if self.header_tools.is_open():
+            self._refresh_actions()   # Remote control waits on the prompt
 
     def _on_start_coming(self, _coming: bool) -> None:
         """The agent's held start became a wait (loader up) or ended without a

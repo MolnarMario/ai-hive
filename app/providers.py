@@ -77,7 +77,8 @@ RESUME_PROVIDERS = ("claude", "gemini", "grok")
 #     lists, so the agent's name goes with it. Typed again it offers to
 #     disconnect, which is the button's off switch.
 #   agy 1.5.22: `/remote-control [on|off]`. Bare, it toggles, so "on" keeps
-#     a second click from turning it off unseen.
+#     a second click from turning it off unseen. Only agy: the standalone
+#     `gemini` CLI that resolve_program falls back to has no such command.
 # Codex 0.172 is left out: its `/rc` and `codex remote-control` manage the
 # shared app-server daemon, and AI Hive runs each Codex agent with
 # --no-daemon (process_worker), so no Codex card is reachable that way.
@@ -94,13 +95,17 @@ REMOTE_CONTROL_WHERE = {
 }
 
 
-def remote_control_command(key: str, name: str = "") -> str:
-    """The text that turns on remote control in a `key` session, or "" when
-    the provider has none. `name` is the session's name in the remote app;
-    it is flattened to one line of plain words so it can't submit early or
-    reach the CLI as a second command."""
+def remote_control_command(key: str, name: str = "",
+                           program: str = "") -> str:
+    """The text that turns on remote control in a `key` session run by
+    `program`, or "" when that CLI has none. `name` is the session's name
+    in the remote app; it is flattened to one line of plain words so it
+    can't submit early or reach the CLI as a second command."""
     template = REMOTE_CONTROL_COMMANDS.get(key, "")
     if not template:
+        return ""
+    if key == "gemini" and os.path.splitext(
+            os.path.basename(program or ""))[0].lower() != "agy":
         return ""
     clean = " ".join(re.sub(r"[^\w .\-]", " ", name or "").split())[:60]
     return template.format(name=clean).strip()

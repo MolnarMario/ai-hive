@@ -2563,8 +2563,8 @@ class TerminalAgent(QObject):
         (providers.REMOTE_CONTROL_COMMANDS)."""
         if not self.is_pty:
             return ""
-        return providers.remote_control_command(self.spec.provider,
-                                                self.spec.name)
+        return providers.remote_control_command(
+            self.spec.provider, self.spec.name, self.spec.program)
 
     def start_remote_control(self) -> bool:
         """Type the provider's remote-control command, on the user's click.

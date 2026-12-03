@@ -5584,9 +5584,13 @@ def test_remote_control_button():
           providers.remote_control_command("claude", "a\rb\n/clear; c"))
     check("remote: no name, the bare command",
           providers.remote_control_command("claude", "") == "/remote-control")
+    agy = "C:/Users/u/AppData/Local/agy/bin/agy.exe"
     check("remote: agy is switched on, never toggled",
-          providers.remote_control_command("gemini", "X")
+          providers.remote_control_command("gemini", "X", agy)
           == "/remote-control on")
+    check("remote: the standalone gemini CLI has no such command",
+          providers.remote_control_command("gemini", "X", "gemini.cmd")
+          == "")
     check("remote: Codex and Grok have no per-session command",
           providers.remote_control_command("openai", "X") == ""
           and providers.remote_control_command("grok", "X") == "")
@@ -5596,8 +5600,11 @@ def test_remote_control_button():
     def pump(ms):
         loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
-    def card_for(kind, name):
-        agent = TerminalAgent(build_spec(kind, name, cwd=SCRATCH_CWD))
+    def card_for(kind, name, program=""):
+        spec = build_spec(kind, name, cwd=SCRATCH_CWD)
+        if program:
+            spec.program = program
+        agent = TerminalAgent(spec)
         card = TerminalCard(agent)
         card.resize(900, 300); card.show(); pump(40)
         return agent, card
@@ -5609,20 +5616,24 @@ def test_remote_control_button():
         ht._set_open(False)
         return on
 
-    for kind, want in ((AgentKind.OPENAI, False), (AgentKind.GROK, False),
-                       (AgentKind.GEMINI, True)):
-        agent, card = card_for(kind, "R")
-        check(f"remote: offered on a {kind.value} card is {want}",
+    for kind, program, want in ((AgentKind.OPENAI, "", False),
+                                (AgentKind.GROK, "", False),
+                                (AgentKind.GEMINI, agy, True),
+                                (AgentKind.GEMINI, "gemini.cmd", False)):
+        agent, card = card_for(kind, "R", program)
+        check(f"remote: offered on a {kind.value} card ({program}) is {want}",
               offered(card) is want)
         card.detach(); card.close(); agent.deleteLater()
 
     agent, card = card_for(AgentKind.CLAUDE, "Agent 8")
     typed = []
-    state = {"running": False, "ready": True, "draft": False}
+    state = {"running": False, "ready": True, "box_free": True}
     agent.is_running = lambda: state["running"]
     agent.prompt_ready = lambda: state["ready"]
     agent.nudge = lambda text, *a, **k: typed.append(text) or True
-    card.terminal.input_box_has_text = lambda: state["draft"]
+    # Claude's box must be recognized AND empty: a draft, a permission
+    # dialog or a menu all read as not free
+    card.terminal.prompt_box_free = lambda: state["box_free"]
     check("remote: offered on a Claude card", offered(card))
 
     ht = card.header_tools
@@ -5636,15 +5647,18 @@ def test_remote_control_button():
     ht._set_open(False)
 
     state["running"] = True
-    state["draft"] = True
+    state["box_free"] = False
     ht._set_open(True); pump(10)
-    check("remote: off while a draft sits in the box",
+    check("remote: off while a dialog or a draft holds the prompt",
           not card.btn_remote.isEnabled()
-          and "input box" in card.btn_remote.toolTip())
-    ht._set_open(False)
+          and "question" in card.btn_remote.toolTip())
+    card._on_remote_control_clicked()
+    check("remote: nothing typed into a dialog", typed == [])
 
-    state["draft"] = False
-    ht._set_open(True); pump(10)
+    state["box_free"] = True
+    card._on_prompt_ready(True)
+    check("remote: the open tray turns it on when the prompt frees up",
+          card.btn_remote.isEnabled())
     check("remote: on at a free prompt, naming where and what it types",
           card.btn_remote.isEnabled()
           and "claude.ai/code" in card.btn_remote.toolTip()
