@@ -1148,8 +1148,12 @@ class WorkspaceManager(QObject):
                         a.set_token_usage(used, window)
                 elif spec.provider == "muse":
                     # Muse, like Codex, picks its own session id: match the
-                    # session by folder and launch time, then keep it pinned
-                    excluded = self.sibling_session_ids(a)
+                    # session by folder and launch time, then keep it pinned.
+                    # Muse ids are unique across folders, so every other
+                    # Muse card's pin is out, however its folder is spelled
+                    excluded = {o.spec.session_id for o in self.all_agents()
+                                if o is not a and o.spec.provider == "muse"
+                                and o.spec.session_id}
                     sid, model, title = transcripts.latest_muse_state(
                         spec.cwd, spec.session_id, a._session_started,
                         excluded)

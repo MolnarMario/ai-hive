@@ -203,6 +203,33 @@ def test_muse_cards_are_pinned():
           b.spec.session_id == theirs and a.spec.session_id == mine,
           (b.spec.session_id, a.spec.session_id))
 
+    # the same folder spelled in another case, in another workspace: Muse
+    # treats it as one folder, so M1's pin is out for that card too
+    ws2 = mgr.create_workspace("Muse upper", cwd.upper())
+    c = mgr.add_terminal(ws2.id, build_spec(AgentKind.MUSE, "M3",
+                                            cwd=cwd.upper(), pty=True),
+                         autostart=False)
+    _recording(c, seen, notices)
+    c.start()
+    c._session_started = a._session_started
+    c.worker._set_state(WorkerState.RUNNING)
+    mgr.refresh_model_effort()
+    check("muse-pin: a card in the same folder spelled differently never "
+          "takes another card's session",
+          c.spec.session_id not in (mine, theirs), c.spec.session_id)
+    c.worker._set_state(WorkerState.DEAD)
+
+    # a pin whose file is briefly unreadable is kept, never swapped for an
+    # unclaimed session of the folder
+    spare = _muse_id(a._session_started + 3)
+    _muse_session(spare, cwd, prompt="Spare")
+    a.spec.session_id = _muse_id(a._session_started + 0.1)    # no file
+    held = a.spec.session_id
+    mgr.refresh_model_effort()
+    check("muse-pin: a pin with no readable session keeps its pin",
+          a.spec.session_id == held, a.spec.session_id)
+    a.spec.session_id = mine
+
     saved = a.spec.to_dict()
     check("muse-pin: the pin is saved with the card",
           saved.get("session_id") == mine and saved.get("kind") == "muse")
@@ -265,6 +292,10 @@ def test_muse_session_reader_edges():
     check("muse-read: a session from before the launch is never adopted",
           transcripts.latest_muse_session(cwd, now, set())
           == ("", ""))
+    recent = _muse_id(now - 5)
+    _muse_session(recent, cwd, prompt="Left by a Restart")
+    check("muse-read: ...not even one from seconds before (a quick Restart)",
+          transcripts.latest_muse_session(cwd, now, set()) == ("", ""))
     check("muse-read: a stopped card's title comes from its session",
           transcripts.latest_muse_title(old) == "Old one")
     check("muse-read: a launch time of zero adopts nothing",
@@ -319,6 +350,20 @@ def test_muse_usage_pill():
               not os.path.isfile(mu.auth_path()), mu.auth_path())
         check("muse usage: no login reads as no-auth without running muse",
               mu.fetch().error == "no-auth" and not ran)
+        from app import providers
+        login = Path(tempfile.mkdtemp(prefix="muse-auth-"), "auth.json")
+        login.write_text("{}", encoding="utf-8")
+        launcher = Path(login.parent, "muse.cmd")
+        launcher.write_text("@echo off", encoding="utf-8")
+        real_resolve = providers.resolve_muse
+        os.environ["MUSE_AUTH_PATH"] = str(login)
+        providers.resolve_muse = lambda: str(launcher)
+        try:
+            check("muse usage: a poll never runs the muse.cmd launcher",
+                  mu.fetch().error == "no-auth" and not ran)
+        finally:
+            providers.resolve_muse = real_resolve
+            os.environ.pop("MUSE_AUTH_PATH", None)
     finally:
         mu._run_usage = real_run
 

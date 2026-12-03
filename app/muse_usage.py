@@ -140,7 +140,10 @@ def fetch(timeout: float = 15.0) -> MuseUsage:
     if not os.path.isfile(auth_path()):
         return MuseUsage(fetched_at=now, error="no-auth")
     exe = providers.resolve_muse()
-    if not os.path.isfile(exe):
+    # only the real binary: muse.cmd would run the launcher, and with it
+    # Muse's self-update, on every poll
+    if (not os.path.basename(exe).lower().startswith("muse-bin-")
+            or not os.path.isfile(exe)):
         return MuseUsage(fetched_at=now, error="no-auth")
     try:
         out = _run_usage(exe, timeout)

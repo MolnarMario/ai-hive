@@ -2437,9 +2437,11 @@ def latest_muse_session(cwd: str, started_at: float,
             continue
         for sid in names:
             made = muse_id_time(sid)
-            # the id says when without opening anything; 20 s of slack
-            # for clocks, as for Codex
-            if not made or sid in excluded or made < started_at - 20:
+            # the id says when without opening anything. muse stamps it
+            # on this machine's clock after the spawn, so a second of
+            # slack is plenty, and a session from before the launch (the
+            # one a quick Restart just left) is never adopted
+            if not made or sid in excluded or made < started_at - 1:
                 continue
             path = os.path.join(day, sid, "session.jsonl")
             root, _prompt = _muse_head(path)
@@ -2495,12 +2497,14 @@ def latest_muse_state(cwd: str, session_id: str, started_at: float,
                       excluded: set | None = None) -> tuple[str, str, str]:
     """(session id, model, title) of a running Muse card. A card with no
     pin yet finds its session by folder and launch time
-    (latest_muse_session); a pinned one reads its own. The title is the
-    first prompt, which is also what muse's own session list shows."""
-    sid, path = session_id, muse_session_path(session_id)
-    if not path:
+    (latest_muse_session); a pinned one reads its own and only its own,
+    so a session file that is briefly unreadable never costs it the pin.
+    The title is the first prompt, which is also what muse's own session
+    list shows."""
+    if session_id:
+        sid, path = session_id, muse_session_path(session_id)
+    else:
         sid, path = latest_muse_session(cwd, started_at, excluded)
-        sid = sid or session_id
     if not path:
         return (sid, "", "")
     return (sid, muse_model_display(_muse_tail_model(path)),
