@@ -417,6 +417,14 @@ def test_muse_folder_mates_never_swap_sessions():
         mgr.refresh_model_effort()
         check("muse-swap: a lock that can't be read holds back any guess",
               c.spec.session_id == "", c.spec.session_id)
+        old_start = c._session_started
+        c._session_started = time.time() - transcripts._MUSE_UNSURE_MAX_S
+        got, _path = transcripts.latest_muse_session(
+            cwd, c._session_started, set(), {4301})
+        check("muse-swap: ...but not past _MUSE_UNSURE_MAX_S, when a "
+              "failing Restart Manager must not cost the pin",
+              bool(got), got)
+        c._session_started = old_start
         holders[unread_lock] = {888}            # read now: a folder-mate's
         transcripts._MUSE_UNHELD.pop(unread, None)
         mgr.refresh_model_effort()

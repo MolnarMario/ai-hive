@@ -2321,6 +2321,10 @@ _MUSE_LOCK = ".session.lock"
 # from the moment it creates the session, which is about 5 s before even
 # the workspace_root that the fallback needs is written
 _MUSE_OWNER_GRACE_S = 15.0
+# how long a lock nobody could read may hold back that fallback: past it
+# the card matches as it did before locks were asked, so a Restart Manager
+# that fails outright (or probes always over budget) costs no pin
+_MUSE_UNSURE_MAX_S = 30.0
 # session id -> processes seen holding its lock. The session's process
 # holds it until it ends, and a later card never looks at a session made
 # before its own launch, so a held answer is kept to turn folder-mates
@@ -2566,7 +2570,9 @@ def latest_muse_session(cwd: str, started_at: float,
                 candidates.append((abs(made - started_at), sid, path))
     if mine:
         _, sid, path = min(mine)
-    elif owners and (unsure or not past_grace):
+    elif owners and not past_grace:
+        return ("", "")
+    elif unsure and time.time() - started_at < _MUSE_UNSURE_MAX_S:
         return ("", "")
     elif candidates:
         _, sid, path = min(candidates)
