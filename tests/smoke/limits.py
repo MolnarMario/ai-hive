@@ -3237,3 +3237,249 @@ def test_claude_own_auto_continue_first():
     for a in made:
         a.dispose()
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_review_limit_note_from_the_runner():
+    """`aihive-review` leaves a note when a usage limit is all that stopped
+    the review, removes any earlier note as it starts, and leaves none for
+    a failure waiting would not fix (app/reviewers.py, the usage-limit
+    note). The reviewers themselves are stubbed: the suite starts no CLI."""
+    import json as _json
+    from app import reviewers
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-review-limit-"))
+    path = str(tmp / "reviewers" / "u1.json")
+    note = reviewers.limit_state_path(path)
+    both = [{"provider": "openai", "model": "gpt-6.2-sol", "effort": "high"},
+            {"provider": "claude", "model": "claude-opus-5-5",
+             "effort": "high"}]
+    reviewers.write_file(path, both)
+    outputs = {}
+
+    def fake_run(r, base, program, out, procs):
+        out["code"], out["text"] = outputs[r["provider"]]
+
+    saved = (reviewers._run_one, reviewers._program,
+             os.environ.get(reviewers.REVIEWERS_ENV))
+    reviewers._run_one = fake_run
+    reviewers._program = lambda provider, programs: "fake-" + provider
+    os.environ[reviewers.REVIEWERS_ENV] = path
+    codex_limit = (1, "ERROR: You've hit your usage limit. Upgrade to Pro "
+                      "or try again at 3:42 PM.")
+    claude_limit = (1, "You've hit your session limit \xb7 resets 5pm "
+                       "(Europe/Budapest)")
+    try:
+        outputs.update(openai=codex_limit, claude=(0, "NO FINDINGS"))
+        code = reviewers.main(["--base", "origin/main"])
+        data = _json.loads(Path(note).read_text(encoding="utf-8"))
+        check("review limit: a reviewer out of usage leaves a note with the "
+              "base and only the limited reviewer",
+              code == 1 and data["base"] == "origin/main"
+              and [r["provider"] for r in data["reviewers"]] == ["openai"]
+              and "try again at 3:42 PM" in data["reviewers"][0]["text"],
+              data)
+        outputs.update(openai=(0, "NO FINDINGS"), claude=(0, "NO FINDINGS"))
+        check("review limit: a clean run removes the note",
+              reviewers.main(["--base", "origin/main"]) == 0
+              and not os.path.exists(note))
+        outputs.update(openai=codex_limit, claude=(1, "Not logged in"))
+        check("review limit: no note when another reviewer failed for a "
+              "reason waiting won't fix",
+              reviewers.main(["--base", "origin/main"]) == 1
+              and not os.path.exists(note))
+        outputs.update(openai=(1, "a finding: the code says 'You've hit "
+                                  "your usage limit' wrongly"),
+                       claude=claude_limit)
+        reviewers.main(["--base", "origin/main"])
+        data = _json.loads(Path(note).read_text(encoding="utf-8"))
+        check("review limit: both reviewers limited -> both in the note",
+              len(data["reviewers"]) == 2, data)
+        outputs.update(openai=(1, "crash"), claude=(0, "NO FINDINGS"))
+        reviewers.main(["--base", "origin/main"])
+        check("review limit: a run that is not a limit clears an older note",
+              not os.path.exists(note))
+    finally:
+        reviewers._run_one, reviewers._program = saved[0], saved[1]
+        if saved[2] is None:
+            os.environ.pop(reviewers.REVIEWERS_ENV, None)
+        else:
+            os.environ[reviewers.REVIEWERS_ENV] = saved[2]
+        shutil.rmtree(tmp, ignore_errors=True)
+    check("review limit: the detector does not take a plain failure for a "
+          "limit", not reviewers.hit_limit("Error: not logged in")
+          and reviewers.hit_limit("Claude AI usage limit reached|1764800000")
+          and reviewers.hit_limit("You’re out of usage credits"))
+
+
+def test_review_limit_reset_times():
+    """When each reviewer says its limit lifts (app/review_limits.py)."""
+    import datetime
+    import time as _time
+    from app import review_limits as rl
+
+    at = _time.mktime((2026, 12, 3, 14, 0, 0, 0, 0, -1))
+
+    def hm(epoch):
+        return epoch and datetime.datetime.fromtimestamp(epoch).strftime(
+            "%m-%d %H:%M")
+
+    check("review limit: Codex 'try again at' a bare clock is that day",
+          hm(rl.codex_reset_at("You've hit your usage limit. Try again at "
+                               "3:42 PM.", at)) == "12-03 15:42")
+    check("review limit: a review that ran past the clock does not roll it "
+          "to tomorrow",
+          hm(rl.codex_reset_at("Try again at 1:05 PM.", at)) == "12-03 13:05")
+    check("review limit: Codex dated clock",
+          hm(rl.codex_reset_at("Try again at Dec 5th, 2026 3:42 PM.", at))
+          == "12-05 15:42")
+    check("review limit: Codex duration",
+          rl.codex_reset_at("try again in 2 days 3 hours 5 minutes.", at)
+          == at + 2 * 86400 + 3 * 3600 + 300)
+    check("review limit: Codex 'later' has no time",
+          rl.codex_reset_at("Try again later.", at) is None)
+    check("review limit: Claude epoch form",
+          rl.claude_reset_at("Claude AI usage limit reached|1764800000", at)
+          == 1764800000.0)
+    check("review limit: Claude banner clock that passed during the review "
+          "stays today",
+          hm(rl.claude_reset_at("You've hit your session limit \xb7 resets "
+                                "1pm", at)) == "12-03 13:00")
+    note = rl.Note(base="origin/main", at=at, limited=(
+        {"provider": "openai", "label": "Codex", "text": "Try again later."},))
+    check("review limit: no stated time and no reading waits UNKNOWN_WAIT_S",
+          rl.due_at(note) == (at + rl.UNKNOWN_WAIT_S, "unknown"))
+    check("review limit: a spent reading sets the time when none is stated",
+          rl.due_at(note, {"openai": at + 600}) == (at + 600, "reading"))
+    two = rl.Note(base="origin/main", at=at, limited=(
+        {"provider": "openai", "label": "Codex",
+         "text": "try again in 10 minutes"},
+        {"provider": "claude", "label": "Claude",
+         "text": "Claude AI usage limit reached|%d" % int(at + 3600)}))
+    check("review limit: the review waits for the LAST reviewer back",
+          rl.due_at(two)[0] == at + 3600)
+    check("review limit: a reading can push a stated time out, never in",
+          rl.due_at(two, {"claude": at + 60})[0] == at + 3600
+          and rl.due_at(two, {"openai": at + 7200})[0] == at + 7200)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-review-note-"))
+    bad = tmp / "x.limit.json"
+    bad.write_text('{"base": "origin/main; rm -rf", "at": 5, "reviewers": '
+                   '[{"provider": "openai", "text": ""}]}', encoding="utf-8")
+    check("review limit: a note whose base is not a plain ref is ignored",
+          rl.read_note(str(bad)) is None)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_review_restarts_after_reviewer_limit_resets():
+    """The window's minute tick types the review command back into the
+    agent whose review a reviewer's usage limit stopped, once the limit is
+    back, with Resume on limit reset on, and only into an idle agent
+    (MainWindow._check_review_limits)."""
+    import json as _json
+    import time as _time
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+    from app import claude_usage as cu
+    from app import review_limits as rl
+    from app import reviewers
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.terminal_agent import TerminalAgent
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-review-restart-"))
+    store = SessionStore(path=tmp / "session.json")
+    win = create_main_window(store)
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Review", SCRATCH_CWD)
+    writes = []
+
+    def pump(ms):
+        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+
+    spec = build_spec(AgentKind.CMD, "Lane R", cwd=SCRATCH_CWD, pty=True)
+    spec.lane = {"root": SCRATCH_CWD, "branch": "hive/x", "base": "main"}
+    rpath = str(tmp / "reviewers" / "lr.json")
+    spec.env[reviewers.REVIEWERS_ENV] = rpath
+    a = TerminalAgent(spec)
+    a.worker = type("W", (), {
+        "is_running": lambda s: True,
+        "write": lambda s, d: (writes.append(d), True)[1],
+        "start": lambda s: None, "dispose": lambda s: None})()
+    a._prompt_ready = True
+    ws.agents.append(a)
+    note_file = Path(reviewers.limit_state_path(rpath))
+    note_file.parent.mkdir(parents=True, exist_ok=True)
+    now = _time.time()
+
+    def note(at, text, provider="openai"):
+        note_file.write_text(_json.dumps({
+            "version": 1, "base": "origin/main", "at": at,
+            "reviewers": [{"provider": provider, "model": "m",
+                           "effort": "high", "label": "R",
+                           "text": text}]}), encoding="utf-8")
+
+    def typed():
+        return "".join(writes)
+
+    want = "aihive-review --base origin/main"
+    saved_usage = win._usage
+    try:
+        note(now - 600, "Try again in 5 minutes.")
+        win._on_auto_continue(False)
+        win._check_review_limits(now)
+        check("review restart: nothing typed while Resume on limit reset is "
+              "off", typed() == "")
+        win._on_auto_continue(True)
+        note(now - 60, "Try again in 30 minutes.")
+        win._check_review_limits(now)
+        check("review restart: a limit that has not reset yet waits",
+              typed() == "")
+        note(now - 600, "Try again in 5 minutes.")
+        a._busy = True
+        win._check_review_limits(now)
+        check("review restart: a busy agent is not typed into",
+              typed() == "")
+        a._busy = False
+        win._usage = cu.Usage(limits=(cu.Limit(
+            key="five_hour", label=cu._LABELS["five_hour"],
+            short=cu._SHORT["five_hour"], percent=100.0,
+            resets_at=now + 3600),), fetched_at=now, plan="pro")
+        note(now - 7200, "You've hit your session limit", provider="claude")
+        win._check_review_limits(now)
+        check("review restart: a Claude reviewer whose account reading is "
+              "still spent waits", typed() == "")
+        win._usage = saved_usage
+        note(now - 600, "Try again in 5 minutes.")
+        win._check_review_limits(now)
+        pump(900)
+        check("review restart: the review command is typed once the limit "
+              "is back", want in typed() and "usage limit has reset"
+              in typed(), typed())
+        writes.clear()
+        win._check_review_limits(now + 60)
+        check("review restart: not typed again a minute later",
+              typed() == "")
+        for i in range(1, rl.MAX_TRIES + 2):
+            win._check_review_limits(now + i * (rl.RETRY_S + 1))
+            pump(900)
+        check("review restart: a note the agent never clears gets at most "
+              "MAX_TRIES nudges",
+              typed().count(want) == rl.MAX_TRIES - 1, typed())
+        writes.clear()
+        note(now, "Try again in 5 minutes.")         # a new stop
+        win._check_review_limits(now + 700)
+        pump(900)
+        check("review restart: a new stop is a new episode with its own "
+              "tries", want in typed())
+        note_file.unlink()
+        win._check_review_limits(now + 800)
+        check("review restart: a removed note forgets the agent",
+              a.id not in win._review_retry)
+    finally:
+        win._usage = saved_usage
+        ws.agents.remove(a)
+        a.dispose()
+        win.close()
+        app.processEvents()
+        shutil.rmtree(tmp, ignore_errors=True)

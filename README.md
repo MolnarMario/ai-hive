@@ -93,7 +93,8 @@ switching projects never pauses anything.
   Gemini and Codex, with the reset time. They turn red at 85%.
 - **Auto-continue after a limit resets.** Agents cut off by a spent plan
   limit continue by themselves when the window reopens, and again at the
-  next launch if the PC was off.
+  next launch if the PC was off. A review stopped by a reviewer's usage
+  limit runs again by itself once that limit resets.
 - **Scheduled messages.** Type a prompt and press Ctrl+Shift+Enter to send
   it in 20 minutes, or at 03:30. Chain agents while you sleep.
 - **Keep the PC awake** while AI Hive is open, and **sleep inactive agents**

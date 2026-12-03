@@ -37,6 +37,7 @@ from .. import limit_ledger
 from .. import providers
 from .. import repo_activity
 from .. import reviewers
+from .. import review_limits
 from .. import limit_banner
 from ..limit_banner import LIMIT_PROVIDERS, SEVEN_DAY_WINDOWS
 from .. import scheduled_send
@@ -4008,6 +4009,10 @@ class MainWindow(QMainWindow):
         # agent id, so each DEFER / CLAUDE-STOPPED line is written once
         # (see `_leave_to_claude`)
         self._claude_auto_said: dict[str, tuple] = {}
+        # per agent id, the review a reviewer's usage limit stopped that is
+        # waiting to run again: {"at": its note's stamp, "tries", "last"}
+        # (see `_check_review_limits`)
+        self._review_retry: dict[str, dict] = {}
         # when AI Hive itself last sent an agent Esc (see APP_ESC_WINDOW_S)
         self._app_esc_at: dict[str, float] = {}
         # ledger keys already filed this run, so one cut-off is written once
@@ -5166,6 +5171,99 @@ class MainWindow(QMainWindow):
                     and now - a.limit_latched_at() >= LIMIT_UNKNOWN_WAIT_S)
 
         self._resume_blocked_agents(due=due)
+        self._check_review_limits(now)
+
+    def _review_spent_until(self) -> dict:
+        """{reviewer provider: reset epoch} for each provider whose usage
+        reading says it is spent right now: the Claude reading behind the
+        plan limit, and the Codex one while a GPT pill keeps it polling.
+        `review_limits.due_at` lets it push a stated reset out, never in."""
+        out = {}
+        usage = self.plan_usage()
+        if usage is not None and usage.ok and usage.blocked is not None \
+                and usage.blocked.resets_at:
+            out["claude"] = usage.blocked.resets_at
+        codex = self._usage_pollers["codex"].reading()
+        if codex is not None and getattr(codex, "ok", False):
+            spent = [l.resets_at for l in codex.limits
+                     if l.percent >= 100.0 and l.resets_at]
+            if spent:
+                out["openai"] = max(spent)
+        return out
+
+    def _check_review_limits(self, now: float) -> None:
+        """Run a review again once the reviewer's usage limit has reset
+        (app/review_limits.py). The runner left a note beside the agent's
+        reviewers file; once every limited reviewer is back, the agent is
+        idle and its input box is free (`_schedule_hold`, the gate a
+        scheduled message passes), the review command is typed back in.
+
+        Gated by Resume on limit reset, like the plan-limit auto-continue:
+        it is the same promise, that a limit does not leave the work
+        parked. An agent asleep to free memory is woken for it, one per
+        tick, as a scheduled message wakes one. A nudge the agent did not
+        act on (its note still there) is retried RETRY_S later, at most
+        MAX_TRIES times per note. A review the user reran by hand, or the
+        retry itself, removes the note when it starts."""
+        if not self._auto_continue:
+            return
+        spent = None
+        woke = False
+        live = set()
+        for agent in self.manager.all_agents():
+            if not agent.spec.lane or not agent.is_pty:
+                continue
+            path = review_limits.note_path(agent.spec.env)
+            note = review_limits.read_note(path) if path else None
+            if note is None:
+                continue
+            live.add(agent.id)
+            rec = self._review_retry.get(agent.id)
+            if rec is None or rec["at"] != note.at:
+                rec = {"at": note.at, "tries": 0, "last": 0.0}
+                self._review_retry[agent.id] = rec
+                if spent is None:
+                    spent = self._review_spent_until()
+                due, how = review_limits.due_at(note, spent)
+                self._limit_audit(
+                    f"REVIEW-LIMIT agent={agent.spec.name} "
+                    f"reviewers={note.labels()} "
+                    f"resets={review_limits.when_text(due)} ({how})")
+            if rec["tries"] >= review_limits.MAX_TRIES:
+                continue
+            if rec["last"] and now - rec["last"] < review_limits.RETRY_S:
+                continue
+            if spent is None:
+                spent = self._review_spent_until()
+            due, _how = review_limits.due_at(note, spent)
+            if now < due + review_limits.GRACE_S:
+                continue
+            if agent.is_asleep():
+                if not woke and self._wake_agent(agent):
+                    woke = True
+                    self._limit_audit(f"REVIEW-WAKE agent={agent.spec.name}")
+                continue
+            if agent.is_busy() or self._schedule_hold(agent):
+                continue    # no try spent: the next tick looks again
+            if not agent.nudge(review_limits.nudge_text(note.base)):
+                continue
+            rec["tries"] += 1
+            rec["last"] = now
+            self._limit_audit(f"REVIEW-NUDGE agent={agent.spec.name} "
+                              f"try={rec['tries']} base={note.base}")
+            if rec["tries"] >= review_limits.MAX_TRIES:
+                self._limit_audit(f"REVIEW-GAVE-UP agent={agent.spec.name} "
+                                  f"(its note is still there after "
+                                  f"{rec['tries']} tries)")
+            agent.notice("[reviewer limit reset; review restarted]")
+            ws = self.manager.workspace_of(agent.id)
+            if ws is not None and ws.board is not None:
+                ws.board.append_activity(
+                    "AI Hive",
+                    f"restarted {agent.spec.name}'s review after its "
+                    f"reviewer's usage limit reset")
+        for gone in [k for k in self._review_retry if k not in live]:
+            del self._review_retry[gone]
 
     def _account_verdict(self, agent, at: float, usage, now: float) -> bool:
         """Whether a Claude agent whose own reset time `at` has passed may be
@@ -6396,9 +6494,10 @@ class MainWindow(QMainWindow):
 
     def _wake_agent(self, agent) -> bool:
         """Resume a sleeping agent because AI Hive has to type into it: Ship
-        finished lanes into the integrator (_wake_to_ship), or a scheduled
-        message that came due (_deliver_scheduled). Nothing else wakes an
-        agent on its own. A lane agent whose work ships sleeps through it:
+        finished lanes into the integrator (_wake_to_ship), a scheduled
+        message that came due (_deliver_scheduled), or a review to run
+        again after its reviewer's usage limit reset
+        (_check_review_limits). Nothing else wakes an agent on its own. A lane agent whose work ships sleeps through it:
         the integrator merges commits, the lane fast-forwards without its
         child, and Close merged agents closes it asleep.
 
