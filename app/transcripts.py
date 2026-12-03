@@ -2340,6 +2340,9 @@ _MUSE_UNHELD_S = 5.0
 _MUSE_PROBE_BUDGET_S = 0.08
 _MUSE_PROBE_WINDOW_S = 1.0
 _muse_probe_spent = [0.0, 0.0]      # [window start (monotonic), seconds]
+# what _muse_lock_holders answers for a probe put off by the budget: not
+# a failure, so it never lets a card fall back to a guess
+_MUSE_DEFERRED = frozenset({-1})
 
 
 def muse_data_root() -> str:
@@ -2470,7 +2473,8 @@ def _muse_head(path: str) -> tuple[str, str]:
 def _muse_lock_holders(folder: str, sid: str, fresh: bool = False,
                        unheld_since: float = 0.0):
     """Processes holding a session's .session.lock: a set (empty when no
-    process has it open) or None when that can't be told. `fresh` skips
+    process has it open), None when that can't be told, _MUSE_DEFERRED
+    when the probe budget puts it off to a later tick. `fresh` skips
     the caches; a "nobody holds it" from before the monotonic time
     `unheld_since` is asked again."""
     import time
@@ -2482,13 +2486,16 @@ def _muse_lock_holders(folder: str, sid: str, fresh: bool = False,
         if (unheld and unheld[0] >= unheld_since
                 and time.monotonic() - unheld[0] < _MUSE_UNHELD_S):
             return None if unheld[1] is None else set()
+    lock = os.path.join(folder, _MUSE_LOCK)
+    if not os.path.exists(lock):
+        return None                 # no lock to ask about: no probe spent
     now = time.monotonic()
     if now - _muse_probe_spent[0] >= _MUSE_PROBE_WINDOW_S:
         _muse_probe_spent[:] = [now, 0.0]
     if _muse_probe_spent[1] >= _MUSE_PROBE_BUDGET_S:
-        return None                 # over budget: ask on a later tick
+        return _MUSE_DEFERRED       # over budget: ask on a later tick
     from . import file_holders
-    held = file_holders.holder_pids(os.path.join(folder, _MUSE_LOCK))
+    held = file_holders.holder_pids(lock)
     _muse_probe_spent[1] += time.monotonic() - now
     if held:
         _MUSE_OWNERS[sid] = frozenset(held)
@@ -2527,6 +2534,7 @@ def latest_muse_session(cwd: str, started_at: float,
                  - (time.time() - started_at - _MUSE_OWNER_GRACE_S))
     mine, candidates = [], []
     unsure = []         # locks that couldn't be read: maybe the card's own
+    deferred = False    # a lock not asked yet: no guess at all until it is
     for day in _muse_day_dirs(started_at, time.time()):
         try:
             names = os.listdir(day)
@@ -2550,9 +2558,13 @@ def latest_muse_session(cwd: str, started_at: float,
                 remembered = sid in _MUSE_OWNERS
                 held = _muse_lock_holders(
                     folder, sid, unheld_since=grace_end if past_grace else 0.0)
-                if held and held & owners and remembered:
+                if (held and held is not _MUSE_DEFERRED
+                        and held & owners and remembered):
                     # a remembered owner is asked again before a pin
                     held = _muse_lock_holders(folder, sid, fresh=True)
+                if held is _MUSE_DEFERRED:
+                    deferred = True
+                    continue
                 if held and held & owners:
                     # muse may open more sessions later in the same
                     # process; the card's own is the first one
@@ -2573,7 +2585,7 @@ def latest_muse_session(cwd: str, started_at: float,
                 candidates.append((abs(made - started_at), sid, path))
     if mine:
         _, sid, path = min(mine)
-    elif owners and not past_grace:
+    elif owners and (deferred or not past_grace):
         return ("", "")
     elif unsure and time.time() - started_at < _MUSE_UNSURE_MAX_S:
         return ("", "")

@@ -468,7 +468,12 @@ def test_muse_folder_mates_never_swap_sessions():
         lock = os.path.join(str(Path(slow_lock).parent), ".session.lock")
         check("muse-swap: a probe over the budget is put off",
               transcripts._muse_lock_holders(
-                  str(Path(slow_lock).parent), slow) is None)
+                  str(Path(slow_lock).parent), slow)
+              is transcripts._MUSE_DEFERRED)
+        check("muse-swap: ...and a put-off probe never lets a card guess, "
+              "however long it has waited",
+              transcripts.latest_muse_session(
+                  cwd2, d._session_started - 60, set(), {4402}) == ("", ""))
         transcripts._muse_probe_spent[0] -= transcripts._MUSE_PROBE_WINDOW_S
         check("muse-swap: ...and runs in the next window",
               transcripts._muse_lock_holders(
