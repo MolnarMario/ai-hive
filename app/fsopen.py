@@ -142,7 +142,8 @@ def terminal_commands(path: str, which=shutil.which) -> list:
     Terminal setting decides between a new window and a tab, as it does
     from the Start menu. No CREATE_NEW_PROCESS_GROUP either: it sets the
     ignore-Ctrl+C flag every process in the new terminal would inherit."""
-    folder = os.path.normpath(path)
+    # absolute: wt resolves a relative -d against its own cwd, the folder
+    folder = os.path.abspath(path)
     commands = []
     wt = which("wt.exe")
     if wt and wt.lower().endswith(".exe"):
@@ -162,6 +163,7 @@ def open_terminal(path: str, env=None, popen=None, which=shutil.which) -> str:
     gets a plain start. `popen` and `which` are for tests."""
     if not path or not os.path.isdir(path):
         return f"Folder not found: {path}"
+    path = os.path.abspath(path)
     popen = popen or subprocess.Popen
     why = ""
     for argv, flags in terminal_commands(path, which):

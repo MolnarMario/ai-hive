@@ -2975,6 +2975,12 @@ def test_providers_grid_and_workspace():
     check("v2 activity: open panel leaves the window's minimum width alone",
           win.minimumSizeHint().width() <= min_before,
           (min_before, win.minimumSizeHint().width()))
+    # the header's right end holds New Agent and this panel's own toggle
+    page = win._pages[wa.id]
+    check("v2 activity: the floating panel starts below the workspace "
+          "header",
+          win.activity_panel.geometry().top() == page.header.height() > 0,
+          (win.activity_panel.geometry(), page.header.height()))
     win._toggle_activity(wa.id)
     pump(250)
 

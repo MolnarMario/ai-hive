@@ -1681,6 +1681,13 @@ def test_open_workspace_terminal():
           why == "" and "wt" in calls[0][0]
           and calls[-1][0].lower().endswith("powershell.exe"), (why, calls))
     calls.clear()
+    rel = os.path.relpath(folder)
+    fsopen.open_terminal(rel, popen=lambda argv, **kw: calls.append(
+        (argv, kw["cwd"])), which=wt_which)
+    check("terminal: a relative folder reaches wt as an absolute path",
+          calls and calls[0][0][-1] == os.path.normpath(folder)
+          and calls[0][1] == os.path.normpath(folder), calls)
+    calls.clear()
     check("terminal: a missing folder starts nothing",
           fsopen.open_terminal(os.path.join(folder, "gone"), popen=popen)
           and not calls)

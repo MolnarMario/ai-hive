@@ -9046,7 +9046,14 @@ class MainWindow(QMainWindow):
             self._center_lay.removeWidget(panel)
         if self._activity_floating:
             w = panel.maximumWidth()
-            panel.setGeometry(center.width() - w, 0, w, center.height())
+            # below the workspace header, whose right end holds New Agent
+            # and the Activity toggle that closes this panel again
+            page = self.stack.currentWidget()
+            header = getattr(page, "header", None)
+            top = (header.height() if header is not None
+                   and header.parent() is page and header.isVisible() else 0)
+            panel.setGeometry(center.width() - w, top, w,
+                              center.height() - top)
             panel.raise_()
 
     def _toggle_activity(self, ws_id: str) -> None:
