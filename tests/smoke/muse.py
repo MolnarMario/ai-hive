@@ -328,7 +328,8 @@ def test_muse_folder_mates_never_swap_sessions():
     holders = {}
     real = file_holders.holder_pids
     file_holders.holder_pids = lambda path: (
-        set(holders[path]) if path in holders else
+        (set(holders[path]) if holders[path] is not None else None)
+        if path in holders else
         (set() if os.path.exists(path) else None))
     try:
         def held_by(sid, folder, pid):
@@ -364,6 +365,16 @@ def test_muse_folder_mates_never_swap_sessions():
               (a.spec.session_id, b.spec.session_id))
         check("muse-swap: a muse outside AI Hive is never adopted",
               outsider not in (a.spec.session_id, b.spec.session_id))
+        mgr.refresh_model_effort()      # the pin, read before its log
+        Path(folder_a, "session.jsonl").write_text(
+            json.dumps({"sequence": 3, "payload_type":
+                        "runtime.session.metadata", "payload": {
+                            "kind": "metadata", "record": {
+                                "workspace_root": cwd}}}) + "\n",
+            encoding="utf-8")
+        check("muse-swap: the log muse writes after the pin is found at once",
+              transcripts.muse_session_path(sid_a)
+              == str(Path(folder_a, "session.jsonl")))
 
         # a card whose processes hold no session waits, then falls back
         c = mgr.add_terminal(ws.id, build_spec(AgentKind.MUSE, "S3",
@@ -380,12 +391,18 @@ def test_muse_folder_mates_never_swap_sessions():
         check("muse-swap: a session no process holds waits out the grace",
               c.spec.session_id == "", c.spec.session_id)
         c._session_started -= transcripts._MUSE_OWNER_GRACE_S
+        unread = _muse_id(c._session_started + 0.5)
+        unread_lock = os.path.join(
+            str(_muse_session(unread, cwd, prompt="Unreadable lock")),
+            ".session.lock")
+        Path(unread_lock).write_text("", encoding="utf-8")
+        holders[unread_lock] = None
         unheld_late = _muse_id(c._session_started + 1)
         _muse_session(unheld_late, cwd, prompt="No lock, later")
         mgr.refresh_model_effort()
         check("muse-swap: ...then folder and launch time pick, never a "
-              "session another process holds",
-              c.spec.session_id == unheld_late, c.spec.session_id)
+              "session another process holds or one whose lock can't be "
+              "read", c.spec.session_id == unheld_late, c.spec.session_id)
         for card in (a, b, c):
             card.worker._set_state(WorkerState.DEAD)
     finally:

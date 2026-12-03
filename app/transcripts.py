@@ -2368,6 +2368,9 @@ def muse_session_path(session_id: str) -> str:
     path = _MUSE_PATHS.get(session_id, "")
     if path and os.path.isfile(path):
         return path
+    if path and os.path.isdir(os.path.dirname(path)):
+        # pinned by its lock before muse wrote the log: no miss to keep
+        return ""
     import time
     missed = _MUSE_MISSES.get(session_id)
     if missed is not None and time.monotonic() - missed < _MUSE_MISS_S:
@@ -2494,6 +2497,10 @@ def latest_muse_session(cwd: str, started_at: float,
                 continue
             folder = os.path.join(day, sid)
             path = os.path.join(folder, "session.jsonl")
+            root, _prompt = _muse_head(path)
+            ours = bool(root) and _muse_plain_path(root) == want
+            if root and not ours:
+                continue        # muse named another folder: no probe
             if owners:
                 held = _muse_lock_holders(folder, sid)
                 if held and held & owners:
@@ -2503,8 +2510,12 @@ def latest_muse_session(cwd: str, started_at: float,
                     continue
                 if held:
                     continue        # another process's session
-            root, _prompt = _muse_head(path)
-            if root and _muse_plain_path(root) == want:
+                if held is None and os.path.exists(
+                        os.path.join(folder, _MUSE_LOCK)):
+                    # a lock nobody could read may be a folder-mate's:
+                    # the fallback below must never guess it
+                    continue
+            if ours:
                 candidates.append((abs(made - started_at), sid, path))
     if mine:
         _, sid, path = min(mine)
