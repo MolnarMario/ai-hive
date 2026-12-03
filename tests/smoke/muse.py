@@ -59,6 +59,7 @@ def _forget_muse_caches():
     transcripts._MUSE_HEADS.clear()
     transcripts._MUSE_TAILS.clear()
     transcripts._MUSE_OWNERS.clear()
+    transcripts._MUSE_UNHELD.clear()
 
 
 def _recording(agent, seen: dict, notices: list):
@@ -387,7 +388,14 @@ def test_muse_folder_mates_never_swap_sessions():
         c._session_started = time.time() - 2
         unheld = _muse_id(c._session_started + 1)
         _muse_session(unheld, cwd, prompt="No lock")
+        moved = _muse_id(c._session_started + 0.7)
+        moved_folder = _muse_session(moved, cwd, prompt="Owner moved")
+        held_by(moved, moved_folder, 4301)
+        transcripts._muse_lock_holders(str(moved_folder), moved)
+        holders[os.path.join(str(moved_folder), ".session.lock")] = {777}
         mgr.refresh_model_effort()
+        check("muse-swap: a remembered owner is asked again before a pin",
+              c.spec.session_id != moved, c.spec.session_id)
         check("muse-swap: a session no process holds waits out the grace",
               c.spec.session_id == "", c.spec.session_id)
         c._session_started -= transcripts._MUSE_OWNER_GRACE_S

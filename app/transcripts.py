@@ -2321,10 +2321,15 @@ _MUSE_LOCK = ".session.lock"
 # from the moment it creates the session, which is about 5 s before even
 # the workspace_root that the fallback needs is written
 _MUSE_OWNER_GRACE_S = 15.0
-# session id -> processes seen holding its lock. Only a held answer is
-# kept: the session's process holds it until it ends, and a later card
-# never looks at a session made before its own launch
+# session id -> processes seen holding its lock. The session's process
+# holds it until it ends, and a later card never looks at a session made
+# before its own launch, so a held answer is kept to turn folder-mates
+# away without a probe; a card about to pin by it asks again
 _MUSE_OWNERS: dict[str, frozenset] = {}
+# session id -> (monotonic time, answer) of a lock nobody held or nobody
+# could read, so a closed lock is not probed again on every poll tick
+_MUSE_UNHELD: dict[str, tuple[float, object]] = {}
+_MUSE_UNHELD_S = 5.0
 
 
 def muse_data_root() -> str:
@@ -2448,16 +2453,26 @@ def _muse_head(path: str) -> tuple[str, str]:
     return (root, prompt)
 
 
-def _muse_lock_holders(folder: str, sid: str):
+def _muse_lock_holders(folder: str, sid: str, fresh: bool = False):
     """Processes holding a session's .session.lock: a set (empty when no
-    process has it open) or None when that can't be told."""
-    cached = _MUSE_OWNERS.get(sid)
-    if cached:
-        return set(cached)
+    process has it open) or None when that can't be told. `fresh` skips
+    the caches."""
+    import time
+    if not fresh:
+        cached = _MUSE_OWNERS.get(sid)
+        if cached:
+            return set(cached)
+        unheld = _MUSE_UNHELD.get(sid)
+        if unheld and time.monotonic() - unheld[0] < _MUSE_UNHELD_S:
+            return None if unheld[1] is None else set()
     from . import file_holders
     held = file_holders.holder_pids(os.path.join(folder, _MUSE_LOCK))
     if held:
         _MUSE_OWNERS[sid] = frozenset(held)
+        _MUSE_UNHELD.pop(sid, None)
+    else:
+        _MUSE_OWNERS.pop(sid, None)
+        _MUSE_UNHELD[sid] = (time.monotonic(), held)
     return held
 
 
@@ -2503,6 +2518,9 @@ def latest_muse_session(cwd: str, started_at: float,
                 continue        # muse named another folder: no probe
             if owners:
                 held = _muse_lock_holders(folder, sid)
+                if held and held & owners and sid in _MUSE_OWNERS:
+                    # a remembered owner is asked again before a pin
+                    held = _muse_lock_holders(folder, sid, fresh=True)
                 if held and held & owners:
                     # muse may open more sessions later in the same
                     # process; the card's own is the first one
