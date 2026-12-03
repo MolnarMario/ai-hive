@@ -417,6 +417,20 @@ class WorkspaceManager(QObject):
             self._reviewers_changed(ws)
         return True
 
+    def set_agent_account(self, ws_id: str, agent_id: str,
+                          account_id: str) -> bool:
+        """Which login of its provider the agent runs on from its next start
+        (app/accounts.py). Saved at once: a switch lost to a crash would put
+        the agent back on the login whose limit it was moved off. Starting it
+        there is the caller's (MainWindow._switch_agent_account)."""
+        agent = self.agent(ws_id, agent_id)
+        if agent is None or not isinstance(account_id, str):
+            return False
+        if agent.spec.account != account_id:
+            agent.spec.account = account_id
+            self._touch(ws_id)
+        return True
+
     def _reviewers_changed(self, ws: Workspace) -> None:
         self._review_programs_cache = None   # a CLI may have been installed
         for agent in ws.agents:
@@ -1640,6 +1654,9 @@ class WorkspaceManager(QObject):
                         # lane folder with no record of it: never cleaned up,
                         # never repaired, and treated as a workspace agent
                         "lane": self._lane_safe(spec),
+                        # an agent that lost this would quietly move back
+                        # onto the main login, whose limit it was moved off
+                        "account": str(getattr(spec, "account", "") or ""),
                         "task": getattr(a, "current_task", ""),
                         "scheduled": self._scheduled_safe(a),
                         "running": True}

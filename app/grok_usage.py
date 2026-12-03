@@ -82,8 +82,12 @@ class GrokUsage:
         return bool(self.limits) and not self.error
 
 
-def auth_path() -> Path:
-    """Grok CLI's local login file (never written by AI Hive)."""
+def auth_path(home: str = "") -> Path:
+    """Grok CLI's local login file (never written by AI Hive). `home` is an
+    account's own GROK_HOME (app/accounts.py), which no GROK_AUTH_PATH of
+    AI Hive's own environment may redirect."""
+    if home:
+        return Path(home) / "auth.json"
     configured = os.environ.get("GROK_AUTH_PATH", "").strip()
     if configured:
         return Path(configured).expanduser()
@@ -132,10 +136,10 @@ def _expired(entry: dict, now: float) -> bool:
     return expires is not None and expires <= now
 
 
-def _credentials() -> tuple[str, str, str, str]:
+def _credentials(home: str = "") -> tuple[str, str, str, str]:
     """Return token, user id, email and a safe error code. Never raises."""
     try:
-        auth = _read_json(auth_path())
+        auth = _read_json(auth_path(home))
     except (OSError, ValueError):
         return "", "", "", "no-auth"
     entries = [v for v in auth.values()
@@ -357,9 +361,9 @@ def _plan_name(settings: dict | None) -> str:
     return name.strip() if isinstance(name, str) else ""
 
 
-def fetch(timeout: float = 6.0) -> GrokUsage:
+def fetch(timeout: float = 6.0, home: str = "") -> GrokUsage:
     """Fetch the current Grok plan usage. Never raises."""
-    token, user_id, email, error = _credentials()
+    token, user_id, email, error = _credentials(home)
     now = time.time()
     if error:
         return GrokUsage(fetched_at=now, error=error)

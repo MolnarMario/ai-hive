@@ -66,10 +66,11 @@ class CodexUsage:
         return bool(self.limits) and not self.error
 
 
-def auth_path() -> Path:
-    """Codex CLI's local login file (never written by AI Hive)."""
+def auth_path(home: str = "") -> Path:
+    """Codex CLI's local login file (never written by AI Hive). `home` is an
+    account's own CODEX_HOME (app/accounts.py)."""
     import os
-    configured = os.environ.get("CODEX_HOME", "").strip()
+    configured = home or os.environ.get("CODEX_HOME", "").strip()
     return (Path(configured).expanduser() / "auth.json" if configured
             else Path.home() / ".codex" / "auth.json")
 
@@ -80,10 +81,10 @@ def _read_json(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _credentials() -> tuple[str, str, str]:
+def _credentials(home: str = "") -> tuple[str, str, str]:
     """Return access token, account id and a safe error code; never raise."""
     try:
-        auth = _read_json(auth_path())
+        auth = _read_json(auth_path(home))
     except (OSError, ValueError):
         return "", "", "no-auth"
     tokens = auth.get("tokens")
@@ -157,9 +158,9 @@ def parse_usage(payload: dict, now: float | None = None) -> CodexUsage:
                       plan=str(plan), error="" if primary or secondary else "no-limits")
 
 
-def fetch(timeout: float = 6.0) -> CodexUsage:
+def fetch(timeout: float = 6.0, home: str = "") -> CodexUsage:
     """Fetch the current ChatGPT/Codex usage windows. Never raises."""
-    token, account_id, error = _credentials()
+    token, account_id, error = _credentials(home)
     now = time.time()
     if error:
         return CodexUsage(fetched_at=now, error=error)

@@ -98,6 +98,12 @@ switching projects never pauses anything.
   Gemini, Codex, Grok and Muse, with the reset time. They turn red at 85%.
   Options > Compact usage pills shrinks each one to its percent, window
   and countdown, for a small screen.
+- **More than one account per AI.** Options > Accounts and integrations
+  shows which AI CLIs are installed and signed in, with each login's plan
+  and usage. Add a second Claude, Codex, Grok or Muse login (each lives in
+  its own folder, so nothing is logged out), pick it in New Agent, or move
+  running agents onto it when a limit runs low; each keeps its own
+  conversation. Gemini's agy keeps one Google login per Windows user.
 - **Auto-continue after a limit resets.** Agents cut off by a spent plan
   limit continue by themselves when the window reopens, and again at the
   next launch if the PC was off. A review stopped by a reviewer's usage

@@ -149,6 +149,11 @@ class AgentSpec:
     # from its tray or lane chip; [] = the workspace's list for its role.
     # Additive in the session file, read with a default (no version bump).
     reviewers: list = field(default_factory=list)
+    # which login of its provider this agent runs on (app/accounts.py): an
+    # account id, "" = the provider's main login. Set by New Agent and by
+    # Accounts and integrations' Move agents here. Additive in the session
+    # file, read with a default (no version bump).
+    account: str = ""
 
     def set_permission_mode(self, mode: str) -> bool:
         """Adopt `mode` as the startup permission mode and REBUILD the provider
@@ -317,6 +322,7 @@ class AgentSpec:
             "uid": self.uid,
             "lane": dict(self.lane),
             "reviewers": [dict(r) for r in self.reviewers],
+            "account": self.account,
         }
 
     @staticmethod
@@ -340,6 +346,8 @@ class AgentSpec:
         spec.uid = str(d.get("uid", "") or "") or spec.uid
         spec.lane = clean_lane(d.get("lane"))
         spec.reviewers = reviewers.clean(d.get("reviewers")) or []
+        account = d.get("account", "")
+        spec.account = account if isinstance(account, str) else ""
         # a file from before this key has only the live mode; keeping that
         # (build_spec's default) is what Restart did before it existed
         if "launch_permission_mode" in d:
@@ -455,6 +463,7 @@ def setup_template(spec: AgentSpec, lane: bool = False) -> dict:
         "args": list(spec.user_args),
         "pty": bool(spec.pty),
         "lane": bool(lane),
+        "account": spec.account,
     }
 
 
@@ -480,8 +489,11 @@ def spec_from_template(template, name: str, cwd: str) -> AgentSpec | None:
     if kind in (AgentKind.PYTHON_SCRIPT, AgentKind.CUSTOM) \
             and not text["program"]:
         return None
-    return build_spec(kind, name, cwd=cwd, args=args,
+    spec = build_spec(kind, name, cwd=cwd, args=args,
                       pty=bool(template.get("pty", False)), **text)
+    account = template.get("account", "")
+    spec.account = account if isinstance(account, str) else ""
+    return spec
 
 
 # ---------------------------------------------------------------- decode ---

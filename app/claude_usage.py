@@ -131,16 +131,19 @@ class Usage:
 
 # ------------------------------------------------------------------ paths ---
 
-def config_dir() -> Path:
-    """Claude's config directory — CLAUDE_CONFIG_DIR wins, else ~/.claude."""
+def config_dir(home: str = "") -> Path:
+    """Claude's config directory: `home` (an account's own folder,
+    app/accounts.py) wins, then CLAUDE_CONFIG_DIR, else ~/.claude."""
+    if home:
+        return Path(home)
     env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
     if env:
         return Path(env)
     return Path.home() / ".claude"
 
 
-def credentials_path() -> Path:
-    return config_dir() / ".credentials.json"
+def credentials_path(home: str = "") -> Path:
+    return config_dir(home) / ".credentials.json"
 
 
 def _read_json(path: Path) -> dict:
@@ -234,11 +237,11 @@ def weekly(usage: Usage | None) -> Limit | None:
 
 # ------------------------------------------------------------- reading ------
 
-def _token() -> tuple[str, str]:
+def _token(home: str = "") -> tuple[str, str]:
     """(access_token, error). Read fresh every call — never cached, never
     written back, never logged."""
     try:
-        creds = _read_json(credentials_path())
+        creds = _read_json(credentials_path(home))
     except (OSError, ValueError):
         return "", "no-auth"
     oauth = creds.get("claudeAiOauth")
@@ -255,17 +258,19 @@ def _token() -> tuple[str, str]:
     return str(token), ""
 
 
-def _plan() -> str:
+def _plan(home: str = "") -> str:
     try:
-        oauth = _read_json(credentials_path()).get("claudeAiOauth")
+        oauth = _read_json(credentials_path(home)).get("claudeAiOauth")
     except (OSError, ValueError):
         return ""
     return str(oauth.get("subscriptionType") or "") if isinstance(oauth, dict) else ""
 
 
-def fetch(timeout: float = 6.0) -> Usage:
-    """Live reading from `/api/oauth/usage`. Never raises."""
-    token, err = _token()
+def fetch(timeout: float = 6.0, config_dir: str = "") -> Usage:
+    """Live reading from `/api/oauth/usage`. Never raises. `config_dir`
+    reads an account's own login instead of the main one."""
+    home = config_dir
+    token, err = _token(home)
     if err:
         return Usage(fetched_at=time.time(), source="live", error=err)
     req = urllib.request.Request(USAGE_URL, headers={
@@ -287,7 +292,7 @@ def fetch(timeout: float = 6.0) -> Usage:
                      error=type(e).__name__.lower())
     limits = parse_utilization(payload if isinstance(payload, dict) else {})
     return Usage(limits=limits, fetched_at=time.time(), source="live",
-                 plan=_plan(), error="" if limits else "no-limits")
+                 plan=_plan(home), error="" if limits else "no-limits")
 
 
 # ----------------------------------------------------------- formatting -----

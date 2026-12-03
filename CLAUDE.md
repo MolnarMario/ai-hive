@@ -119,6 +119,14 @@ This file holds only the rules that protect user data or fail silently.
   in `docs/agents/terminal-rendering.md`; read it after a Claude Code
   update or a doubled-text report.
 - Nothing renames an agent except the user.
+- Accounts (`app/accounts.py`): each extra login is its own folder, moved
+  by one variable per CLI (`HOME_VAR`). Never run a logout, never sign in
+  over an existing login, never copy, write or delete a login file: Codex
+  revokes the old refresh token on its server, so an agent still running on
+  it fails its next refresh. An account folder links the main folder's
+  conversation folders (junctions), so it is never deleted (Forget keeps
+  it). Gemini's agy has one Credential Manager slot per Windows user and is
+  never switched.
 - A review a reviewer's usage limit stopped leaves a note beside the
   agent's reviewers file, and AI Hive types that agent's own
   `aihive-review --base <ref>` back in once the limit resets
