@@ -2557,6 +2557,25 @@ class TerminalAgent(QObject):
             return False    # its Enter might not go out in time: type nothing
         return self._write_task_to_pty(text, on_done, deadline)
 
+    def remote_control_command(self) -> str:
+        """What the card's Remote control button types, or "" when this
+        agent's CLI has no per-session remote control
+        (providers.REMOTE_CONTROL_COMMANDS)."""
+        if not self.is_pty:
+            return ""
+        return providers.remote_control_command(
+            self.spec.provider, self.spec.name, self.spec.program)
+
+    def start_remote_control(self) -> bool:
+        """Type the provider's remote-control command, on the user's click.
+        It goes through `nudge`, so it is refused rather than joined to a
+        task still waiting for its Enter, and Claude gets its Enter only
+        once it has drawn the text. The CLI shows the link (and, for
+        Claude, the QR code) in the card itself. Nothing is persisted: a
+        restarted agent starts without remote control, as the CLI would."""
+        command = self.remote_control_command()
+        return bool(command) and self.nudge(command)
+
     def submit_in_flight(self) -> bool:
         """A typed task or nudge is still waiting for its Enter. Typing
         another now would join it into one prompt."""

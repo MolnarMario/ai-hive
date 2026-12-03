@@ -98,6 +98,10 @@ switching projects never pauses anything.
   next launch if the PC was off.
 - **Scheduled messages.** Type a prompt and press Ctrl+Shift+Enter to send
   it in 20 minutes, or at 03:30. Chain agents while you sleep.
+- **Remote control.** `⇄` in a Claude or Gemini card's `⋯` hands that
+  conversation to your phone or browser (the CLI's own `/remote-control`):
+  carry on from the Claude app or claude.ai/code while the card keeps
+  running here.
 - **Keep the PC awake** while AI Hive is open, and **sleep inactive agents**
   to free memory. A sleeping agent wakes into the same conversation.
 
