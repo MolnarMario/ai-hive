@@ -384,6 +384,13 @@ def test_account_login_console():
     seen.clear()
     why = accounts.start_login(acc, "codex.exe", {}, popen=popen,
                                runner=runner)
+    key = (acc.provider, acc.id)
+    accounts._LOGIN_PROCS[key] = accounts._RESERVED
+    held = accounts.start_login(acc, "codex.exe", {}, popen=popen,
+                                runner=runner)
+    accounts._LOGIN_PROCS[key] = proc
+    check("login: refused while another dialog's check holds the account",
+          held and not seen)
     check("login: no second console while the first is open",
           why and not seen and accounts.login_open(acc))
     proc.running = False
@@ -596,12 +603,12 @@ def test_switch_agent_account_flow():
         agent.stop_would_lose = lambda: ""
         card = win._card_for_agent(agent.id)
         if card is not None:
-            real_text = card.input_box_has_text
-            card.input_box_has_text = lambda: True
+            real_draft = card.has_draft
+            card.has_draft = lambda: True
             check("switch: refused while a prompt is typed but not sent",
                   win._switch_agent_account(ws.id, agent, "") != ""
                   and not stops)
-            card.input_box_has_text = real_text
+            card.has_draft = real_draft
         agent.spec.resume = False
         before = time.time()
         why = win._switch_agent_account(ws.id, agent, "")
@@ -611,6 +618,21 @@ def test_switch_agent_account_flow():
         check("switch: it resumes its own conversation",
               agent.spec.resume is True)
         check("switch: nothing left waiting", not win._account_switching)
+        check("switch: the window lists the provider's agents",
+              any(a is agent for _w, a, _n in
+                  win._account_agents(agent.spec.provider)))
+        win.open_accounts()
+        dlg = win._accounts_dialog
+        check("switch: Accounts and integrations opens from the window",
+              dlg is not None and dlg.isVisible())
+        if dlg is not None:
+            deadline = time.monotonic() + 10
+            while ((dlg._status_job is not None or dlg._usage_job is not None)
+                   and time.monotonic() < deadline):
+                app.processEvents()
+                time.sleep(0.01)
+            dlg.close()
+            app.processEvents()
         check("switch: the old login's cut-off is not swept back on",
               win._account_switched_at.get(agent.spec.uid, 0) >= before)
     finally:

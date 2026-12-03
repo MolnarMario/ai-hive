@@ -9779,7 +9779,7 @@ class MainWindow(QMainWindow):
 
     def _account_agents(self, provider: str) -> list:
         """(ws_id, agent, workspace name) for every agent of `provider`."""
-        return [(ws.id, a, ws.name) for ws in self.manager.workspaces()
+        return [(ws.id, a, ws.name) for ws in self.manager.workspaces
                 for a in ws.agents if a.spec.provider == provider]
 
     @staticmethod
@@ -9824,8 +9824,10 @@ class MainWindow(QMainWindow):
             # the stop would lose what lives only in the child: a command
             # it runs, a sub-agent, a typed but unsent prompt (the sleep
             # path's checks, a plan limit's menu aside)
+            # has_draft, the sleep path's check: input_box_has_text reads
+            # Codex's empty-box placeholder as text
             card = self._card_for_agent(agent.id)
-            if card is not None and card.input_box_has_text():
+            if card is not None and card.has_draft():
                 return ("Send or clear what is typed in this agent's box "
                         "first.")
             hold = agent.stop_would_lose()

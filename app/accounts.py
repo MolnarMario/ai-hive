@@ -61,6 +61,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import uuid
 from dataclasses import dataclass
 
@@ -640,8 +641,11 @@ def login_env(account: Account, base_env: dict) -> dict:
 
 # (provider, account id) -> the sign-in console AI Hive opened, kept for
 # the whole run (not per dialog): a second console for the same account
-# would sign in over the first
+# would sign in over the first. `_RESERVED` while one is being checked and
+# opened (off the GUI thread, from any dialog), under `_LOGIN_LOCK`.
 _LOGIN_PROCS: dict = {}
+_RESERVED = object()
+_LOGIN_LOCK = threading.Lock()
 
 # what `codex login status` / `claude auth status` print when there is no
 # login (codex 0.172, claude 2.1.335)
@@ -653,6 +657,8 @@ def login_open(account: Account) -> bool:
     proc = _LOGIN_PROCS.get((account.provider, account.id))
     if proc is None:
         return False
+    if proc is _RESERVED:
+        return True
     try:
         running = proc.poll() is None
     except Exception:  # noqa: BLE001 - a dead handle is a closed console
@@ -716,16 +722,33 @@ def start_login(account: Account, program: str, base_env: dict,
         return "sign the main login in from the CLI itself"
     if not program:
         return "its CLI was not found"
-    if login_open(account):
-        return ("its sign-in window is still open: finish it there, or "
-                "close it to start another")
+    key = (account.provider, account.id)
+    with _LOGIN_LOCK:
+        if login_open(account):
+            return ("its sign-in window is still open: finish it there, or "
+                    "close it to start another")
+        _LOGIN_PROCS[key] = _RESERVED
+    proc = None
+    try:
+        why, proc = _start_login(account, program, base_env, popen, runner)
+    finally:
+        with _LOGIN_LOCK:
+            if proc is not None and hasattr(proc, "poll"):
+                _LOGIN_PROCS[key] = proc
+            else:
+                _LOGIN_PROCS.pop(key, None)
+    return why
+
+
+def _start_login(account, program, base_env, popen, runner):
+    """`start_login` past its reservation: ("" or why, console or None)."""
     if has_login(account):
-        return "it is signed in already"
+        return "it is signed in already", None
     cli = cli_signed_in(account, program, base_env, runner)
     if cli is True:
-        return "it is signed in already"
+        return "it is signed in already", None
     if cli is None and account.provider in ("claude", "openai"):
-        return "AI Hive could not tell whether it is signed in"
+        return "AI Hive could not tell whether it is signed in", None
     home = home_of(account)
     # a CLI installed but never run has no folder yet: the console starts
     # in the profile folder and the CLI makes its own
@@ -736,10 +759,8 @@ def start_login(account: Account, program: str, base_env: dict,
             env=login_env(account, base_env), cwd=cwd,
             creationflags=CREATE_NEW_CONSOLE if os.name == "nt" else 0)
     except OSError as exc:
-        return f"it could not start ({exc})"
-    if proc is not None and hasattr(proc, "poll"):
-        _LOGIN_PROCS[(account.provider, account.id)] = proc
-    return ""
+        return f"it could not start ({exc})", None
+    return "", proc
 
 
 # ------------------------------------------------------------------ usage ---
