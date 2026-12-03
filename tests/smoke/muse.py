@@ -274,8 +274,13 @@ def test_muse_file_holders_reads_real_handles():
     """file_holders asks the Windows Restart Manager who has a file open:
     this process while it holds the file, nobody once it lets go, and
     "can't tell" for a file that is not there."""
+    import sys
     from app import file_holders
 
+    if sys.platform != "win32":
+        check("muse-holders: off Windows nothing can be told",
+              not file_holders.available())
+        return
     folder = tempfile.mkdtemp(prefix="muse-holders-", dir=SCRATCH_CWD)
     path = os.path.join(folder, ".session.lock")
     check("muse-holders: the Restart Manager is there on Windows",
@@ -328,7 +333,8 @@ def test_muse_folder_mates_never_swap_sessions():
     a._session_started, b._session_started = t0, t0 + 0.05
 
     holders = {}
-    real = file_holders.holder_pids
+    real, real_available = file_holders.holder_pids, file_holders.available
+    file_holders.available = lambda: True
     file_holders.holder_pids = lambda path: (
         (set(holders[path]) if holders[path] is not None else None)
         if path in holders else
@@ -463,6 +469,7 @@ def test_muse_folder_mates_never_swap_sessions():
             card.worker._set_state(WorkerState.DEAD)
     finally:
         file_holders.holder_pids = real
+        file_holders.available = real_available
         _forget_muse_caches()
 
 
