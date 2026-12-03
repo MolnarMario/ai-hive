@@ -3287,13 +3287,18 @@ def test_review_limit_note_from_the_runner():
               "reason waiting won't fix",
               reviewers.main(["--base", "origin/main"]) == 1
               and not os.path.exists(note))
-        outputs.update(openai=(1, "a finding: the code says 'You've hit "
-                                  "your usage limit' wrongly"),
+        outputs.update(openai=(1, "+    check(\"You've hit your usage "
+                                  "limit\")\n crash"),
                        claude=claude_limit)
+        check("review limit: limit words quoted from the diff are not a "
+              "limit", reviewers.main(["--base", "origin/main"]) == 1
+              and not os.path.exists(note))
+        outputs.update(openai=codex_limit, claude=claude_limit)
         reviewers.main(["--base", "origin/main"])
         data = _json.loads(Path(note).read_text(encoding="utf-8"))
-        check("review limit: both reviewers limited -> both in the note",
-              len(data["reviewers"]) == 2, data)
+        check("review limit: both reviewers limited -> both in the note, "
+              "with when they started", len(data["reviewers"]) == 2
+              and data["started"] <= data["at"], data)
         outputs.update(openai=(1, "crash"), claude=(0, "NO FINDINGS"))
         reviewers.main(["--base", "origin/main"])
         check("review limit: a run that is not a limit clears an older note",
@@ -3327,8 +3332,12 @@ def test_review_limit_reset_times():
           hm(rl.codex_reset_at("You've hit your usage limit. Try again at "
                                "3:42 PM.", at)) == "12-03 15:42")
     check("review limit: a review that ran past the clock does not roll it "
-          "to tomorrow",
-          hm(rl.codex_reset_at("Try again at 1:05 PM.", at)) == "12-03 13:05")
+          "to tomorrow", hm(rl.codex_reset_at("Try again at 1:05 PM.",
+                                              at - 3600, at)) == "12-03 13:05")
+    night = _time.mktime((2026, 12, 3, 1, 0, 0, 0, 0, -1))
+    check("review limit: a bare clock late the same day stays that day",
+          hm(rl.codex_reset_at("Try again at 11:30 PM.", night))
+          == "12-03 23:30")
     real = ("ERROR: You’ve hit your usage limit. Upgrade to Pro "
             "(https://chatgpt.com/explore/pro), visit https://chatgpt.com/"
             "settings/usage to purchase more credits or try again at "
@@ -3352,7 +3361,7 @@ def test_review_limit_reset_times():
     check("review limit: Claude banner clock that passed during the review "
           "stays today",
           hm(rl.claude_reset_at("You've hit your session limit \xb7 resets "
-                                "1pm", at)) == "12-03 13:00")
+                                "1pm", at - 3600)) == "12-03 13:00")
     note = rl.Note(base="origin/main", at=at, limited=(
         {"provider": "openai", "label": "Codex", "text": "Try again later."},))
     check("review limit: no stated time and no reading waits UNKNOWN_WAIT_S",
@@ -3375,6 +3384,12 @@ def test_review_limit_reset_times():
                    '[{"provider": "openai", "text": ""}]}', encoding="utf-8")
     check("review limit: a note whose base is not a plain ref is ignored",
           rl.read_note(str(bad)) is None)
+    for junk in ('{"base": "origin/main", "at": %d, "reviewers": 12}' % at,
+                 '{"base": "origin/main", "at": 1e300, "reviewers": '
+                 '[{"provider": "openai", "text": ""}]}'):
+        bad.write_text(junk, encoding="utf-8")
+        check("review limit: a malformed note is ignored, not raised",
+              rl.read_note(str(bad)) is None, junk)
     shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -3476,13 +3491,20 @@ def test_review_restarts_after_reviewer_limit_resets():
               "MAX_TRIES nudges",
               typed().count(want) == rl.MAX_TRIES - 1, typed())
         writes.clear()
-        note(now, "Try again in 5 minutes.")         # a new stop
-        win._check_review_limits(now + 700)
-        pump(900)
-        check("review restart: a new stop is a new episode with its own "
-              "tries", want in typed())
+        last = now + rl.MAX_TRIES * (rl.RETRY_S + 1)
+        note(now, "Try again in 5 minutes.")         # the retry hit it again
+        win._check_review_limits(last + rl.RETRY_S + 1)
+        check("review restart: a retry that meets the limit again does not "
+              "start a fresh count", typed() == "")
         note_file.unlink()
-        win._check_review_limits(now + 800)
+        win._check_review_limits(last + 3 * rl.RETRY_S)
+        note(last + 3 * rl.RETRY_S, "Try again in 5 minutes.")
+        win._check_review_limits(last + 3 * rl.RETRY_S + 700)
+        pump(900)
+        check("review restart: once a note has been gone a while, a new "
+              "stop gets its tries again", want in typed())
+        note_file.unlink()
+        win._check_review_limits(last + 6 * rl.RETRY_S)
         check("review restart: a removed note forgets the agent",
               a.id not in win._review_retry)
     finally:

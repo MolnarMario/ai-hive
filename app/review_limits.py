@@ -45,14 +45,14 @@ GRACE_S = 120
 # Nothing said when the limit resets: try after this long. A spent retry is
 # cheap (the runner prints the limit again and leaves a fresh note).
 UNKNOWN_WAIT_S = 3600
-# A nudge whose note is still there this long after (the agent did not run
-# the review, or its run could not remove the note) is typed again...
+# Tries are at least this far apart (the agent did not run the review, or
+# the retry met a limit still spent and left a new note)...
 RETRY_S = 15 * 60
-# ...at most this many times per note, so an agent that will not act is not
-# told the same thing every quarter hour forever.
+# ...and at most this many per agent until a review gets past the limit, so
+# an agent is not told the same thing every quarter hour forever.
 MAX_TRIES = 3
-# how far before the stop a bare Claude clock is read from (claude_reset_at)
-CLAUDE_CLOCK_BACK_S = 2 * 3600
+# a note's times must be plain epochs: anything else is not the runner's
+_EPOCH_MIN, _EPOCH_MAX = 1e9, 1e11
 
 # Codex's "try again at ..." / "try again in ...", lowercased and despaced
 # only where it has to be: the CLI prints plain text, no cursor jumps.
@@ -78,6 +78,7 @@ class Note:
     base: str           # the ref the review ran against
     at: float           # when the review stopped
     limited: tuple      # ({provider, model, effort, label, text}, ...)
+    started: float = 0.0    # when the reviewers started (0: unknown, use at)
 
     def labels(self) -> str:
         return ", ".join(r["label"] for r in self.limited)
@@ -102,10 +103,18 @@ def read_note(path: str) -> Note | None:
     if (not isinstance(base, str) or not reviewers._BASE.fullmatch(base)
             or ".." in base):
         return None
-    if not isinstance(at, (int, float)) or isinstance(at, bool) or at <= 0:
+    started = data.get("started", at)
+
+    def epoch(v):
+        return (isinstance(v, (int, float)) and not isinstance(v, bool)
+                and _EPOCH_MIN < v < _EPOCH_MAX)
+    if not epoch(at) or not epoch(started) or started > at:
+        return None
+    items = data.get("reviewers")
+    if not isinstance(items, list):
         return None
     limited = []
-    for item in data.get("reviewers") or ():
+    for item in items:
         if not isinstance(item, dict):
             continue
         provider = item.get("provider")
@@ -118,12 +127,15 @@ def read_note(path: str) -> Note | None:
                         "text": text[-reviewers.LIMIT_TEXT_CHARS:]})
     if not limited:
         return None
-    return Note(base=base, at=float(at), limited=tuple(limited))
+    return Note(base=base, at=float(at), limited=tuple(limited),
+                started=float(started))
 
 
-def codex_reset_at(text: str, written_at: float) -> float | None:
-    """When Codex said its limit lifts, read against `written_at` (the
-    moment the review stopped, which is when "3:42 PM" meant today)."""
+def codex_reset_at(text: str, started: float,
+                   ended: float | None = None) -> float | None:
+    """When Codex said its limit lifts. The error was printed between
+    `started` and `ended` (the review's start and stop)."""
+    ended = started if ended is None else ended
     found = None
     for m in _TRY_AT_RE.finditer(text or ""):
         found = m                       # the last one is the final error
@@ -144,24 +156,17 @@ def codex_reset_at(text: str, written_at: float) -> float | None:
             except (OverflowError, ValueError):
                 return None
         # No date: Codex prints one whenever the reset is on another day
-        # than the error, so the bare clock is on the error's day. That is
-        # the stop's day, even when the review ran past the stated minute
-        # (rolling to tomorrow would lose a day; a time in the past only
-        # means a retry now, which is cheap). A review that ran across
-        # midnight is the one case where the stop's day is the next one.
-        # And a clock hours before the stop can only be tomorrow's, should
-        # a CLI ever leave the date off one (no review runs that long).
-        day = datetime.datetime.fromtimestamp(written_at).date()
+        # than the error, so the bare clock is on the error's day, which is
+        # the day the review started (it stops on the next only across
+        # midnight). A clock hours before the start can only be tomorrow's,
+        # should a CLI ever leave the date off one.
+        day = datetime.datetime.fromtimestamp(started).date()
         try:
             got = limit_banner.wall_epoch(day.year, day.month, day.day,
                                           hour, minute)
         except (OverflowError, ValueError):
             return None
-        if got - written_at > 18 * 3600:
-            return got - 86400
-        if written_at - got > 6 * 3600:
-            return got + 86400
-        return got
+        return got + 86400 if started - got > 6 * 3600 else got
     found = None
     for m in _TRY_IN_RE.finditer(text or ""):
         found = m
@@ -171,33 +176,34 @@ def codex_reset_at(text: str, written_at: float) -> float | None:
             unit = unit.lower()
             total += int(n) * _UNIT_S.get(unit, _UNIT_S.get(unit.rstrip("s"), 0))
         if total > 0:
-            return written_at + total
+            return ended + total        # late is safe, early is a wasted try
     return None
 
 
-def claude_reset_at(text: str, written_at: float) -> float | None:
+def claude_reset_at(text: str, started: float) -> float | None:
     """When `claude -p` said its limit lifts. A bare clock ("resets 5pm")
-    is the next one after CLAUDE_CLOCK_BACK_S before the stop, not after
-    it: the limit is hit as the review starts, the note is written when it
-    ends, and a clock that passed in between must not roll to tomorrow.
-    Claude prints a date for any reset more than a day out."""
+    is the next one after the review started, when the banner was
+    printed: read after the stop, a clock that passed while the review ran
+    would roll to tomorrow. Claude prints a date for any reset more than a
+    day out."""
     m = None
     for m in _EPOCH_RE.finditer(text or ""):
         pass
     if m is not None:
         epoch = float(m.group(1))
         return epoch / 1000.0 if epoch > 10_000_000_000 else epoch
-    anchor = written_at - CLAUDE_CLOCK_BACK_S
+    anchor = started - 60
     if limit_banner.banner_line(text or ""):
         return limit_banner.banner_reset_at(text, anchor)
     return limit_banner.parse_reset_clock(text or "", anchor) \
         if re.search(r"\bresets\b", text or "", re.I) else None
 
 
-def reviewer_reset_at(item: dict, written_at: float) -> float | None:
+def reviewer_reset_at(item: dict, note: "Note") -> float | None:
+    started = note.started or note.at
     if item["provider"] == "openai":
-        return codex_reset_at(item["text"], written_at)
-    return claude_reset_at(item["text"], written_at)
+        return codex_reset_at(item["text"], started, note.at)
+    return claude_reset_at(item["text"], started)
 
 
 def due_at(note: Note, spent_until: dict | None = None) -> tuple:
@@ -210,7 +216,7 @@ def due_at(note: Note, spent_until: dict | None = None) -> tuple:
     spent_until = spent_until or {}
     latest, how = 0.0, "stated"
     for item in note.limited:
-        stated = reviewer_reset_at(item, note.at)
+        stated = reviewer_reset_at(item, note)
         reading = spent_until.get(item["provider"])
         known = [t for t in (stated, reading) if t]
         if known:

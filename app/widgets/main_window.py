@@ -5201,10 +5201,14 @@ class MainWindow(QMainWindow):
         Gated by Resume on limit reset, like the plan-limit auto-continue:
         it is the same promise, that a limit does not leave the work
         parked. An agent asleep to free memory is woken for it, one per
-        tick, as a scheduled message wakes one. A nudge the agent did not
-        act on (its note still there) is retried RETRY_S later, at most
-        MAX_TRIES times per note. A review the user reran by hand, or the
-        retry itself, removes the note when it starts."""
+        tick, as a scheduled message wakes one. Tries are spaced RETRY_S
+        apart and capped at MAX_TRIES per agent, across notes: a retry
+        into a limit that is still spent leaves a fresh note that may read
+        as due at once, and without the cap that would type the command
+        every minute. The count starts over once a tick finds no note (a
+        review ran to the end, or failed for another reason). A review
+        the user reran by hand, or the retry itself, removes the note when
+        it starts. A try counts once its Enter is in."""
         if not self._auto_continue:
             return
         spent = None
@@ -5219,9 +5223,11 @@ class MainWindow(QMainWindow):
                 continue
             live.add(agent.id)
             rec = self._review_retry.get(agent.id)
-            if rec is None or rec["at"] != note.at:
-                rec = {"at": note.at, "tries": 0, "last": 0.0}
+            if rec is None:
+                rec = {"at": 0.0, "tries": 0, "last": 0.0}
                 self._review_retry[agent.id] = rec
+            if rec["at"] != note.at:
+                rec["at"] = note.at
                 if spent is None:
                     spent = self._review_spent_until()
                 due, how = review_limits.due_at(note, spent)
@@ -5245,25 +5251,45 @@ class MainWindow(QMainWindow):
                 continue
             if agent.is_busy() or self._schedule_hold(agent):
                 continue    # no try spent: the next tick looks again
-            if not agent.nudge(review_limits.nudge_text(note.base)):
-                continue
+            # counted as it is typed, so no tick types it twice, and given
+            # back if its Enter never went in
             rec["tries"] += 1
             rec["last"] = now
-            self._limit_audit(f"REVIEW-NUDGE agent={agent.spec.name} "
-                              f"try={rec['tries']} base={note.base}")
-            if rec["tries"] >= review_limits.MAX_TRIES:
-                self._limit_audit(f"REVIEW-GAVE-UP agent={agent.spec.name} "
-                                  f"(its note is still there after "
-                                  f"{rec['tries']} tries)")
-            agent.notice("[reviewer limit reset; review restarted]")
-            ws = self.manager.workspace_of(agent.id)
-            if ws is not None and ws.board is not None:
-                ws.board.append_activity(
-                    "AI Hive",
-                    f"restarted {agent.spec.name}'s review after its "
-                    f"reviewer's usage limit reset")
-        for gone in [k for k in self._review_retry if k not in live]:
+            if not agent.nudge(review_limits.nudge_text(note.base),
+                               lambda ok, a=agent, r=rec, b=note.base:
+                               self._review_nudge_done(a, r, b, ok)):
+                rec["tries"] -= 1
+                rec["last"] = 0.0
+        # Forget an agent only once its note has been gone a while: the
+        # retry's own run removes the note as it starts, and a limit still
+        # spent writes a new one minutes later, which must not get a fresh
+        # count (see the docstring).
+        for gone in [k for k, r in self._review_retry.items()
+                     if k not in live
+                     and now - r["last"] > 2 * review_limits.RETRY_S]:
             del self._review_retry[gone]
+
+    def _review_nudge_done(self, agent, rec: dict, base: str,
+                           ok: bool) -> None:
+        """The review command's Enter went in (`ok`) or was dropped."""
+        if not ok:
+            rec["tries"] = max(0, rec["tries"] - 1)
+            rec["last"] = 0.0
+            self._limit_audit(f"REVIEW-NUDGE-DROPPED agent={agent.spec.name}")
+            return
+        self._limit_audit(f"REVIEW-NUDGE agent={agent.spec.name} "
+                          f"try={rec['tries']} base={base}")
+        if rec["tries"] >= review_limits.MAX_TRIES:
+            self._limit_audit(f"REVIEW-LAST-TRY agent={agent.spec.name} "
+                              f"(no more after {rec['tries']} tries until "
+                              f"a review gets past the limit)")
+        agent.notice("[reviewer limit reset; asked to run the review again]")
+        ws = self.manager.workspace_of(agent.id)
+        if ws is not None and ws.board is not None:
+            ws.board.append_activity(
+                "AI Hive",
+                f"asked {agent.spec.name} to run its review again after its "
+                f"reviewer's usage limit reset")
 
     def _account_verdict(self, agent, at: float, usage, now: float) -> bool:
         """Whether a Claude agent whose own reset time `at` has passed may be
