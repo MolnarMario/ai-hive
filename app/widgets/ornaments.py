@@ -794,7 +794,7 @@ class UsagePillBadge(QWidget):
     _C_PAD_R = 8        # compact right padding
     _C_GAP = 5          # compact ring -> text gap
     _C_NUM_PX = 8       # the number inside the ring
-    _C_DIM_TEXT_ALPHA = 120  # compact text while loading or stale
+    _C_DIM_TEXT_ALPHA = 120  # compact ring when stale, text while loading
 
     # At or above this the pill turns red whatever the provider: "wrap up",
     # because being cut off mid-task is the thing we're avoiding. Below it a
@@ -1318,8 +1318,12 @@ class UsagePillBadge(QWidget):
         ink = QColor(color)
         ring_ink = QColor(ring_color)
         if self._compact and dim:
-            ink.setAlpha(self._C_DIM_TEXT_ALPHA)
+            # stale fades the ring alone: the numbers it still shows must
+            # stay readable (a faded ink drops to ~2:1 on the light themes).
+            # Loading and can't-read have no number, so their text fades too.
             ring_ink.setAlpha(self._C_DIM_TEXT_ALPHA)
+            if self._limit is None:
+                ink.setAlpha(self._C_DIM_TEXT_ALPHA)
         # percent ring: faint full track + a filled sweep from 12 o'clock
         top = (self.height() - ring_d) / 2.0
         ring = QRectF(pad_l, top, ring_d, ring_d)
