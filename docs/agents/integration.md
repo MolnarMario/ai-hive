@@ -10,8 +10,14 @@ The user decides when there is enough finished work for a pull request and
 asks the integrator to ship it, in their own words or with Ship finished
 lanes in the integrator's lane chip menu. That item types one request into
 the integrator naming the flagged lanes, and only on the user's click. The
-integrator starts only then, never on its own and never because a lane got
-flagged, and does everything else in its own lane by the checklist below.
+user can also give that ask ahead of time with Auto-ship in the same menu
+(`app/auto_ship.py`): once every lane with work in it, or just the lanes
+they picked, is flagged and stays so for a minute, AI Hive types the same
+request, saying it comes from auto-ship. The integrator starts only on one
+of those asks, never on its own and never because a lane got flagged, and
+does everything else in its own lane by the checklist below. An auto-ship
+request may come while the user is away: follow the checklist through to
+the merge the same way, and stop and tell the user only where it says so.
 
 Lanes never bump the version or touch the CHANGELOG or the README check
 count. The integrator does, once per pull request.

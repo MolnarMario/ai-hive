@@ -96,14 +96,18 @@ This file holds only the rules that protect user data or fail silently.
   `coordination.codex_lane_text` stays one line, and a `.cmd`/`.bat` shim
   launch drops every `CMD_UNSAFE` character, since cmd.exe parses it.
   AI Hive only shows the flag on the lane chip and logs it
-  (`MainWindow._log_done_lanes`). A flag never types into the integrator.
-  The user decides when there is enough to ship and asks the integrator,
-  by hand or with the integrator chip's Ship finished lanes
-  (`MainWindow._ship_lanes`), the only path that types into it, and only
-  on the user's click. A note on every flag had the integrator shipping
-  work the moment it landed. Only
-  the user picks the integrator, and no bridge op may pick one, merge or
-  start an integration. The integrator, and no other agent, merges, and
+  (`MainWindow._log_done_lanes`). A flag on its own never types into the
+  integrator. The user decides when there is enough to ship and asks the
+  integrator, by hand or with the integrator chip's Ship finished lanes
+  (`MainWindow._ship_lanes`), or ahead of time with its Auto-ship
+  (`app/auto_ship.py`, `MainWindow._check_auto_ship`): off by default,
+  only the user's dialog turns it on, it goes off with the integrator
+  role, it waits `SETTLE_S` plus a fresh lane read, never clears a draft
+  in the integrator's box and asks once per flagged commit (`sent`, kept
+  in the session). Those two are the only paths that type into it. A note
+  on every flag had the integrator shipping work the moment it landed.
+  Only the user picks the integrator, and no bridge op may pick one, turn
+  on auto-ship, merge or start an integration. The integrator, and no other agent, merges, and
   only its own PR after a clean review from each of its reviewers and a
   passing full suite on the PR head, with `--merge --match-head-commit`
   (never a squash: lanes clear their flag and fast-forward by ancestry).

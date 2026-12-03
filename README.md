@@ -84,7 +84,10 @@ switching projects never pauses anything.
   review, with no restart. When you decide there is
   enough to ship, one click asks the integrator agent to merge the finished
   lanes into one branch, run the tests, get a review, fix what it finds and
-  merge a single pull request. Nothing ships until you click.
+  merge a single pull request. Nothing ships until you click, or until
+  you turn on **Auto-ship** on the integrator's chip: hand out tasks, walk
+  away, and the integrator ships once every lane is done, or once just
+  the lanes you picked are, after a minute's wait and a second look.
 - **Agent/File Map.** A diagram of which agent read or edited which file.
 
 ### Keep working while you're away
