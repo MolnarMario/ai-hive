@@ -585,7 +585,8 @@ class WorkspaceManager(QObject):
             # creation failed: an integrator without a lane can't branch
             ws.integrator_uid = ""
             ws.auto_ship = auto_ship.disarmed(ws.auto_ship)
-        elif agent.spec.uid in ws.auto_ship["uids"]:
+        elif (not ws.auto_ship["all"]
+              and agent.spec.uid in ws.auto_ship["uids"]):
             # a picked lane that never came to be: shipping the other picks
             # without it is not what the user asked for, so it goes off
             ws.auto_ship = auto_ship.clean(

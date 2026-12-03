@@ -745,10 +745,11 @@ def main() -> int:
         # opt in to the plan-usage readout here, not in the factory: the smoke
         # suite shares create_main_window and must never hit the network
         window.start_usage_polling()
-        # ...and to Muse's own hourly self-update, which its launcher does
-        # and the muse-bin a card launches directly does not. Under the
-        # same Options switch as the gate above, and never in the suite: it
-        # updates a real CLI.
+        # ...and to Muse's own self-update, which its launcher does on every
+        # `muse` (at most hourly) and the muse-bin a card launches directly
+        # does not. Once per AI Hive launch, like the CLI gate above and
+        # under the same Options switch, and never in the suite: it updates
+        # a real CLI.
         if ui.get("auto_update", False):
             try:
                 from app import providers as _providers

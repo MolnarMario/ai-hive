@@ -2500,6 +2500,16 @@ def test_usage_pills_compact():
     check("usage-compact: a pill with no window names its provider",
           gpt._text == "GPT" and grok._text == "Grok …",
           (gpt._text, grok._text))
+    from app import muse_usage as mu
+    from app.widgets.muse_usage_badge import MuseUsageBadge
+    muse = MuseUsageBadge()
+    muse.set_compact(True)
+    muse.set_usage(mu.MuseUsage(limit=mu.MuseLimit(
+        percent=8.0, resets_at=now + 80 * 60, kind="window"), fetched_at=now))
+    check("usage-compact: Muse's rolling window, which has no length "
+          "label, still names its provider",
+          muse._text.startswith("Muse 1h") and muse._c_num == "8",
+          muse._text)
     gpt.set_usage(xu.CodexUsage(limit=xu.CodexLimit(51.0, now + 86 * 60,
                                                     5 * 3600),
                                 fetched_at=now))

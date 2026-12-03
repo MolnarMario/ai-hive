@@ -345,8 +345,16 @@ def test_muse_usage_pill():
               "7d Muse 2% used, resets in 3d"))
     empty = mu.parse_usage({"schemaVersion": 1, "allowance": None,
                             "reason": "server_sent_no_usage"}, now)
-    check("muse usage: no allowance yet is no number, with muse's reason",
-          not empty.limits and empty.error == "server_sent_no_usage")
+    check("muse usage: nothing used yet in a new window reads as 0%, "
+          "not a failed read",
+          empty.ok and empty.limit.percent == 0.0
+          and empty.limit.resets_at is None
+          and empty.secondary_limit is None, empty)
+    other = mu.parse_usage({"schemaVersion": 1, "allowance": None,
+                            "reason": "not_entitled"}, now)
+    check("muse usage: any other missing allowance is no number, with "
+          "muse's reason",
+          not other.limits and other.error == "not_entitled")
     check("muse usage: a junk payload is no number",
           not mu.parse_usage([], now).limits
           and not mu.parse_usage({"allowance": {"window": {

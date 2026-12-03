@@ -76,6 +76,12 @@ def disarmed(cfg) -> dict:
     return clean({**clean(cfg), "on": False, "uids": []})
 
 
+def scope_of(cfg) -> tuple:
+    """What the user set, without the `sent` bookkeeping: (on, all, uids)."""
+    cfg = clean(cfg)
+    return (cfg["on"], cfg["all"], tuple(cfg["uids"]))
+
+
 def is_on(cfg) -> bool:
     return bool(isinstance(cfg, dict) and cfg.get("on"))
 

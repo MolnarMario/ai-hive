@@ -7279,7 +7279,8 @@ class MainWindow(QMainWindow):
 
     # Lane awareness (spec Phase 2). LaneService polls; these put what it saw
     # on the cards, the Activity panel, the roster and the event log, and run
-    # the chip's actions. All transient: nothing here reaches a save.
+    # the chip's actions. Transient, except auto-ship's `sent` record
+    # (_check_auto_ship), which goes through set_auto_ship and saves.
 
     def _on_lanes_changed(self, ws_id: str, views: dict) -> None:
         self.manager.set_lane_views(ws_id, views)
@@ -7802,6 +7803,15 @@ class MainWindow(QMainWindow):
                 uid, f"You changed auto-ship while {name} woke up, so it "
                      f"was not asked to ship.")
             return
+        if ("auto_cfg" in entry and auto_ship.scope_of(ws.auto_ship)
+                != entry["auto_cfg"]):
+            # the setting moved without the dialog: the integrator role
+            # changed meanwhile (set_integrator disarms it). Drop the ask
+            # and never put the old setting back over the disarm
+            self._end_ship_wake(
+                uid, f"Auto-ship was turned off while {name} woke up, so it "
+                     f"was not asked to ship.")
+            return
         if agent.spec.session_id != entry["sid"]:
             self._end_ship_wake(
                 uid, f"{name} could not resume its conversation and started "
@@ -8035,6 +8045,11 @@ class MainWindow(QMainWindow):
         if not why and integrator.turn_pending():
             # a long tool call goes quiet with the box drawn empty
             why = "the integrator's turn is still open"
+        if not why and integrator.is_asleep() and integrator.is_running():
+            # its sleep is still stopping the child: a wake now fails
+            # (_wake_agent), and the ask, already recorded as sent, would
+            # never be made again
+            why = "the integrator is still going to sleep"
         if (not why and not integrator.is_asleep()
                 and (card is None or not card.prompt_box_free())):
             # Ship finished lanes clears a leftover draft on the user's
@@ -8090,6 +8105,7 @@ class MainWindow(QMainWindow):
                 entry["auto_sent"] = sent_before
                 entry["auto_all"] = cfg["all"]
                 entry["auto_uids"] = list(plan_uids)
+                entry["auto_cfg"] = auto_ship.scope_of(ws.auto_ship)
         else:
             self._send_ship(integrator, done, only)
 
@@ -8150,7 +8166,10 @@ class MainWindow(QMainWindow):
         uids = [u for uids_, _n, _s in rows if picked & set(uids_)
                 for u in uids_]
         cfg = {"on": got.get("on"), "all": got.get("all"),
-               "uids": uids, "sent": list(ws.auto_ship["sent"])}
+               # every-lane mode keeps no picks: a stale one would still
+               # turn it off when its lane fails (clear_agent_lane)
+               "uids": [] if got.get("all") else uids,
+               "sent": list(ws.auto_ship["sent"])}
         self._auto_ship_pending.pop(ws_id, None)
         # an auto-ship still waiting for a woken integrator was given under
         # the old setting: it goes unsent

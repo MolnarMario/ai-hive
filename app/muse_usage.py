@@ -17,7 +17,8 @@ THE SHAPE (verified, muse 1.4.25)::
      "reason": null, "hint": null}
 
 ``allowance`` is null with a ``reason`` (e.g. ``server_sent_no_usage``)
-before the account has used anything in a new window. ``window`` is the short
+before the account has used anything in a new window. That one reads as 0%
+of the rolling window with no reset time, since nothing has been used. ``window`` is the short
 rolling window; muse does not say how long it is, so the pill gives it no
 length label. ``weekly`` is the 7-day one.
 """
@@ -100,6 +101,10 @@ def _parse_window(window, kind: str) -> MuseLimit | None:
     return MuseLimit(percent=percent, resets_at=resets_at, kind=kind)
 
 
+# muse's `reason` when the account has used nothing yet in the new window
+NO_USAGE_YET = "server_sent_no_usage"
+
+
 def parse_usage(payload, now: float | None = None) -> MuseUsage:
     """Read the tier and both windows from `muse usage --json`."""
     now = time.time() if now is None else now
@@ -108,6 +113,12 @@ def parse_usage(payload, now: float | None = None) -> MuseUsage:
     allowance = payload.get("allowance")
     if not isinstance(allowance, dict):
         reason = payload.get("reason")
+        if reason == NO_USAGE_YET:
+            # a healthy account that has used nothing in this window: a
+            # number (0%), not a failed read the pill would call unreadable
+            return MuseUsage(limit=MuseLimit(percent=0.0, resets_at=None,
+                                             kind="window"),
+                             fetched_at=now)
         return MuseUsage(fetched_at=now, error=(
             str(reason) if isinstance(reason, str) and reason
             else "no-limits"))

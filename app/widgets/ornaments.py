@@ -1073,7 +1073,7 @@ class UsagePillBadge(QWidget):
 
     # the provider's name, for a compact pill that has no window to name
     _COMPACT_NAMES = {"claude": "Claude", "gemini": "Gemini", "codex": "GPT",
-                      "grok": "Grok"}
+                      "grok": "Grok", "muse": "Muse"}
 
     def _compact_label(self) -> str:
         """The window this pill tracks, as short as it goes: "5h", "7d",

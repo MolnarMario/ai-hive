@@ -6297,6 +6297,47 @@ def test_auto_ship_from_integrator_chip():
         check("auto-ship: ...and puts the setting back, unsent",
               ws.auto_ship["on"] and ws.auto_ship["uids"] == [a.spec.uid]
               and ws.auto_ship["sent"] == [], ws.auto_ship)
+        # the integrator role toggled while it woke (which disarms auto-ship
+        # without the dialog): the wake never puts the old setting back
+        win._ship_waking[i.spec.uid] = {
+            "ws_id": ws.id, "agent": i, "sid": i.spec.session_id,
+            "done": [], "only": frozenset({a.spec.uid}),
+            "woke_at": time.time(), "deadline": time.monotonic() + 60,
+            "timer": _QTimer(win),
+            "auto_gen": win._auto_ship_gen.get(ws.id, 0),
+            "auto_sig": ((auto_ship.lane_key(a.spec.lane["root"]),
+                          "3" * 40),),
+            "auto_sent": [], "auto_all": False, "auto_uids": [a.spec.uid],
+            "auto_cfg": auto_ship.scope_of(ws.auto_ship)}
+        win.manager.set_integrator(ws.id, "")
+        win.manager.set_integrator(ws.id, i.id)
+        a_busy[0] = True
+        win._ship_wake_tick(i.spec.uid)
+        a_busy[0] = False
+        check("auto-ship: a role change while the integrator woke drops the "
+              "request and leaves auto-ship off",
+              i.spec.uid not in win._ship_waking
+              and not auto_ship.is_on(ws.auto_ship)
+              and told and "turned off" in told[-1], (ws.auto_ship, told[-1:]))
+        told.clear()
+        # an asleep integrator whose child is still stopping can't be woken
+        # yet: auto-ship waits, rather than record an ask it can't make
+        answer[0] = {"on": True, "all": True, "uids": []}
+        menu_item(i, "Auto-ship").trigger()
+        sent_now = list(ws.auto_ship["sent"])
+        sent_count = len(delivered)
+        i.is_asleep = lambda: True
+        win.lane_service.poke = lambda: None
+        win._on_lanes_changed(ws.id, views(da="5" * 40, db="6" * 40))
+        wait_out()
+        win._on_lanes_changed(ws.id, views(da="5" * 40, db="6" * 40))
+        check("auto-ship: an integrator still going to sleep is waited for",
+              len(delivered) == sent_count and told == []
+              and ws.auto_ship["sent"] == sent_now
+              and any("going to sleep" in ln for ln in audit), audit[-1:])
+        del i.is_asleep
+        win.lane_service.poke = real_poke
+        win._auto_ship_pending.pop(ws.id, None)
 
         # persisted with the workspace, restored only with its integrator
         answer[0] = {"on": True, "all": False, "uids": [a.spec.uid]}
@@ -6317,6 +6358,18 @@ def test_auto_ship_from_integrator_chip():
         win.manager.clear_agent_lane(ws.id, b.id)
         check("auto-ship: a picked lane that failed to be created turns it "
               "off", not auto_ship.is_on(ws.auto_ship), ws.auto_ship)
+        b.spec.lane = saved_lane
+        # every lane, with a box still ticked from before: no stale pick is
+        # kept, so a lane that fails to be created leaves it on
+        answer[0] = {"on": True, "all": True, "uids": [b.spec.uid]}
+        menu_item(i, "Auto-ship").trigger()
+        check("auto-ship: every-lane mode keeps no picks",
+              ws.auto_ship["all"] and ws.auto_ship["uids"] == [],
+              ws.auto_ship)
+        win.manager.clear_agent_lane(ws.id, b.id)
+        check("auto-ship: ...so a lane that fails to be created leaves "
+              "every-lane mode on", auto_ship.is_on(ws.auto_ship),
+              ws.auto_ship)
         b.spec.lane = saved_lane
         answer[0] = {"on": True, "all": False, "uids": [a.spec.uid]}
         menu_item(i, "Auto-ship").trigger()
