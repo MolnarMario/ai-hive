@@ -2290,6 +2290,145 @@ def test_grok_expired_signin_names_the_fix():
           and "Start any Grok agent" in pill.toolTip(), pill.toolTip())
 
 
+def test_grok_expired_token_is_renewed_hourly():
+    """With no Grok running, nothing renews an expired Grok token, so the
+    pill stayed empty until the user started an agent. The poller's fetch
+    now runs `grok models` (stubbed here) once, re-reads the file, and asks
+    again at most once an hour. A plain fetch() never launches anything."""
+    import json as _json
+    from app import grok_usage as gk
+    from app import usage_poll as up
+    from app.widgets.main_window import usage_sources
+    from app.widgets.grok_usage_badge import GrokUsageBadge
+
+    runs = []
+    real_runner, real_open = gk._renew_runner, gk.urllib.request.urlopen
+    real_state = dict(gk._renew_state)
+    old = os.environ.get("GROK_AUTH_PATH")
+
+    def body(expires):
+        return _json.dumps({"scope": {"key": "secret-token",
+                                      "expires_at": expires,
+                                      "user_id": "u"}})
+
+    def fake_open(req, timeout=0):
+        raw = _json.dumps({"config": {"creditUsagePercent": 5,
+                                      "currentPeriod": {"type": "WEEKLY"}}}
+                          ).encode()
+
+        class _Resp:
+            def read(self):
+                return raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        return _Resp()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="ai-hive-grok-renew-") as tmp:
+            path = Path(tmp) / "auth.json"
+            os.environ["GROK_AUTH_PATH"] = str(path)
+            gk.urllib.request.urlopen = fake_open
+            gk._renew_state.update(at=0.0, mono=None, ok=None, missed=None)
+            path.write_text(body("2020-01-01T00:00:00Z"), encoding="utf-8")
+
+            def renews(timeout):        # what grok does: rewrite its own file
+                runs.append(timeout)
+                path.write_text(body("2099-01-01T00:00:00Z"), encoding="utf-8")
+                return True
+
+            gk._renew_runner = renews
+            plain = gk.fetch()
+            check("grok renew: a plain fetch never launches grok",
+                  plain.error == "expired" and runs == [], (plain, runs))
+
+            gk._renew_runner = lambda timeout: False    # grok not installed
+            missing = gk.fetch(renew=True)
+            check("grok renew: a grok that cannot start costs no hourly "
+                  "cooldown and reports no renewal",
+                  missing.error == "expired" and gk._renew_state["mono"] is None
+                  and gk.last_renewal() == (0.0, None), gk._renew_state)
+            gk._renew_runner = renews
+            check("grok renew: ...and it looks for grok again after a minute",
+                  gk.fetch(renew=True).error == "expired" and runs == [], runs)
+            gk._renew_state["missed"] -= gk.RENEW_MISS_GAP_S + 1
+            grok_src = [s for s in usage_sources() if s.name == "grok"][0]
+            renewed = grok_src.fetch()
+            check("grok renew: the app's poll has grok renew an expired token "
+                  "and reads the number",
+                  renewed.ok and renewed.limit.percent == 5.0
+                  and len(runs) == 1, (renewed, runs))
+            check("grok renew: the outcome is recorded as a success",
+                  gk.last_renewal()[1] is True, gk.last_renewal())
+
+            path.write_text(body("2020-01-01T00:00:00Z"), encoding="utf-8")
+            again = gk.fetch(renew=True)
+            check("grok renew: a second expiry within the hour does not "
+                  "launch grok again",
+                  again.error == "expired" and len(runs) == 1, (again, runs))
+
+            gk._renew_state["mono"] -= gk.RENEW_GAP_S + 1
+            gk._renew_runner = lambda timeout: (runs.append(timeout), True)[1]
+            failed = gk.fetch(renew=True)
+            check("grok renew: an hour later it asks again",
+                  len(runs) == 2 and failed.error == "expired", runs)
+            check("grok renew: a renewal that left the token expired is a "
+                  "failure", gk.last_renewal()[1] is False, gk.last_renewal())
+            check("grok renew: the token never reaches the launch",
+                  all("secret" not in repr(r) for r in runs), runs)
+            os.environ["GROK_AUTH_PATH"] = "rel/grok/auth.json"
+            env_path = gk._renew_env()["GROK_AUTH_PATH"]
+            os.environ["GROK_AUTH_PATH"] = str(path)
+            check("grok renew: a relative auth path reaches grok absolute, "
+                  "since grok runs in another folder",
+                  Path(env_path).is_absolute()
+                  and env_path.replace("\\", "/").endswith("rel/grok/auth.json"),
+                  env_path)
+
+            planted = Path(tmp) / "planted"
+            planted.mkdir()
+            (planted / "grok.exe").write_bytes(b"MZ")
+            vetted = Path(tmp) / "vetted"
+            vetted.mkdir()
+            (vetted / "grok.exe").write_bytes(b"MZ")
+            here, old_path = os.getcwd(), os.environ.get("PATH", "")
+            os.chdir(planted)
+            try:
+                os.environ["PATH"] = os.pathsep.join(
+                    [".", str(planted), str(vetted)])
+                picked = gk._renew_exe()
+            finally:
+                os.chdir(here)
+                os.environ["PATH"] = old_path
+            check("grok renew: a grok.exe in the working folder is never run, "
+                  "and a real one further down PATH still is",
+                  picked and Path(picked).parent == vetted, picked)
+            check("grok renew: the suite guards the real renewal launch",
+                  getattr(real_runner, "__name__", "") == "renew"
+                  and real_runner.__module__ != gk.__name__, real_runner)
+
+            from PySide6.QtWidgets import QApplication
+            QApplication.instance() or QApplication([])
+            pill = GrokUsageBadge()
+            pill.mark_unreadable("expired")
+            check("grok renew: the tooltip says the renewal did not work",
+                  "without success" in pill.toolTip()
+                  and "once an hour" in pill.toolTip(), pill.toolTip())
+    finally:
+        gk._renew_runner = real_runner
+        gk.urllib.request.urlopen = real_open
+        gk._renew_state.clear()
+        gk._renew_state.update(real_state)
+        if old is None:
+            os.environ.pop("GROK_AUTH_PATH", None)
+        else:
+            os.environ["GROK_AUTH_PATH"] = old
+
+
 def test_usage_pills_show_left():
     """The Options switch "Show usage left" flips every usage pill from
     "21% used" to "79% left", and the ring with it. The red warning still
