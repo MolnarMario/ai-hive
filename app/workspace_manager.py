@@ -1553,6 +1553,13 @@ class WorkspaceManager(QObject):
             ws.name, agent.spec.name, ws.board.path, lane=agent.spec.lane,
             aware=True, provider="muse", reviewer_list=rl)
         root = agent.spec.lane.get("root", "")
+        if not os.path.isdir(root):
+            # a new lane is still being created (the card is added first,
+            # set_agent_lane comes back here once it exists), or a restore
+            # found it away and repair will bring it back: the start
+            # checks again, and nothing is wrong yet to tell anyone
+            self._coordination_pending.add(agent.id)
+            return
         # never into a folder that is not this lane's worktree: a restore
         # can find another checkout at a kept lane path, held for repair
         if not lanes.is_worktree_of(root, agent.spec.lane.get("repo", "")):

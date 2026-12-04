@@ -8096,7 +8096,7 @@ def test_muse_lanes_get_their_rules_file():
     custom = build_spec(AgentKind.MUSE, "Agent 12", cwd=lane["root"],
                         args=["--workspace", "C:/p", "--workspace=C:/p",
                               "--model", "muse-spark-1.3"])
-    custom.system_prompt = text
+    custom.system_prompt, custom.lane = text, dict(lane)
     check("muse lane: a --workspace of the card's own is dropped, so muse "
           "trusts and works in the lane", not any(
               a.startswith("--workspace") or a == "C:/p"
@@ -8210,6 +8210,24 @@ def test_muse_lanes_get_their_rules_file():
             win.manager._coordinate_before_start(ws.id, x)
             check("muse lane: ...and once it is gone, the rules come back",
                   rules.is_file() and x.spec.system_prompt != "")
+            fails = sum("MUSE-RULES-FAIL" in ln for ln in audited)
+            coming = dict(a, root=str(tmp / "lane-being-created"))
+            ns = build_spec(AgentKind.MUSE, "Muse N", cwd=str(work))
+            ns.uid, ns.lane = "a05e08" + "0" * 26, coming
+            n = win.manager.add_terminal(ws.id, ns, autostart=False)
+            check("muse lane: a lane still being created waits quietly, "
+                  "with no failure audited or told",
+                  n.spec.system_prompt == ""
+                  and n.id in win.manager._coordination_pending
+                  and sum("MUSE-RULES-FAIL" in ln for ln in audited)
+                  == fails, audited)
+            plain = build_spec(AgentKind.MUSE, "Muse P", cwd=a["root"],
+                               args=["--workspace", "C:/elsewhere"])
+            plain.lane = dict(a)
+            check("muse lane: a laned card drops its own --workspace even "
+                  "with no rules", "--workspace" not in plain.effective_args()
+                  and "--trust-workspace" not in plain.effective_args(),
+                  plain.effective_args())
             foreign = dict(a, root=str(tmp / "not-a-lane"))
             os.makedirs(foreign["root"])
             zs = build_spec(AgentKind.MUSE, "Muse Z", cwd=foreign["root"])

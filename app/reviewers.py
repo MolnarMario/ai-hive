@@ -518,14 +518,23 @@ def write_receipt(cwd: str, base: str, now: float | None = None,
     entry = {**state, "at": time.time() if now is None else now}
     reviews = read_receipts(git_dir)[-(RECEIPT_KEEP - 1):] + [entry]
     path = receipt_path(git_dir)
+    tmp = ""
     try:
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        # a temp name of its own: two agents sharing a lane can finish a
+        # review at once, and a shared .tmp would mix their writes
+        fd, tmp = tempfile.mkstemp(prefix=RECEIPT_FILE + ".", suffix=".tmp",
+                                   dir=git_dir)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             json.dump({"version": RECEIPT_VERSION, "reviews": reviews}, f,
                       indent=1)
         os.replace(tmp, path)
         return True
     except OSError:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         return False
 
 

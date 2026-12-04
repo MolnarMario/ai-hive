@@ -1290,16 +1290,23 @@ def hide_in_lane(root: str, pattern: str) -> bool:
         if r.ok and r.out:
             source = r.out
             break
+    named = bool(source)
     if not source:
         xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
             os.path.expanduser("~"), ".config")
         source = os.path.join(xdg, "git", "ignore")
+    # git reads a relative excludesFile from the worktree's top
+    source = os.path.join(root, os.path.expanduser(source))
     try:
-        with open(os.path.expanduser(source), encoding="utf-8",
-                  errors="replace") as f:
+        with open(source, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError:
+        if named:
+            # a file the user named that can't be read now: replacing it
+            # would un-ignore whatever it lists (a .env, say)
+            return False
     if pattern not in lines:
         lines.append(pattern)
     try:
