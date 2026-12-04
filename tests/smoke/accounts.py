@@ -689,11 +689,55 @@ def test_new_agent_account_picker():
         _clear_registry()
 
 
+def test_accounts_dialog_usage_colors():
+    """A nearly spent login reads yellow, then red, and keeps that color on
+    the selected row (the delegate, not the selection color, paints it)."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QTableWidgetItem
+    from app import accounts
+    from app.ui_theme import Palette
+    from app.widgets import accounts_dialog as ad
+
+    QApplication.instance() or QApplication([])
+    check("usage peak: highest percent of several",
+          ad.usage_peak("5h 87%, 7d 16%") == 87.0)
+    check("usage peak: none when there is no number",
+          ad.usage_peak("can't read (auth)") is None
+          and ad.usage_peak("") is None)
+    signed = accounts.Status(True, who="me")
+
+    def fg(text, col=ad.COL_USAGE, st=signed):
+        item = QTableWidgetItem(text)
+        ad.AccountsDialog._style_cell(item, col, text, st)
+        brush = item.data(Qt.ItemDataRole.ForegroundRole)
+        return brush.color().name() if brush is not None else None
+
+    check("usage colors: low usage keeps the text color",
+          fg("5h 10%, 7d 20%") is None)
+    check("usage colors: warn and full",
+          fg("5h 80%") == Palette.YELLOW.lower()
+          and fg("7d 96%") == Palette.RED.lower())
+    item = QTableWidgetItem("x")
+    ad.AccountsDialog._style_cell(item, ad.COL_ACTIVE, "Default", signed)
+    check("usage colors: Default is bold text color, not the accent",
+          item.foreground().color().name() == Palette.TEXT.lower()
+          and item.font().bold())
+    from PySide6.QtGui import QTextDocument
+    doc = QTextDocument()
+    doc.setHtml(ad.plain_tip("<b>Work</b>" + chr(10) + "C:/Foo  Bar"))
+    check("tooltips: names, line breaks and double spaces show literally",
+          doc.toPlainText() == "<b>Work</b>" + chr(10) + "C:/Foo  Bar")
+    check("usage colors: a missing login reads yellow",
+          fg("not signed in", 1, accounts.Status(False)) ==
+          Palette.YELLOW.lower())
+
+
 def test_accounts_dialog():
     """The dashboard lists every provider, adds an account and opens its
     sign-in, moves agents, refuses to forget an account in use, and leaves
     Gemini at one login."""
     import time
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
     from app import accounts
     from app.widgets.accounts_dialog import AccountsDialog
@@ -767,9 +811,13 @@ def test_accounts_dialog():
               not dlg.sections["claude"].buttons["login"].isEnabled())
         check("dashboard: gemini says one login per Windows user",
               dlg.sections["gemini"].table is None
-              and "one Google login" in dlg.sections["gemini"].status.text())
+              and "one Google login" in dlg.sections["gemini"].note.text())
         check("dashboard: sign in is off for a signed-in login",
               not dlg.sections["claude"].buttons["login"].isEnabled())
+        check("dashboard: an installed CLI gets no chip",
+              dlg.sections["claude"].chip.isHidden())
+        check("dashboard: one login and no agent elsewhere shows no actions",
+              dlg.sections["claude"].actions.isHidden())
 
         dlg._ask_label = lambda title, current: "Work"
         acc = dlg.add_account("claude")
@@ -785,6 +833,46 @@ def test_accounts_dialog():
               and logins == [acc.id] and t.rowCount() == 2)
         check("dashboard: the new account is not signed in yet",
               dlg.sections["claude"].buttons["login"].isEnabled())
+        b = dlg.sections["claude"].buttons
+        check("dashboard: an added account shows its own actions",
+              not dlg.sections["claude"].actions.isHidden()
+              and not b["login"].isHidden() and not b["rename"].isHidden()
+              and not b["forget"].isHidden()
+              and "Work" in dlg.sections["claude"].target.full_text())
+        dlg.select("claude", "")
+        check("dashboard: the main login hides rename, forget and sign in",
+              b["rename"].isHidden() and b["forget"].isHidden()
+              and b["login"].isHidden() and not b["move"].isHidden())
+        dlg.select("claude", acc.id)
+        # long enough to need shortening in any font
+        long_name = " ".join(["Production coding account (Shared)"] * 4)
+        dlg.registry.rename("claude", acc.id, long_name)
+        dlg._fill_tables()
+        target = dlg.sections["claude"].target
+        dlg.resize(dlg.minimumSize())
+        dlg.show()
+        app.processEvents()
+        panel = dlg.sections["claude"].actions
+        check("dashboard: a long account name is shortened under the table",
+              target.text() != target.full_text()
+              and long_name in target.toolTip()
+              and panel.width() <= dlg.width()
+              and dlg.sections["claude"].buttons["forget"].geometry()
+              .right() <= panel.width())
+        dlg.registry.rename("claude", acc.id, "<b>Work</b>")
+        dlg._fill_tables()
+        check("dashboard: an account name is shown as plain text",
+              target.textFormat() == Qt.TextFormat.PlainText
+              and "<b>Work</b>" in target.full_text()
+              and "&lt;b&gt;Work" in target.toolTip()
+              and "&lt;b&gt;Work" in t.item(1, 0).toolTip())
+        dlg.registry.rename("claude", acc.id, "Work")
+        dlg._fill_tables()
+        app.processEvents()
+        check("dashboard: a short name is not shortened when there is room",
+              target.text() == target.full_text())
+        check("dashboard: the signed-in email shows in full on hover",
+              "me@example.com" in t.item(0, 1).toolTip())
 
         dlg._pick_agents = lambda a, rows: [(w, ag) for w, ag, _n in rows
                                             if not ag.is_busy()]
