@@ -46,7 +46,8 @@ import traceback
 from pathlib import Path
 
 from smoke import harness  # first: sets up the sandbox profile
-from smoke import (attention, board, e2e, lanes, limits, muse, processes,
+from smoke import (accounts, attention, board, e2e, lanes, limits, muse,
+                   processes,
                    reply_marks, runner, sessions, sidebar, terminal, tooltips,
                    updates, usage, window, word_starts)
 from smoke.harness import check
@@ -55,7 +56,7 @@ from smoke.harness import check
 MODULES = [sidebar, attention, processes, terminal, word_starts,
            reply_marks, sessions,
            limits, usage, board, window, updates, lanes, runner, tooltips,
-           muse, e2e]
+           muse, accounts, e2e]
 
 # Skipped by --quick: real, billed, minutes-long. Run the full suite before a
 # merge; --quick is for the edit-run loop.

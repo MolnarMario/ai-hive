@@ -58,8 +58,9 @@ switching projects never pauses anything.
   Two agents in one folder never swap or overwrite each other's chats.
   Grok cards are pinned the same way (grok `--session-id` and
   `--resume <id>`), and their headers show Grok's title, model, effort,
-  auto-approve state and context use. Muse cards pin the session Muse
-  opened in their folder and reopen it with `muse resume <id>`; their
+  auto-approve state and context use. Muse cards pin the session their
+  own Muse process holds open, so several started at once in one folder
+  each keep their own, and reopen it with `muse resume <id>`; their
   headers show its first prompt and model.
 - **Everything that was running comes back.** Agents that were stopped come
   back showing their last screen, and start again on the first keypress.
@@ -98,6 +99,12 @@ switching projects never pauses anything.
   Gemini, Codex, Grok and Muse, with the reset time. They turn red at 85%.
   Options > Compact usage pills shrinks each one to its percent, window
   and countdown, for a small screen.
+- **More than one account per AI.** Options > Accounts and integrations
+  shows which AI CLIs are installed and signed in, with each login's plan
+  and usage. Add a second Claude, Codex, Grok or Muse login (each lives in
+  its own folder, so nothing is logged out), pick it in New Agent, or move
+  running agents onto it when a limit runs low; each keeps its own
+  conversation. Gemini's agy keeps one Google login per Windows user.
 - **Auto-continue after a limit resets.** Agents cut off by a spent plan
   limit continue by themselves when the window reopens, and again at the
   next launch if the PC was off. A review stopped by a reviewer's usage
@@ -423,7 +430,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-5837 checks drive the real app headlessly with real child processes, in up
+5981 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

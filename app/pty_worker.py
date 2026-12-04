@@ -24,6 +24,7 @@ import threading
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from . import accounts
 from .process_worker import (WinJob, WorkerState, _taskkill_tree, AgentSpec,
                              enable_ctrl_c_for_children,
                              job_allows_breakaway, job_assign_failed_matters)
@@ -206,6 +207,9 @@ class PtyWorker(QObject):
         env = agent_environment()
         if self.spec.env:
             env.update(self.spec.env)
+        # the login this agent runs on: its account's folder variable
+        # (app/accounts.py), nothing for the main login
+        env.update(accounts.launch_env(self.spec.provider, self.spec.account))
         # ...and the same sanitizing act for the OTHER piece of inherited state
         # that silently disables a feature in the child: the ignore-Ctrl+C
         # ConsoleFlag, which is captured AT SPAWN, so this must run here (every

@@ -58,6 +58,9 @@ def _forget_muse_caches():
     transcripts._MUSE_MISSES.clear()
     transcripts._MUSE_HEADS.clear()
     transcripts._MUSE_TAILS.clear()
+    transcripts._MUSE_OWNERS.clear()
+    transcripts._MUSE_UNHELD.clear()
+    transcripts._muse_probe_spent[:] = [0.0, 0.0]
 
 
 def _recording(agent, seen: dict, notices: list):
@@ -265,6 +268,235 @@ def test_muse_cards_are_pinned():
           restarted and "resume" not in restarted[0]
           and a.spec.session_id == "", restarted)
     _forget_muse_caches()
+
+
+def test_muse_file_holders_reads_real_handles():
+    """file_holders asks the Windows Restart Manager who has a file open:
+    this process while it holds the file, nobody once it lets go, and
+    "can't tell" for a file that is not there."""
+    import sys
+    from app import file_holders
+
+    if sys.platform != "win32":
+        check("muse-holders: off Windows nothing can be told",
+              not file_holders.available())
+        return
+    folder = tempfile.mkdtemp(prefix="muse-holders-", dir=SCRATCH_CWD)
+    path = os.path.join(folder, ".session.lock")
+    check("muse-holders: the Restart Manager is there on Windows",
+          file_holders.available())
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("1")
+        fh.flush()
+        held = file_holders.holder_pids(path)
+        check("muse-holders: an open file names this process",
+              held is not None and os.getpid() in held, held)
+    check("muse-holders: a closed file names nobody",
+          file_holders.holder_pids(path) == set(),
+          file_holders.holder_pids(path))
+    check("muse-holders: a missing file can't be told",
+          file_holders.holder_pids(path + ".gone") is None)
+
+
+def test_muse_folder_mates_never_swap_sessions():
+    """Two Muse cards started a moment apart in one folder: the faster
+    muse creates its session first, so the card launched first used to
+    take the other's session (closest to its launch) and each reopened
+    the other's chat after a restart. A card now takes the session its
+    own processes hold open (.session.lock), whatever the timing, before
+    muse has even written the folder, and never one another process
+    holds (a muse run outside AI Hive). With no session held by it, it
+    waits _MUSE_OWNER_GRACE_S before it falls back to folder and time."""
+    from PySide6.QtWidgets import QApplication
+    from app import file_holders, transcripts
+    from app.process_worker import AgentKind, WorkerState, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    _forget_muse_caches()
+    cwd = tempfile.mkdtemp(prefix="muse-swap-", dir=SCRATCH_CWD)
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Muse swap", cwd)
+    seen, notices = {}, []
+    cards = []
+    for name, pid in (("S1", 4101), ("S2", 4202)):
+        card = mgr.add_terminal(ws.id, build_spec(AgentKind.MUSE, name,
+                                                  cwd=cwd, pty=True),
+                                autostart=False)
+        _recording(card, seen, notices)
+        card.start()
+        card.worker._set_state(WorkerState.RUNNING)
+        card.worker.job_process_ids = (lambda p=pid: [p, p + 1])
+        cards.append(card)
+    a, b = cards
+    t0 = time.time()
+    a._session_started, b._session_started = t0, t0 + 0.05
+
+    holders = {}
+    real, real_available = file_holders.holder_pids, file_holders.available
+    file_holders.available = lambda: True
+    file_holders.holder_pids = lambda path: (
+        (set(holders[path]) if holders[path] is not None else None)
+        if path in holders else
+        (set() if os.path.exists(path) else None))
+    try:
+        def held_by(sid, folder, pid):
+            lock = os.path.join(str(folder), ".session.lock")
+            Path(lock).write_text("", encoding="utf-8")
+            holders[lock] = {pid}
+
+        # S2's muse was faster: its session is the older one, and nearer
+        # S1's launch than S1's own
+        sid_b = _muse_id(t0 + 0.2)
+        held_by(sid_b, _muse_session(sid_b, cwd, prompt="B task"), 4203)
+        outsider = _muse_id(t0 + 0.1)
+        held_by(outsider, _muse_session(outsider, cwd, prompt="Mine"), 999)
+        mgr.refresh_model_effort()
+        check("muse-swap: the first card never takes the faster "
+              "folder-mate's session",
+              a.spec.session_id == "", a.spec.session_id)
+        check("muse-swap: the faster card takes its own",
+              b.spec.session_id == sid_b, (b.spec.session_id, sid_b))
+
+        # S1's session, folder made, metadata not written yet
+        sid_a = _muse_id(t0 + 1.0)
+        folder_a = Path(transcripts.muse_data_root(), "sessions",
+                        *time.strftime("%Y/%m/%d", time.localtime(
+                            transcripts.muse_id_time(sid_a))).split("/"),
+                        sid_a)
+        folder_a.mkdir(parents=True)
+        held_by(sid_a, folder_a, 4101)
+        mgr.refresh_model_effort()
+        check("muse-swap: a card takes the session its process holds, "
+              "before muse names the folder",
+              a.spec.session_id == sid_a and b.spec.session_id == sid_b,
+              (a.spec.session_id, b.spec.session_id))
+        check("muse-swap: a muse outside AI Hive is never adopted",
+              outsider not in (a.spec.session_id, b.spec.session_id))
+        mgr.refresh_model_effort()      # the pin, read before its log
+        Path(folder_a, "session.jsonl").write_text(
+            json.dumps({"sequence": 3, "payload_type":
+                        "runtime.session.metadata", "payload": {
+                            "kind": "metadata", "record": {
+                                "workspace_root": cwd}}}) + "\n",
+            encoding="utf-8")
+        check("muse-swap: the log muse writes after the pin is found at once",
+              transcripts.muse_session_path(sid_a)
+              == str(Path(folder_a, "session.jsonl")))
+
+        # a card whose processes hold no session waits, then falls back
+        c = mgr.add_terminal(ws.id, build_spec(AgentKind.MUSE, "S3",
+                                               cwd=cwd, pty=True),
+                             autostart=False)
+        _recording(c, seen, notices)
+        c.start()
+        c.worker._set_state(WorkerState.RUNNING)
+        c.worker.job_process_ids = lambda: [4301]
+        c._session_started = time.time() - 2
+        unheld = _muse_id(c._session_started + 1)
+        _muse_session(unheld, cwd, prompt="No lock")
+        moved = _muse_id(c._session_started + 0.7)
+        moved_folder = _muse_session(moved, cwd, prompt="Owner moved")
+        held_by(moved, moved_folder, 4301)
+        transcripts._muse_lock_holders(str(moved_folder), moved)
+        holders[os.path.join(str(moved_folder), ".session.lock")] = {777}
+        mgr.refresh_model_effort()
+        check("muse-swap: a remembered owner is asked again before a pin",
+              c.spec.session_id != moved, c.spec.session_id)
+        check("muse-swap: a session no process holds waits out the grace",
+              c.spec.session_id == "", c.spec.session_id)
+        c._session_started -= transcripts._MUSE_OWNER_GRACE_S
+        unread = _muse_id(c._session_started + 0.5)
+        unread_lock = os.path.join(
+            str(_muse_session(unread, cwd, prompt="Unreadable lock")),
+            ".session.lock")
+        Path(unread_lock).write_text("", encoding="utf-8")
+        holders[unread_lock] = None
+        unheld_late = _muse_id(c._session_started + 1)
+        _muse_session(unheld_late, cwd, prompt="No lock, later")
+        mgr.refresh_model_effort()
+        check("muse-swap: a lock that can't be read holds back any guess",
+              c.spec.session_id == "", c.spec.session_id)
+        old_start = c._session_started
+        c._session_started = time.time() - transcripts._MUSE_UNSURE_MAX_S
+        got, _path = transcripts.latest_muse_session(
+            cwd, c._session_started, set(), {4301})
+        check("muse-swap: ...but not past _MUSE_UNSURE_MAX_S, when a "
+              "failing Restart Manager must not cost the pin",
+              bool(got), got)
+        c._session_started = old_start
+        holders[unread_lock] = {888}            # read now: a folder-mate's
+        transcripts._MUSE_UNHELD.pop(unread, None)
+        mgr.refresh_model_effort()
+        check("muse-swap: ...then folder and launch time pick, never a "
+              "session another process holds",
+              c.spec.session_id == unheld_late, c.spec.session_id)
+
+        # a slow muse whose lock was seen free just before the grace ran
+        # out: past it, that answer is asked again before any guess
+        cwd2 = tempfile.mkdtemp(prefix="muse-slow-", dir=SCRATCH_CWD)
+        d = mgr.add_terminal(ws.id, build_spec(AgentKind.MUSE, "S4",
+                                               cwd=cwd2, pty=True),
+                             autostart=False)
+        _recording(d, seen, notices)
+        d.start()
+        d.worker._set_state(WorkerState.RUNNING)
+        d.worker.job_process_ids = lambda: [4401]
+        d._session_started = time.time() - 1
+        slow = _muse_id(d._session_started + 0.4)
+        slow_lock = os.path.join(
+            str(_muse_session(slow, cwd2, prompt="Slow")), ".session.lock")
+        Path(slow_lock).write_text("", encoding="utf-8")
+        holders[slow_lock] = set()
+        free = _muse_id(d._session_started + 0.2)
+        _muse_session(free, cwd2, prompt="Closed, no lock")
+        mgr.refresh_model_effort()
+        holders[slow_lock] = {4401}
+        # the grace ran out a second ago, after that "free" answer
+        d._session_started -= transcripts._MUSE_OWNER_GRACE_S
+        seen_at, answer = transcripts._MUSE_UNHELD[slow]
+        transcripts._MUSE_UNHELD[slow] = (seen_at - 2, answer)
+        mgr.refresh_model_effort()
+        check("muse-swap: past the grace a lock seen free is asked again, "
+              "so the card's own beats a guess",
+              d.spec.session_id == slow, (d.spec.session_id, slow, free))
+
+        # probes past the per-second budget wait for a later tick
+        _forget_muse_caches()
+        transcripts._muse_probe_spent[:] = [
+            time.monotonic(), transcripts._MUSE_PROBE_BUDGET_S]
+        lock = os.path.join(str(Path(slow_lock).parent), ".session.lock")
+        check("muse-swap: a probe over the budget is put off",
+              transcripts._muse_lock_holders(
+                  str(Path(slow_lock).parent), slow)
+              is transcripts._MUSE_DEFERRED)
+        check("muse-swap: ...and a put-off probe never lets a card guess, "
+              "however long it has waited",
+              transcripts.latest_muse_session(
+                  cwd2, d._session_started - 60, set(), {4402}) == ("", ""))
+        transcripts._muse_probe_spent[0] -= transcripts._MUSE_PROBE_WINDOW_S
+        check("muse-swap: ...and runs in the next window",
+              transcripts._muse_lock_holders(
+                  str(Path(lock).parent), slow) == {4401})
+
+        # a lone card whose only lock never reads still pins past the cap
+        cwd3 = tempfile.mkdtemp(prefix="muse-lone-", dir=SCRATCH_CWD)
+        lone_start = time.time() - transcripts._MUSE_UNSURE_MAX_S - 1
+        lone = _muse_id(lone_start + 0.5)
+        lone_lock = os.path.join(
+            str(_muse_session(lone, cwd3, prompt="Lone")), ".session.lock")
+        Path(lone_lock).write_text("", encoding="utf-8")
+        holders[lone_lock] = None
+        check("muse-swap: a lone session whose lock never reads is matched "
+              "by folder and time past the cap",
+              transcripts.latest_muse_session(
+                  cwd3, lone_start, set(), {4501})[0] == lone)
+        for card in (a, b, c, d):
+            card.worker._set_state(WorkerState.DEAD)
+    finally:
+        file_holders.holder_pids = real
+        file_holders.available = real_available
+        _forget_muse_caches()
 
 
 def test_muse_session_reader_edges():

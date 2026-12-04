@@ -1571,13 +1571,21 @@ def test_startup_limit_recovery():
     older_at, newer_at = now - 30 * 3600, now - 2 * 3600
     write_transcript(cwd, "sid-win-old", [assistant(BANNER, older_at)])
     write_transcript(cwd, "sid-win-new", [assistant(BANNER, newer_at)])
+    # an agent on another Claude login (app/accounts.py) was cut off by that
+    # login's own window, older than the main login's newest: still its newest
+    write_transcript(cwd, "sid-win-acct", [assistant(BANNER, older_at - 3600)])
     w_old = agent_for("WinOld", "sid-win-old")
     w_new = agent_for("WinNew", "sid-win-new")
+    w_acct = agent_for("WinAcct", "sid-win-acct")
+    w_acct.spec.account = "extra-login"
     _recover(win)
     check("startup-recovery: the most recent window is armed",
           w_new.is_limit_blocked())
     check("startup-recovery: an earlier window is left alone",
           not w_old.is_limit_blocked())
+    check("startup-recovery: another login's newest window is armed too, "
+          "though the main login's is newer",
+          w_acct.is_limit_blocked())
 
     # ...but it IS recorded: the ledger is complete even where the action is
     # selective, because the record is what the next feature reads

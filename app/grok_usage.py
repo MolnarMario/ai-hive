@@ -20,6 +20,18 @@ TOKEN HANDLING. The bearer token is re-read on every call. AI Hive never
 refreshes it, never writes the auth file, and never logs or persists the
 token. An expired ``expires_at`` returns ``error="expired"`` and sends no
 request, the same rule as Claude's readout.
+
+RENEWAL. Only Grok renews its token, and only while it runs, so after a
+break with no Grok agent the pill had nothing to read until the user
+started one. ``fetch(renew=True)`` (the app's poller only) then runs
+``grok models`` once, hidden: the lightest command that makes an
+authenticated call, so Grok's own refresher rewrites ``auth.json`` (one
+model-list request, no prompt, no plan usage, about 1 s, and it leaves no
+background service). At most once per ``RENEW_GAP_S``: a running Grok keeps
+the token valid, so in ordinary use this never fires, and a refresh session
+that has died too only prints "You are not authenticated" (measured: no
+browser, no prompt), so retrying it often would gain nothing. AI Hive
+still never touches the file itself.
 """
 
 from __future__ import annotations
@@ -27,6 +39,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -82,8 +96,12 @@ class GrokUsage:
         return bool(self.limits) and not self.error
 
 
-def auth_path() -> Path:
-    """Grok CLI's local login file (never written by AI Hive)."""
+def auth_path(home: str = "") -> Path:
+    """Grok CLI's local login file (never written by AI Hive). `home` is an
+    account's own GROK_HOME (app/accounts.py), which no GROK_AUTH_PATH of
+    AI Hive's own environment may redirect."""
+    if home:
+        return Path(home) / "auth.json"
     configured = os.environ.get("GROK_AUTH_PATH", "").strip()
     if configured:
         return Path(configured).expanduser()
@@ -132,10 +150,10 @@ def _expired(entry: dict, now: float) -> bool:
     return expires is not None and expires <= now
 
 
-def _credentials() -> tuple[str, str, str, str]:
+def _credentials(home: str = "") -> tuple[str, str, str, str]:
     """Return token, user id, email and a safe error code. Never raises."""
     try:
-        auth = _read_json(auth_path())
+        auth = _read_json(auth_path(home))
     except (OSError, ValueError):
         return "", "", "", "no-auth"
     entries = [v for v in auth.values()
@@ -357,9 +375,142 @@ def _plan_name(settings: dict | None) -> str:
     return name.strip() if isinstance(name, str) else ""
 
 
-def fetch(timeout: float = 6.0) -> GrokUsage:
-    """Fetch the current Grok plan usage. Never raises."""
+RENEW_GAP_S = 3600.0
+RENEW_TIMEOUT_S = 30.0
+RENEW_MISS_GAP_S = 60.0
+_renew_lock = threading.Lock()
+# "at" is wall time, for the tooltip; "mono" is what the cooldown measures,
+# so a clock set backwards cannot park the renewal for hours. "missed" is
+# the last time grok could not be started at all.
+_renew_state = {"at": 0.0, "mono": None, "ok": None, "missed": None}
+
+
+def last_renewal() -> tuple[float, bool | None]:
+    """When AI Hive last asked Grok to renew its sign-in, and whether the
+    token was valid afterwards. ``(0.0, None)`` when it never has."""
+    with _renew_lock:
+        return _renew_state["at"], _renew_state["ok"]
+
+
+def _renew_env() -> dict:
+    """The environment for the renewal. The child runs in Grok's own folder,
+    so a relative GROK_AUTH_PATH or GROK_HOME is made absolute first:
+    otherwise Grok would renew a different file from the one read here."""
+    env = dict(os.environ)
+    for var in ("GROK_AUTH_PATH", "GROK_HOME"):
+        value = env.get(var, "").strip()
+        if value:
+            env[var] = str(Path(value).expanduser().absolute())
+    return env
+
+
+def _renew_exe() -> str:
+    """The grok to run for a renewal nobody asked for: Grok's own install
+    first, then the absolute PATH folders. Never AI Hive's working folder
+    or a relative PATH entry: Windows' ``which`` looks in the working
+    folder first, and that folder may be a project the user has not
+    vetted. "" when there is none."""
+    from . import providers
+
+    for guess in providers.PROVIDERS["grok"].fallback_paths:
+        path = os.path.expandvars(guess)
+        if os.path.isfile(path):
+            return path
+    name = "grok.exe" if os.name == "nt" else "grok"
+    try:
+        here = os.path.normcase(os.path.abspath(os.getcwd()))
+    except OSError:
+        here = ""
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip().strip('"')
+        if not folder or not os.path.isabs(folder):
+            continue
+        if os.path.normcase(os.path.abspath(folder)) == here:
+            continue
+        path = os.path.join(folder, name)
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
+def _run_grok_models(timeout: float) -> bool:
+    """Run ``grok models`` hidden. Its output is not read: only its side
+    effect, Grok rewriting its own ``auth.json``, matters. False when grok
+    could not be started. Never raises.
+
+    The child goes in a kill-on-close Job Object (``WinJob``), so a timeout
+    and AI Hive exiting mid-run both end its whole tree."""
+    exe = _renew_exe()
+    if not exe:
+        return False
+    folder = auth_path().parent
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW",
+                                          0x08000000)
+    try:
+        proc = subprocess.Popen(
+            [exe, "models"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=str(folder) if folder.is_dir() else None,
+            env=_renew_env(), **kwargs)
+    except (OSError, ValueError):
+        return False
+    job = None
+    if os.name == "nt":
+        from .process_worker import WinJob
+        job = WinJob()
+        job.assign(proc.pid)
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if job is None or not job.terminate_tree():
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        if job is not None:
+            job.close()
+    return True
+
+
+# the test suite swaps this for a stub, so it never starts a real grok
+_renew_runner = _run_grok_models
+
+
+def _renew_if_due() -> bool:
+    """Ask Grok to renew an expired token, at most once per RENEW_GAP_S
+    after a launch that happened. True when it ran (the caller re-reads the
+    credentials). A grok that could not start costs no cooldown, so one
+    installed meanwhile is tried on the next poll."""
+    mono = time.monotonic()
+    with _renew_lock:
+        last, missed = _renew_state["mono"], _renew_state.get("missed")
+        if last is not None and mono - last < RENEW_GAP_S:
+            return False
+        # the expired file is re-read every 2 s: look for grok once a minute
+        if missed is not None and mono - missed < RENEW_MISS_GAP_S:
+            return False
+    if not _renew_runner(RENEW_TIMEOUT_S):
+        with _renew_lock:
+            _renew_state["missed"] = mono
+        return False
+    ok = _credentials()[3] == ""
+    with _renew_lock:
+        _renew_state.update(at=time.time(), mono=mono, ok=ok)
+    return True
+
+
+def fetch(timeout: float = 6.0, renew: bool = False) -> GrokUsage:
+    """Fetch the current Grok plan usage. Never raises.
+
+    ``renew`` lets an expired token be renewed by running Grok (see
+    RENEWAL in the module docstring). Only the app's poller passes it."""
     token, user_id, email, error = _credentials()
+    if error == "expired" and renew and _renew_if_due():
+        token, user_id, email, error = _credentials()
     now = time.time()
     if error:
         return GrokUsage(fetched_at=now, error=error)
@@ -398,3 +549,25 @@ def format_limit(limit: GrokLimit, now: float | None = None,
         return (f"{head}, resets in {format_countdown_dh(until_reset)}"
                 f" on {reset:%d %b at %H:%M}")
     return f"{head}, resets in {format_countdown(until_reset)} at {reset:%H:%M}"
+
+
+def fetch_account(home: str, timeout: float = 6.0) -> GrokUsage:
+    """`fetch` for an extra account's own GROK_HOME (app/accounts.py), read
+    by Accounts and integrations. Kept apart from `fetch`, the top bar's
+    reading of the main login: nothing here ever starts Grok for an
+    account's token. Never raises."""
+    token, user_id, email, error = _credentials(home)
+    now = time.time()
+    if error:
+        return GrokUsage(fetched_at=now, error=error)
+    credits, credits_err = _get(CREDITS_URL, token, user_id, email, timeout)
+    monthly, monthly_err = _get(MONTHLY_URL, token, user_id, email, timeout)
+    if credits is None and monthly is None:
+        return GrokUsage(fetched_at=now, error=credits_err or monthly_err)
+    settings, _settings_err = _get(SETTINGS_URL, token, user_id, email, timeout)
+    reading = parse_billing(credits or {}, monthly or {}, _plan_name(settings),
+                            now)
+    if not reading.ok and (credits_err or monthly_err):
+        return GrokUsage(fetched_at=now, plan=reading.plan,
+                         error=credits_err or monthly_err)
+    return reading

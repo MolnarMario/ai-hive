@@ -97,7 +97,9 @@ def _e2e_trust_options_drawn(agent) -> bool:
 _TRUST_LABELS = (("yes", "yes, i trust this folder"), ("no", "no, exit"))
 # CLI 2.1.326 asks again, after the folder's trust, for every --add-dir
 # folder a new session hasn't worked in (AI Hive adds ~/.aihive)
-_ADD_DIR_LABELS = (("yes", "yes, add it"), ("no", "no, exit"))
+# 2.1.336 renamed "No, exit" to "No, start without it"
+_ADD_DIR_LABELS = (("yes", "yes, add it"), ("no", "no, exit"),
+                   ("no", "no, start without it"))
 
 
 def _e2e_add_dir_drawn(agent) -> bool:
@@ -105,7 +107,7 @@ def _e2e_add_dir_drawn(agent) -> bool:
     options (the raw stream would still hold an answered one)."""
     flat = "".join("".join(_e2e_screen_rows(agent)).lower().split())
     return ("addinganewdirectory" in flat and "yes,addit" in flat
-            and "no,exit" in flat)
+            and ("no,exit" in flat or "no,startwithoutit" in flat))
 
 
 def _e2e_screen_rows(agent) -> list:
@@ -184,6 +186,17 @@ _ADD_DIR_DIALOG_2_1_326 = (
     "\x1b[4GYes, add it\r\n"
     "\x1b[2GEnter to confirm · Esc to cancel\r\n")
 _ADD_DIR_DOWN_2_1_326 = "\x1b[3A\x1b[2G \x1b[1B\x1b[2G❯\r\n\n"
+# 2.1.336: the same dialog with a ">" cursor, a longer text and its No
+# renamed (shape from the rendered screen of a real run)
+_ADD_DIR_DIALOG_2_1_336 = (
+    "\x1b[2GAdding a new directory:\r\n\x1b[2GC:\\Users\\u\\.aihive\r\n"
+    "\x1b[2GThis session hasn't worked here before. Is this a directory "
+    "you created or one\r\n\x1b[2Gyou trust?\r\n"
+    "\x1b[2GSecurity guide\r\n"
+    "\x1b[2G> No, start without it\r\n"
+    "\x1b[4GYes, add it\r\n"
+    "\x1b[2GEnter to confirm · Esc to exit\r\n")
+_ADD_DIR_DOWN_2_1_336 = "\x1b[3A\x1b[2G \x1b[1B\x1b[2G>\r\n\n"
 # the 2.1.283 shape: numbered options, "❯", Yes first
 _TRUST_DIALOG_2_1_283 = (
     "\x1b[2GDo you trust the files in this folder?\r\n\r\n"
@@ -241,6 +254,14 @@ def test_e2e_trust_dialog_accept():
           _e2e_add_dir_drawn(add), _e2e_screen_rows(add))
     ok = _e2e_accept_trust(add, pump, _ADD_DIR_LABELS)
     check("e2e trust: 2.1.326 --add-dir, one Down moves to Yes, then Enter",
+          ok and add.writes == ["\x1b[B", "\r"], add.writes)
+
+    add = FakeAgent(_ADD_DIR_DIALOG_2_1_336,
+                    {"\x1b[B": _ADD_DIR_DOWN_2_1_336})
+    check("e2e trust: 2.1.336 --add-dir dialog (No, start without it) is "
+          "recognized", _e2e_add_dir_drawn(add), _e2e_screen_rows(add))
+    ok = _e2e_accept_trust(add, pump, _ADD_DIR_LABELS)
+    check("e2e trust: 2.1.336 --add-dir, one Down moves to Yes, then Enter",
           ok and add.writes == ["\x1b[B", "\r"], add.writes)
 
     half = FakeAgent(_TRUST_DIALOG_2_1_290.split("\x1b[4GYes")[0])

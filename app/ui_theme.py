@@ -1277,6 +1277,21 @@ QComboBox:disabled {{
     border-color: {p.BORDER_SOFT};
 }}
 
+/* ------------------------------------------- accounts dialog --- */
+QLabel#AccountsIntro {{ color: {p.TEXT_DIM}; }}
+QScrollArea#AccountsScroll, QWidget#AccountsBody {{ background: transparent; }}
+QLabel#AccountsProvider {{ font-weight: 600; font-size: 14px; color: {p.TEXT}; }}
+QLabel#AccountsNote {{ color: {p.TEXT_DIM}; }}
+QTableWidget#AccountsTable {{
+    background: {p.BG_CARD}; color: {p.TEXT}; border: 1px solid {p.BORDER_SOFT};
+    gridline-color: {p.BORDER_SOFT};
+    selection-background-color: {p.SELECTION}; selection-color: {p.SELECTION_FG};
+}}
+QTableWidget#AccountsTable QHeaderView::section {{
+    background: {p.BG_PANEL}; color: {p.TEXT_DIM}; border: none;
+    border-bottom: 1px solid {p.BORDER_SOFT}; padding: 3px 6px;
+}}
+
 /* ------------------------------------------------ reviewers dialog --- */
 QLabel#ReviewersIntro {{ color: {p.TEXT_DIM}; }}
 QScrollArea#ReviewersScroll, QWidget#ReviewersBody {{ background: transparent; }}
