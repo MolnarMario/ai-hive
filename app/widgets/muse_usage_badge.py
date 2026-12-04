@@ -3,10 +3,22 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime
 
 from app import muse_usage
 from app.claude_usage import format_since
 from app.widgets.ornaments import UsagePillBadge
+
+
+def format_clock(when: float, now: float | None = None) -> str:
+    """"13:05" today, "03 Dec 13:05" on another day."""
+    now = time.time() if now is None else now
+    try:
+        then = datetime.fromtimestamp(when)
+        today = datetime.fromtimestamp(now).date()
+    except (OverflowError, OSError, ValueError):
+        return "an earlier poll"
+    return f"{then:%H:%M}" if then.date() == today else f"{then:%d %b %H:%M}"
 
 
 class MuseUsageBadge(UsagePillBadge):
@@ -57,6 +69,12 @@ class MuseUsageBadge(UsagePillBadge):
             return "Muse usage"
         lines = ["Muse" + (f" ({self._usage.plan})" if self._usage.plan else ""),
                  muse_usage.format_limit(self._limit, left=self._show_left)]
+        if self._limit.as_of is not None:
+            lines.append(
+                f"Read at {format_clock(self._limit.as_of)}: Muse sends "
+                "no number until the first prompt in a new window")
+        elif self._usage.quiet and not self._secondary:
+            lines.append("Nothing used in this window yet")
         if self._usage.fetched_at:
             lines.append(
                 f"Updated {format_since(time.time() - self._usage.fetched_at)}")
