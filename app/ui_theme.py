@@ -1285,18 +1285,35 @@ QComboBox:disabled {{
 }}
 
 /* ------------------------------------------- accounts dialog --- */
+/* Each provider is a panel like the reviewers dialog's. The selected row
+   is a quiet accent tint, not the bright selection blue: one row is always
+   selected, and a full-strength bar on every table read as an alarm. */
 QLabel#AccountsIntro {{ color: {p.TEXT_DIM}; }}
 QScrollArea#AccountsScroll, QWidget#AccountsBody {{ background: transparent; }}
-QLabel#AccountsProvider {{ font-weight: 600; font-size: 14px; color: {p.TEXT}; }}
-QLabel#AccountsNote {{ color: {p.TEXT_DIM}; }}
-QTableWidget#AccountsTable {{
-    background: {p.BG_CARD}; color: {p.TEXT}; border: 1px solid {p.BORDER_SOFT};
-    gridline-color: {p.BORDER_SOFT};
-    selection-background-color: {p.SELECTION}; selection-color: {p.SELECTION_FG};
+QFrame#AccountsSection {{
+    background: {p.BG_CARD}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 6px;
 }}
+QLabel#AccountsProvider {{ font-weight: 600; font-size: 14px; color: {p.TEXT}; }}
+QLabel#AccountsChip {{
+    color: {p.YELLOW}; border: 1px solid {p.YELLOW}; border-radius: 8px;
+    padding: 0px 7px; font-size: 11px;
+}}
+QLabel#AccountsStatus {{ color: {p.TEXT}; }}
+QLabel#AccountsNote {{ color: {p.TEXT_DIM}; font-size: 12px; }}
+QLabel#AccountsTarget {{ color: {p.TEXT_DIM}; padding-right: 4px; }}
+QPushButton#AccountsAdd {{ padding: 3px 12px; }}
+QTableWidget#AccountsTable {{
+    background: {p.BG_PANEL}; color: {p.TEXT}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 4px; outline: 0;
+    selection-background-color: {p.BG_ACTIVE}; selection-color: {p.TEXT};
+}}
+QTableWidget#AccountsTable::item {{ padding: 0px 8px; border: none; }}
+QTableWidget#AccountsTable::item:selected {{ background: {p.BG_ACTIVE}; }}
 QTableWidget#AccountsTable QHeaderView::section {{
-    background: {p.BG_PANEL}; color: {p.TEXT_DIM}; border: none;
-    border-bottom: 1px solid {p.BORDER_SOFT}; padding: 3px 6px;
+    background: {p.BG_PANEL}; color: {p.TEXT_FAINT}; border: none;
+    border-bottom: 1px solid {p.BORDER_SOFT}; padding: 4px 8px;
+    font-size: 11px; font-weight: 600;
 }}
 
 /* ------------------------------------------------ reviewers dialog --- */

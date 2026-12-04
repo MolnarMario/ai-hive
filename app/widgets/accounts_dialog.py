@@ -28,6 +28,14 @@ read off the GUI thread. The user can:
 Gemini (agy) keeps one Google login per Windows user, so its section only
 says whether agy is signed in.
 
+Layout: each provider is a panel (#AccountsSection) with Add account in its
+header. The other buttons act on the selected row, so the row under the
+table names that account and shows only the buttons that apply to it
+(`_sync_buttons` hides the rest: a provider with only its main login shows
+none). A disabled button the user can't act on read as a broken feature.
+Usage turns yellow from WARN_PCT and red from FULL_PCT, so a nearly spent
+login stands out before an agent hits it.
+
 The dialog asks the window for everything about agents through three
 callables, so tests drive it without a MainWindow: `agents(provider)` ->
 [(ws_id, agent, workspace name)], `switch(ws_id, agent, account_id)` -> ""
@@ -38,16 +46,20 @@ No em dash in any string below: this is all read by the user.
 
 from __future__ import annotations
 
+import re
+
 from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog,
                                QDialogButtonBox,
                                QFrame, QHBoxLayout, QHeaderView, QInputDialog,
                                QLabel, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QScrollArea,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout,
-                               QWidget)
+                               QStyledItemDelegate, QTableWidget,
+                               QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import accounts, providers
+from ..ui_theme import Palette
 from .self_update_dialog import Job
 
 COLUMNS = ("Account", "Signed in as", "Plan", "Usage", "Agents", "New agents")
@@ -73,6 +85,9 @@ FALLBACK_OPTIONS = (
      "review output says which account and model reviewed."),
 )
 COL_USAGE, COL_AGENTS, COL_ACTIVE = 3, 4, 5
+# usage at or above these percents reads yellow, then red
+WARN_PCT, FULL_PCT = 75, 90
+_PCT = re.compile(r"(\d+(?:\.\d+)?)%")
 # how often an open dialog looks for a login that a sign-in console finished
 LOGIN_POLL_MS = 2000
 CHECKING = "checking..."
@@ -83,14 +98,38 @@ def provider_name(key: str) -> str:
     return prov.display if prov is not None else key
 
 
+def usage_peak(text: str):
+    """The highest percent in a usage text ('5h 87%, 7d 16%' -> 87.0), or
+    None when it names none."""
+    found = [float(m) for m in _PCT.findall(text or "")]
+    return max(found) if found else None
+
+
+class _KeepColorDelegate(QStyledItemDelegate):
+    """A selected row keeps each cell's own text color. Qt paints selected
+    text in the selection color, which hid a red usage on the row that is
+    selected by default."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        fg = index.data(Qt.ItemDataRole.ForegroundRole)
+        if fg is not None:
+            option.palette.setBrush(QPalette.ColorRole.HighlightedText, fg)
+
+
 class _Section:
     """One provider's widgets."""
 
     def __init__(self, key: str):
         self.key = key
         self.title: QLabel | None = None
+        self.chip: QLabel | None = None
         self.table: QTableWidget | None = None
         self.status: QLabel | None = None
+        self.note: QLabel | None = None
+        # the row under the table: which account the buttons act on
+        self.actions: QWidget | None = None
+        self.target: QLabel | None = None
         self.buttons: dict = {}
         self.rows: list = []            # accounts.Account per table row
 
@@ -104,6 +143,7 @@ class AccountsDialog(QDialog):
         self.setObjectName("AccountsDialog")
         self.setWindowTitle("Accounts and integrations")
         self.setMinimumSize(760, 520)
+        self.resize(840, 820)
         self._agents = agents
         self._switch = switch
         self._login = login
@@ -129,12 +169,10 @@ class AccountsDialog(QDialog):
         lay = QVBoxLayout(self)
         intro = QLabel(
             "Each provider's main login is the one its CLI uses on its own. "
-            "Add another account to give the same provider a second login: "
-            "it lives in a folder of its own, so nothing is logged out and "
-            "agents already running keep theirs. Moving an agent to another "
-            "account restarts it there in its own conversation. Check each "
-            "provider's terms before you spread one workload over several "
-            "accounts.", self)
+            "Add an account to give a provider a second login in a folder "
+            "of its own: nothing is logged out, and running agents keep "
+            "theirs. Check each provider's terms before you spread one "
+            "workload over several accounts.", self)
         intro.setWordWrap(True)
         intro.setObjectName("AccountsIntro")
         lay.addWidget(intro)
@@ -150,7 +188,7 @@ class AccountsDialog(QDialog):
         body.setObjectName("AccountsBody")
         self._body_lay = QVBoxLayout(body)
         self._body_lay.setContentsMargins(0, 0, 0, 0)
-        self._body_lay.setSpacing(14)
+        self._body_lay.setSpacing(12)
         self.option_boxes: dict = {}
         if options is not None and set_option is not None:
             self._build_options(body, options(), set_option)
@@ -181,49 +219,98 @@ class AccountsDialog(QDialog):
 
     # ------------------------------------------------------------ building
 
+    def _panel(self, parent) -> tuple:
+        """A section's panel and its layout, added to the body."""
+        panel = QFrame(parent)
+        panel.setObjectName("AccountsSection")
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(14, 10, 14, 12)
+        box.setSpacing(8)
+        self._body_lay.addWidget(panel)
+        return panel, box
+
     def _build_options(self, parent, values: dict, set_option) -> None:
-        title = QLabel("When an agent runs out of usage", parent)
+        panel, box = self._panel(parent)
+        title = QLabel("When an agent runs out of usage", panel)
         title.setObjectName("AccountsProvider")
-        self._body_lay.addWidget(title)
+        box.addWidget(title)
         for key, text, tip in FALLBACK_OPTIONS:
-            box = QCheckBox(text, parent)
-            box.setObjectName("AccountsOption")
-            box.setToolTip(tip)
-            box.setChecked(bool(values.get(key)))
-            box.toggled.connect(lambda on, k=key: set_option(k, on))
-            self.option_boxes[key] = box
-            self._body_lay.addWidget(box)
+            box_ = QCheckBox(text, panel)
+            box_.setObjectName("AccountsOption")
+            box_.setToolTip(tip)
+            box_.setChecked(bool(values.get(key)))
+            box_.toggled.connect(lambda on, k=key: set_option(k, on))
+            self.option_boxes[key] = box_
+            box.addWidget(box_)
 
     def _build_section(self, key: str, parent) -> None:
         sec = _Section(key)
         self.sections[key] = sec
-        sec.title = QLabel(parent)
+        panel, box = self._panel(parent)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        sec.title = QLabel(provider_name(key), panel)
         sec.title.setObjectName("AccountsProvider")
-        self._body_lay.addWidget(sec.title)
+        head.addWidget(sec.title)
+        sec.chip = QLabel(panel)
+        sec.chip.setObjectName("AccountsChip")
+        head.addWidget(sec.chip)
+        head.addStretch(1)
+        box.addLayout(head)
         if key not in accounts.SWITCHABLE:
-            sec.status = QLabel(parent)
-            sec.status.setObjectName("AccountsNote")
+            sec.status = QLabel(panel)
+            sec.status.setObjectName("AccountsStatus")
             sec.status.setWordWrap(True)
-            self._body_lay.addWidget(sec.status)
+            box.addWidget(sec.status)
+            sec.note = QLabel(
+                "agy keeps one Google login per Windows user, so AI Hive "
+                "can't hold a second one for it. To use another Google "
+                "account, sign out and in again inside agy, with no Gemini "
+                "agent running.", panel)
+            sec.note.setObjectName("AccountsNote")
+            sec.note.setWordWrap(True)
+            box.addWidget(sec.note)
             return
-        table = QTableWidget(0, len(COLUMNS), parent)
+        table = QTableWidget(0, len(COLUMNS), panel)
         table.setObjectName("AccountsTable")
         table.setHorizontalHeaderLabels(list(COLUMNS))
+        table.horizontalHeaderItem(COL_ACTIVE).setToolTip(
+            "The account New Agent starts this provider's agents on.")
         table.verticalHeader().setVisible(False)
+        table.verticalHeader().setDefaultSectionSize(30)
+        table.setShowGrid(False)
+        table.setWordWrap(False)
+        table.setItemDelegate(_KeepColorDelegate(table))
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        head = table.horizontalHeader()
-        head.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        head.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        head_view = table.horizontalHeader()
+        head_view.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft
+                                      | Qt.AlignmentFlag.AlignVCenter)
+        head_view.setHighlightSections(False)
+        head_view.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        head_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         table.itemSelectionChanged.connect(lambda k=key: self._sync_buttons(k))
         sec.table = table
-        self._body_lay.addWidget(table)
+        box.addWidget(table)
 
-        row = QHBoxLayout()
+        add = QPushButton("Add account...", panel)
+        add.setObjectName("AccountsAdd")
+        add.setToolTip("A new login for this provider, in a folder of its "
+                       "own. A console window opens for you to sign in.")
+        add.clicked.connect(lambda _c=False, k=key: self._action(k, "add"))
+        sec.buttons["add"] = add
+        head.addWidget(add)
+
+        sec.actions = QWidget(panel)
+        row = QHBoxLayout(sec.actions)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        sec.target = QLabel(sec.actions)
+        sec.target.setObjectName("AccountsTarget")
+        row.addWidget(sec.target)
         specs = (
-            ("add", "Add account...", "A new login for this provider, in a "
-             "folder of its own. A console window opens for you to sign in."),
             ("login", "Sign in", "Open this account's sign-in in a console "
              "window. Only for an account that is not signed in: signing in "
              "over a login can cut off the agents running on it."),
@@ -237,21 +324,22 @@ class AccountsDialog(QDialog):
              "and login stay on disk."),
         )
         for name, text, tip in specs:
-            btn = QPushButton(text, parent)
+            btn = QPushButton(text, sec.actions)
             btn.setToolTip(tip)
             btn.clicked.connect(
                 lambda _c=False, k=key, n=name: self._action(k, n))
             sec.buttons[name] = btn
             row.addWidget(btn)
         row.addStretch(1)
-        self._body_lay.addLayout(row)
+        box.addWidget(sec.actions)
 
     def _fill_tables(self) -> None:
         """Rows from the registry, with whatever status and usage is known."""
         for key, sec in self.sections.items():
             installed = self._is_installed(key)
-            sec.title.setText(f"{provider_name(key)}  "
-                              f"({'installed' if installed else 'not installed'})")
+            # installed is the normal case: only a missing CLI gets a chip
+            sec.chip.setText("" if installed else "not installed")
+            sec.chip.setVisible(not installed)
             if sec.table is None:
                 self._fill_gemini(sec)
                 continue
@@ -274,13 +362,14 @@ class AccountsDialog(QDialog):
                                         if st is None or st.signed_in else "")
                 cells = (acc.label, who, plan, usage,
                          str(counts.get(acc.id, 0)),
-                         "yes" if acc.id == active else "")
+                         "Default" if acc.id == active else "")
                 for c, text in enumerate(cells):
                     item = QTableWidgetItem(text)
                     if c == 0 and acc.home:
                         item.setToolTip(f"Folder: {acc.home}")
                     elif c == 1 and st is not None and st.note:
                         item.setToolTip(st.note)
+                    self._style_cell(item, c, text, st)
                     table.setItem(r, c, item)
             table.setFixedHeight(table.horizontalHeader().height()
                                  + table.rowHeight(0) * max(1, len(sec.rows))
@@ -289,6 +378,39 @@ class AccountsDialog(QDialog):
                           if selected is not None and a.id == selected.id), 0)
             table.selectRow(index)
             self._sync_buttons(key)
+
+    @staticmethod
+    def _style_cell(item, col: int, text: str, st) -> None:
+        """Color carries the state: a reading still pending is faint, a
+        login that is missing or a usage nearly spent is yellow or red, the
+        default account is accented."""
+        color = None
+        if text == CHECKING:
+            color = Palette.TEXT_FAINT
+            font = item.font()
+            font.setItalic(True)
+            item.setFont(font)
+        elif col == 1 and st is not None and not st.signed_in:
+            color = Palette.YELLOW
+        elif col == COL_USAGE:
+            peak = usage_peak(text)
+            if peak is None and text:
+                color = Palette.TEXT_DIM        # why there is no number
+            elif peak is not None and peak >= FULL_PCT:
+                color = Palette.RED
+            elif peak is not None and peak >= WARN_PCT:
+                color = Palette.YELLOW
+        elif col == COL_AGENTS:
+            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if text == "0":
+                color = Palette.TEXT_FAINT
+        elif col == COL_ACTIVE and text:
+            color = Palette.ACCENT_GOLD
+            font = item.font()
+            font.setWeight(QFont.Weight.DemiBold)
+            item.setFont(font)
+        if color:
+            item.setForeground(QColor(color))
 
     def _fill_gemini(self, sec: _Section) -> None:
         st = self.statuses.get((sec.key, ""))
@@ -301,10 +423,7 @@ class AccountsDialog(QDialog):
             text = (st.note or "Not signed in") + "."
         if usage:
             text += f" Usage: {usage}."
-        sec.status.setText(
-            text + " agy keeps one Google login per Windows user, so AI Hive "
-            "can't hold a second one for it. To use another Google account, "
-            "sign out and in again inside agy, with no Gemini agent running.")
+        sec.status.setText(text)
 
     def _is_installed(self, key: str) -> bool:
         """`providers.detected`, asked once per Refresh (a PATH walk)."""
@@ -344,15 +463,33 @@ class AccountsDialog(QDialog):
         signed = st is not None and st.signed_in
         b = sec.buttons
         b["add"].setEnabled(installed)
-        b["login"].setEnabled(acc is not None and not acc.is_main
-                              and self._login_job is None
+        added = acc is not None and not acc.is_main
+        # Sign in shows on an added account the check found without a
+        # login, and stays disabled while a sign-in runs
+        b["login"].setVisible(added and st is not None and not signed)
+        b["login"].setEnabled(added and self._login_job is None
                               and installed and st is not None
                               and not signed)
-        b["active"].setEnabled(acc is not None
-                               and acc.id != self.registry.active(key))
-        b["move"].setEnabled(acc is not None and signed)
-        b["rename"].setEnabled(acc is not None and not acc.is_main)
-        b["forget"].setEnabled(acc is not None and not acc.is_main)
+        is_default = acc is not None and acc.id == self.registry.active(key)
+        b["active"].setVisible(acc is not None and not is_default)
+        b["active"].setEnabled(acc is not None and not is_default)
+        # moving needs somewhere to move from: another account, or an
+        # agent left on a forgotten one
+        others = len(sec.rows) > 1 or (
+            acc is not None and any(n for a_id, n in
+                                    self._agent_counts(key).items()
+                                    if a_id != acc.id))
+        b["move"].setVisible(acc is not None and others)
+        b["move"].setEnabled(acc is not None and signed and others)
+        b["rename"].setVisible(added)
+        b["rename"].setEnabled(added)
+        b["forget"].setVisible(added)
+        b["forget"].setEnabled(added)
+        shown = any(not b[n].isHidden() for n in
+                    ("login", "active", "move", "rename", "forget"))
+        sec.target.setText(f"Selected: {acc.label}" if acc is not None
+                           else "")
+        sec.actions.setVisible(shown)
 
     # ------------------------------------------------------------ actions
 

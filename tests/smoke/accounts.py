@@ -689,6 +689,39 @@ def test_new_agent_account_picker():
         _clear_registry()
 
 
+def test_accounts_dialog_usage_colors():
+    """A nearly spent login reads yellow, then red, and keeps that color on
+    the selected row (the delegate, not the selection color, paints it)."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QTableWidgetItem
+    from app import accounts
+    from app.ui_theme import Palette
+    from app.widgets import accounts_dialog as ad
+
+    QApplication.instance() or QApplication([])
+    check("usage peak: highest percent of several",
+          ad.usage_peak("5h 87%, 7d 16%") == 87.0)
+    check("usage peak: none when there is no number",
+          ad.usage_peak("can't read (auth)") is None
+          and ad.usage_peak("") is None)
+    signed = accounts.Status(True, who="me")
+
+    def fg(text, col=ad.COL_USAGE, st=signed):
+        item = QTableWidgetItem(text)
+        ad.AccountsDialog._style_cell(item, col, text, st)
+        brush = item.data(Qt.ItemDataRole.ForegroundRole)
+        return brush.color().name() if brush is not None else None
+
+    check("usage colors: low usage keeps the text color",
+          fg("5h 10%, 7d 20%") is None)
+    check("usage colors: warn and full",
+          fg("5h 80%") == Palette.YELLOW.lower()
+          and fg("7d 96%") == Palette.RED.lower())
+    check("usage colors: a missing login reads yellow",
+          fg("not signed in", 1, accounts.Status(False)) ==
+          Palette.YELLOW.lower())
+
+
 def test_accounts_dialog():
     """The dashboard lists every provider, adds an account and opens its
     sign-in, moves agents, refuses to forget an account in use, and leaves
@@ -767,9 +800,13 @@ def test_accounts_dialog():
               not dlg.sections["claude"].buttons["login"].isEnabled())
         check("dashboard: gemini says one login per Windows user",
               dlg.sections["gemini"].table is None
-              and "one Google login" in dlg.sections["gemini"].status.text())
+              and "one Google login" in dlg.sections["gemini"].note.text())
         check("dashboard: sign in is off for a signed-in login",
               not dlg.sections["claude"].buttons["login"].isEnabled())
+        check("dashboard: an installed CLI gets no chip",
+              dlg.sections["claude"].chip.isHidden())
+        check("dashboard: one login and no agent elsewhere shows no actions",
+              dlg.sections["claude"].actions.isHidden())
 
         dlg._ask_label = lambda title, current: "Work"
         acc = dlg.add_account("claude")
@@ -785,6 +822,17 @@ def test_accounts_dialog():
               and logins == [acc.id] and t.rowCount() == 2)
         check("dashboard: the new account is not signed in yet",
               dlg.sections["claude"].buttons["login"].isEnabled())
+        b = dlg.sections["claude"].buttons
+        check("dashboard: an added account shows its own actions",
+              not dlg.sections["claude"].actions.isHidden()
+              and not b["login"].isHidden() and not b["rename"].isHidden()
+              and not b["forget"].isHidden()
+              and "Work" in dlg.sections["claude"].target.text())
+        dlg.select("claude", "")
+        check("dashboard: the main login hides rename, forget and sign in",
+              b["rename"].isHidden() and b["forget"].isHidden()
+              and b["login"].isHidden() and not b["move"].isHidden())
+        dlg.select("claude", acc.id)
 
         dlg._pick_agents = lambda a, rows: [(w, ag) for w, ag, _n in rows
                                             if not ag.is_busy()]
