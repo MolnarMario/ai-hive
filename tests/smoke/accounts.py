@@ -908,6 +908,11 @@ def test_account_fallback_rules():
           af.clean_record(dict(rec)) == rec and af.clean_record("x") == {}
           and af.clean_record({**rec, "model": 5}) == {}
           and af.clean_record({**rec, "reset_at": True}) == {})
+    check("fallback: a record from before 'exact' trusts its clock, a bad "
+          "value does not",
+          af.clean_record({k: v for k, v in rec.items() if k != "exact"})
+          ["exact"] is True
+          and af.clean_record({**rec, "exact": "yes"})["exact"] is False)
     check("fallback: switch back is due only past the reset and its grace",
           not af.switch_back_due(rec, 1000.0)
           and af.switch_back_due(rec, 1000.0 + af.SWITCH_BACK_GRACE_S)
@@ -1122,6 +1127,12 @@ def test_account_fallback_offer_and_switch_back():
         check("fallback: Move back starts from the option (off)",
               not dlg.back_box.isChecked())
         dlg.back_box.setChecked(True)
+        pinned, agent.spec.session_id = agent.spec.session_id, ""
+        check("fallback: no switch before Codex's conversation is pinned",
+              win._fallback_switch(ws.id, agent, acc.id, "gpt-6-luna",
+                                   False) != ""
+              and agent.spec.account == "" and released == [])
+        agent.spec.session_id = pinned
         dlg.switch_btn.click()
         check("fallback: Switch moves the agent and closes the offer",
               agent.spec.account == acc.id and released == [True]
@@ -1221,8 +1232,15 @@ def test_account_fallback_offer_and_switch_back():
         check("fallback: a move by hand drops the plan to move back",
               agent.spec.switch_back == {})
         from app import codex_usage
-        agent.spec.switch_back = dict(rec, reset_at=time.time() - 600)
+        agent.spec.switch_back = dict(rec, reset_at=time.time() - 600,
+                                      exact=False)
         readings[""] = codex_usage.CodexUsage(error="expired")
+        win._switch_back_next.pop(uid, None)
+        win._check_switch_backs(time.time())
+        check("fallback: an idle login behind a weekly bare clock stays put",
+              wait_for(lambda: not win._switch_back_jobs)
+              and agent.spec.account == acc.id)
+        agent.spec.switch_back = dict(rec, reset_at=time.time() - 600)
         win._switch_back_next.pop(uid, None)
         win._check_switch_backs(time.time())
         check("fallback: an idle original login moves back on its clock",

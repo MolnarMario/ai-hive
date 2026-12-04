@@ -215,14 +215,17 @@ def candidates(provider: str, readings: dict) -> list:
 # --------------------------------------------------------- switch back ---
 
 def switch_back_record(account: str, model: str, effort: str,
-                       reset_at: float | None, now: float | None = None
-                       ) -> dict:
+                       reset_at: float | None, now: float | None = None,
+                       exact: bool = True) -> dict:
     """What `AgentSpec.switch_back` holds: the login an agent was moved off,
-    the model and effort it ran there and when that login's limit resets."""
+    the model and effort it ran there and when that login's limit resets.
+    `exact`: that reset can be trusted on its own (a dated clock, or one
+    that is not a 7-day window's bare clock, which may be days out)."""
     now = time.time() if now is None else now
     return {"v": RECORD_VERSION, "account": account or "",
             "model": model or "", "effort": effort or "",
-            "reset_at": float(reset_at or 0.0), "at": float(now)}
+            "reset_at": float(reset_at or 0.0), "at": float(now),
+            "exact": bool(exact)}
 
 
 def clean_record(value) -> dict:
@@ -242,7 +245,9 @@ def clean_record(value) -> dict:
         return {}
     if len(model) > 120 or len(effort) > 40 or len(acc) > 80:
         return {}
-    return switch_back_record(acc, model, effort, reset_at, at)
+    exact = value.get("exact", True)
+    return switch_back_record(acc, model, effort, reset_at, at,
+                              exact if isinstance(exact, bool) else False)
 
 
 def switch_back_due(record: dict, now: float) -> bool:

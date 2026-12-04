@@ -9995,7 +9995,10 @@ class MainWindow(QMainWindow):
             return
         if key is not None and (agent.spec.account != source
                                 or agent.limit_cut_off_at() != key):
-            return      # moved, or a newer cut-off: its own read decides
+            # moved, or a newer cut-off whose own read this one was in the
+            # way of: read again for the cut-off it is on now
+            self._offer_account_switch(ws_id, agent_id)
+            return
         if not isinstance(readings, dict):
             readings = {}
         cands = account_fallback.candidates(agent.spec.provider, readings)
@@ -10090,6 +10093,11 @@ class MainWindow(QMainWindow):
         if agent.id in self._resume_pending or agent.submit_in_flight():
             return ("AI Hive is continuing this agent right now. Try again "
                     "in a minute if it stops again.")
+        if spec.provider in ("openai", "muse") and not spec.session_id:
+            # the CLI picks the id and AI Hive pins it a few seconds after
+            # the session is written; without it the restart is a new chat
+            return ("AI Hive has not seen this conversation's id yet. Try "
+                    "again in a few seconds.")
         old = (spec.account, spec.model, spec.effort)
         reset_at = agent.limit_resets_at()
         blocked = agent.is_limit_blocked()
@@ -10107,9 +10115,11 @@ class MainWindow(QMainWindow):
             return why
         label = self._account_label(spec.provider, account_id)
         if back:
+            exact = (agent.limit_reset_exact()
+                     or agent.limit_window() not in SEVEN_DAY_WINDOWS)
             self.manager.set_agent_switch_back(
                 ws_id, agent.id, account_fallback.switch_back_record(
-                    old[0], old[1], old[2], reset_at))
+                    old[0], old[1], old[2], reset_at, exact=exact))
         if key is not None:
             detail = f"moved to the account {label}"
             limit_ledger.record_outcome(self._ledger_dir(), key,
@@ -10223,7 +10233,8 @@ class MainWindow(QMainWindow):
                 until + account_fallback.SWITCH_BACK_GRACE_S)
             return
         idle = getattr(usage, "error", "") == "expired"
-        if room is None and not (idle and rec.get("reset_at")):
+        if room is None and not (idle and rec.get("reset_at")
+                                 and rec.get("exact", True)):
             return      # no reading: moving on a guess could land it on a
             #             login still spent. The next look decides.
         # An idle login reads "expired" until a CLI uses it again, which
