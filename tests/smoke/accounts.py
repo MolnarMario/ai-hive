@@ -1073,6 +1073,9 @@ def test_codex_usage_limit_latch():
     a._on_pty_output("pty", _codex_message("10:00 PM"))
     check("codex-limit: latched again on a new cut-off",
           a.is_limit_blocked())
+    # A bare clock reads as today's, so after 10 PM that reset has passed:
+    # pin it ahead, as the check after this one pins it behind.
+    a._limit_resets_at = _time.time() + 3600
     a.write("/status\r")
     check("codex-limit: an Enter before the reset (/status, say) keeps the "
           "latch", a.is_limit_blocked())

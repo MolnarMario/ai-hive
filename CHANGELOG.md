@@ -8,6 +8,13 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.74.1
+
+- The Muse usage pill keeps showing the weekly number after Muse's short
+  window rolls over, instead of dropping to 0% until your next prompt.
+  Its tooltip says when that number was read, and the Accounts dialog
+  marks it as the last known reading.
+
 ## 0.74.0
 
 - An agent that runs out of usage now moves by itself to another login
