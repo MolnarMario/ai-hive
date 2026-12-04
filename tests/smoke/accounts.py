@@ -1527,15 +1527,48 @@ def test_account_fallback_moves_by_itself():
               and other.spec.switch_back.get("model") == "gpt-6-sol")
         win._account_switch_back = False
 
-        # a line went in after the cut-off: that turn is not stopped
+        # a line went in after the cut-off: its turn is not stopped
         sent = rig("Cs", "gpt-6-sol")
         audit.clear()
+        turn = {"open": True}
+        sent.turn_pending = lambda: turn["open"]
         sent._last_submit_ts = time.time()
         cut_off(sent)
         check("auto move: a line sent after the cut-off is never stopped",
-              wait_for(lambda: any("ACCOUNT-AUTO-SKIP" in l and "Cs" in l
+              wait_for(lambda: any("ACCOUNT-AUTO-WAIT" in l and "Cs" in l
                                    for l in audit))
               and sent.spec.account == "" and sent.rig["released"] == [])
+        turn["open"] = False
+        check("auto move: once that turn ended and it is still cut off, it "
+              "moves", wait_for(lambda: sent.spec.account == acc.id))
+
+        # keys typed since the last line, in a box that shows anything
+        # (Codex's has no caret-readable draft): held, with a notice
+        keyed = rig("Ck", "gpt-6-sol")
+        kcard = win._card_for_agent(keyed.id)
+        if kcard is not None:
+            kcard.has_draft = lambda: False
+            kcard.input_box_has_text = lambda: True
+            keyed._last_key_ts = time.time()
+            cut_off(keyed)
+            check("auto move: keys typed and not sent hold the move",
+                  wait_for(lambda: keyed.spec.uid in win._account_auto_wait)
+                  and keyed.spec.account == ""
+                  and any("once what is typed in its box is sent" in n
+                          for n in keyed.rig["notices"]))
+            keyed._last_submit_ts = time.time()
+            check("auto move: sent, it moves",
+                  wait_for(lambda: keyed.spec.account == acc.id))
+
+        # stopped by hand while the readings were out: not moved
+        stopped = rig("Cq", "gpt-6-sol")
+        stopped.is_running = lambda: False
+        audit.clear()
+        cut_off(stopped)
+        check("auto move: a stopped agent is left to the user",
+              wait_for(lambda: any("ACCOUNT-AUTO-SKIP" in l and "Cq" in l
+                                   and "stopped" in l for l in audit))
+              and stopped.spec.account == "")
 
         # its own limit has already reset: the auto-continue's, not a move
         late = rig("Cz", "gpt-6-sol")

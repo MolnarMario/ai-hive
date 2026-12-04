@@ -10124,17 +10124,32 @@ class MainWindow(QMainWindow):
         now = time.time()
         read_at = now if read_at is None else read_at
         was = self._account_auto_wait.pop(uid, None)
-        skip = self._auto_move_skip(agent)
+        cand = cands[0]
+        young = (spec.provider == "claude" and now - agent.limit_latched_at()
+                 < LIMIT_PHANTOM_CHECK_MS / 1000)
+        skip = "" if young else self._auto_move_skip(agent)
         if skip:
             self._store_audit(f"ACCOUNT-AUTO-SKIP agent={spec.name!r} "
                               f"({skip})")
             return skip
-        cand = cands[0]
-        if (spec.provider == "claude" and now - agent.limit_latched_at()
-                < LIMIT_PHANTOM_CHECK_MS / 1000):
+        if young:
             # its transcript may not say yet whether the cut turn was real
-            # work or Claude's own background notification
+            # work or Claude's own background notification, or which login
+            # it was cut off on
             why = "checking that the cut-off stopped real work"
+        elif (agent.last_submit_at() > max(agent.limit_cut_off_at(),
+                                           agent.limit_latched_at())
+              and (agent.turn_pending() or agent.is_busy())):
+            # a line went in since (the user's own, a /status): a restart
+            # now could stop its turn before it shows as busy
+            why = "a line went in after the cut-off"
+        elif self._maybe_draft(agent):
+            why = "Send or clear what is typed in this agent's box first."
+            if was is None or was[5] != why:
+                label = cand.account.label
+                agent.notice(f"[out of usage: AI Hive moves this agent to "
+                             f"the account {label} once what is typed in "
+                             f"its box is sent or cleared]")
         else:
             catalog = account_fallback.model_catalog(spec.provider,
                                                      cand.account)
@@ -10161,19 +10176,32 @@ class MainWindow(QMainWindow):
                 lambda: self._retry_auto_move(ws_id, agent.id, uid, key))
         return why
 
+    def _maybe_draft(self, agent) -> bool:
+        """The user may have typed text into this agent's box and not sent
+        it. `has_draft` reads Claude's box from the caret and sees no box in
+        Codex's, so keys typed since the last line went in count too while
+        the box shows anything at all."""
+        card = self._card_for_agent(agent.id)
+        if card is None:
+            return False
+        if card.has_draft():
+            return True
+        since = max(agent.last_submit_at(), agent.launched_at())
+        return agent.last_key_at() > since and card.input_box_has_text()
+
     def _auto_move_skip(self, agent) -> str:
         """Why this cut-off is not one to move the agent for, or ""."""
         spec = agent.spec
+        if not agent.is_running():
+            # stopped by hand: a move would only take effect at its next
+            # start, with no carry-on line, so it is the user's to make
+            return "the agent is stopped"
         at = agent.limit_resets_at()
         if at and time.time() >= at:
             # the plan-limit auto-continue carries it on where it is,
             # without spending another login
             return "its own limit has reset"
         cut = max(agent.limit_cut_off_at(), agent.limit_latched_at())
-        if agent.last_submit_at() > cut:
-            # the user (or AI Hive) sent a line since: a restart now could
-            # stop that turn before it shows as busy
-            return "a line went in after the cut-off"
         switched = self._account_switched_at.get(spec.uid, 0.0)
         if switched and (cut <= switched
                          or agent.last_submit_at() <= switched):
