@@ -9957,7 +9957,7 @@ class MainWindow(QMainWindow):
         uid = spec.uid
         if uid in self._account_offers or uid in self._account_switching:
             return False
-        key = tuple(self._ledger_key(agent))
+        key = agent.limit_cut_off_at()
         if self._account_offer_seen.get(uid) == key:
             return False
         targets = account_fallback.others(spec.provider, spec.account)
@@ -9977,7 +9977,7 @@ class MainWindow(QMainWindow):
 
     def _on_offer_readings(self, ws_id: str, agent_id: str, uid: str,
                            readings, source: str = "",
-                           key: tuple | None = None) -> None:
+                           key: float | None = None) -> None:
         self._account_offers.pop(uid, None)
         if self._closing or not self._account_offer:
             return
@@ -9985,7 +9985,7 @@ class MainWindow(QMainWindow):
         if agent is None or not agent.is_limit_blocked():
             return
         if key is not None and (agent.spec.account != source
-                                or tuple(self._ledger_key(agent)) != key):
+                                or agent.limit_cut_off_at() != key):
             return      # moved, or a newer cut-off: its own read decides
         if not isinstance(readings, dict):
             readings = {}
@@ -10114,7 +10114,8 @@ class MainWindow(QMainWindow):
         return ""
 
     def _carry_on_after_switch(self, agent, since: float = 0.0,
-                               left: int = ACCOUNT_CONTINUE_TRIES) -> None:
+                               left: int = ACCOUNT_CONTINUE_TRIES,
+                               launch: float | None = None) -> None:
         """Type the carry-on line into an agent an account switch restarted,
         once its prompt is live and quiet. Gives up (and says so on the
         card) if it never gets there."""
@@ -10122,6 +10123,10 @@ class MainWindow(QMainWindow):
             return
         if since and agent.last_submit_at() > since:
             return      # the user sent their own line: that carries it on
+        if launch is None:
+            launch = agent.launched_at()
+        elif agent.launched_at() != launch:
+            return      # restarted meanwhile: not the conversation it moved
         card = self._card_for_agent(agent.id)
         if card is not None and card.has_draft():
             # the user is typing: their prompt is theirs to send, and
@@ -10147,7 +10152,8 @@ class MainWindow(QMainWindow):
             return
         QTimer.singleShot(
             ACCOUNT_CONTINUE_POLL_MS,
-            lambda: self._carry_on_after_switch(agent, since, left - 1))
+            lambda: self._carry_on_after_switch(agent, since, left - 1,
+                                                launch))
 
     def _check_switch_backs(self, now: float) -> None:
         """Once a minute: an agent an account fallback moved, whose own

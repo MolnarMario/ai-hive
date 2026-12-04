@@ -1152,6 +1152,10 @@ def test_account_fallback_offer_and_switch_back():
         check("fallback: no carry-on line after the user sent their own",
               nudges == [])
         agent._last_submit_ts = 0.0
+        win._carry_on_after_switch(agent, 0.0, 5, agent.launched_at() - 1)
+        check("fallback: no carry-on line into a launch it was not made for",
+              nudges == [])
+        agent._last_submit_ts = 0.0
 
         # an offer whose cut-off ended meanwhile is stale
         agent._limit_blocked = True

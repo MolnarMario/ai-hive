@@ -2664,10 +2664,9 @@ class TerminalAgent(QObject):
         command = self.remote_control_command()
         return bool(command) and self.nudge(command)
 
-    def last_submit_at(self) -> float:
-        """Walltime a line last went in (typed, a task or a nudge), 0.0 for
-        none yet."""
-        return self._last_submit_ts
+    def launched_at(self) -> float:
+        """Walltime this agent's current child was started, 0.0 before."""
+        return self._session_started
 
     def submit_in_flight(self) -> bool:
         """A typed task or nudge is still waiting for its Enter. Typing
@@ -4210,7 +4209,8 @@ class TerminalAgent(QObject):
         # rolling escape-stripped tail for waiting-for-input detection (the idle
         # timer scans it once output settles — see _screen_waiting)
         self._screen_tail = (self._screen_tail + stripped)[-4000:]
-        if self.spec.provider == "openai":
+        if self.spec.provider == "openai" and not self._reflow_step:
+            # a reflow reprints the scrollback: old messages, not new ones
             self._note_codex_limit_arrival(stripped)
         if self._pending_submits:
             self._watch_task_echo(stripped)
