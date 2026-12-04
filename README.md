@@ -298,7 +298,8 @@ Lanes are for git projects where several agents change code at once.
    A Muse lane's rules are an `AGENTS.md` at the lane's root that git
    ignores in that lane only, and the Muse card starts with
    `--trust-workspace` so Muse reads it. So a Muse agent can't have a lane
-   in a repository that tracks its own `AGENTS.md`, and never shares one.
+   in a repository that tracks its own `AGENTS.md` or in a workspace below
+   the repository's top folder, and never shares one.
 4. When you want to ship, click the integrator's chip and choose **Ship
    finished lanes**. It merges the finished lanes into one `integrate/`
    branch, tests it, opens a pull request, gets it reviewed until clean and

@@ -2561,6 +2561,15 @@ def test_lanes_window_fixes():
               "inside the repository" in cb.toolTip(), cb.toolTip())
         cb.setChecked(True)
         check("lanes-fix: ...which the user can still tick", dlg.wants_lane())
+        from app.process_worker import AgentKind
+        muse = dlg.kind_combo.findData(AgentKind.MUSE)
+        if muse >= 0:
+            dlg.kind_combo.setCurrentIndex(muse)
+            check("lanes-fix: a nested workspace gives a Muse agent no "
+                  "lane, and says why (muse reads its rules at its "
+                  "workspace's top folder)", not cb.isEnabled()
+                  and not dlg.wants_lane() and "top folder" in cb.toolTip(),
+                  cb.toolTip())
         dlg.deleteLater()
         top = AddTerminalDialog("Agent 9", cwd=str(work), lane_default=True,
                                 repo_root=str(work))
@@ -4913,6 +4922,9 @@ def test_task_done_is_verified():
                                                  state=before))
     _git(root, "reset", "-q", "--hard", "HEAD~1")
 
+    check("verify: a lane's git folder takes a receipt, a folder outside "
+          "git does not", reviewers.receipt_writable(root)
+          and not reviewers.receipt_writable(str(tmp)))
     git_dir = _git(root, "rev-parse", "--absolute-git-dir")
     check("verify: the receipt lives in the lane's own git folder, never "
           "in its files", os.path.isfile(reviewers.receipt_path(git_dir))
@@ -8097,14 +8109,6 @@ def test_muse_lanes_get_their_rules_file():
     custom = build_spec(AgentKind.MUSE, "Agent 12", cwd=lane["root"],
                         args=["--workspace", "C:/p", "--workspace=C:/p",
                               "--model", "muse-spark-1.3"])
-    nested = build_spec(AgentKind.MUSE, "Agent 12",
-                        cwd=lane["root"] + "/sub")
-    nested.system_prompt, nested.lane = text, dict(lane)
-    args = nested.effective_args()
-    check("muse lane: a nested workspace's card names the lane root as "
-          "muse's workspace, where the rules sit",
-          args[args.index("--workspace") + 1] == lane["root"]
-          and "--trust-workspace" in args, args)
     custom.system_prompt, custom.lane = text, dict(lane)
     check("muse lane: a --workspace of the card's own is dropped, so muse "
           "trusts and works in the lane", not any(

@@ -2949,6 +2949,10 @@ class AddTerminalDialog(QDialog):
             cb.setText("Own lane (git worktree)")
             if self._kind() not in LANE_KINDS:
                 reason = LANE_KINDS_TEXT
+            elif self._kind() == AgentKind.MUSE and self._nested_in:
+                reason = ("Muse reads its lane rules at its workspace's "
+                          "top folder, so a Muse agent gets a lane only in "
+                          "a workspace at the repository's top folder.")
             elif (self._kind() == AgentKind.MUSE
                   and _muse_lane_blocked(self._repo_root)):
                 reason = ("This repository tracks its own AGENTS.md, the "

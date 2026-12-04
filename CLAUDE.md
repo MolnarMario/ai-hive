@@ -96,7 +96,8 @@ This file holds only the rules that protect user data or fail silently.
   A Muse lane's are the `AGENTS.md` at its lane root, which git ignores in
   that lane only (`lanes.hide_in_lane`, a per-worktree `core.excludesFile`),
   launched with `--trust-workspace` (`coordination.write_muse_rules`): never
-  over a tracked or foreign `AGENTS.md`, and a Muse lane is never shared. How an agent acts on a
+  over a tracked or foreign `AGENTS.md`, never for a workspace nested in
+  the repo (muse reads rules at its cwd), and a Muse lane is never shared. How an agent acts on a
   review (the agent judges, the reviewer suggests) is written once, in
   `coordination.REVIEW_RULES`; docs point there. A Codex lane's
   instructions reach it as one `-c developer_instructions=` argument:

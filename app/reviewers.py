@@ -495,6 +495,22 @@ def reviewed_state(cwd: str, base: str) -> dict:
     return {"tree": tree, "head": head, "base": base, "base_sha": base_sha}
 
 
+def receipt_writable(cwd: str) -> bool:
+    """Whether a receipt can be written for the worktree at `cwd`: its git
+    folder takes a new file. A probe file, removed at once."""
+    git_dir = _git_out(["rev-parse", "--absolute-git-dir"], cwd)
+    if not git_dir:
+        return False
+    try:
+        fd, probe = tempfile.mkstemp(prefix=RECEIPT_FILE + ".", suffix=".tmp",
+                                     dir=git_dir)
+        os.close(fd)
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
 def write_receipt(cwd: str, base: str, now: float | None = None,
                   state: dict | None = None) -> bool:
     """Record that every reviewer finished on the committed state of the
@@ -723,6 +739,14 @@ def main(args=None) -> int:
     started = time.time()
     # what the reviewers see: a receipt is only for this (write_receipt)
     before = reviewed_state(os.getcwd(), base)
+    if before and not receipt_writable(os.getcwd()):
+        # Codex's sandbox keeps .git read-only: a review run there could
+        # finish and still never count, so it does not start
+        print(f"{REVIEW_COMMAND}: AI Hive can't record a review from here "
+              f"(this folder's git data is read-only, as inside a "
+              f"sandbox), so no review ran. Run {prompt_command(base)} "
+              f"again with approval to run outside your sandbox.")
+        return 1
     for r in rs:
         out = {"code": None, "text": ""}
         program = _program(r["provider"], programs)
