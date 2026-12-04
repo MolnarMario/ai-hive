@@ -41,6 +41,7 @@ switching projects never pauses anything.
   when nothing runs. The taskbar icon counts how many agents are working.
 - **"?" when an agent needs you.** A permission prompt or a question lights
   a "?" on the card, the sidebar row and the taskbar, and plays a chime.
+  Ctrl+Shift+J jumps straight to the next agent showing one.
   An optional second chime rings when a reply finishes. Both sounds can be
   your own WAV or MP3.
 - **A card header that tells the truth.** Conversation title, model,
@@ -383,6 +384,7 @@ focused terminal.
 | Ctrl+Up, Ctrl+Down | Maximize the selected agent, show all again |
 | Ctrl+Shift+B | Show or hide the sidebar |
 | Ctrl+Shift+L | Event log |
+| Ctrl+Shift+J | Jump to the next agent that needs you |
 | F11 | Fullscreen, only the agent grid |
 | Ctrl+F | Find in the conversation |
 | Ctrl+Shift+Enter | Send what you typed later |

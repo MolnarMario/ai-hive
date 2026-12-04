@@ -4613,6 +4613,8 @@ class MainWindow(QMainWindow):
                   self._on_add_workspace_clicked)
         QShortcut(QKeySequence("Ctrl+Shift+B"), self, self._toggle_sidebar)
         QShortcut(QKeySequence("Ctrl+Shift+L"), self, self.open_event_log)
+        QShortcut(QKeySequence("Ctrl+Shift+J"), self,
+                  self._jump_to_waiting_agent)
         # The two exceptions to the Ctrl+Shift rule, at the user's request.
         # TerminalView leaves Ctrl+T unclaimed so this one wins over a
         # focused terminal; F11 carries no modifier, so no terminal claims it.
@@ -11785,6 +11787,29 @@ class MainWindow(QMainWindow):
             self._focus_card(page, card)
             # offscreen or inactive, setFocus delivers no FocusIn
             self._set_focused_card(card)
+
+    def _jump_to_waiting_agent(self) -> None:
+        """Ctrl+Shift+J: focus the next agent that needs the user, in
+        workspace order then card order, wrapping after the last one.
+        Starts after the focused card, so repeated presses walk every
+        waiting agent. With nobody waiting it does nothing."""
+        ordered = [(ws.id, page, card)
+                   for ws in self.manager.workspaces
+                   for page in [self._pages.get(ws.id)] if page is not None
+                   for card in page.cards]
+        start = next((i for i, (_w, _p, card) in enumerate(ordered)
+                      if card is self._focused_card), -1)
+        for step in range(1, len(ordered) + 1):
+            ws_id, page, card = ordered[(start + step) % len(ordered)]
+            if not card.agent.is_waiting():
+                continue
+            self.manager.set_active(ws_id)
+            if page._solo_card is not None and page._solo_card is not card:
+                page.maximize_card(card)
+            self._focus_card(page, card)
+            # offscreen or inactive, setFocus delivers no FocusIn
+            self._set_focused_card(card)
+            return
 
     def _cycle_workspace(self) -> None:
         """Ctrl+Shift+Tab: switch to the next workspace from top to bottom,
