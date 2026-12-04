@@ -1708,8 +1708,8 @@ def test_resume_picker():
 def test_resume_list_reads_off_the_gui_thread():
     """The New Agent dialog shows before its resume list is read. The read
     runs once, on a worker thread. Until it lands the picker says Loading
-    and Enter does nothing, so a fresh conversation can't start in place of
-    a resume. The list leaves out what is busy when it lands, and a dialog
+    and OK already works: it starts a new conversation, the picker's
+    default. The list leaves out what is busy when it lands, and a dialog
     closed first drops it without an error."""
     import sys
     import threading
@@ -1789,21 +1789,16 @@ def test_resume_list_reads_off_the_gui_thread():
               and dlg.resume_combo.currentText().startswith(
                   "Loading conversations")
               and not dlg.resume_combo.isEnabled(), ids(dlg))
-        check("resume async: OK is off while the list is pending",
-              not dlg._ok_btn.isEnabled())
+        # the first opening after startup took seconds to read: OK must not
+        # wait for it, a new conversation is the picker's default anyway
+        check("resume async: OK is on while the list is pending",
+              dlg._ok_btn.isEnabled())
         loading_size = (dlg.width(), dlg.resume_combo.width())
-        QTest.keyClick(dlg, Qt.Key.Key_Return)
-        dlg.accept()
-        app.processEvents()
-        check("resume async: Enter while the list is pending does nothing",
-              dlg.isVisible() and dlg.result() != QDialog.DialogCode.Accepted)
         ps = dlg.kind_combo.findData(AgentKind.POWERSHELL)
         dlg.kind_combo.setCurrentIndex(ps)
-        check("resume async: a shell needs no list, so OK is on for it",
-              dlg._ok_btn.isEnabled())
         dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(AgentKind.CLAUDE))
-        check("resume async: back on Claude it is still Loading, OK off",
-              dlg.resume_pending() and not dlg._ok_btn.isEnabled()
+        check("resume async: back on Claude it is still Loading, OK on",
+              dlg.resume_pending() and dlg._ok_btn.isEnabled()
               and not dlg.resume_combo.isHidden())
         # an agent starts on LATE and a card takes the live lane meanwhile
         busy.add(LATE)
@@ -1884,6 +1879,31 @@ def test_resume_list_reads_off_the_gui_thread():
               and gone.resume_combo.currentText().startswith(
                   "Loading conversations"), ids(gone))
         gone.deleteLater()
+
+        # Enter while pending: a fresh conversation, and the list that lands
+        # afterwards changes nothing
+        release.clear()
+        returned.clear()
+        reads.clear()
+        quick = runnable(AddTerminalDialog(
+            "Agent 9", cwd=SCRATCH_CWD, repo_root=repo))
+        quick.show()
+        app.processEvents()
+        QTest.keyClick(quick, Qt.Key.Key_Return)
+        spec = quick.result_spec(cwd=SCRATCH_CWD)
+        check("resume async: Enter while the list is pending starts a new "
+              "conversation",
+              quick.result() == QDialog.DialogCode.Accepted
+              and not spec.resume and spec.session_id != A
+              and quick.revive_lane() is None,
+              (quick.result(), spec.resume, spec.session_id))
+        release.set()
+        returned.wait(10)
+        pump(400)
+        check("resume async: ...and the late list is dropped",
+              not quick.resume_pending() and ids(quick) == [None],
+              ids(quick))
+        quick.deleteLater()
 
         # deleted while pending: the Job goes with it
         release.clear()

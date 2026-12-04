@@ -4,16 +4,27 @@ usage, and back again once that login's limit resets.
 Qt-free. MainWindow drives it (`_offer_account_switch`,
 `_check_switch_backs`); this module only decides.
 
-THE USER DECIDES THE SWITCH. A cut-off (the latch `TerminalAgent` sets off
-the screen, `limit_banner`) makes AI Hive read the usage of the provider's
-other logins off the GUI thread. When one still has room, the card's agent
-gets an offer (`widgets/account_switch_dialog.py`) naming the login, its
-usage and the model it would run. Nothing moves until the user presses
-Switch. The move is `MainWindow._switch_agent_account`, the same stop and
-resume Accounts and integrations' Move agents here does, so the agent keeps
-its conversation (account folders share it, app/accounts.py), and AI Hive
-then types the plan-limit auto-continue's one line so the interrupted turn
-goes on.
+THE MOVE IS AUTOMATIC, by the user's option (Accounts and integrations:
+Move an agent that runs out of usage to another account with room, on by
+default). A cut-off (the latch `TerminalAgent` sets off the screen,
+`limit_banner`) makes AI Hive read the usage of the provider's other logins
+off the GUI thread. When one still has room, the agent moves to the one with
+the most (`MainWindow._auto_move`) and its card says where it went and why.
+A login whose usage can't be read is never a target, and a cut-off whose
+own stated reset has already passed (one found at startup, say) stays where
+it is for the plan-limit auto-continue. A cut-off agent is not
+mid-turn, and a move never happens while the user is typing in the card: it
+waits until the draft is sent or cleared. One cut-off moves an agent at most
+once; a cut-off on the new login may move it on to a third login with room,
+or back to the first only once that one's reading shows room again. With
+the option off, the card's agent gets an offer instead
+(`widgets/account_switch_dialog.py`) naming the login, its usage and the
+model it would run, and nothing moves until the user presses Switch. Either
+way the move is `MainWindow._switch_agent_account`, the same stop and resume
+Accounts and integrations' Move agents here does, so the agent keeps its
+conversation (account folders share it, app/accounts.py) and its cwd and
+lane, and AI Hive then types the plan-limit auto-continue's one line so the
+interrupted turn goes on.
 
 THE MODEL. The same model when the other login lists it. When it does not
 (a cheaper plan, or a Claude model whose own week is spent there), the
@@ -21,7 +32,8 @@ offer starts on the first model that login does list, in the CLI's own
 order (Codex's models_cache.json priority, Claude's /model menu), which is
 the strongest it offers. The effort stays: Codex keeps its config.toml
 effort, Claude keeps the agent's --effort. The user can pick another model
-in the offer.
+in the offer; the automatic move takes that first pick and says so on the
+card.
 
 SWITCHING BACK is opt-in (Accounts and integrations: Move agents back when
 their own limit resets, off by default) and recorded on the agent at the
@@ -29,11 +41,12 @@ moment of the switch (`AgentSpec.switch_back`), so it survives a restart of
 AI Hive. Once the original login's reset has passed, its usage reading shows
 room and the agent is idle, AI Hive moves it back with the model and effort
 it had. It never interrupts a turn and types nothing: the agent was idle.
-A move the user makes by hand drops the record.
+An automatic move records it when the option is on, as the offer's
+checkbox starts from it. A move the user makes by hand drops the record.
 
 REVIEWERS (`aihive-review`, app/reviewers.py) cannot be asked: they run
 headless inside an agent's command. With Retry reviews on another account on
-(off by default), AI Hive writes the provider's other logins into each
+(on by default), AI Hive writes the provider's other logins into each
 agent's reviewers file (`reviewer_accounts`) and the runner retries a
 reviewer that ran out of usage on the next of them, with the same fallback
 model rule, printing which login and model it used.

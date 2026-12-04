@@ -1105,6 +1105,12 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
     letter-spacing: 0.8px;
 }}
 #OptionsRowLabel {{ color: {p.TEXT}; font-size: 13px; }}
+/* a switch row's icon (options_panel.OptionLabel): one monochrome icon font,
+   a shade under the caption, so the column of icons reads as one set */
+#OptionsRowIcon {{
+    color: {p.TEXT_DIM}; font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets";
+    font-size: 14px;
+}}
 #OptionsSep {{ background: {p.BORDER}; border: none; max-height: 1px; }}
 #OptionsColSep {{ background: {p.BORDER}; border: none; max-width: 1px; }}
 /* the rows sit in a scroll area inside the popup; the panel's own fill
@@ -1285,18 +1291,41 @@ QComboBox:disabled {{
 }}
 
 /* ------------------------------------------- accounts dialog --- */
+/* Each provider is a panel like the reviewers dialog's. The selected row
+   is a quiet accent tint, not the bright selection blue: one row is always
+   selected, and a full-strength bar on every table read as an alarm. */
 QLabel#AccountsIntro {{ color: {p.TEXT_DIM}; }}
 QScrollArea#AccountsScroll, QWidget#AccountsBody {{ background: transparent; }}
+QFrame#AccountsSection {{
+    background: {p.BG_CARD}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 6px;
+}}
 QLabel#AccountsProvider {{ font-weight: 600; font-size: 14px; color: {p.TEXT}; }}
-QLabel#AccountsNote {{ color: {p.TEXT_DIM}; }}
+QLabel#AccountsChip {{
+    color: {p.YELLOW}; border: 1px solid {p.YELLOW}; border-radius: 8px;
+    padding: 0px 7px; font-size: 11px;
+}}
+QLabel#AccountsStatus {{ color: {p.TEXT}; }}
+QLabel#AccountsNote {{ color: {p.TEXT_DIM}; font-size: 12px; }}
+QLabel#AccountsTarget {{ color: {p.TEXT_DIM}; padding-right: 4px; }}
+QPushButton#AccountsAdd {{ padding: 3px 12px; }}
 QTableWidget#AccountsTable {{
-    background: {p.BG_CARD}; color: {p.TEXT}; border: 1px solid {p.BORDER_SOFT};
-    gridline-color: {p.BORDER_SOFT};
-    selection-background-color: {p.SELECTION}; selection-color: {p.SELECTION_FG};
+    background: {p.BG_PANEL}; color: {p.TEXT}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 4px; outline: 0;
+    selection-background-color: {p.BG_ACTIVE}; selection-color: {p.TEXT};
+}}
+QTableWidget#AccountsTable::item {{ padding: 0px 8px; border: none; }}
+/* the fill alone is 1.1:1 to 1.3:1 against the other rows: an accent edge
+   above and below marks which account the buttons act on */
+QTableWidget#AccountsTable::item:selected {{
+    background: {p.BG_ACTIVE};
+    border-top: 1px solid {p.ACCENT_GOLD_DIM};
+    border-bottom: 1px solid {p.ACCENT_GOLD_DIM};
 }}
 QTableWidget#AccountsTable QHeaderView::section {{
     background: {p.BG_PANEL}; color: {p.TEXT_DIM}; border: none;
-    border-bottom: 1px solid {p.BORDER_SOFT}; padding: 3px 6px;
+    border-bottom: 1px solid {p.BORDER_SOFT}; padding: 4px 8px;
+    font-size: 11px; font-weight: 600;
 }}
 
 /* ------------------------------------------------ reviewers dialog --- */

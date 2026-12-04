@@ -5796,6 +5796,63 @@ def test_options_panel_text_at_body_size():
     bar.deleteLater()
 
 
+def test_options_panel_icons_are_one_set():
+    """The switch rows' icons were glyphs typed into the caption, and Windows
+    drew some as colour emoji (bell, coffee, arrows) and the rest as thin
+    text symbols, so the icon column looked like a jumble (reported live).
+    Every row now takes its icon from the one icon font, in its own slot,
+    with a plain caption beside it. The two columns also each get their own
+    width: an even split clipped the left column's longest caption once the
+    icon slot made it a few pixels wider."""
+    import unicodedata
+    from PySide6.QtWidgets import QApplication
+    from app import ui_theme
+    from app.widgets import options_panel as op
+    from app.widgets.main_window import TopBar
+
+    app = QApplication.instance() or QApplication([])
+    app.setStyleSheet(ui_theme.build_qss())
+    bar = TopBar()
+    bar.resize(1400, 42)
+    bar.show()
+    bar.options_panel.open_under(bar.options_btn)
+    app.processEvents()
+    panel = bar.options_panel
+    labels = panel.findChildren(op.OptionLabel)
+    check("options icons: every switch row has an icon label",
+          len(labels) >= 18, len(labels))
+    symbol_caps = [lb.text() for lb in labels
+                   if any(unicodedata.category(c) in ("So", "Sm", "Co")
+                          or ord(c) > 0xFFFF for c in lb.text())]
+    check("options icons: no glyph left in a caption", symbol_caps == [],
+          symbol_caps)
+    bad_icons = [(lb.text(), lb.icon()) for lb in labels
+                 if len(lb.icon()) != 1
+                 or unicodedata.category(lb.icon()) != "Co"]
+    check("options icons: each icon is one icon-font code point",
+          bad_icons == [], bad_icons)
+    family = op.icon_family()
+    if family:
+        fams = {tuple(lb.icon_label.font().families()) for lb in labels}
+        check("options icons: every icon draws in the icon font",
+              all(fams_ and fams_[0] in op.ICON_FONTS for fams_ in fams),
+              fams)
+    else:
+        check("options icons: no icon font, so no empty boxes",
+              not any(lb.icon_label.isVisibleTo(lb) for lb in labels))
+    body = panel._body
+    body.resize(body.sizeHint())
+    app.processEvents()
+    clipped = [(lb.text(), lb.width(), lb.sizeHint().width())
+               for lb in labels
+               if lb.isVisibleTo(panel)
+               and lb.width() < lb.sizeHint().width()]
+    check("options icons: no caption clipped at the panel's natural size",
+          clipped == [], clipped)
+    panel.hide()
+    bar.deleteLater()
+
+
 def test_options_panel_fits_a_laptop():
     """Stacked in one column, the Options panel grew to about 820 logical px,
     the whole usable height of a 15" 1080p laptop at 125%, so the next
