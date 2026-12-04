@@ -717,6 +717,11 @@ def test_accounts_dialog_usage_colors():
     check("usage colors: warn and full",
           fg("5h 80%") == Palette.YELLOW.lower()
           and fg("7d 96%") == Palette.RED.lower())
+    item = QTableWidgetItem("x")
+    ad.AccountsDialog._style_cell(item, ad.COL_ACTIVE, "Default", signed)
+    check("usage colors: Default is bold text color, not the accent",
+          item.foreground().color().name() == Palette.TEXT.lower()
+          and item.font().bold())
     check("usage colors: a missing login reads yellow",
           fg("not signed in", 1, accounts.Status(False)) ==
           Palette.YELLOW.lower())
@@ -727,6 +732,7 @@ def test_accounts_dialog():
     sign-in, moves agents, refuses to forget an account in use, and leaves
     Gemini at one login."""
     import time
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
     from app import accounts
     from app.widgets.accounts_dialog import AccountsDialog
@@ -837,10 +843,21 @@ def test_accounts_dialog():
         dlg.registry.rename("claude", acc.id, long_name)
         dlg._fill_tables()
         target = dlg.sections["claude"].target
+        dlg.resize(dlg.minimumSize())
+        dlg.show()
+        app.processEvents()
+        panel = dlg.sections["claude"].actions
         check("dashboard: a long account name is shortened under the table",
-              len(target.text()) < len(long_name)
-              and target.text().endswith("...")
-              and target.toolTip() == long_name)
+              target.text() != target.full_text()
+              and long_name in target.toolTip()
+              and panel.width() <= dlg.width()
+              and dlg.sections["claude"].buttons["forget"].geometry()
+              .right() <= panel.width())
+        dlg.registry.rename("claude", acc.id, "<b>Work</b>")
+        dlg._fill_tables()
+        check("dashboard: an account name is shown as plain text",
+              target.textFormat() == Qt.TextFormat.PlainText
+              and "<b>Work</b>" in target.full_text())
         check("dashboard: the signed-in email shows in full on hover",
               t.item(0, 1).toolTip() == "me@example.com")
 

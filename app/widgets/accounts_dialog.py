@@ -55,7 +55,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog,
                                QFrame, QHBoxLayout, QHeaderView, QInputDialog,
                                QLabel, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QScrollArea,
-                               QStyledItemDelegate, QTableWidget,
+                               QSizePolicy, QStyledItemDelegate, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from .. import accounts, providers
@@ -87,8 +87,8 @@ FALLBACK_OPTIONS = (
 COL_USAGE, COL_AGENTS, COL_ACTIVE = 3, 4, 5
 # usage at or above these percents reads yellow, then red
 WARN_PCT, FULL_PCT = 75, 90
-# the longest account name the row of buttons spells out in full
-TARGET_CHARS = 24
+# the widest the Account column grows for a long name
+NAME_COL_PX = 180
 _PCT = re.compile(r"(\d+(?:\.\d+)?)%")
 # how often an open dialog looks for a login that a sign-in console finished
 LOGIN_POLL_MS = 2000
@@ -105,6 +105,45 @@ def usage_peak(text: str):
     None when it names none."""
     found = [float(m) for m in _PCT.findall(text or "")]
     return max(found) if found else None
+
+
+class _ElidedLabel(QLabel):
+    """Plain text that shortens to the width it gets, the whole text on
+    hover. The row under a table names the selected account: a long name
+    widened the panel and pushed the buttons out of the window (the scroll
+    area has no horizontal bar), and a name like <b>x</b> rendered as
+    markup."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._full = ""
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored,
+                           QSizePolicy.Policy.Preferred)
+
+    def set_full_text(self, text: str) -> None:
+        self._full = text
+        self.setToolTip(text)
+        self.setMinimumWidth(min(self.fontMetrics().horizontalAdvance(text),
+                                 60))
+        self._elide()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        hint.setWidth(self.fontMetrics().horizontalAdvance(self._full) + 8)
+        return hint
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self) -> None:
+        self.setText(self.fontMetrics().elidedText(
+            self._full, Qt.TextElideMode.ElideRight,
+            max(0, self.contentsRect().width())))
 
 
 class _KeepColorDelegate(QStyledItemDelegate):
@@ -294,6 +333,9 @@ class AccountsDialog(QDialog):
         head_view.setHighlightSections(False)
         head_view.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         head_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        # sized in _fill_tables, capped so a long name leaves room for the
+        # login
+        head_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         table.itemSelectionChanged.connect(lambda k=key: self._sync_buttons(k))
         sec.table = table
         box.addWidget(table)
@@ -310,9 +352,9 @@ class AccountsDialog(QDialog):
         row = QHBoxLayout(sec.actions)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
-        sec.target = QLabel(sec.actions)
+        sec.target = _ElidedLabel(sec.actions)
         sec.target.setObjectName("AccountsTarget")
-        row.addWidget(sec.target)
+        row.addWidget(sec.target, 1)
         specs = (
             ("login", "Sign in", "Open this account's sign-in in a console "
              "window. Only for an account that is not signed in: signing in "
@@ -368,14 +410,18 @@ class AccountsDialog(QDialog):
                          "Default" if acc.id == active else "")
                 for c, text in enumerate(cells):
                     item = QTableWidgetItem(text)
-                    if c == 0 and acc.home:
-                        item.setToolTip(f"Folder: {acc.home}")
-                    elif c == 1 and st is not None and st.note:
-                        item.setToolTip(st.note)
+                    if c == 0:
+                        item.setToolTip(f"{acc.label}\nFolder: {acc.home}"
+                                        if acc.home else acc.label)
                     elif c == 1 and text != CHECKING:
-                        item.setToolTip(text)
+                        # the full login (it may be elided) and any note
+                        note = st.note if st is not None else ""
+                        item.setToolTip("\n".join(
+                            t for t in dict.fromkeys((text, note)) if t))
                     self._style_cell(item, c, text, st)
                     table.setItem(r, c, item)
+            table.resizeColumnToContents(0)
+            table.setColumnWidth(0, min(table.columnWidth(0), NAME_COL_PX))
             table.setFixedHeight(table.horizontalHeader().height()
                                  + table.rowHeight(0) * max(1, len(sec.rows))
                                  + 2 * table.frameWidth() + 2)
@@ -388,7 +434,7 @@ class AccountsDialog(QDialog):
     def _style_cell(item, col: int, text: str, st) -> None:
         """Color carries the state: a reading still pending is faint, a
         login that is missing or a usage nearly spent is yellow or red, the
-        default account is accented."""
+        default account is bold."""
         color = None
         if text == CHECKING:
             color = Palette.TEXT_FAINT
@@ -410,7 +456,9 @@ class AccountsDialog(QDialog):
             if text == "0":
                 color = Palette.TEXT_FAINT
         elif col == COL_ACTIVE and text:
-            color = Palette.ACCENT_GOLD
+            # bold text color: the gold accent read at 2.4:1 on the light
+            # skin's selected row
+            color = Palette.TEXT
             font = item.font()
             font.setWeight(QFont.Weight.DemiBold)
             item.setFont(font)
@@ -492,13 +540,8 @@ class AccountsDialog(QDialog):
         b["forget"].setEnabled(added)
         shown = any(not b[n].isHidden() for n in
                     ("login", "active", "move", "rename", "forget"))
-        # a long name would widen the panel and push the buttons out of
-        # the window (the scroll area has no horizontal bar)
-        label = acc.label if acc is not None else ""
-        if len(label) > TARGET_CHARS:
-            label = label[:TARGET_CHARS - 3].rstrip() + "..."
-        sec.target.setText(f"Selected: {label}" if acc is not None else "")
-        sec.target.setToolTip(acc.label if acc is not None else "")
+        sec.target.set_full_text(f"Selected: {acc.label}"
+                                 if acc is not None else "")
         sec.actions.setVisible(shown)
 
     # ------------------------------------------------------------ actions
