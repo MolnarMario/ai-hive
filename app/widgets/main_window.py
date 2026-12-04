@@ -2211,8 +2211,10 @@ class AddTerminalDialog(QDialog):
     The picker's list is read on a worker thread: over a folder with a
     hundred transcripts the read took 60 ms warm and 230 ms cold, on every
     opening, before the dialog appeared. Until it arrives the picker says
-    "Loading conversations" and OK is off for Claude, so Enter can't start
-    a fresh conversation the user meant to resume. `busy_ids` and
+    "Loading conversations" and can't be opened, but OK works and starts a
+    new conversation, the picker's own default. OK used to wait for the
+    list, and on the first opening after AI Hive starts (cold caches, every
+    restored agent replaying its screen) that wait was seconds. `busy_ids` and
     `live_lane_roots` may be callables. The read starts with what they say
     then, so it skips parsing those transcripts, and they are asked again
     when the list arrives: an agent that started meanwhile holds its
@@ -2801,10 +2803,6 @@ class AddTerminalDialog(QDialog):
         """True while the resume list is being read."""
         return self._resume_job is not None
 
-    def _resume_held(self) -> bool:
-        # OK waits for the list only where there is a list to wait for
-        return self._kind() == AgentKind.CLAUDE and self.resume_pending()
-
     def _ensure_resume_loaded(self) -> None:
         """Start reading the resume picker's list, once per dialog: every past
         conversation in this workspace's folder and in the repo's lanes. The
@@ -2899,11 +2897,6 @@ class AddTerminalDialog(QDialog):
         self.layout().activate()    # adjustSize alone reads the stale hint
         self.adjustSize()
         self.move(self.pos() + center - self.frameGeometry().center())
-
-    def accept(self) -> None:
-        if self._resume_held():
-            return              # Enter before the list arrives does nothing
-        super().accept()
 
     def done(self, r: int) -> None:
         # a list that arrives after the dialog closed is dropped: its Job
@@ -3030,7 +3023,7 @@ class AddTerminalDialog(QDialog):
             prov = providers.get(AI_KINDS[self._kind()])
             if not providers.detected(prov.key):
                 ok = bool(self.command_edit.text().strip())
-        self._ok_btn.setEnabled(ok and not self._resume_held())
+        self._ok_btn.setEnabled(ok)
 
     def _browse(self) -> None:
         pattern = ("Python scripts (*.py);;All files (*)"
