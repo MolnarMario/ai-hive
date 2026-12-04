@@ -36,7 +36,7 @@ the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
 - **Auto-ship.** Hand out tasks and walk away: once every lane (or the
   lanes you picked) is done and stays done for a minute, the integrator
   merges them into one reviewed, tested pull request. In every-lane mode,
-  lanes with no work yet don't count. Off until you turn
+  an idle lane with nothing in it doesn't hold it up. Off until you turn
   it on.
 - **You pick the reviewers.** Codex or Claude, with the model and effort
   you choose from each one's list, one or several, per workspace or per
@@ -47,7 +47,8 @@ the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
   Auto-ship.
 - **Shared lanes, and lanes for every agent.** Several agents can work in
   one lane, and Claude, Codex, Gemini, Grok and Muse agents can all have
-  their own.
+  their own (Muse with a few limits, see
+  [Shipping work with lanes](#shipping-work-with-lanes)).
 - **Muse Code by Meta and Grok are first-class agents**, with pinned
   conversations, live card headers and usage pills.
 - **Ctrl+Shift+J** jumps to the next agent that needs you, in any
