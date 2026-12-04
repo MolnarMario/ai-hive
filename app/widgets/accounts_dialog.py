@@ -98,7 +98,8 @@ class _Section:
 class AccountsDialog(QDialog):
     def __init__(self, agents, switch, login, parent=None, registry=None,
                  status_reader=None, usage_reader=None, detected=None,
-                 on_login=None, options=None, set_option=None):
+                 on_login=None, options=None, set_option=None,
+                 on_change=None):
         super().__init__(parent)
         self.setObjectName("AccountsDialog")
         self.setWindowTitle("Accounts and integrations")
@@ -108,6 +109,8 @@ class AccountsDialog(QDialog):
         self._login = login
         # GUI-thread report of a sign-in attempt: (account, "" or why)
         self._on_login = on_login
+        # called once an account is forgotten: a review must not retry on it
+        self._on_change = on_change
         self._login_job = None
         # a Refresh started later wins: results of an older one are dropped
         self._gen = 0
@@ -445,6 +448,8 @@ class AccountsDialog(QDialog):
         if not ok:
             self._message("Not forgotten",
                           f"AI Hive could not write {self.registry.path}.")
+        elif self._on_change is not None:
+            self._on_change()
         self._fill_tables()
         return ok
 

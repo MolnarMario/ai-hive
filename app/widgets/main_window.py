@@ -5857,11 +5857,14 @@ class MainWindow(QMainWindow):
             # pty's echo of the keystroke doesn't fake a "working" pulse),
             # whereas the text itself goes through `nudge` -> _write_task_to_pty,
             # which deliberately does NOT stamp, so the resumed work DOES pulse.
-            QTimer.singleShot(i * AUTO_CONTINUE_STAGGER_MS,
-                              lambda a=agent: self._auto_continue_agent(a))
+            QTimer.singleShot(
+                i * AUTO_CONTINUE_STAGGER_MS,
+                lambda a=agent, t=time.time(): self._auto_continue_agent(a, t))
 
-    def _auto_continue_agent(self, agent) -> None:
-        """Dismiss the limit prompt, then submit the go-ahead a beat later."""
+    def _auto_continue_agent(self, agent, claimed: float | None = None) -> None:
+        """Dismiss the limit prompt, then submit the go-ahead a beat later.
+        `claimed`: when the reset pass took the agent; a line the user sent
+        since then carries it on by hand and this one is dropped."""
         if self._closing or not agent.is_running():
             self._resume_pending.discard(agent.id)
             return
@@ -5955,7 +5958,7 @@ class MainWindow(QMainWindow):
                              f"not go in, so its text is left in the input "
                              f"box. {LEFT_TEXT_HELP}]")
 
-        queued = time.time()
+        queued = time.time() if claimed is None else claimed
 
         def send():
             if self._closing or not agent.is_running():
@@ -9839,7 +9842,8 @@ class MainWindow(QMainWindow):
                              self._start_account_login, self,
                              on_login=self._audit_account_login,
                              options=self.account_options,
-                             set_option=self.set_account_option)
+                             set_option=self.set_account_option,
+                             on_change=self._apply_review_fallback)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         # an account added or forgotten there changes where a review can be
         # retried

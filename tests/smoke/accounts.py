@@ -1285,6 +1285,11 @@ def test_review_retries_on_another_account():
               {"label": "x", "env": {"PATH": "C:/evil"}, "unset": []},
               rows["openai"][0], rows["openai"][1]]}) == rows
           and reviewers.clean_accounts({"gemini": rows["openai"]}) == {})
+    check("review retry: a row with a malformed unset list is dropped, not "
+          "a crash",
+          reviewers.clean_accounts({"openai": [
+              {"label": "x", "env": {}, "unset": [{"a": 1}]},
+              rows["openai"][0], rows["openai"][1]]}) == rows)
     path = str(tmp / "reviewers" / "u1.json")
     reviewers.write_file(path, [{"provider": "openai",
                                  "model": "gpt-6.2-sol", "effort": "high"}],

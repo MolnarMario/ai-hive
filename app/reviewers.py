@@ -316,7 +316,8 @@ def clean_accounts(value) -> dict:
             env, unset = row.get("env") or {}, row.get("unset") or []
             name = row.get("label")
             if (not isinstance(env, dict) or not isinstance(unset, list)
-                    or not isinstance(name, str)):
+                    or not isinstance(name, str)
+                    or not all(isinstance(u, str) for u in unset)):
                 continue
             if set(env) - {var} or set(unset) - {var} or (
                     bool(env) == bool(unset)):
@@ -590,6 +591,10 @@ def _child_env() -> dict:
                 ("CLAUDECODE", "CLAUDE_CODE", "CLAUDE_EFFORT"))}
 
 
+# Set when the run is interrupted: account retries start nothing more
+_STOPPED = threading.Event()
+
+
 def _run_one(r: dict, base: str, program: str, out: dict,
              procs: list, env: dict | None = None) -> None:
     """Run one reviewer to completion; its output and exit code go in
@@ -605,6 +610,10 @@ def _run_one(r: dict, base: str, program: str, out: dict,
                 env=env if env is not None else _child_env(),
                 creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0)
             procs.append(proc)
+            if _STOPPED.is_set():
+                # Ctrl+C came after this one's Popen but its snapshot of
+                # `procs` may have been taken first: end it here
+                _kill_tree(proc)
             out["code"] = proc.wait()
             buf.seek(0)
             out["text"] = buf.read().decode("utf-8", errors="replace")
@@ -677,6 +686,8 @@ def _retry_on_accounts(r: dict, base: str, program: str, out: dict,
     var = ACCOUNT_VARS[r["provider"]]
     notes = []
     for row in rows:
+        if _STOPPED.is_set():
+            return
         if _is_current(row, var):
             continue
         r2 = _fallback_reviewer(r, row)
@@ -787,6 +798,7 @@ def main(args=None) -> int:
                 retries.append(t)
         _wait(retries)
     except KeyboardInterrupt:
+        _STOPPED.set()      # before the snapshot: a retry starts no more
         for proc in list(procs):
             _kill_tree(proc)
         print(f"\n{REVIEW_COMMAND}: interrupted; every reviewer was "
