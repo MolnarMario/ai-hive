@@ -10215,15 +10215,18 @@ class MainWindow(QMainWindow):
     def _maybe_draft(self, agent) -> bool:
         """The user may have typed text into this agent's box and not sent
         it. `has_draft` reads Claude's box from the caret and sees no box in
-        Codex's, so keys typed since the last line went in count too while
-        the box shows anything at all."""
+        Codex's, so keys typed since the last line went in count too: in
+        Claude's while the box shows anything at all, in any other always
+        (Codex's empty-box hint reads as text anyway, and a multi-line draft
+        with the caret on a blank row reads as an empty box)."""
         card = self._card_for_agent(agent.id)
         if card is None:
             return False
         if card.has_draft():
             return True
         since = max(agent.last_submit_at(), agent.launched_at())
-        return agent.last_key_at() > since and card.input_box_has_text()
+        return agent.last_key_at() > since and (
+            agent.spec.provider != "claude" or card.input_box_has_text())
 
     @staticmethod
     def _key_unechoed(agent) -> bool:

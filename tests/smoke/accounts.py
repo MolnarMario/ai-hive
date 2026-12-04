@@ -1719,22 +1719,48 @@ def test_account_fallback_moves_by_itself():
             echo._last_key_ts = time.time() + 60
             audit.clear()
             cut_off(echo)
-            check("auto move: a key not drawn yet holds the move",
+            check("auto move: a Codex key in a box that reads empty holds "
+                  "the move",
                   wait_for(lambda: any("ACCOUNT-AUTO-WAIT" in l and "Ce" in l
-                                       and "not be drawn" in l for l in audit))
+                                       for l in audit))
                   and echo.spec.account == "")
+            # a multi-line Codex draft paused on a blank row reads empty
+            # long after its keys were drawn: still held
             echo._last_key_ts = time.time() - mw.ACCOUNT_KEY_ECHO_S - 1
-            check("auto move: once it had time to show in an empty box, it "
-                  "moves", wait_for(lambda: echo.spec.account == acc.id))
-            echo.rig["nudges"].clear()
-            echo._last_key_ts = time.time() + 60
-            win._carry_on_after_switch(echo)
+            time.sleep(0.1)
+            app.processEvents()
+            check("auto move: and still held once that key had time to show",
+                  echo.spec.account == ""
+                  and echo.spec.uid in win._account_auto_wait)
+            echo._last_submit_ts = time.time()
+            check("auto move: the line sent, it moves",
+                  wait_for(lambda: echo.spec.account == acc.id))
+
+        # Claude's box is read from the caret: an empty one is trusted once
+        # a key had time to show in it, and not before
+        cl = win.manager.add_terminal(
+            ws.id, build_spec(AgentKind.CLAUDE, "Cl", cwd=SCRATCH_CWD),
+            autostart=False)
+        clcard = win._card_for_agent(cl.id)
+        if clcard is not None:
+            clcard.has_draft = lambda: False
+            clcard.input_box_has_text = lambda: False
+            cl._session_started = time.time() - 30
+            cl._last_key_ts = time.time()
+            check("auto move: a Claude key not drawn yet is held, not read as "
+                  "a draft", win._key_unechoed(cl) and not win._maybe_draft(cl))
+            nudged = []
+            cl.is_running = lambda: True
+            cl.prompt_ready = lambda: True
+            cl.is_busy = lambda: False
+            cl.nudge = lambda text, *a, **k: (nudged.append(text), True)[1]
+            win._carry_on_after_switch(cl)
             check("auto move: the carry-on waits for a key not drawn yet",
-                  echo.rig["nudges"] == [])
-            echo._last_key_ts = time.time() - mw.ACCOUNT_KEY_ECHO_S - 1
-            check("auto move: then types the carry-on line",
-                  wait_for(lambda: mw.ACCOUNT_CONTINUE_TEXT
-                           in echo.rig["nudges"], 3))
+                  nudged == [])
+            cl._last_key_ts = time.time() - mw.ACCOUNT_KEY_ECHO_S - 1
+            check("auto move: then types the carry-on line into the empty box",
+                  wait_for(lambda: nudged == [mw.ACCOUNT_CONTINUE_TEXT], 3)
+                  and not win._key_unechoed(cl))
 
         # stopped by hand while the readings were out: not moved
         stopped = rig("Cq", "gpt-6-sol")
