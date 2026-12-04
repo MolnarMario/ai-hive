@@ -1709,6 +1709,33 @@ def test_account_fallback_moves_by_itself():
                   keyed.rig["nudges"] == []
                   and len(keyed.rig["notices"]) == before + 1)
 
+        # a key just typed the box has not drawn yet (a paste still echoing)
+        # reads as an empty box: held until it has had time to show
+        echo = rig("Ce", "gpt-6-sol")
+        ecard = win._card_for_agent(echo.id)
+        if ecard is not None:
+            ecard.has_draft = lambda: False
+            ecard.input_box_has_text = lambda: False
+            echo._last_key_ts = time.time() + 60
+            audit.clear()
+            cut_off(echo)
+            check("auto move: a key not drawn yet holds the move",
+                  wait_for(lambda: any("ACCOUNT-AUTO-WAIT" in l and "Ce" in l
+                                       and "not be drawn" in l for l in audit))
+                  and echo.spec.account == "")
+            echo._last_key_ts = time.time() - mw.ACCOUNT_KEY_ECHO_S - 1
+            check("auto move: once it had time to show in an empty box, it "
+                  "moves", wait_for(lambda: echo.spec.account == acc.id))
+            echo.rig["nudges"].clear()
+            echo._last_key_ts = time.time() + 60
+            win._carry_on_after_switch(echo)
+            check("auto move: the carry-on waits for a key not drawn yet",
+                  echo.rig["nudges"] == [])
+            echo._last_key_ts = time.time() - mw.ACCOUNT_KEY_ECHO_S - 1
+            check("auto move: then types the carry-on line",
+                  wait_for(lambda: mw.ACCOUNT_CONTINUE_TEXT
+                           in echo.rig["nudges"], 3))
+
         # stopped by hand while the readings were out: not moved
         stopped = rig("Cq", "gpt-6-sol")
         stopped.is_running = lambda: False

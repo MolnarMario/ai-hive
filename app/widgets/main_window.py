@@ -234,6 +234,9 @@ ACCOUNT_OFFER_TRIES = 3
 # they are younger than ACCOUNT_AUTO_FRESH_S and on new ones after that
 ACCOUNT_AUTO_RETRY_MS = 5000
 ACCOUNT_AUTO_FRESH_S = 60
+# a key typed this recently may not be drawn in the box yet (a paste still
+# echoing): an empty-looking box is not trusted to hold no draft until then
+ACCOUNT_KEY_ECHO_S = 2.0
 # a switch back waits this long after any line went in, so a turn that has
 # not drawn anything yet is never stopped
 SWITCH_BACK_QUIET_S = 60
@@ -10156,6 +10159,8 @@ class MainWindow(QMainWindow):
                 agent.notice(f"[out of usage: AI Hive moves this agent to "
                              f"the account {cand.account.label} once what "
                              f"is typed in its box is {how}]")
+        elif self._key_unechoed(agent):
+            why = "a key just typed may not be drawn in its box yet"
         else:
             catalog = account_fallback.model_catalog(spec.provider,
                                                      cand.account)
@@ -10219,6 +10224,15 @@ class MainWindow(QMainWindow):
             return True
         since = max(agent.last_submit_at(), agent.launched_at())
         return agent.last_key_at() > since and card.input_box_has_text()
+
+    @staticmethod
+    def _key_unechoed(agent) -> bool:
+        """A key typed since the last line went in, so recently that the box
+        may not show it yet: `_maybe_draft` would read the box as empty and
+        a restart would lose what was typed."""
+        since = max(agent.last_submit_at(), agent.launched_at())
+        key = agent.last_key_at()
+        return key > since and time.time() - key < ACCOUNT_KEY_ECHO_S
 
     def _auto_move_skip(self, agent) -> str:
         """Why this cut-off is not one to move the agent for, or ""."""
@@ -10448,7 +10462,8 @@ class MainWindow(QMainWindow):
                 # it idle on the new login without a word
                 agent.notice("[moved to another account; type to carry on]")
             return
-        if agent.is_running() and agent.prompt_ready() and not agent.is_busy():
+        if (agent.is_running() and agent.prompt_ready()
+                and not agent.is_busy() and not self._key_unechoed(agent)):
             def entered(ok: bool, a=agent) -> None:
                 self._store_audit(f"ACCOUNT-CONTINUE agent={a.spec.name!r} "
                                   f"{'sent' if ok else 'NOT submitted'}")
