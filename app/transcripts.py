@@ -2289,6 +2289,19 @@ def grok_live_session(pid: int, home: str = "") -> str:
 # a route_facts pid), so a card finds its session by folder and launch time,
 # as Codex cards do. `muse resume <id>` appends to the same folder. All
 # verified against real sessions.
+#
+# Folder and launch time alone can swap two cards started close together
+# in one folder: muse 1.4.25 writes the workspace_root about 5 s after it
+# creates the session, and whichever muse starts faster creates its
+# session first. What settles it is that muse holds the session's
+# .session.lock open for as long as the session runs: a card that knows
+# its Job Object's processes asks the Restart Manager (file_holders) who
+# holds each candidate's lock, takes the one its own process holds, and
+# never one another process holds (a folder-mate's, or a muse the user
+# runs outside AI Hive). Matching by folder and time is left only for a
+# card whose processes are unknown, or once _MUSE_OWNER_GRACE_S has
+# passed with no session held by it (a muse that stopped holding the
+# lock), and even then never a session another process holds.
 _MUSE_ID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{12}$")
@@ -2304,6 +2317,34 @@ _MUSE_TAILS: dict[str, tuple[int, int, str]] = {}
 _MUSE_HEAD_BYTES = 256 * 1024
 _MUSE_TAIL_BYTES = 65536
 _MUSE_MODEL_RE = re.compile(r'"model_id":"([A-Za-z0-9][A-Za-z0-9._:/-]*)"')
+_MUSE_LOCK = ".session.lock"
+# how long a card that knows its processes waits for a session one of them
+# holds before it falls back to folder and launch time. muse holds the lock
+# from the moment it creates the session, which is about 5 s before even
+# the workspace_root that the fallback needs is written
+_MUSE_OWNER_GRACE_S = 15.0
+# how long a lock nobody could read may hold back that fallback: past it
+# the card matches as it did before locks were asked, so a Restart Manager
+# that fails outright (or probes always over budget) costs no pin
+_MUSE_UNSURE_MAX_S = 30.0
+# session id -> processes seen holding its lock. The session's process
+# holds it until it ends, and a later card never looks at a session made
+# before its own launch, so a held answer is kept to turn folder-mates
+# away without a probe; a card about to pin by it asks again
+_MUSE_OWNERS: dict[str, frozenset] = {}
+# session id -> (monotonic time, answer) of a lock nobody held or nobody
+# could read, so a closed lock is not probed again on every poll tick
+_MUSE_UNHELD: dict[str, tuple[float, object]] = {}
+_MUSE_UNHELD_S = 5.0
+# the polls run on the GUI thread and a probe takes 10 to 60 ms, so probes
+# share a budget per second; one over it waits for a later tick, and the
+# lock it would have read counts as unreadable until then
+_MUSE_PROBE_BUDGET_S = 0.08
+_MUSE_PROBE_WINDOW_S = 1.0
+_muse_probe_spent = [0.0, 0.0]      # [window start (monotonic), seconds]
+# what _muse_lock_holders answers for a probe put off by the budget: not
+# a failure, so it never lets a card fall back to a guess
+_MUSE_DEFERRED = frozenset({-1})
 
 
 def muse_data_root() -> str:
@@ -2347,6 +2388,9 @@ def muse_session_path(session_id: str) -> str:
     path = _MUSE_PATHS.get(session_id, "")
     if path and os.path.isfile(path):
         return path
+    if path and os.path.isdir(os.path.dirname(path)):
+        # pinned by its lock before muse wrote the log: no miss to keep
+        return ""
     import time
     missed = _MUSE_MISSES.get(session_id)
     if missed is not None and time.monotonic() - missed < _MUSE_MISS_S:
@@ -2372,8 +2416,12 @@ def muse_session_path(session_id: str) -> str:
 def muse_session_exists(session_id: str) -> bool:
     """Is this session on disk now? Asked before a resume, where a stale
     "not found" from a poll would start the card fresh and drop its pin,
-    so it never answers from the miss cache."""
+    so it never answers from the miss cache, nor from a remembered path
+    whose log is not there."""
     _MUSE_MISSES.pop(session_id, None)
+    path = _MUSE_PATHS.get(session_id, "")
+    if path and not os.path.isfile(path):
+        _MUSE_PATHS.pop(session_id, None)
     return bool(muse_session_path(session_id))
 
 
@@ -2424,18 +2472,71 @@ def _muse_head(path: str) -> tuple[str, str]:
     return (root, prompt)
 
 
+def _muse_lock_holders(folder: str, sid: str, fresh: bool = False,
+                       unheld_since: float = 0.0):
+    """Processes holding a session's .session.lock: a set (empty when no
+    process has it open), None when that can't be told, _MUSE_DEFERRED
+    when the probe budget puts it off to a later tick. `fresh` skips
+    the caches; a "nobody holds it" from before the monotonic time
+    `unheld_since` is asked again."""
+    import time
+    if not fresh:
+        cached = _MUSE_OWNERS.get(sid)
+        if cached:
+            return set(cached)
+        unheld = _MUSE_UNHELD.get(sid)
+        if (unheld and unheld[0] >= unheld_since
+                and time.monotonic() - unheld[0] < _MUSE_UNHELD_S):
+            return None if unheld[1] is None else set()
+    lock = os.path.join(folder, _MUSE_LOCK)
+    if not os.path.exists(lock):
+        return None                 # no lock to ask about: no probe spent
+    now = time.monotonic()
+    if now - _muse_probe_spent[0] >= _MUSE_PROBE_WINDOW_S:
+        _muse_probe_spent[:] = [now, 0.0]
+    if _muse_probe_spent[1] >= _MUSE_PROBE_BUDGET_S:
+        return _MUSE_DEFERRED       # over budget: ask on a later tick
+    from . import file_holders
+    held = file_holders.holder_pids(lock)
+    _muse_probe_spent[1] += time.monotonic() - now
+    if held:
+        _MUSE_OWNERS[sid] = frozenset(held)
+        _MUSE_UNHELD.pop(sid, None)
+    else:
+        _MUSE_OWNERS.pop(sid, None)
+        _MUSE_UNHELD[sid] = (time.monotonic(), held)
+    return held
+
+
 def latest_muse_session(cwd: str, started_at: float,
-                        excluded: set | None = None) -> tuple[str, str]:
+                        excluded: set | None = None,
+                        owner_pids=None) -> tuple[str, str]:
     """(session id, session.jsonl) of the Muse session a card started at
-    `started_at` in `cwd`: the one muse created in that folder closest to
-    the launch, never one in `excluded` (the folder-mates' pins). ("", "")
+    `started_at` in `cwd`, never one in `excluded` (the folder-mates'
+    pins). With `owner_pids` (the card's Job Object processes) it is the
+    session one of them holds open, and never one another process holds;
+    without them, or once _MUSE_OWNER_GRACE_S has passed with none held,
+    the one muse created in that folder closest to the launch. ("", "")
     until muse has written it."""
     if not cwd or started_at <= 0:
         return ("", "")
     excluded = excluded or set()
+    owners = {int(p) for p in (owner_pids or ()) if p}
+    if owners:
+        from . import file_holders
+        if not file_holders.available():
+            owners = set()
     want = _muse_plain_path(cwd)
     import time
-    candidates = []
+    # past the grace a pick by folder and time is near: no cached "nobody
+    # holds it" may hide the card's own lock, or offer a lock held since
+    past_grace = time.time() - started_at >= _MUSE_OWNER_GRACE_S
+    # ...asked once when the grace ends, then cached as usual
+    grace_end = (time.monotonic()
+                 - (time.time() - started_at - _MUSE_OWNER_GRACE_S))
+    mine, candidates = [], []
+    unsure = []         # locks that couldn't be read: maybe the card's own
+    deferred = False    # a lock not asked yet: no guess at all until it is
     for day in _muse_day_dirs(started_at, time.time()):
         try:
             names = os.listdir(day)
@@ -2449,13 +2550,53 @@ def latest_muse_session(cwd: str, started_at: float,
             # (the one a quick Restart just left) is never adopted
             if not made or sid in excluded or made < started_at:
                 continue
-            path = os.path.join(day, sid, "session.jsonl")
+            folder = os.path.join(day, sid)
+            path = os.path.join(folder, "session.jsonl")
             root, _prompt = _muse_head(path)
-            if root and _muse_plain_path(root) == want:
+            ours = bool(root) and _muse_plain_path(root) == want
+            if root and not ours:
+                continue        # muse named another folder: no probe
+            if owners:
+                remembered = sid in _MUSE_OWNERS
+                held = _muse_lock_holders(
+                    folder, sid, unheld_since=grace_end if past_grace else 0.0)
+                if (held and held is not _MUSE_DEFERRED
+                        and held & owners and remembered):
+                    # a remembered owner is asked again before a pin
+                    held = _muse_lock_holders(folder, sid, fresh=True)
+                if held is _MUSE_DEFERRED:
+                    deferred = True
+                    continue
+                if held and held & owners:
+                    # muse may open more sessions later in the same
+                    # process; the card's own is the first one
+                    mine.append((made, sid, path))
+                    continue
+                if held:
+                    continue        # another process's session
+                if held is None and os.path.exists(
+                        os.path.join(folder, _MUSE_LOCK)):
+                    # a lock nobody could read may be a folder-mate's or
+                    # the card's own: no guess until it is read
+                    if ours:
+                        unsure.append((abs(made - started_at), sid, path))
+                    else:
+                        unsure.append(None)     # unnamed yet: still waits
+                    continue
+            if ours:
                 candidates.append((abs(made - started_at), sid, path))
-    if not candidates:
+    if mine:
+        _, sid, path = min(mine)
+    elif owners and (deferred or not past_grace):
         return ("", "")
-    _, sid, path = min(candidates)
+    elif unsure and time.time() - started_at < _MUSE_UNSURE_MAX_S:
+        return ("", "")
+    elif candidates or any(unsure):
+        # past the cap an unreadable lock is matched as before locks
+        # were asked
+        _, sid, path = min(candidates + [u for u in unsure if u])
+    else:
+        return ("", "")
     _MUSE_PATHS[sid] = path
     return (sid, path)
 
@@ -2500,17 +2641,20 @@ def muse_model_display(raw: str) -> str:
 
 
 def latest_muse_state(cwd: str, session_id: str, started_at: float,
-                      excluded: set | None = None) -> tuple[str, str, str]:
+                      excluded: set | None = None,
+                      owner_pids=None) -> tuple[str, str, str]:
     """(session id, model, title) of a running Muse card. A card with no
-    pin yet finds its session by folder and launch time
-    (latest_muse_session); a pinned one reads its own and only its own,
-    so a session file that is briefly unreadable never costs it the pin.
+    pin yet finds its session (latest_muse_session: the one its processes
+    in `owner_pids` hold, else by folder and launch time); a pinned one
+    reads its own and only its own, so a session file that is briefly
+    unreadable never costs it the pin.
     The title is the first prompt, which is also what muse's own session
     list shows."""
     if session_id:
         sid, path = session_id, muse_session_path(session_id)
     else:
-        sid, path = latest_muse_session(cwd, started_at, excluded)
+        sid, path = latest_muse_session(cwd, started_at, excluded,
+                                        owner_pids)
     if not path:
         return (sid, "", "")
     return (sid, muse_model_display(_muse_tail_model(path)),
