@@ -30,6 +30,9 @@ WINDOW_ROWS = (
     ("Ctrl+Down", "Show every agent again"),
     ("Ctrl+Shift+B", "Show or hide the sidebar"),
     ("Ctrl+Shift+L", "Open the event log"),
+    ("Ctrl+Shift+J",
+     "Jump to the next agent that needs you, in any workspace. "
+     "Press again for the one after that"),
     ("F11", "Fullscreen: only the agent grid"),
 )
 

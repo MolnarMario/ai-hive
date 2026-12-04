@@ -41,6 +41,7 @@ switching projects never pauses anything.
   when nothing runs. The taskbar icon counts how many agents are working.
 - **"?" when an agent needs you.** A permission prompt or a question lights
   a "?" on the card, the sidebar row and the taskbar, and plays a chime.
+  Ctrl+Shift+J jumps straight to the next agent showing one.
   An optional second chime rings when a reply finishes. Both sounds can be
   your own WAV or MP3.
 - **A card header that tells the truth.** Conversation title, model,
@@ -105,9 +106,16 @@ switching projects never pauses anything.
   its own folder, so nothing is logged out), pick it in New Agent, or move
   running agents onto it when a limit runs low; each keeps its own
   conversation. Gemini's agy keeps one Google login per Windows user.
-- **Auto-continue after a limit resets.** Agents cut off by a spent plan
-  limit continue by themselves when the window reopens, and again at the
-  next launch if the PC was off. A review stopped by a reviewer's usage
+- **Switch accounts when one runs out.** When an agent's login runs out
+  of usage and another login of that AI still has room, AI Hive offers to
+  move the agent there and asks it to carry on. It keeps the model when
+  that login offers it, else picks the strongest one it does, at the same
+  effort. Opt in to move agents back once their own limit resets, and to
+  retry a review on another login when the reviewer runs out.
+- **Auto-continue after a limit resets.** Claude, Codex and Gemini agents
+  cut off by a spent plan limit continue by themselves when the window
+  reopens. Claude and Gemini agents are also continued at the next launch
+  if the PC was off. A review stopped by a reviewer's usage
   limit runs again by itself once that limit resets.
 - **Scheduled messages.** Type a prompt and press Ctrl+Shift+Enter to send
   it in 20 minutes, or at 03:30. Chain agents while you sleep.
@@ -273,7 +281,7 @@ Keyboard shortcuts** for the full list.
 Lanes are for git projects where several agents change code at once.
 
 1. Turn on **Lanes** in the workspace header, or tick **Own lane** in the
-   New Agent dialog, for a Claude, Codex, Gemini or Grok agent. Each laned agent gets a
+   New Agent dialog, for a Claude, Codex, Gemini, Grok or Muse agent. Each laned agent gets a
    worktree next to the repo
    (`<repo>.lanes\<name>-<id>`) on branch `hive/<name>-<id>`. To put
    another agent in a lane that already exists, pick that lane under
@@ -289,10 +297,17 @@ Lanes are for git projects where several agents change code at once.
    unless you pick others: **Reviewers** beside the Lanes toggle for the
    workspace, `⚖` in a card's `⋯` or its lane chip's menu for one agent),
    fixes what it finds, and commits `Task done`. Its chip gets a check mark
-   and turns green. A Codex lane gets no overlap notices, since those run
+   and turns green. AI Hive checks the flag itself: a `Task done` no
+   finished review saw, or one with work left uncommitted, shows `✓?` on a
+   dashed chip that says what is missing, and Auto-ship waits for it. A Codex lane gets no overlap notices, since those run
    on Claude Code hooks, and Codex's sandbox keeps `.git` read-only, so its
    commits and merges in the lane go through Codex's approval (answered by
    its auto-reviewer when you set `approvals_reviewer = "auto_review"`).
+   A Muse lane's rules are an `AGENTS.md` at the lane's root that git
+   ignores in that lane only, and the Muse card starts with
+   `--trust-workspace` so Muse reads it. So a Muse agent can't have a lane
+   in a repository that tracks its own `AGENTS.md` or in a workspace below
+   the repository's top folder, and never shares one.
 4. When you want to ship, click the integrator's chip and choose **Ship
    finished lanes**. It merges the finished lanes into one `integrate/`
    branch, tests it, opens a pull request, gets it reviewed until clean and
@@ -369,6 +384,7 @@ focused terminal.
 | Ctrl+Up, Ctrl+Down | Maximize the selected agent, show all again |
 | Ctrl+Shift+B | Show or hide the sidebar |
 | Ctrl+Shift+L | Event log |
+| Ctrl+Shift+J | Jump to the next agent that needs you |
 | F11 | Fullscreen, only the agent grid |
 | Ctrl+F | Find in the conversation |
 | Ctrl+Shift+Enter | Send what you typed later |
@@ -430,7 +446,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-5981 checks drive the real app headlessly with real child processes, in up
+6107 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

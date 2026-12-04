@@ -184,6 +184,10 @@ class WorkspaceManager(QObject):
         # where agents' reviewers files go (_apply_reviewers); MainWindow
         # sets it to a folder next to the session
         self.reviewers_dir = ""
+        # {provider: logins} a reviewer that ran out of usage is retried on
+        # (account_fallback.reviewer_accounts), {} while the user's Retry
+        # reviews on another account is off. Set by MainWindow.
+        self.review_accounts: dict = {}
         # sidebar layout: ordered top-level nodes (workspaces + categories with
         # workspace children). Empty => all-uncategorized in _workspaces order.
         self._sidebar_nodes: list[dict] = []
@@ -202,6 +206,9 @@ class WorkspaceManager(QObject):
         # agents whose board setup was skipped because the workspace folder
         # was missing (_apply_coordination): retried when they start
         self._coordination_pending: set[str] = set()
+        # agent id -> why its Muse lane rules could not be written, so a
+        # retry that fails the same way is not audited and told again
+        self._muse_rules_failed: dict[str, str] = {}
         # ws id -> monotonic end of the last start-time board retry that
         # found the folder away: agents starting in a row look once
         self._board_missed: dict[str, float] = {}
@@ -432,6 +439,31 @@ class WorkspaceManager(QObject):
             self._touch(ws_id)
         return True
 
+    def set_agent_model(self, ws_id: str, agent_id: str, model: str,
+                        effort: str | None = None) -> bool:
+        """The model (and effort) the agent launches with from its next
+        start, saved at once like its account (an account fallback moves
+        both together). False when the agent is gone."""
+        agent = self.agent(ws_id, agent_id)
+        if agent is None:
+            return False
+        if agent.spec.set_model(model, effort):
+            self._touch(ws_id)
+        return True
+
+    def set_agent_switch_back(self, ws_id: str, agent_id: str,
+                              record: dict) -> bool:
+        """Remember (or, with {}, forget) the login to move the agent back
+        to once its limit resets (app/account_fallback.py). Saved at once:
+        an AI Hive restart in between must still move it back."""
+        agent = self.agent(ws_id, agent_id)
+        if agent is None or not isinstance(record, dict):
+            return False
+        if agent.spec.switch_back != record:
+            agent.spec.switch_back = dict(record)
+            self._touch(ws_id)
+        return True
+
     def _reviewers_changed(self, ws: Workspace) -> None:
         self._review_programs_cache = None   # a CLI may have been installed
         for agent in ws.agents:
@@ -494,7 +526,8 @@ class WorkspaceManager(QObject):
         role = ("integrator" if ws.integrator_uid == agent.spec.uid
                 else "lane")
         if not reviewers.write_file(path, rl, role,
-                                    self._review_programs()):
+                                    self._review_programs(),
+                                    accounts=self.review_accounts):
             self._audit(f"REVIEWERS-FAIL agent={agent.spec.name!r}: "
                         f"{path} could not be written")
         return rl
@@ -1459,6 +1492,9 @@ class WorkspaceManager(QObject):
                     lane=agent.spec.lane, aware=True, provider="openai",
                     reviewer_list=rl)
             return
+        if agent.spec.provider == "muse":
+            self._apply_muse_rules(ws, agent, rl, folder_ok)
+            return
         if (agent.spec.provider not in ("claude", "gemini", "grok")
                 or ws.board is None):
             return
@@ -1528,14 +1564,70 @@ class WorkspaceManager(QObject):
                                 and ws.integrator_uid == agent.spec.uid),
                 reviewer_list=rl)
 
+    def _apply_muse_rules(self, ws: Workspace, agent: TerminalAgent, rl,
+                          folder_ok: bool) -> None:
+        """A laned Muse agent's lane rules (coordination.muse_lane_text) go
+        in the AGENTS.md at its lane's root, the one place muse reads
+        per-project rules, and the card launches trusted so muse loads it
+        (process_worker: spec.system_prompt set means --trust-workspace).
+        One without a lane gets neither, as before. A file that could not
+        be written (the lane folder away, or the repo's own AGENTS.md in
+        the way) is retried at the next start, and the agent is told."""
+        agent.spec.system_prompt = ""
+        if not agent.spec.lane or ws.board is None:
+            self._coordination_pending.discard(agent.id)
+            return
+        if folder_ok:
+            ws.board.ensure()   # the text only names the roster's path
+        text = coordination.system_prompt_text(
+            ws.name, agent.spec.name, ws.board.path, lane=agent.spec.lane,
+            aware=True, provider="muse", reviewer_list=rl)
+        root = agent.spec.lane.get("root", "")
+        if not os.path.isdir(root):
+            # a new lane is still being created (the card is added first,
+            # set_agent_lane comes back here once it exists), or a restore
+            # found it away and repair will bring it back: the start
+            # checks again, and nothing is wrong yet to tell anyone
+            self._coordination_pending.add(agent.id)
+            return
+        # never into a folder that is not this lane's worktree: a restore
+        # can find another checkout at a kept lane path, held for repair
+        if not lanes.is_worktree_of(root, agent.spec.lane.get("repo", "")):
+            why = "the lane folder is missing or is not this lane"
+        else:
+            why = coordination.write_muse_rules(root, text)
+        if why:
+            self._coordination_pending.add(agent.id)
+            if why != self._muse_rules_failed.get(agent.id):
+                self._muse_rules_failed[agent.id] = why
+                self._audit(f"MUSE-RULES-FAIL agent={agent.spec.name!r}: "
+                            f"{why}")
+                agent.notice(f"[AI Hive could not give this Muse agent its "
+                             f"lane rules: {why}. It works in its lane "
+                             f"without them, so its \"Task done\" will not "
+                             f"verify.]")
+            return
+        self._muse_rules_failed.pop(agent.id, None)
+        self._coordination_pending.discard(agent.id)
+        agent.spec.system_prompt = text
+
     def _coordinate_before_start(self, ws_id: str,
                                  agent: TerminalAgent) -> None:
         """An agent is starting: give it the board `_apply_coordination`
         skipped while the workspace folder was away (ws.board.ensure() fails
-        on a missing project folder). Its own folder may never have been."""
+        on a missing project folder). Its own folder may never have been.
+        A laned Muse agent is checked on every start: it launches trusted,
+        and its lane's AGENTS.md may since have been replaced (a merge of a
+        base that tracks one), so the file is checked again first."""
+        ws = self.workspace(ws_id)
+        if (agent.spec.provider == "muse" and agent.spec.lane
+                and agent.id not in self._coordination_pending
+                and ws is not None and agent in ws.agents):
+            self._apply_muse_rules(ws, agent, self._apply_reviewers(
+                ws, agent), True)
+            return
         if agent.id not in self._coordination_pending:
             return
-        ws = self.workspace(ws_id)
         if ws is None or agent not in ws.agents:
             return
         missed = self._board_missed.get(ws_id)
@@ -1543,7 +1635,10 @@ class WorkspaceManager(QObject):
                 < terminal_agent.FOLDER_RECHECK_S):
             return
         self._apply_coordination(ws, agent)
-        if agent.id in self._coordination_pending:
+        # a Muse agent whose lane rules failed stays pending too, but that
+        # says nothing about the folder: it must not throttle the others
+        if (agent.id in self._coordination_pending
+                and agent.id not in self._muse_rules_failed):
             self._board_missed[ws_id] = time.monotonic()
         else:
             self._board_missed.pop(ws_id, None)
@@ -1664,6 +1759,8 @@ class WorkspaceManager(QObject):
                         # an agent that lost this would quietly move back
                         # onto the main login, whose limit it was moved off
                         "account": str(getattr(spec, "account", "") or ""),
+                        # ...and one that lost this would never move back
+                        "switch_back": self._switch_back_safe(spec),
                         "task": getattr(a, "current_task", ""),
                         "scheduled": self._scheduled_safe(a),
                         "running": True}
@@ -1671,6 +1768,15 @@ class WorkspaceManager(QObject):
                 self._audit(f"SAVE-DROP agent (even the minimal record failed) "
                             f"{type(exc2).__name__}: {exc2}")
                 return None
+
+    @staticmethod
+    def _switch_back_safe(spec) -> dict:
+        try:
+            from . import account_fallback
+            return account_fallback.clean_record(
+                getattr(spec, "switch_back", None))
+        except Exception:
+            return {}
 
     @staticmethod
     def _lane_safe(spec) -> dict:

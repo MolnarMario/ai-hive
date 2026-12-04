@@ -19,6 +19,11 @@ read off the GUI thread. The user can:
   (MainWindow._switch_agent_account). A working agent can't be picked.
 * Rename, Forget. Forget keeps the folder and its login on disk, and is
   refused while an agent still runs on the account.
+* When an agent runs out of usage (app/account_fallback.py): offer to move
+  it to another login with room (on by default), move it back once its own
+  login's limit resets (off), and retry a review that ran out of usage on
+  another login (off). `options()` -> {key: bool} and `set_option(key,
+  on)` are the window's (MainWindow.account_options / set_account_option).
 
 Gemini (agy) keeps one Google login per Windows user, so its section only
 says whether agy is signed in.
@@ -34,7 +39,8 @@ No em dash in any string below: this is all read by the user.
 from __future__ import annotations
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog,
+                               QDialogButtonBox,
                                QFrame, QHBoxLayout, QHeaderView, QInputDialog,
                                QLabel, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QScrollArea,
@@ -45,6 +51,27 @@ from .. import accounts, providers
 from .self_update_dialog import Job
 
 COLUMNS = ("Account", "Signed in as", "Plan", "Usage", "Agents", "New agents")
+# (key, text, tooltip) of the account fallback switches
+FALLBACK_OPTIONS = (
+    ("account_offer", "Offer to move an agent that runs out of usage to "
+     "another account with room",
+     "When an agent's account runs out of usage and another of your "
+     "accounts for that provider still has room, AI Hive asks whether to "
+     "move the agent there and which model to run. Nothing moves until you "
+     "say so."),
+    ("account_switch_back", "Move agents back when their own account's "
+     "limit resets",
+     "An agent you moved off a spent account goes back to it, with the "
+     "model it had, once that account's limit resets and the agent is "
+     "idle. Each move asks whether to do this; this switch is its default "
+     "and turns it on or off for all of them."),
+    ("review_account_fallback", "Retry a review on another account when "
+     "the reviewer runs out of usage",
+     "aihive-review runs a reviewer that ran out of usage again on your "
+     "other accounts for that provider, the same model when that account "
+     "offers it, else the strongest it offers, at the same effort. The "
+     "review output says which account and model reviewed."),
+)
 COL_USAGE, COL_AGENTS, COL_ACTIVE = 3, 4, 5
 # how often an open dialog looks for a login that a sign-in console finished
 LOGIN_POLL_MS = 2000
@@ -71,7 +98,8 @@ class _Section:
 class AccountsDialog(QDialog):
     def __init__(self, agents, switch, login, parent=None, registry=None,
                  status_reader=None, usage_reader=None, detected=None,
-                 on_login=None):
+                 on_login=None, options=None, set_option=None,
+                 on_change=None):
         super().__init__(parent)
         self.setObjectName("AccountsDialog")
         self.setWindowTitle("Accounts and integrations")
@@ -81,6 +109,8 @@ class AccountsDialog(QDialog):
         self._login = login
         # GUI-thread report of a sign-in attempt: (account, "" or why)
         self._on_login = on_login
+        # called once an account is forgotten: a review must not retry on it
+        self._on_change = on_change
         self._login_job = None
         # a Refresh started later wins: results of an older one are dropped
         self._gen = 0
@@ -121,6 +151,9 @@ class AccountsDialog(QDialog):
         self._body_lay = QVBoxLayout(body)
         self._body_lay.setContentsMargins(0, 0, 0, 0)
         self._body_lay.setSpacing(14)
+        self.option_boxes: dict = {}
+        if options is not None and set_option is not None:
+            self._build_options(body, options(), set_option)
         for key in providers.AI_PROVIDER_KEYS:
             self._build_section(key, body)
         self._body_lay.addStretch(1)
@@ -147,6 +180,19 @@ class AccountsDialog(QDialog):
         self.refresh()
 
     # ------------------------------------------------------------ building
+
+    def _build_options(self, parent, values: dict, set_option) -> None:
+        title = QLabel("When an agent runs out of usage", parent)
+        title.setObjectName("AccountsProvider")
+        self._body_lay.addWidget(title)
+        for key, text, tip in FALLBACK_OPTIONS:
+            box = QCheckBox(text, parent)
+            box.setObjectName("AccountsOption")
+            box.setToolTip(tip)
+            box.setChecked(bool(values.get(key)))
+            box.toggled.connect(lambda on, k=key: set_option(k, on))
+            self.option_boxes[key] = box
+            self._body_lay.addWidget(box)
 
     def _build_section(self, key: str, parent) -> None:
         sec = _Section(key)
@@ -402,6 +448,8 @@ class AccountsDialog(QDialog):
         if not ok:
             self._message("Not forgotten",
                           f"AI Hive could not write {self.registry.path}.")
+        elif self._on_change is not None:
+            self._on_change()
         self._fill_tables()
         return ok
 

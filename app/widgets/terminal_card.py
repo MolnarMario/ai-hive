@@ -1789,7 +1789,7 @@ class TerminalCard(QFrame):
             if view.dirty:
                 parts.append(f"±{len(view.dirty)}")
             if view.done:
-                parts.append("✓")
+                parts.append("✓" if view.verified else "✓?")
             elif view.merged and not integrator:
                 parts.append("merged")
         state = view.state if view is not None else "clean"
@@ -1816,9 +1816,13 @@ class TerminalCard(QFrame):
                      "integrator resolves that when it merges, and tells you "
                      "only if the two changes can't both hold."
                      if view.state == "conflict" else "")
+            unchecked = (f"\nAI Hive could not verify it: "
+                         f"{view.issues_text()}. Auto-ship waits for this "
+                         f"lane: ask the agent to finish its review."
+                         if view.done_issues else "")
             tip = (f"✓ Work marked done at {view.done[:7]} (a \"Task "
                    f"done\" commit). It ships when you ask the integrator "
-                   f"to.{clash}\n\n" + tip)
+                   f"to.{unchecked}{clash}\n\n" + tip)
         elif view is not None and view.merged:
             # landed counts the local base branch or its remote (a ship can
             # leave a dirty local main behind origin), so name both

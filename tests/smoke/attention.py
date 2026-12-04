@@ -1927,3 +1927,78 @@ def test_chime_sound_menu_second_click_closes():
           seen.get("no_replay"), seen)
     btn.window().hide()
     bar.deleteLater()
+
+
+def test_jump_to_waiting_agent():
+    """Ctrl+Shift+J focuses the next waiting agent across workspaces,
+    then the one after, wrapping to the first. Nobody waiting: no move."""
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtGui import QShortcut
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+
+    def pump(ms):
+        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-jump-waiting-"))
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win.show()
+    pump(100)
+    mgr = win.manager
+    ws1 = mgr.workspaces[0]
+    ws2 = mgr.create_workspace("Second", SCRATCH_CWD)
+    mgr.add_terminal(ws1.id, build_spec(AgentKind.CMD, "A1",
+                                        cwd=SCRATCH_CWD),
+                     autostart=False)
+    a2 = mgr.add_terminal(ws1.id, build_spec(AgentKind.CMD, "A2",
+                                             cwd=SCRATCH_CWD),
+                          autostart=False)
+    b1 = mgr.add_terminal(ws2.id, build_spec(AgentKind.CMD, "B1",
+                                             cwd=SCRATCH_CWD),
+                          autostart=False)
+    pump(50)
+    card_a2 = win._pages[ws1.id].card_for(a2.id)
+    card_b1 = win._pages[ws2.id].card_for(b1.id)
+    keys = {s.key().toString(): s for s in win.findChildren(QShortcut)}
+    check("jump to waiting: Ctrl+Shift+J is a window shortcut",
+          "Ctrl+Shift+J" in keys, sorted(keys))
+
+    mgr.set_active(ws1.id)
+    win._focused_card = None
+    keys["Ctrl+Shift+J"].activated.emit()
+    pump(10)
+    check("jump to waiting: nobody waiting leaves focus and workspace alone",
+          win._focused_card is None and mgr.active_id == ws1.id,
+          (win._focused_card, mgr.active_id))
+
+    a2._waiting = True
+    b1._waiting = True
+    keys["Ctrl+Shift+J"].activated.emit()
+    pump(10)
+    check("jump to waiting: first press lands on the waiting agent here",
+          win._focused_card is card_a2 and mgr.active_id == ws1.id,
+          (win._focused_card, mgr.active_id))
+    keys["Ctrl+Shift+J"].activated.emit()
+    pump(10)
+    check("jump to waiting: next press crosses to the other workspace",
+          win._focused_card is card_b1 and mgr.active_id == ws2.id,
+          (win._focused_card, mgr.active_id))
+    keys["Ctrl+Shift+J"].activated.emit()
+    pump(10)
+    check("jump to waiting: next press wraps back to the first one",
+          win._focused_card is card_a2 and mgr.active_id == ws1.id,
+          (win._focused_card, mgr.active_id))
+
+    a2._waiting = False
+    keys["Ctrl+Shift+J"].activated.emit()
+    pump(10)
+    check("jump to waiting: the only waiting agent keeps the focus",
+          win._focused_card is card_b1 and mgr.active_id == ws2.id,
+          (win._focused_card, mgr.active_id))
+    win.close()
+    pump(10)
