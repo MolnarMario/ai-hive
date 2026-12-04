@@ -8,6 +8,24 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.73.0
+
+- When an agent runs out of usage, AI Hive offers to move it to another
+  login of the same AI that still has room, with the same model or the
+  strongest one that login offers. It carries on in its own conversation.
+  Codex cut-offs are now caught too, with the hourglass and
+  auto-continue. In Accounts and integrations you can have it move back
+  by itself once its own login resets, and have a review that ran out of
+  usage try the AI's other logins.
+- A lane's Task done is now checked: AI Hive confirms a finished review
+  saw exactly the flagged files against the lane's base. A flag it can't
+  confirm shows a check mark with a question mark, says why in its
+  tooltip, and holds Auto-ship.
+- Muse agents can work in a lane of their own, with the lane rules
+  waiting for them in the lane.
+- Ctrl+Shift+J jumps to the next agent that needs you, in any
+  workspace. Press it again for the one after that.
+
 ## 0.72.0
 
 - More than one account per AI: Options > Accounts and integrations shows
