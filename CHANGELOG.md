@@ -8,6 +8,24 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.74.0
+
+- An agent that runs out of usage now moves by itself to another login
+  of the same AI that still has room, with the same model (or the
+  strongest that login offers) and the same effort, then carries on. The
+  card says where it went and why. It never moves while you are typing in
+  the card. Turn it off in Accounts and integrations to be asked first.
+  Retrying a review that ran out of usage on another login is now on by
+  default.
+- The Accounts dialog is redesigned: each AI has its own panel with Add
+  account in its header, usage turns yellow at 75% and red at 90%, and
+  the buttons name the account they act on and only show when they
+  apply.
+- The Options panel's switches all lead with the same kind of icon,
+  instead of a mix of colour emoji and thin symbols.
+- New Agent's OK works right away after AI Hive starts, without waiting
+  for the conversation list to load.
+
 ## 0.73.0
 
 - When an agent runs out of usage, AI Hive offers to move it to another
