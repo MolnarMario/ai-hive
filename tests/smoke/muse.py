@@ -643,6 +643,166 @@ def test_muse_usage_pill():
             app.processEvents()
 
 
+def test_muse_quiet_window_keeps_weekly():
+    """Regression: once the short window rolled over, muse sent
+    server_sent_no_usage and the pill showed "Muse 0% used" with the weekly
+    number gone, though the week was not at 0%. The last full reading's
+    weekly window now carries over until its reset, marked with when it was
+    read, per login, and the next full reading replaces it."""
+    from PySide6.QtWidgets import QApplication
+    from app import muse_usage as mu
+    from app import providers
+    from app.widgets.muse_usage_badge import MuseUsageBadge
+
+    QApplication.instance() or QApplication([])
+    now = time.time()
+    home = tempfile.mkdtemp(prefix="muse-quiet-")
+    other = tempfile.mkdtemp(prefix="muse-quiet-other-")
+
+    def full(weekly_pct, at):
+        return mu.parse_usage({"schemaVersion": 1, "allowance": {
+            "tier": "Muse Code Everyday Usage",
+            "window": {"usedPercent": 40,
+                       "resetsAtMs": int((at + 3600) * 1000)},
+            "weekly": {"usedPercent": weekly_pct,
+                       "resetsAtMs": int((now + 2 * 86400) * 1000)}}}, at)
+
+    quiet_payload = {"schemaVersion": 1, "allowance": None,
+                     "reason": "server_sent_no_usage", "hint": "..."}
+    check("muse-quiet: the cache lives in AI Hive's own folder, not Muse's",
+          "AIHive" in mu.cache_path() and "muse" != os.path.basename(
+              os.path.dirname(mu.cache_path())), mu.cache_path())
+    seen = mu.with_memory(full(23, now - 3 * 3600), home)
+    check("muse-quiet: a full reading passes through unchanged",
+          seen.secondary_limit.percent == 23.0
+          and seen.secondary_limit.as_of is None and not seen.quiet)
+    check("muse-quiet: and is remembered on disk",
+          os.path.isfile(mu.cache_path()))
+    quiet = mu.with_memory(mu.parse_usage(quiet_payload, now), home)
+    check("muse-quiet: a quiet reply keeps the short window at 0%",
+          quiet.ok and quiet.quiet and quiet.limit.percent == 0.0
+          and quiet.limit.resets_at is None, quiet)
+    weekly = quiet.secondary_limit
+    check("muse-quiet: and gets the remembered weekly window back, with "
+          "its reset and when it was read",
+          weekly is not None and weekly.percent == 23.0
+          and weekly.kind == "weekly"
+          and abs(weekly.resets_at - (now + 2 * 86400)) < 1
+          and abs(weekly.as_of - (now - 3 * 3600)) < 1
+          and quiet.plan == "Muse Code Everyday Usage", quiet)
+    check("muse-quiet: another login never borrows it",
+          mu.with_memory(mu.parse_usage(quiet_payload, now),
+                         other).secondary_limit is None)
+    later = mu.with_memory(mu.parse_usage(quiet_payload, now + 3 * 86400),
+                           home)
+    check("muse-quiet: past the weekly reset there is no weekly number, "
+          "not an old one",
+          later.secondary_limit is None and later.limit.percent == 0.0)
+    mu.with_memory(full(31, now - 60), home)
+    check("muse-quiet: a newer full reading (use anywhere) replaces it",
+          mu.with_memory(mu.parse_usage(quiet_payload, now),
+                         home).secondary_limit.percent == 31.0)
+    mu.with_memory(full(12, now - 7200), home)
+    check("muse-quiet: an older reading landing late never replaces a "
+          "newer one",
+          mu.with_memory(mu.parse_usage(quiet_payload, now),
+                         home).secondary_limit.percent == 31.0)
+    from app import accounts
+    check("muse-quiet: the Accounts dialog marks the carried number",
+          accounts.usage_text(mu.with_memory(
+              mu.parse_usage(quiet_payload, now), home))
+          .endswith("7d 31% last known"))
+    os.environ["MUSE_AUTH_PATH"] = str(Path(other, "elsewhere.json"))
+    try:
+        check("muse-quiet: MUSE_AUTH_PATH, which muse-bin ignores, does "
+              "not move the cache key",
+              mu.with_memory(mu.parse_usage(quiet_payload, now),
+                             home).secondary_limit.percent == 31.0)
+    finally:
+        os.environ.pop("MUSE_AUTH_PATH", None)
+    # a week that ended a minute ago, and a quiet poll that began before
+    edge = tempfile.mkdtemp(prefix="muse-quiet-edge-")
+    mu.with_memory(mu.parse_usage({"schemaVersion": 1, "allowance": {
+        "weekly": {"usedPercent": 70,
+                   "resetsAtMs": int((now - 60) * 1000)}}}, now - 86400),
+        edge)
+    stale = mu.with_memory(mu.parse_usage(quiet_payload, now - 120), edge)
+    check("muse-quiet: the weekly reset is judged when the poll ends, not "
+          "when it began",
+          stale.secondary_limit is None, stale)
+    no_reset = mu.parse_usage({"schemaVersion": 1, "allowance": {
+        "window": {"usedPercent": 50},
+        "weekly": {"usedPercent": 80}}}, now - 30)
+    mu.with_memory(no_reset, home)
+    check("muse-quiet: a newer weekly number with no reset clears the "
+          "older one instead of letting it come back",
+          mu.with_memory(mu.parse_usage(quiet_payload, now + 1),
+                         home).secondary_limit is None)
+    mu.with_memory(full(12, now - 7200), home)
+    check("muse-quiet: ...and an older reading landing after that clear "
+          "can't bring a number back",
+          mu.with_memory(mu.parse_usage(quiet_payload, now + 1),
+                         home).secondary_limit is None)
+    huge = tempfile.mkdtemp(prefix="muse-quiet-huge-")
+    with open(mu.cache_path(), encoding="utf-8") as fh:
+        cache = json.load(fh)
+    cache[mu._cache_key(huge)] = {"percent": 5, "resets_at": 1e308,
+                                  "at": now - 60, "plan": ""}
+    with open(mu.cache_path(), "w", encoding="utf-8") as fh:
+        json.dump(cache, fh)
+    check("muse-quiet: a cached reset no clock can show is a miss",
+          mu.with_memory(mu.parse_usage(quiet_payload, now),
+                         huge).secondary_limit is None)
+    mu.with_memory(full(31, now - 10), home)
+    errored = mu.with_memory(mu.MuseUsage(fetched_at=now, error="unreadable"),
+                             home)
+    check("muse-quiet: a failed read gets no weekly number",
+          not errored.limits and errored.error == "unreadable")
+
+    # the real fetch path: a quiet `muse usage --json` through fetch()
+    login = Path(home, "muse", "auth.json")
+    login.parent.mkdir(parents=True, exist_ok=True)
+    login.write_text("{}", encoding="utf-8")
+    exe = Path(home, "muse-bin-1.4.25-R1.exe")
+    exe.write_bytes(b"")
+    real_run, real_resolve = mu._run_usage, providers.resolve_muse
+    mu._run_usage = lambda *a, **k: json.dumps(quiet_payload)
+    providers.resolve_muse = lambda: str(exe)
+    try:
+        got = mu.fetch(config_home=home)
+        check("muse-quiet: fetch() carries the weekly window over",
+              got.secondary_limit is not None
+              and got.secondary_limit.percent == 31.0, got)
+    finally:
+        mu._run_usage, providers.resolve_muse = real_run, real_resolve
+
+    first, second = MuseUsageBadge(), MuseUsageBadge(secondary=True)
+    for badge in (first, second):
+        badge.set_usage(quiet)
+    check("muse-quiet: the weekly pill shows the remembered number",
+          second.has_content() and second._text.startswith("7d Muse 23%"),
+          second._text)
+    check("muse-quiet: its tooltip says when that number was read",
+          "Read at " in second.toolTip()
+          and "first prompt in a new window" in second.toolTip(),
+          second.toolTip())
+    check("muse-quiet: the short window's tooltip says nothing is used yet",
+          "Nothing used in this window yet" in first.toolTip(),
+          first.toolTip())
+
+    with open(mu.cache_path(), "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+    junk = mu.with_memory(mu.parse_usage(quiet_payload, now), home)
+    check("muse-quiet: a damaged cache is no weekly number, not a crash",
+          junk.ok and junk.secondary_limit is None)
+    mu.with_memory(full(5, now), home)
+    check("muse-quiet: the next full reading rewrites a damaged cache",
+          mu.with_memory(mu.parse_usage(quiet_payload, now),
+                         home).secondary_limit.percent == 5.0)
+    for badge in (first, second):
+        badge.deleteLater()
+
+
 
 def test_muse_program_path_with_spaces():
     """A default Muse card has no flags, so its argv is the program alone.
