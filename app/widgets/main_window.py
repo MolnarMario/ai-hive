@@ -10162,13 +10162,27 @@ class MainWindow(QMainWindow):
                                                      cand.account)
             unavailable = account_fallback.unavailable_models(spec.provider,
                                                               cand.usage)
-            model, same = account_fallback.fallback_model(
-                spec.provider, spec.model, catalog, unavailable)
+            home = dict(spec.switch_back or {})
+            effort, why_model = None, "the strongest it offers"
+            if home.get("account") == cand.account.id:
+                # back on the login it started on: with the model and
+                # effort it had there, when that login can run it now
+                model, same = account_fallback.fallback_model(
+                    spec.provider, home.get("model", ""), catalog,
+                    unavailable)
+                if same:
+                    effort = home.get("effort", "")
+                    why_model = "the model it had there"
+                same = model == spec.model
+            else:
+                model, same = account_fallback.fallback_model(
+                    spec.provider, spec.model, catalog, unavailable)
             why = self._fallback_switch(
                 ws_id, agent, cand.account.id, model,
-                self._account_switch_back, auto=True,
-                model_label=("" if same else account_fallback.model_label(
-                    catalog, model)))
+                self._account_switch_back, auto=True, effort=effort,
+                model_label=("" if same else
+                             f"{account_fallback.model_label(catalog, model)}"
+                             f", {why_model}"))
         if not why:
             return ""
         if agent.is_limit_blocked() and self.manager.agent(
@@ -10329,12 +10343,14 @@ class MainWindow(QMainWindow):
 
     def _fallback_switch(self, ws_id: str, agent, account_id: str,
                          model: str, back: bool, auto: bool = False,
-                         model_label: str = "") -> str:
+                         model_label: str = "",
+                         effort: str | None = None) -> str:
         """The offer's Switch and continue, and the automatic move
         (`auto`): run `model` on `account_id` from the restart the move
         does, remember where to move back to when asked, and type the
         carry-on line once it is back up. `model_label` names a model the
-        move changed, for the card's notice. Returns "" or why not (shown
+        move changed and why, for the card's notice; `effort` replaces the
+        effort too. Returns "" or why not (shown
         in the offer)."""
         if self.manager.agent(ws_id, agent.id) is None:
             return "This agent is gone."
@@ -10358,10 +10374,11 @@ class MainWindow(QMainWindow):
         key = self._ledger_key(agent) if blocked else None
         tries = agent.limit_attempts()
         running = agent.is_running()
-        # a move off a login it was itself moved to keeps the plan to go
-        # back to where it started (_switch_agent_account drops it)
-        prior = dict(spec.switch_back or {})
-        self.manager.set_agent_model(ws_id, agent.id, model)
+        # an automatic move off a login it was itself moved to keeps the
+        # plan to go back to where it started (_switch_agent_account drops
+        # it); a move the user confirms follows the offer's checkbox
+        prior = dict(spec.switch_back or {}) if auto else {}
+        self.manager.set_agent_model(ws_id, agent.id, model, effort)
         if running:
             # before the switch: a stop that ends at once continues inside it
             self._account_continue.add(spec.uid)
@@ -10378,7 +10395,7 @@ class MainWindow(QMainWindow):
                     f"{self._account_label(spec.provider, old[0])} ran out "
                     f"of usage{', resets ' + when if when else ''}")
             if model_label:
-                note += f". Now on {model_label}, the strongest it offers"
+                note += f". Now on {model_label}"
             agent.notice(note + "]")
         if prior:
             if prior.get("account") != account_id:

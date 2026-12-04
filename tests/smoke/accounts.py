@@ -1534,6 +1534,29 @@ def test_account_fallback_moves_by_itself():
               wait_for(lambda: other.spec.account == third.id)
               and other.spec.switch_back.get("account") == ""
               and other.spec.switch_back.get("model") == "gpt-6-sol")
+        # Spare runs out too, and Main has room again: home, on its model
+        readings[""] = _codex_usage(10, 10)
+        other._limit_blocked = False
+        win._account_switched_at[other.spec.uid] = time.time() - 120
+        other._last_submit_ts = time.time() - 90
+        cut_off(other)
+        check("auto move: a hop back to the first login restores its model "
+              "and ends the plan",
+              wait_for(lambda: other.spec.account == "")
+              and other.spec.model == "gpt-6-sol"
+              and other.spec.switch_back == {}
+              and any("the model it had there" in n
+                      for n in other.rig["notices"]))
+        readings[""] = _codex_usage(100, 50)
+        # a confirmed offer follows its own checkbox, not the kept plan
+        other.spec.switch_back = {"v": 1, "account": acc.id, "model": "x",
+                                  "effort": "", "reset_at": 0.0, "at": 1.0,
+                                  "exact": True}
+        other._limit_blocked = True
+        check("auto move: an offer confirmed without Move back keeps no plan",
+              win._fallback_switch(ws.id, other, third.id, "gpt-6-luna",
+                                   False) == ""
+              and other.spec.switch_back == {})
         win._account_switch_back = False
 
         # a line went in after the cut-off: its turn is not stopped
