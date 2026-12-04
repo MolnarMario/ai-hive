@@ -4109,6 +4109,9 @@ class MainWindow(QMainWindow):
         # uid -> (cut-off key, candidates, when read, last reason) of an
         # automatic move waiting for the agent to let it happen
         self._account_auto_wait: dict = {}
+        # uid -> (cut-off key, reason) last said on the card and in the
+        # audit: a wait outlives its entry when the readings are refreshed
+        self._account_auto_said: dict = {}
         # Options in Accounts and integrations, saved in the ui block.
         # _account_auto_move: a cut-off agent moves by itself. Off, the
         # offer dialog asks instead, unless _account_offer (the switch of
@@ -10118,7 +10121,8 @@ class MainWindow(QMainWindow):
         uid = spec.uid
         now = time.time()
         read_at = now if read_at is None else read_at
-        was = self._account_auto_wait.pop(uid, None)
+        self._account_auto_wait.pop(uid, None)
+        said = self._account_auto_said.get(uid)
         cand = cands[0]
         young = (spec.provider == "claude" and now - agent.limit_latched_at()
                  < LIMIT_PHANTOM_CHECK_MS / 1000)
@@ -10144,7 +10148,7 @@ class MainWindow(QMainWindow):
             why = "its turn has not ended yet"
         elif self._maybe_draft(agent):
             why = "Send or clear what is typed in this agent's box first."
-            if was is None or was[5] != why:
+            if said != (key, why):
                 # Codex's empty box shows a hint AI Hive can't tell from
                 # text, so only a line going in says the box is clear there
                 how = ("sent or cleared" if spec.provider == "claude" else
@@ -10182,9 +10186,10 @@ class MainWindow(QMainWindow):
             return ""
         if agent.is_limit_blocked() and self.manager.agent(
                 ws_id, agent.id) is not None:
-            if was is None or was[5] != why:
+            if said != (key, why):
                 self._store_audit(f"ACCOUNT-AUTO-WAIT agent={spec.name!r} "
                                   f"to={cand.account.id or 'main'} ({why})")
+                self._account_auto_said[uid] = (key, why)
             self._account_auto_wait[uid] = (ws_id, agent.id, key, cands,
                                             read_at, why)
             QTimer.singleShot(
@@ -10249,7 +10254,8 @@ class MainWindow(QMainWindow):
                     # the user's Esc on Claude's own continue: they want it
                     # parked (_leave_to_claude)
                     return "the user cancelled Claude's own continue"
-            if info and (info.get("carried_on_at") or 0) >                     agent.limit_latched_at():
+            if info and ((info.get("carried_on_at") or 0)
+                         > agent.limit_latched_at()):
                 # work written after the latch: it carried on (Claude's own
                 # auto-continue, say), and the latch only waits for
                 # _clear_carried_on_latches. "not cut_off" alone proves
@@ -10435,6 +10441,12 @@ class MainWindow(QMainWindow):
             # appending ours would submit both as one
             self._store_audit(f"ACCOUNT-CONTINUE-SKIP agent="
                               f"{agent.spec.name!r} (the user is typing)")
+            card = self._card_for_agent(agent.id)
+            if card is None or not card.has_draft():
+                # only keys typed into a box that shows something (Codex's
+                # empty-box hint reads as text): a stray key must not leave
+                # it idle on the new login without a word
+                agent.notice("[moved to another account; type to carry on]")
             return
         if agent.is_running() and agent.prompt_ready() and not agent.is_busy():
             def entered(ok: bool, a=agent) -> None:

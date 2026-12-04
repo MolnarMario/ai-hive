@@ -1677,9 +1677,37 @@ def test_account_fallback_moves_by_itself():
                   and keyed.spec.account == ""
                   and any("once what is typed in its box is sent" in n
                           for n in keyed.rig["notices"]))
+            # the readings get old while the user keeps typing: they are
+            # read again, and the card is not told the same thing again
+            kuid = keyed.spec.uid
+            wait = win._account_auto_wait[kuid]
+            old_at = time.time() - mw.ACCOUNT_AUTO_FRESH_S - 1
+            win._account_auto_wait[kuid] = wait[:4] + (old_at,) + wait[5:]
+            check("auto move: a fresh reading while it waits says nothing "
+                  "new on the card",
+                  wait_for(lambda: kuid in win._account_auto_wait
+                           and win._account_auto_wait[kuid][4] > old_at + 1)
+                  and keyed.spec.account == ""
+                  and sum("once what is typed in its box" in n
+                          for n in keyed.rig["notices"]) == 1)
             keyed._last_submit_ts = time.time()
             check("auto move: sent, it moves",
                   wait_for(lambda: keyed.spec.account == acc.id))
+            # after the move a stray key in the box holds the carry-on line:
+            # the card says to carry on by hand, a real draft gets no word
+            keyed.rig["nudges"].clear()
+            keyed._last_key_ts = time.time() + 1
+            before = len(keyed.rig["notices"])
+            win._carry_on_after_switch(keyed)
+            check("auto move: a carry-on held by keys only says so on the card",
+                  keyed.rig["nudges"] == []
+                  and keyed.rig["notices"][before:]
+                  == ["[moved to another account; type to carry on]"])
+            kcard.has_draft = lambda: True
+            win._carry_on_after_switch(keyed)
+            check("auto move: a carry-on held by a real draft adds no notice",
+                  keyed.rig["nudges"] == []
+                  and len(keyed.rig["notices"]) == before + 1)
 
         # stopped by hand while the readings were out: not moved
         stopped = rig("Cq", "gpt-6-sol")
