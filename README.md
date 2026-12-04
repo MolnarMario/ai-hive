@@ -20,6 +20,38 @@
   <a href="LICENSE">MIT license</a>
 </p>
 
+## What's new
+
+The highlights of the last few releases (0.68 to 0.73). Every change is in
+the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
+
+- **More than one account per AI.** Add a second Claude, Codex, Grok or
+  Muse login in Options > Accounts and integrations, pick it in New Agent,
+  or move running agents onto it. Nothing gets logged out, and each agent
+  keeps its own conversation.
+- **Switch accounts when one runs out.** When an agent hits its usage
+  limit and another login of the same AI still has room, AI Hive offers to
+  move it there, with the same model or the strongest one that login
+  offers. It can move back by itself once its own limit resets.
+- **Auto-ship.** Hand out tasks and walk away: once every lane (or the
+  lanes you picked) is done and stays done for a minute, the integrator
+  merges them into one reviewed, tested pull request. Off until you turn
+  it on.
+- **You pick the reviewers.** Codex or Claude, any model and effort, one
+  or several, per workspace or per agent. A review stopped by a usage
+  limit runs again by itself once the limit resets.
+- **Checked Task done.** AI Hive confirms a finished review saw exactly the
+  files a lane flags as done. A flag it can't confirm shows `✓?` and holds
+  Auto-ship.
+- **Shared lanes, and lanes for every agent.** Several agents can work in
+  one lane, and Claude, Codex, Gemini, Grok and Muse agents can all have
+  their own.
+- **Muse Code by Meta and Grok are first-class agents**, with pinned
+  conversations, live card headers and usage pills.
+- **Ctrl+Shift+J** jumps to the next agent that needs you, in any
+  workspace. Plus remote control to your phone, compact usage pills, and
+  a Windows Terminal button in the workspace header.
+
 ## Why
 
 Running several coding agents at once usually means five terminal windows,
@@ -175,7 +207,7 @@ Agent CLIs (install the ones you use; AI Hive marks any it can't find as
 | **OpenAI Codex CLI** | `codex` | `npm install -g @openai/codex` (needs Node.js: `winget install OpenJS.NodeJS.LTS`) | run `codex` once and log in |
 | **Gemini** via Google's Antigravity CLI | `agy` | `irm https://antigravity.google/cli/install.ps1 \| iex` | run `agy` once and sign in with Google |
 | **Grok** via the xAI CLI (Grok Build) | `grok` | `irm https://x.ai/cli/install.ps1 \| iex` | run `grok` once and log in (may need a paid xAI plan) |
-| **Muse Code** by Meta | `muse` | Meta's Muse Code installer for Windows (puts `muse.cmd` in `%LOCALAPPDATA%\Programs\muse`) | run `muse` once and log in; Muse agents have no lanes |
+| **Muse Code** by Meta | `muse` | Meta's Muse Code installer for Windows (puts `muse.cmd` in `%LOCALAPPDATA%\Programs\muse`) | run `muse` once and log in |
 
 Optional, for the lane workflow:
 
