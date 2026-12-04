@@ -1525,6 +1525,15 @@ def test_account_fallback_moves_by_itself():
         check("auto move: with Move back on, the plan to move back is kept",
               other.spec.switch_back.get("account") == ""
               and other.spec.switch_back.get("model") == "gpt-6-sol")
+        other._limit_blocked = False
+        win._account_switched_at[other.spec.uid] = time.time() - 120
+        other._last_submit_ts = time.time() - 90
+        cut_off(other)
+        check("auto move: a second hop keeps the plan to go back to the "
+              "first login",
+              wait_for(lambda: other.spec.account == third.id)
+              and other.spec.switch_back.get("account") == ""
+              and other.spec.switch_back.get("model") == "gpt-6-sol")
         win._account_switch_back = False
 
         # a line went in after the cut-off: its turn is not stopped

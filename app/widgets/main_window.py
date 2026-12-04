@@ -10137,6 +10137,10 @@ class MainWindow(QMainWindow):
             # work or Claude's own background notification, or which login
             # it was cut off on
             why = "checking that the cut-off stopped real work"
+        elif self._cut_off_unconfirmed(agent):
+            # an old banner drawn again reads like a fresh latch: wait for
+            # the conversation to show this cut-off (or the latch to go)
+            why = "waiting for the conversation to show the cut-off"
         elif (agent.last_submit_at() > (agent.limit_cut_off_at()
                                         or agent.limit_latched_at())
               and (agent.turn_pending() or agent.is_busy())):
@@ -10179,6 +10183,16 @@ class MainWindow(QMainWindow):
                 lambda: self._retry_auto_move(ws_id, agent.id, uid, key))
         return why
 
+    @staticmethod
+    def _cut_off_unconfirmed(agent) -> bool:
+        """A Claude agent whose conversation does not end on a cut-off.
+        None (no transcript to read) is no evidence either way."""
+        if agent.spec.provider != "claude":
+            return False
+        info = transcripts.limit_cut_off(agent.spec.cwd,
+                                         agent.spec.session_id)
+        return info is not None and not info.get("cut_off")
+
     def _maybe_draft(self, agent) -> bool:
         """The user may have typed text into this agent's box and not sent
         it. `has_draft` reads Claude's box from the caret and sees no box in
@@ -10218,6 +10232,14 @@ class MainWindow(QMainWindow):
             info = transcripts.limit_cut_off(spec.cwd, spec.session_id)
             if info and info.get("synthetic"):
                 return "the cut turn was Claude's own background notification"
+            if info and info.get("auto") == "cancelled":
+                said = info.get("auto_at") or 0.0
+                esc = self._app_esc_at.get(agent.id, 0.0)
+                if (said >= agent.session_started_at() and not (
+                        esc and esc - 1 <= said <= esc + APP_ESC_WINDOW_S)):
+                    # the user's Esc on Claude's own continue: they want it
+                    # parked (_leave_to_claude)
+                    return "the user cancelled Claude's own continue"
             if info and (info.get("carried_on_at") or 0) >                     agent.limit_latched_at():
                 # work written after the latch: it carried on (Claude's own
                 # auto-continue, say), and the latch only waits for
@@ -10336,6 +10358,9 @@ class MainWindow(QMainWindow):
         key = self._ledger_key(agent) if blocked else None
         tries = agent.limit_attempts()
         running = agent.is_running()
+        # a move off a login it was itself moved to keeps the plan to go
+        # back to where it started (_switch_agent_account drops it)
+        prior = dict(spec.switch_back or {})
         self.manager.set_agent_model(ws_id, agent.id, model)
         if running:
             # before the switch: a stop that ends at once continues inside it
@@ -10355,7 +10380,11 @@ class MainWindow(QMainWindow):
             if model_label:
                 note += f". Now on {model_label}, the strongest it offers"
             agent.notice(note + "]")
-        if back:
+        if prior:
+            if prior.get("account") != account_id:
+                self.manager.set_agent_switch_back(ws_id, agent.id, prior)
+            # else it is back where it started: nothing left to go back to
+        elif back:
             exact = (agent.limit_reset_exact()
                      or agent.limit_window() not in SEVEN_DAY_WINDOWS)
             self.manager.set_agent_switch_back(
@@ -10389,8 +10418,7 @@ class MainWindow(QMainWindow):
             launch = agent.launched_at()
         elif agent.launched_at() != launch:
             return      # restarted meanwhile: not the conversation it moved
-        card = self._card_for_agent(agent.id)
-        if card is not None and card.has_draft():
+        if self._maybe_draft(agent):
             # the user is typing: their prompt is theirs to send, and
             # appending ours would submit both as one
             self._store_audit(f"ACCOUNT-CONTINUE-SKIP agent="
