@@ -273,7 +273,7 @@ Keyboard shortcuts** for the full list.
 Lanes are for git projects where several agents change code at once.
 
 1. Turn on **Lanes** in the workspace header, or tick **Own lane** in the
-   New Agent dialog, for a Claude, Codex, Gemini or Grok agent. Each laned agent gets a
+   New Agent dialog, for a Claude, Codex, Gemini, Grok or Muse agent. Each laned agent gets a
    worktree next to the repo
    (`<repo>.lanes\<name>-<id>`) on branch `hive/<name>-<id>`. To put
    another agent in a lane that already exists, pick that lane under
@@ -295,6 +295,10 @@ Lanes are for git projects where several agents change code at once.
    on Claude Code hooks, and Codex's sandbox keeps `.git` read-only, so its
    commits and merges in the lane go through Codex's approval (answered by
    its auto-reviewer when you set `approvals_reviewer = "auto_review"`).
+   A Muse lane's rules are an `AGENTS.md` at the lane's root that git
+   ignores in that lane only, and the Muse card starts with
+   `--trust-workspace` so Muse reads it. So a Muse agent can't have a lane
+   in a repository that tracks its own `AGENTS.md`, and never shares one.
 4. When you want to ship, click the integrator's chip and choose **Ship
    finished lanes**. It merges the finished lanes into one `integrate/`
    branch, tests it, opens a pull request, gets it reviewed until clean and

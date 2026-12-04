@@ -1242,6 +1242,79 @@ def _z_list(out: str) -> list:
     return [p for p in (out or "").split("\0") if p][:PATHS_CAP]
 
 
+LANE_EXCLUDES = "aihive-excludes"
+
+
+def hide_in_lane(root: str, pattern: str) -> bool:
+    """Make git ignore `pattern` (gitignore syntax, from the lane's root)
+    in this one worktree, never in the main checkout or another lane. A
+    Muse lane's rules file sits at the lane's root (coordination.
+    write_muse_rules), and must never show in `git status` or a commit.
+
+    `.git/info/exclude` is shared by every worktree of a repo, so the
+    pattern goes in an excludes file in the lane's own git folder, named
+    by `git config --worktree core.excludesFile`. That needs the repo's
+    `extensions.worktreeConfig` (git 2.20+), set here once; it is refused
+    for a bare repo or one with core.worktree, which that switch would
+    change. A per-worktree core.excludesFile replaces the user's global
+    one, so the file starts with a copy of that. Rewritten on every call,
+    so a later edit to the global file is picked up at the next start.
+
+    A config write outside LaneOps: it touches no branch, index or
+    worktree, only the repo's config (once) and the lane's own admin
+    folder. git locks the config for a write, so a clash with another
+    write fails instead of mixing them, and the caller retries at the
+    agent's next start. False when it could not be set up."""
+    gd = git(["rev-parse", "--absolute-git-dir"], root)
+    if not gd.ok or not gd.out:
+        return False
+    if (git(["config", "--get", "core.worktree"], root).out
+            or git(["config", "--bool", "--get", "core.bare"],
+                   root).out == "true"):
+        return False
+    path = os.path.join(gd.out, LANE_EXCLUDES)
+    lines = []
+    # the user's own excludes file, which ours replaces in this worktree:
+    # read from the global and system config by name, since the merged
+    # value names ours once it is set
+    source = ""
+    for scope in ("--global", "--system"):
+        r = git(["config", scope, "--path", "--get", "core.excludesFile"],
+                root)
+        if r.ok and r.out:
+            source = r.out
+            break
+    if not source:
+        xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+            os.path.expanduser("~"), ".config")
+        source = os.path.join(xdg, "git", "ignore")
+    try:
+        with open(os.path.expanduser(source), encoding="utf-8",
+                  errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        pass
+    if pattern not in lines:
+        lines.append(pattern)
+    try:
+        with open(path + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(path + ".tmp", path)
+    except OSError:
+        return False
+    if git(["config", "--bool", "--get", "extensions.worktreeConfig"],
+           root).out != "true":
+        if not git(["config", "extensions.worktreeConfig", "true"],
+                   root).ok:
+            return False
+    r = git(["config", "--worktree", "--path", "--get", "core.excludesFile"],
+            root)
+    if r.ok and _norm(r.out) == _norm(path):
+        return True
+    return git(["config", "--worktree", "core.excludesFile",
+                path.replace("\\", "/")], root).ok
+
+
 def status_paths(root: str) -> list:
     """Repo-relative paths with uncommitted changes in a checkout (modified,
     staged, untracked, the new name of a rename). Porcelain v2 with -z: no

@@ -12,7 +12,9 @@ A laned Codex agent gets lane instructions too (codex_lane_text), through
 a laned Gemini agent (gemini_lane_text), through a rules file: agy has no
 system-prompt flag, but it loads the AGENTS.md of every `--add-dir` folder
 (write_gemini_rules). A laned Grok agent's (grok_lane_text) goes in grok's
-`--rules`.
+`--rules`. A laned Muse agent's (muse_lane_text) is the AGENTS.md at its
+lane's root, which git ignores in that lane only (write_muse_rules): muse
+has no other channel.
 
 The board stays small. Every agent reads it before substantial work, so its
 size is paid in tokens on every task: an unrotated board reached ~80 KB. Each
@@ -90,6 +92,10 @@ ROSTER_FILENAME = "roster.md"
 # a laned Gemini agent's rules: <board dir>/gemini-rules/<uid>/AGENTS.md
 GEMINI_RULES_DIRNAME = "gemini-rules"
 GEMINI_RULES_FILENAME = "AGENTS.md"
+# a laned Muse agent's rules file, at its lane's root (write_muse_rules),
+# and the first line that marks it as AI Hive's
+MUSE_RULES_FILENAME = "AGENTS.md"
+MUSE_RULES_MARK = "<!-- AI Hive lane rules. AI Hive writes this file. -->"
 TASK_CELL_MAX = 80      # a pasted multi-paragraph task stays one short cell
 ROSTER_BEGIN = "<!-- AIHIVE:ROSTER:BEGIN -->"
 ROSTER_END = "<!-- AIHIVE:ROSTER:END -->"
@@ -167,6 +173,9 @@ def system_prompt_text(workspace_name: str, agent_name: str,
                                 reviewer_list)
     if provider == "grok":
         return grok_lane_text(workspace_name, agent_name, board_path, lane,
+                              reviewer_list)
+    if provider == "muse":
+        return muse_lane_text(workspace_name, agent_name, board_path, lane,
                               reviewer_list)
     if laned and aware:
         roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
@@ -350,7 +359,7 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
 
 def _cli_lane_text(workspace_name: str, agent_name: str, board_path: str,
                    lane: dict, reviewer_list=None) -> str:
-    """The lane flow Codex, Gemini and Grok lanes share: commit, merge the
+    """The lane flow Codex, Gemini, Grok and Muse lanes share: commit, merge the
     newest base, test, the review, then the "Task done" line. One line of
     its own, for a Codex shim."""
     base = lane.get("base") or "main"
@@ -433,6 +442,88 @@ def gemini_lane_text(workspace_name: str, agent_name: str, board_path: str,
             + _cli_lane_text(workspace_name, agent_name, board_path, lane,
                              reviewer_list)
             + nl)
+
+
+def muse_lane_text(workspace_name: str, agent_name: str, board_path: str,
+                   lane: dict | None, reviewer_list=None) -> str:
+    """The lane instructions a laned Muse agent gets, or "" for a Muse
+    agent without a lane (it gets none, as before lanes took Muse).
+
+    The Codex lane's flow. muse 1.4.25 takes no per-run instructions (no
+    system-prompt flag, `-c` refuses every instructions key, `--agents`
+    drops unknown keys, and `--workspace` moves the whole workspace root):
+    the one channel is the project rules it loads from the AGENTS.md at
+    its workspace root when the workspace is trusted (verified, muse
+    1.4.25). So the text is that file, at the lane's root
+    (write_muse_rules), and the card launches with --trust-workspace. It
+    starts with MUSE_RULES_MARK, which is how AI Hive knows the file is
+    its own to rewrite or remove."""
+    if not (lane and lane.get("root") and lane.get("branch")):
+        return ""
+    nl = chr(10)
+    return (f"{MUSE_RULES_MARK}{nl}# AI Hive lane rules{nl}{nl}AI Hive "
+            f"writes this file for you. It is not part of the project: git "
+            f"ignores it in this lane, and you never edit, add or commit "
+            f"it.{nl}{nl}"
+            + _cli_lane_text(workspace_name, agent_name, board_path, lane,
+                             reviewer_list)
+            + " Your sandbox runs commands as another Windows user, so git "
+            "refuses your lane there (dubious ownership) and the review "
+            "command's reviewers can't reach the network: run git and the "
+            "review command with escalation, outside the sandbox, asking "
+            "for approval. Never change git config (safe.directory, say) "
+            "to work around it." + nl)
+
+
+def write_muse_rules(lane_root: str, text: str) -> str:
+    """Write a laned Muse agent's rules as the AGENTS.md at its lane's
+    root, hidden from git in that lane only (lanes.hide_in_lane). Returns
+    "" on success, else why not, for the audit. Empty `text` removes the
+    file AI Hive wrote, and only that one.
+
+    Never over the repo's own file: a tracked AGENTS.md would put the rules
+    in the lane's diff (and a merge of the base would fight them), and an
+    untracked one without MUSE_RULES_MARK is somebody's notes. A Muse
+    agent there gets no lane."""
+    if not lane_root or not os.path.isdir(lane_root):
+        return "the lane folder is not there"
+    path = os.path.join(lane_root, MUSE_RULES_FILENAME)
+    try:
+        with open(path, encoding="utf-8") as f:
+            current = f.read()
+    except FileNotFoundError:
+        current = None
+    except (OSError, ValueError):
+        return f"{MUSE_RULES_FILENAME} in the lane could not be read"
+    ours = current is None or current.startswith(MUSE_RULES_MARK)
+    if not text:
+        if current is not None and current.startswith(MUSE_RULES_MARK):
+            try:
+                os.remove(path)
+            except OSError:
+                return f"{MUSE_RULES_FILENAME} could not be removed"
+        return ""
+    tracked = lanes.git(["ls-files", "--", MUSE_RULES_FILENAME], lane_root)
+    if not tracked.ok:
+        return "git could not read the lane"
+    if tracked.out:
+        return (f"the repository tracks its own {MUSE_RULES_FILENAME}, "
+                f"where Muse reads its rules")
+    if not ours:
+        return (f"the lane has an {MUSE_RULES_FILENAME} AI Hive did not "
+                f"write")
+    if not lanes.hide_in_lane(lane_root, "/" + MUSE_RULES_FILENAME):
+        return f"git could not be told to ignore {MUSE_RULES_FILENAME}"
+    if current == text:
+        return ""
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        return f"{MUSE_RULES_FILENAME} could not be written"
+    return ""
 
 
 def gemini_rules_dir(board_dir: str, uid: str) -> str:
