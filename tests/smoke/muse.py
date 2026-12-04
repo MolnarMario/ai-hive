@@ -732,13 +732,28 @@ def test_muse_quiet_window_keeps_weekly():
           stale.secondary_limit is None, stale)
     no_reset = mu.parse_usage({"schemaVersion": 1, "allowance": {
         "window": {"usedPercent": 50},
-        "weekly": {"usedPercent": 80}}}, now)
+        "weekly": {"usedPercent": 80}}}, now - 30)
     mu.with_memory(no_reset, home)
     check("muse-quiet: a newer weekly number with no reset clears the "
           "older one instead of letting it come back",
           mu.with_memory(mu.parse_usage(quiet_payload, now + 1),
                          home).secondary_limit is None)
-    mu.with_memory(full(31, now - 60), home)
+    mu.with_memory(full(12, now - 7200), home)
+    check("muse-quiet: ...and an older reading landing after that clear "
+          "can't bring a number back",
+          mu.with_memory(mu.parse_usage(quiet_payload, now + 1),
+                         home).secondary_limit is None)
+    huge = tempfile.mkdtemp(prefix="muse-quiet-huge-")
+    with open(mu.cache_path(), encoding="utf-8") as fh:
+        cache = json.load(fh)
+    cache[mu._cache_key(huge)] = {"percent": 5, "resets_at": 1e308,
+                                  "at": now - 60, "plan": ""}
+    with open(mu.cache_path(), "w", encoding="utf-8") as fh:
+        json.dump(cache, fh)
+    check("muse-quiet: a cached reset no clock can show is a miss",
+          mu.with_memory(mu.parse_usage(quiet_payload, now),
+                         huge).secondary_limit is None)
+    mu.with_memory(full(31, now - 10), home)
     errored = mu.with_memory(mu.MuseUsage(fetched_at=now, error="unreadable"),
                              home)
     check("muse-quiet: a failed read gets no weekly number",

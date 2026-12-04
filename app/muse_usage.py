@@ -187,10 +187,13 @@ def _remember(config_home: str, usage: MuseUsage) -> None:
     the same login) changes nothing. A failed write only costs the
     carry-over, never the reading."""
     weekly = usage.secondary_limit
-    entry = None
+    # with no reset, the entry keeps only its time: a record that the
+    # older number is superseded, so an older poll landing later can't
+    # bring it back either
+    entry = {"at": usage.fetched_at}
     if weekly is not None and weekly.resets_at is not None:
-        entry = {"percent": weekly.percent, "resets_at": weekly.resets_at,
-                 "at": usage.fetched_at, "plan": usage.plan}
+        entry.update(percent=weekly.percent, resets_at=weekly.resets_at,
+                     plan=usage.plan)
     path = cache_path()
     key = _cache_key(config_home)
     with _cache_lock:
@@ -199,12 +202,7 @@ def _remember(config_home: str, usage: MuseUsage) -> None:
         if (isinstance(kept, dict) and _number(kept.get("at"))
                 and kept["at"] > usage.fetched_at):
             return
-        if entry is None:
-            if key not in data:
-                return
-            del data[key]
-        else:
-            data[key] = entry
+        data[key] = entry
         tmp = f"{path}.tmp{os.getpid()}.{threading.get_ident()}"
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -231,6 +229,10 @@ def _remembered(config_home: str, now: float) -> tuple[MuseLimit, str] | None:
     if not (_number(pct) and _number(reset) and _number(at)):
         return None
     if reset <= now or at > now:
+        return None
+    try:
+        datetime.fromtimestamp(reset)    # 1e308 would break the reset poll
+    except (OverflowError, OSError, ValueError):
         return None
     plan = entry.get("plan")
     return (MuseLimit(percent=max(0.0, min(100.0, float(pct))),
