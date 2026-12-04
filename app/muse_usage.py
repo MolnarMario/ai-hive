@@ -162,7 +162,12 @@ _cache_lock = threading.Lock()   # the bar's poll and the accounts dialog
 
 
 def _cache_key(config_home: str) -> str:
-    return os.path.normcase(os.path.abspath(auth_path(config_home)))
+    """The login folder the real muse-bin reads: XDG_CONFIG_HOME's muse
+    folder. It ignores MUSE_AUTH_PATH (only the launcher reads that), so
+    keying by `auth_path` could file one login's week under another."""
+    config = (config_home or os.environ.get("XDG_CONFIG_HOME", "").strip()
+              or os.path.join(os.path.expanduser("~"), ".config"))
+    return os.path.normcase(os.path.abspath(os.path.join(config, "muse")))
 
 
 def _read_cache() -> dict:
@@ -176,16 +181,30 @@ def _read_cache() -> dict:
 
 def _remember(config_home: str, usage: MuseUsage) -> None:
     """Keep a full reading's weekly window for the quiet replies after it.
-    A failed write only costs the carry-over, never the reading."""
+    A weekly window with no reset can't be carried (nothing says when it
+    ends), so it clears the older one instead of letting it come back. A
+    reading older than the kept one (the bar and the Accounts dialog poll
+    the same login) changes nothing. A failed write only costs the
+    carry-over, never the reading."""
     weekly = usage.secondary_limit
-    if weekly is None or weekly.resets_at is None:
-        return
-    entry = {"percent": weekly.percent, "resets_at": weekly.resets_at,
-             "at": usage.fetched_at, "plan": usage.plan}
+    entry = None
+    if weekly is not None and weekly.resets_at is not None:
+        entry = {"percent": weekly.percent, "resets_at": weekly.resets_at,
+                 "at": usage.fetched_at, "plan": usage.plan}
     path = cache_path()
+    key = _cache_key(config_home)
     with _cache_lock:
         data = _read_cache()
-        data[_cache_key(config_home)] = entry
+        kept = data.get(key)
+        if (isinstance(kept, dict) and _number(kept.get("at"))
+                and kept["at"] > usage.fetched_at):
+            return
+        if entry is None:
+            if key not in data:
+                return
+            del data[key]
+        else:
+            data[key] = entry
         tmp = f"{path}.tmp{os.getpid()}.{threading.get_ident()}"
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -227,7 +246,9 @@ def with_memory(usage: MuseUsage, config_home: str = "") -> MuseUsage:
         return usage
     if not usage.quiet:
         return usage
-    kept = _remembered(config_home, usage.fetched_at)
+    # the reset is judged now, not at the poll's start: a poll that began
+    # just before the weekly reset must not bring back the old week
+    kept = _remembered(config_home, max(usage.fetched_at, time.time()))
     if kept is None:
         return usage
     weekly, plan = kept

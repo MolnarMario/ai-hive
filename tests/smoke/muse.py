@@ -702,6 +702,43 @@ def test_muse_quiet_window_keeps_weekly():
     check("muse-quiet: a newer full reading (use anywhere) replaces it",
           mu.with_memory(mu.parse_usage(quiet_payload, now),
                          home).secondary_limit.percent == 31.0)
+    mu.with_memory(full(12, now - 7200), home)
+    check("muse-quiet: an older reading landing late never replaces a "
+          "newer one",
+          mu.with_memory(mu.parse_usage(quiet_payload, now),
+                         home).secondary_limit.percent == 31.0)
+    from app import accounts
+    check("muse-quiet: the Accounts dialog marks the carried number",
+          accounts.usage_text(mu.with_memory(
+              mu.parse_usage(quiet_payload, now), home))
+          .endswith("7d 31% last known"))
+    os.environ["MUSE_AUTH_PATH"] = str(Path(other, "elsewhere.json"))
+    try:
+        check("muse-quiet: MUSE_AUTH_PATH, which muse-bin ignores, does "
+              "not move the cache key",
+              mu.with_memory(mu.parse_usage(quiet_payload, now),
+                             home).secondary_limit.percent == 31.0)
+    finally:
+        os.environ.pop("MUSE_AUTH_PATH", None)
+    # a week that ended a minute ago, and a quiet poll that began before
+    edge = tempfile.mkdtemp(prefix="muse-quiet-edge-")
+    mu.with_memory(mu.parse_usage({"schemaVersion": 1, "allowance": {
+        "weekly": {"usedPercent": 70,
+                   "resetsAtMs": int((now - 60) * 1000)}}}, now - 86400),
+        edge)
+    stale = mu.with_memory(mu.parse_usage(quiet_payload, now - 120), edge)
+    check("muse-quiet: the weekly reset is judged when the poll ends, not "
+          "when it began",
+          stale.secondary_limit is None, stale)
+    no_reset = mu.parse_usage({"schemaVersion": 1, "allowance": {
+        "window": {"usedPercent": 50},
+        "weekly": {"usedPercent": 80}}}, now)
+    mu.with_memory(no_reset, home)
+    check("muse-quiet: a newer weekly number with no reset clears the "
+          "older one instead of letting it come back",
+          mu.with_memory(mu.parse_usage(quiet_payload, now + 1),
+                         home).secondary_limit is None)
+    mu.with_memory(full(31, now - 60), home)
     errored = mu.with_memory(mu.MuseUsage(fetched_at=now, error="unreadable"),
                              home)
     check("muse-quiet: a failed read gets no weekly number",

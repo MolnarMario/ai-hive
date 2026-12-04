@@ -818,7 +818,10 @@ def usage_text(usage) -> str:
         name = name or getattr(limit, "kind", "") or ""
         pct = getattr(limit, "percent", None)
         if isinstance(pct, (int, float)):
-            parts.append(f"{name} {pct:.0f}%".strip())
+            # Muse's weekly number carried from an earlier reading
+            # (muse_usage THE QUIET WINDOW): say so, it is not this poll's
+            last = " last known" if getattr(limit, "as_of", None) else ""
+            parts.append(f"{name} {pct:.0f}%{last}".strip())
     if parts:
         return ", ".join(parts)
     err = getattr(usage, "error", "") or ""
