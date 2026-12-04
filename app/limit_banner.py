@@ -7,8 +7,8 @@ LIVE screen, and `transcripts` matches them against the conversation on disk
 minute as a second detector). Qt-free and stdlib-only like `chime.py` /
 `claude_usage.py`, because `transcripts` is.
 
-TWO PROVIDERS are recognised, and their cut-offs are not the same shape at all
-(see the Gemini section at the bottom for what that costs). `LIMIT_PROVIDERS`
+THREE PROVIDERS are recognised, and their cut-offs are not the same shape at
+all (see the Gemini and Codex sections at the bottom for what that costs). `LIMIT_PROVIDERS`
 is the set every caller should gate on rather than spelling out either name.
 
 EVERY CLAUDE PATTERN IS MATCHED WITH THE WHITESPACE REMOVED. This is the rule
@@ -67,7 +67,7 @@ import zoneinfo
 # Providers whose cut-off this module can recognise at all. Everything in the
 # recovery path (the live scrape, the resume pass) gates on this rather than on
 # a literal "claude", so adding a third CLI is a change here plus its patterns.
-LIMIT_PROVIDERS = ("claude", "gemini")
+LIMIT_PROVIDERS = ("claude", "gemini", "openai")
 
 # --- the despaced patterns. Each runs on `_despace(line)`: gutter stripped,
 # every whitespace character removed, lower-cased. ---
@@ -654,3 +654,137 @@ def gemini_reset_at(text: str, now: float | None = None) -> float | None:
     if seconds <= 0:
         return None
     return (time.time() if now is None else now) + seconds
+
+
+# ---------------------------------------------------------------- Codex ---
+#
+# The Codex CLI ends a turn that ran out of usage with one error cell and
+# goes back to its prompt (codex 0.172.0, read off a real review):
+#
+#     ■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/
+#       explore/pro), visit https://chatgpt.com/settings/usage to purchase
+#       more credits or try again at 5:47 AM.
+#
+# The plan decides the middle ("To get more access now, send a request to
+# your admin", nothing at all), and the end is " try again at <clock>.",
+# " try again at Dec 5th, 2026 3:42 PM." when the reset is on another day,
+# "try again in 2 hours 5 minutes." on older CLIs, or "try again later."
+# when the server sent no reset. Like agy there is no menu, so the message
+# itself is the whole signal and also the IDENTITY of the cut-off: the
+# matched line joined with its continuation rows up to the clock.
+#
+# Codex only talks to the model in a turn someone submitted, so a message
+# on screen before anything was submitted in this process is history a
+# `codex resume` redrew (`TerminalAgent._scrape_limit`). That is what keeps
+# a resumed agent, moved to another account, from latching again on the
+# old account's cut-off.
+
+# "You've hit your usage limit" at the start of the (gutter-stripped,
+# despaced) line, either apostrophe. "■" is the error cell's glyph.
+CODEX_LIMIT_RE = re.compile(r"you['’]vehityourusagelimit")
+_CODEX_GUTTER = _GUTTER + "■▪"
+# a wide card prints the whole message, URLs included, on one row
+_CODEX_BANNER_MAX_CHARS = 400
+# rows to look past the matched one for the clock; the message wraps over
+# three on a narrow card
+_CODEX_DETAIL_LINES = 4
+# the composer's prompt glyph: the message is over
+_CODEX_PROMPT = "›"
+
+# "try again at 3:42 PM" / "try again at Dec 5th, 2026 3:42 PM" /
+# "try again in 2 hours 5 minutes". The CLI prints plain text, no cursor
+# jumps, but a repaint can still lose the odd space, so `\s*` throughout.
+_TRY_AT_RE = re.compile(
+    r"try\s*again\s*at\s*(?:([a-z]{3})[a-z]*\.?\s*(\d{1,2})(?:st|nd|rd|th)?"
+    r",?\s*(\d{4}),?\s*)?(\d{1,2}):(\d{2})\s*(am|pm)?", re.I)
+_TRY_IN_RE = re.compile(
+    r"try\s*again\s*in\s*((?:\d+\s*[a-z]+[\s,]*(?:and\s+)?)+)", re.I)
+_DURATION_RE = re.compile(
+    r"(\d+)\s*(day|hour|hr|minute|min|second|sec|d|h|m|s)", re.I)
+_UNIT_S = {"day": 86400, "d": 86400, "hour": 3600, "hr": 3600, "h": 3600,
+           "minute": 60, "min": 60, "m": 60, "second": 1, "sec": 1, "s": 1}
+
+
+def _codex_has_end(text: str) -> bool:
+    """Whether the joined message already reaches its reset (or says it
+    has none)."""
+    return bool(_TRY_AT_RE.search(text) or _TRY_IN_RE.search(text)
+                or re.search(r"try\s*again\s*later", text, re.I))
+
+
+def codex_banner_line(text: str) -> str:
+    """Codex's usage-limit message, joined into one line up to its clock,
+    or "" when `text` holds none. The LAST one wins, as in `banner_line`."""
+    if not text:
+        return ""
+    lines = [ln.lstrip(_CODEX_GUTTER).strip() for ln in text.splitlines()]
+    found = ""
+    for i, line in enumerate(lines):
+        if (len(line) > _CODEX_BANNER_MAX_CHARS
+                or not CODEX_LIMIT_RE.match(_despace(line))):
+            continue
+        parts = [line]
+        for cont in lines[i + 1:i + 1 + _CODEX_DETAIL_LINES]:
+            if _codex_has_end(" ".join(parts)):
+                break
+            if (not cont or cont.startswith(_CODEX_PROMPT)
+                    or CODEX_LIMIT_RE.match(_despace(cont))):
+                break
+            parts.append(cont)
+        found = " ".join(parts)
+    return found
+
+
+def codex_banner_in(text: str) -> bool:
+    return bool(codex_banner_line(text))
+
+
+def codex_reset_at(text: str, started: float,
+                   ended: float | None = None) -> float | None:
+    """When Codex said its limit lifts. The message was printed between
+    `started` and `ended` (a review's start and stop; a live read passes
+    the time it read the screen as both)."""
+    ended = started if ended is None else ended
+    found = None
+    for m in _TRY_AT_RE.finditer(text or ""):
+        found = m                       # the last one is the final error
+    if found is not None:
+        mon, day, year, hour, minute, ampm = found.groups()
+        hour, minute = int(hour), int(minute)
+        if ampm:
+            hour = hour % 12 + (12 if ampm.lower() == "pm" else 0)
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return None
+        if mon and day and year:
+            month = _MONTHS.get(mon.lower()[:3])
+            if month is None:
+                return None
+            try:
+                return wall_epoch(int(year), month, int(day), hour, minute)
+            except (OverflowError, ValueError):
+                return None
+        # No date: Codex prints one whenever the reset is on another day
+        # than the error, so the bare clock is on the error's day, which is
+        # the day the review started (it stops on the next only across
+        # midnight). A clock hours before the start can only be tomorrow's,
+        # should a CLI ever leave the date off one.
+        day = datetime.datetime.fromtimestamp(started).date()
+        try:
+            got = wall_epoch(day.year, day.month, day.day, hour, minute)
+        except (OverflowError, ValueError):
+            return None
+        if started - got > 6 * 3600:
+            # tomorrow's date with the same clock, not +86400 (a DST night)
+            return next_wall_clock(hour, minute, started)
+        return got
+    found = None
+    for m in _TRY_IN_RE.finditer(text or ""):
+        found = m
+    if found is not None:
+        total = 0
+        for n, unit in _DURATION_RE.findall(found.group(1)):
+            unit = unit.lower()
+            total += int(n) * _UNIT_S.get(unit, _UNIT_S.get(unit.rstrip("s"), 0))
+        if total > 0:
+            return ended + total        # late is safe, early is a wasted try
+    return None

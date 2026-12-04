@@ -435,6 +435,7 @@ class _PendingSubmit:
 from .limit_banner import (LIMIT_MENU_RE, LIMIT_PROVIDERS,  # noqa: F401
                            banner_clock_key, banner_clock_text, banner_due_now,
                            banner_line, banner_reset_at, banner_window,
+                           codex_banner_line, codex_reset_at,
                            gemini_banner_line, gemini_reset_at,
                            is_limit_screen, parse_reset_clock,
                            reset_is_dated, same_banner)
@@ -1598,6 +1599,14 @@ class TerminalAgent(QObject):
         if submit:
             self._note_submit()
         ok = self.worker.write(data)
+        if submit and ok and self._limit_blocked \
+                and self.spec.provider == "openai":
+            # The user carried on by hand (after the reset, or on another
+            # model). Codex keeps no record AI Hive reads to see that, so
+            # without this the latch would outlive the work and the reset
+            # pass would type its continue line into a finished agent. The
+            # echo guard stays: the old message is still on screen.
+            self.clear_limit_block()
         if submit and ok:
             self._typed_left = False   # the user sent what was in the box
             # ...including text AI Hive typed and had not submitted yet:
@@ -3537,6 +3546,18 @@ class TerminalAgent(QObject):
         menu, banner, window, resets_at, exact = \
             self._read_limit_screen(region)
         from_replay = False
+        if (banner and self.spec.provider == "openai"
+                and self._last_submit_ts < self._session_started):
+            # Codex reaches the model only in a turn someone submitted, so a
+            # message before any submit in this process is history that
+            # `codex resume` redrew: often the very cut-off an account switch
+            # just moved this agent off. Remembered, so its later repaints
+            # stay history too.
+            self._limit_last_banner = banner
+            self._note_limit_skip("a Codex usage message redrawn from the "
+                                  "conversation, before anything was "
+                                  "submitted", banner)
+            return
         if banner and self.spec.provider == "gemini" and self._in_launch_replay():
             ok, resets_at = self._replay_cut_off(banner)
             if not ok:
@@ -3733,6 +3754,14 @@ class TerminalAgent(QObject):
             banner = gemini_banner_line(region)
             return False, banner, ("quota" if banner else ""), \
                 gemini_reset_at(banner), True
+        if self.spec.provider == "openai":
+            # Codex: no menu either, and the message names no window. Its
+            # clock is dated whenever the reset is on another day, so it is
+            # exact; "try again in ..." is resolved now, like agy's.
+            banner = codex_banner_line(region)
+            return False, banner, ("usage" if banner else ""), \
+                (codex_reset_at(banner, time.time()) if banner else None), \
+                True
         menu = bool(LIMIT_MENU_RE.search(region))
         banner = banner_line(region)
         if not banner:
@@ -4002,15 +4031,24 @@ class TerminalAgent(QObject):
         REPLACES the latched reset time: its countdown is the current answer to
         "when can this be tried again", and keeping the spent one would have the
         watchdog retry immediately and burn the whole budget in a minute.
+
+        Codex has no menu either and is asked the same way: a limit still
+        spent answers with a new message naming the current reset.
         """
         if not self._limit_blocked:
             return False
-        if self.spec.provider == "gemini":
-            banner = gemini_banner_line(self._tail_lines(40, skip_blank=True))
+        if self.spec.provider in ("gemini", "openai"):
+            region = self._tail_lines(40, skip_blank=True)
+            if self.spec.provider == "gemini":
+                banner = gemini_banner_line(region)
+            else:
+                banner = codex_banner_line(region)
             if banner and not same_banner(banner, self._limit_last_banner):
                 self._limit_last_banner = banner
                 self._limit_banner = banner
-                resets_at = gemini_reset_at(banner)
+                resets_at = (gemini_reset_at(banner)
+                             if self.spec.provider == "gemini"
+                             else codex_reset_at(banner, time.time()))
                 if resets_at is not None:
                     self._limit_resets_at = resets_at
                 return True

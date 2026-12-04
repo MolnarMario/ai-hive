@@ -126,7 +126,9 @@ This file holds only the rules that protect user data or fail silently.
   it fails its next refresh. An account folder links the main folder's
   conversation folders (junctions), so it is never deleted (Forget keeps
   it). Gemini's agy has one Credential Manager slot per Windows user and is
-  never switched.
+  never switched. An account fallback (`app/account_fallback.py`) only
+  offers: an agent moves to another login on the user's Switch, and moves
+  back by itself only when the user opted in, and never mid-turn.
 - A review a reviewer's usage limit stopped leaves a note beside the
   agent's reviewers file, and AI Hive types that agent's own
   `aihive-review --base <ref>` back in once the limit resets
