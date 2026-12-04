@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
 from .. import __version__
+from .. import accounts
 from .. import auto_ship
 from .. import chime
 from .. import custom_fonts
@@ -650,6 +651,7 @@ class TopBar(QFrame):
     fullscreenToggled = Signal()           # the Options switch twin of F11
     appUpdateClicked = Signal()            # check for / show an AI Hive update
     shortcutsHelpRequested = Signal()      # Options > Help > Keyboard shortcuts
+    accountsRequested = Signal()           # Options > Agents > Accounts
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1096,6 +1098,16 @@ class TopBar(QFrame):
                                           self.ship_confirm_btn)
         self.options_panel.add_switch_row(self.close_merged_confirm_label,
                                           self.close_merged_confirm_btn)
+        self.accounts_btn = QToolButton(self)
+        self.accounts_btn.setObjectName("OptionsAction")
+        self.accounts_btn.setText("Manage...")
+        self.accounts_btn.setToolTip(
+            "Which AI CLIs are installed and signed in, and more than one "
+            "login per provider to switch agents between")
+        self.accounts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.accounts_btn.clicked.connect(self.accountsRequested)
+        self.options_panel.add_row("Accounts and integrations",
+                                   self.accounts_btn)
         # the right column: about as tall as the left with every row shown
         self.options_panel.add_column()
         self.options_panel.add_section("Free up RAM")
@@ -2334,6 +2346,15 @@ class AddTerminalDialog(QDialog):
         form.addRow(self._mode_label, self.mode_combo)
         self._resume_label = QLabel("Conversation", self)
         form.addRow(self._resume_label, self.resume_combo)
+        # which login the agent runs on (app/accounts.py): only for a
+        # provider with an account added in Accounts and integrations
+        self.account_combo = QComboBox(self)
+        self.account_combo.setToolTip(
+            "Which of this provider's logins the agent runs on. Add and sign "
+            "in accounts under Options > Accounts and integrations.")
+        self._account_label = QLabel("Account", self)
+        form.addRow(self._account_label, self.account_combo)
+        self._account_widgets = (self._account_label, self.account_combo)
         if self.lane_check is not None:
             lane_row = QHBoxLayout()
             lane_row.addWidget(self.lane_check)
@@ -2448,7 +2469,8 @@ class AddTerminalDialog(QDialog):
         self.provider_note.setVisible(is_ai)
         self._cmd_label.setVisible(False)
         self.command_edit.setVisible(False)
-        for w in self._ai_widgets + self._mode_widgets + self._resume_widgets:
+        for w in (self._ai_widgets + self._mode_widgets + self._resume_widgets
+                  + self._account_widgets):
             w.setVisible(False)
 
         # resume picker: Claude-only, shown while its list loads and then
@@ -2469,6 +2491,9 @@ class AddTerminalDialog(QDialog):
             detected = providers.detected(AI_KINDS[kind])
             if AI_KINDS[kind] == "gemini":
                 self._ensure_gemini_checked(detected)
+            if self._populate_accounts(AI_KINDS[kind]):
+                for w in self._account_widgets:
+                    w.setVisible(True)
             self._populate_models(prov)
             self._model_label.setVisible(True)
             self.model_combo.setVisible(True)
@@ -2498,6 +2523,26 @@ class AddTerminalDialog(QDialog):
         self._validate()
         self._set_count(self._count)  # the resume picker may have come or gone
         self._refresh_lane_check()
+
+    def _populate_accounts(self, key: str) -> bool:
+        """Fill the Account picker for provider `key`, starting on the
+        account Accounts and integrations picked for new agents. True when
+        there is a choice to show (more than the main login)."""
+        self.account_combo.clear()
+        registry = accounts.load()
+        rows = registry.accounts(key)
+        if key not in accounts.SWITCHABLE or len(rows) < 2:
+            return False
+        active = registry.active(key)
+        for acc in rows:
+            text = acc.label
+            if not accounts.has_login(acc):
+                text += " (not signed in)"
+            self.account_combo.addItem(text, acc.id)
+            if acc.id == active:
+                self.account_combo.setCurrentIndex(
+                    self.account_combo.count() - 1)
+        return True
 
     def _populate_models(self, prov) -> None:
         self.model_combo.clear()
@@ -2969,6 +3014,8 @@ class AddTerminalDialog(QDialog):
             spec = build_spec(kind, name, cwd=cwd, model=model, effort=effort,
                               permission_mode=mode,
                               custom_command=custom, args=extra)
+            if not self.account_combo.isHidden():
+                spec.account = self.account_combo.currentData() or ""
             # resume a chosen past conversation: pin it and launch --resume <id>
             resume_id = (self.resume_combo.currentData()
                          if not self.resume_combo.isHidden() else "")
@@ -3997,6 +4044,12 @@ class MainWindow(QMainWindow):
         # uids of agents Restart in own lane is stopping, before their lane
         # is planned: {uid: the status slot waiting for the worker to end}
         self._lane_adopting: dict = {}
+        # uid -> (agent, status slot) while an account switch waits for the
+        # agent to stop (_switch_agent_account)
+        self._account_switching: dict = {}
+        # agent uid -> when it last moved to another login: a cut-off its
+        # conversation recorded before that was the old login's
+        self._account_switched_at: dict = {}
         # uids of agents Restart in another agent's lane is moving: {uid:
         # the lane record they join}. Read by _continue_adopt.
         self._lane_joining: dict = {}
@@ -4521,6 +4574,7 @@ class MainWindow(QMainWindow):
         self.top_bar.eventLogClicked.connect(self.open_event_log)
         self.top_bar.appUpdateClicked.connect(self.check_for_app_update)
         self.top_bar.shortcutsHelpRequested.connect(self.open_shortcuts_help)
+        self.top_bar.accountsRequested.connect(self.open_accounts)
 
     # ------------------------------------------------------------- sidebar ---
 
@@ -5096,7 +5150,10 @@ class MainWindow(QMainWindow):
         # when the screen doesn't, so borrow it. CLAUDE's account, and therefore
         # only for a Claude agent: filling a Gemini latch with the time the
         # Claude plan reopens would nudge it at an unrelated moment.
-        if agent.spec.provider == "claude" and agent.limit_resets_at() is None:
+        # The reading is the MAIN login's (app/accounts.py): an agent on
+        # another Claude account keeps to what its own screen said.
+        if (agent.spec.provider == "claude" and not agent.spec.account
+                and agent.limit_resets_at() is None):
             usage = self.plan_usage()
             if usage is not None:
                 agent.set_limit_reset(usage.resets_at)
@@ -5201,13 +5258,18 @@ class MainWindow(QMainWindow):
                 # Claude's window, so only Claude's agents — see the
                 # cross-provider rule in `_resume_blocked_agents`. A Gemini
                 # latch always carries its own countdown anyway.
-                if (a.spec.provider == "claude" and a.is_limit_blocked()
+                if (a.spec.provider == "claude" and not a.spec.account
+                        and a.is_limit_blocked()
                         and a.limit_resets_at() is None):
                     a.set_limit_reset(usage.resets_at)
 
         account_clear = usage is not None and usage.blocked is None
 
         def due(a):
+            # The reading is Claude's MAIN login (app/accounts.py). An agent
+            # on another account goes by its own clock, and with none, the
+            # longest a window can last.
+            own = a.spec.provider == "claude" and bool(a.spec.account)
             # A 7-DAY window (weekly, and the Opus/Sonnet/Fable ones) is not
             # readable off a BARE clock: "resets 8pm" can be days away, and
             # `parse_reset_clock` can only ever resolve that to the next 8pm.
@@ -5215,8 +5277,11 @@ class MainWindow(QMainWindow):
             # reset is exact (a dated clock, which the CLI prints for anything
             # >24 h out, or the transcript's quotaLimits epoch), such a
             # cut-off waits for the account reading instead.
+            # An agent on another account has no reading to wait for, and
+            # its bare clock is less than 24 h out (the CLI dates anything
+            # later), so it goes by that clock.
             if (a.limit_window() in SEVEN_DAY_WINDOWS
-                    and not a.limit_reset_exact()):
+                    and not a.limit_reset_exact() and not own):
                 return account_clear
             at = a.limit_resets_at()
             if at is not None:
@@ -5226,7 +5291,7 @@ class MainWindow(QMainWindow):
                 if at + LIMIT_RESET_GRACE_S > now:
                     return False
                 # The clock says the window reopened. Ask the account too.
-                return self._account_verdict(a, at, usage, now)
+                return own or self._account_verdict(a, at, usage, now)
             # Still no clock from anywhere — screen silent, API unreachable.
             # A latch must never become permanent for want of a timestamp
             # (observed live: `resets=unknown` at 05:10 sat untouched for five
@@ -5254,6 +5319,15 @@ class MainWindow(QMainWindow):
             if spent:
                 out["openai"] = max(spent)
         return out
+
+    @staticmethod
+    def _review_spent_for(agent, spent: dict) -> dict:
+        """`spent` without the readings that are not this agent's reviewers'
+        own: a reviewer of the agent's provider inherits the agent's
+        account (app/accounts.py), and the readings are the main logins'."""
+        if not agent.spec.account:
+            return spent
+        return {k: v for k, v in spent.items() if k != agent.spec.provider}
 
     def _check_review_limits(self, now: float) -> None:
         """Run a review again once the reviewer's usage limit has reset
@@ -5299,7 +5373,8 @@ class MainWindow(QMainWindow):
                     rec["tries"], rec["last"] = 0, 0.0
                 if spent is None:
                     spent = self._review_spent_until()
-                due, how = review_limits.due_at(note, spent)
+                due, how = review_limits.due_at(
+                    note, self._review_spent_for(agent, spent))
                 self._limit_audit(
                     f"REVIEW-LIMIT agent={agent.spec.name} "
                     f"reviewers={note.labels()} "
@@ -5310,7 +5385,8 @@ class MainWindow(QMainWindow):
                 continue
             if spent is None:
                 spent = self._review_spent_until()
-            due, _how = review_limits.due_at(note, spent)
+            due, _how = review_limits.due_at(
+                note, self._review_spent_for(agent, spent))
             if now < due + review_limits.GRACE_S:
                 continue
             if agent.is_asleep():
@@ -5581,6 +5657,8 @@ class MainWindow(QMainWindow):
                 continue
             if info["at"] < self._launched_at - LIMIT_SWEEP_SLACK_S:
                 continue        # startup recovery's call, already made
+            if info["at"] <= self._account_switched_at.get(spec.uid, 0.0):
+                continue        # the old login's, which a switch left
             key = tuple(limit_ledger.key_of(spec.cwd, spec.session_id,
                                             info["resets_at"] or 0.0,
                                             info["at"]))
@@ -5713,7 +5791,10 @@ class MainWindow(QMainWindow):
         now = time.time()
         blocked = [a for a in self.manager.all_agents()
                    if a.spec.provider in LIMIT_PROVIDERS and a.is_pty
-                   and (due is not None or a.spec.provider == "claude")
+                   # the account-wide reading is Claude's MAIN login:
+                   # an agent on another account resumes on its own clock
+                   and (due is not None or (a.spec.provider == "claude"
+                                            and not a.spec.account))
                    and a.is_running() and not a.is_busy()
                    and a.is_limit_blocked()
                    and (self._startup_recovery if a.limit_from_startup()
@@ -6978,6 +7059,8 @@ class MainWindow(QMainWindow):
         uid = agent.spec.uid
         if uid in self._lane_pending or uid in self._lane_adopting:
             return False, "This agent is already moving into its own lane."
+        if uid in self._account_switching:
+            return False, "This agent is switching accounts."
         if agent.is_busy() or agent.is_waiting():
             return False, ("Wait until this agent has finished its turn and "
                            "answered you.")
@@ -7000,6 +7083,8 @@ class MainWindow(QMainWindow):
         uid = agent.spec.uid
         if uid in self._lane_pending or uid in self._lane_adopting:
             return False, "This agent is already moving into a lane."
+        if uid in self._account_switching:
+            return False, "This agent is switching accounts."
         if agent.is_busy() or agent.is_waiting():
             return False, ("Wait until this agent has finished its turn and "
                            "answered you.")
@@ -9668,6 +9753,124 @@ class MainWindow(QMainWindow):
         self._reveal_agent(ws_id, agent_id)
 
     # ----------------------------------------------------------- event log ---
+
+    # ------------------------------------------------- accounts dialog ---
+
+    def open_accounts(self) -> None:
+        """Options > Accounts and integrations (app/widgets/accounts_dialog).
+        One at a time: a second click brings the open one forward."""
+        from .accounts_dialog import AccountsDialog
+        self.top_bar.options_panel.hide()
+        dlg = getattr(self, "_accounts_dialog", None)
+        if dlg is not None:
+            try:
+                if dlg.isVisible():
+                    dlg.raise_()
+                    dlg.activateWindow()
+                    return
+            except RuntimeError:        # closed: WA_DeleteOnClose freed it
+                pass
+        dlg = AccountsDialog(self._account_agents, self._switch_agent_account,
+                             self._start_account_login, self,
+                             on_login=self._audit_account_login)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._accounts_dialog = dlg
+        dlg.show()
+
+    def _account_agents(self, provider: str) -> list:
+        """(ws_id, agent, workspace name) for every agent of `provider`."""
+        return [(ws.id, a, ws.name) for ws in self.manager.workspaces
+                for a in ws.agents if a.spec.provider == provider]
+
+    @staticmethod
+    def _start_account_login(account) -> str:
+        """The account's own CLI sign-in in a console window: "" or why not.
+        Runs OFF the GUI thread (its login check asks the CLI), so it touches
+        nothing of the window; `_audit_account_login` reports it after."""
+        program = providers.resolve_program(account.provider)
+        return accounts.start_login(account, program, agent_environment())
+
+    def _audit_account_login(self, account, why: str) -> None:
+        self._store_audit(f"ACCOUNT-LOGIN provider={account.provider} "
+                          f"account={account.id or 'main'} "
+                          f"{why or 'started'}")
+
+    def _switch_agent_account(self, ws_id: str, agent, account_id: str) -> str:
+        """Move `agent` onto another login of its provider. A stopped agent
+        just records it for its next start. A running one is held, stopped
+        (as Restart in own lane does: Ctrl+C, then the job's hard kill) and
+        started again on the new login, resuming its own conversation, which
+        the account folder shares (app/accounts.py). Returns "" or why not."""
+        if agent.spec.account == account_id:
+            return ""
+        acc = accounts.find_account(agent.spec.provider, account_id)
+        if acc is None:
+            return "That account is no longer in Accounts and integrations."
+        # an agent parked on its plan limit's menu reads as waiting, and is
+        # the one most worth moving off a spent login
+        if agent.is_busy() or (agent.is_waiting()
+                               and not agent.is_limit_blocked()):
+            return ("Wait until this agent has finished its turn and "
+                    "answered you.")
+        uid = agent.spec.uid
+        if (uid in self._lane_pending or uid in self._lane_adopting
+                or uid in self._account_switching):
+            return "This agent is already being moved."
+        if agent.status in (AgentStatus.STARTING, AgentStatus.STOPPING):
+            # a Restart under way starts its own child when the old one
+            # ends: a switch waiting on the same exit would start a second
+            return "Wait until this agent has started or stopped."
+        if agent.is_running():
+            # the stop would lose what lives only in the child: a command
+            # it runs, a sub-agent, a typed but unsent prompt (the sleep
+            # path's checks, a plan limit's menu aside)
+            # has_draft, the sleep path's check: input_box_has_text reads
+            # Codex's empty-box placeholder as text
+            card = self._card_for_agent(agent.id)
+            if card is not None and card.has_draft():
+                return ("Send or clear what is typed in this agent's box "
+                        "first.")
+            hold = agent.stop_would_lose()
+            if hold:
+                return f"This agent still has work going ({hold})."
+        self._account_switched_at[agent.spec.uid] = time.time()
+        if not self.manager.set_agent_account(ws_id, agent.id, account_id):
+            return "This agent is gone."
+        self._store_audit(f"ACCOUNT-SWITCH agent={agent.spec.name!r} "
+                          f"provider={agent.spec.provider} "
+                          f"account={account_id or 'main'}")
+        if self._adopt_stopped(agent):
+            # its next start, whoever asks for it, reopens its own
+            # conversation on the new login rather than a fresh one
+            agent.arm_resume()
+            agent.notice(f"[account: {acc.label}, from its next start]")
+            return ""
+        agent.hold_start(f"[switching to the account {acc.label}...]",
+                         coming=True)
+        agent.notice(f"[switching to the account {acc.label}...]")
+        agent_id = agent.id
+
+        def on_status(_status, a=agent):
+            if self._adopt_stopped(a):
+                self._continue_account_switch(ws_id, agent_id, uid)
+        self._account_switching[uid] = (agent, on_status)
+        agent.status_changed.connect(on_status)
+        agent.stop()
+        return ""
+
+    def _continue_account_switch(self, ws_id: str, agent_id: str,
+                                 uid: str) -> None:
+        wait = self._account_switching.pop(uid, None)
+        if wait:
+            try:
+                wait[0].status_changed.disconnect(wait[1])
+            except (RuntimeError, TypeError):
+                pass
+        agent = self.manager.agent(ws_id, agent_id)
+        if agent is None or getattr(agent, "_disposing", False):
+            return              # its card closed while it stopped
+        agent.arm_resume()
+        agent.release_start(run=True)
 
     def open_shortcuts_help(self) -> None:
         self.top_bar.options_panel.hide()

@@ -2258,14 +2258,16 @@ def latest_grok_state(session_id: str) -> tuple[str, str, str, str, int, int]:
     return (title, model, effort, mode, used, window)
 
 
-def grok_live_session(pid: int) -> str:
+def grok_live_session(pid: int, home: str = "") -> str:
     """The session id the grok process `pid` is on, per grok's own
     active_sessions.json, "" when it lists none for that process. Follows a
     /new or /load inside the TUI, and pins a card that launched without
-    an id."""
+    an id. `home` is the GROK_HOME of an agent on another account
+    (app/accounts.py), which keeps its own active_sessions.json."""
     if not pid:
         return ""
-    rows = _grok_json(os.path.join(grok_home(), "active_sessions.json"))
+    rows = _grok_json(os.path.join(home or grok_home(),
+                                   "active_sessions.json"))
     if not isinstance(rows, list):
         return ""
     for row in rows:

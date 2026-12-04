@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from PySide6.QtCore import QObject, Signal
 
+from . import accounts
 from . import auto_ship
 from . import coordination
 from . import lanes
@@ -415,6 +416,20 @@ class WorkspaceManager(QObject):
         if got != agent.spec.reviewers:
             agent.spec.reviewers = got
             self._reviewers_changed(ws)
+        return True
+
+    def set_agent_account(self, ws_id: str, agent_id: str,
+                          account_id: str) -> bool:
+        """Which login of its provider the agent runs on from its next start
+        (app/accounts.py). Saved at once: a switch lost to a crash would put
+        the agent back on the login whose limit it was moved off. Starting it
+        there is the caller's (MainWindow._switch_agent_account)."""
+        agent = self.agent(ws_id, agent_id)
+        if agent is None or not isinstance(account_id, str):
+            return False
+        if agent.spec.account != account_id:
+            agent.spec.account = account_id
+            self._touch(ws_id)
         return True
 
     def _reviewers_changed(self, ws: Workspace) -> None:
@@ -1374,7 +1389,10 @@ class WorkspaceManager(QObject):
                 pid = a.worker.pid() or 0
             except Exception:
                 pid = 0
-            live = transcripts.grok_live_session(pid)
+            acc = (accounts.find_account("grok", a.spec.account)
+                   if a.spec.account else None)
+            live = transcripts.grok_live_session(
+                pid, acc.home if acc is not None else "")
             if (not live or live == a.spec.session_id
                     or any(o is not a and o.spec.session_id == live
                            for o in grok)):
@@ -1640,6 +1658,9 @@ class WorkspaceManager(QObject):
                         # lane folder with no record of it: never cleaned up,
                         # never repaired, and treated as a workspace agent
                         "lane": self._lane_safe(spec),
+                        # an agent that lost this would quietly move back
+                        # onto the main login, whose limit it was moved off
+                        "account": str(getattr(spec, "account", "") or ""),
                         "task": getattr(a, "current_task", ""),
                         "scheduled": self._scheduled_safe(a),
                         "running": True}

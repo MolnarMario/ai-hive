@@ -17,7 +17,7 @@ from typing import Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import providers, scheduled_send, transcripts
+from . import accounts, providers, scheduled_send, transcripts
 from .ansi_parser import _PARTIAL_RE as _ESC_PARTIAL_RE
 from .coordination import sanitize_text
 from .scheduled_send import MISSED, PENDING, SENT, ScheduledMessage
@@ -1156,6 +1156,12 @@ class TerminalAgent(QObject):
             # the launcher swaps muse-bin-<version>.exe on an update and
             # deletes the old one, so the path baked at load can be gone
             self.spec.program = providers.resolve_muse()
+        if (self.spec.account and accounts.find_account(
+                self.spec.provider, self.spec.account) is None):
+            # forgotten in Accounts and integrations (or its file unreadable):
+            # pty_worker launches it on the main login, and the card says so
+            self.notice("[this agent's account is no longer in Accounts and "
+                        "integrations; it runs on the main login]")
         self._resume_attempt = self.spec.resume  # for the fast-fail fallback
         self._dialog_watch = not self.spec.resume
         self._turn_open = False        # nothing asked yet, so nothing to stamp
@@ -1382,6 +1388,22 @@ class TerminalAgent(QObject):
             return "plan limit"
         if self.turn_pending():
             return "turn open"
+        return self._hold_in_child(now)
+
+    def stop_would_lose(self, now: float | None = None) -> str:
+        """`_sleep_hold` for the stop that moves this agent to another login
+        (MainWindow._switch_agent_account). Parked on a plan limit's menu,
+        the limit, its question and the cut turn are what is being left, so
+        only what runs in the child counts."""
+        now = time.time() if now is None else now
+        try:
+            if self._limit_blocked:
+                return self._hold_in_child(now)
+            return self._sleep_hold(now)
+        except Exception as exc:    # a stop can't be taken back
+            return f"check failed: {exc!r}"
+
+    def _hold_in_child(self, now: float) -> str:
         if self.pending_scheduled():
             return "scheduled message"
         ids = self.worker.job_process_ids()
@@ -1449,6 +1471,16 @@ class TerminalAgent(QObject):
         if self.worker.is_running():
             self.notice("[asleep to free memory; click to resume]")
             self.worker.stop()
+
+    def arm_resume(self) -> None:
+        """The next start reopens this agent's own conversation, verified the
+        way a launch restore is (an agent nobody typed to starts fresh). Used
+        by an account switch (MainWindow._switch_agent_account): the agent
+        keeps its conversation on the other login."""
+        self.spec.resume = bool(self.spec.session_id)
+        self._verify_resume_target = (self.spec.resume
+                                      and self.spec.provider
+                                      in providers.RESUME_PROVIDERS)
 
     def mark_asleep(self) -> None:
         """A launch that keeps idle agents asleep: this one stays stopped,

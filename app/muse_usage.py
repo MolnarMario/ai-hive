@@ -68,10 +68,13 @@ class MuseUsage:
         return bool(self.limits) and not self.error
 
 
-def auth_path() -> str:
+def auth_path(config_home: str = "") -> str:
     """Muse's login file (never read or written by AI Hive; its presence
     only says whether there is a login to ask with). The launcher's rule:
-    MUSE_AUTH_PATH, else <XDG_CONFIG_HOME or ~/.config>/muse/auth.json."""
+    MUSE_AUTH_PATH, else <XDG_CONFIG_HOME or ~/.config>/muse/auth.json.
+    `config_home` is an account's own XDG_CONFIG_HOME (app/accounts.py)."""
+    if config_home:
+        return os.path.join(config_home, "muse", "auth.json")
     configured = os.environ.get("MUSE_AUTH_PATH", "").strip()
     if configured:
         return os.path.expanduser(configured)
@@ -130,7 +133,7 @@ def parse_usage(payload, now: float | None = None) -> MuseUsage:
                      error="" if primary or weekly else "no-limits")
 
 
-def _run_usage(exe: str, timeout: float) -> str:
+def _run_usage(exe: str, timeout: float, env: dict | None = None) -> str:
     """stdout of `muse usage --json`, "" when it failed. CREATE_NO_WINDOW:
     the poll must never flash a console over the desktop."""
     import subprocess
@@ -138,17 +141,21 @@ def _run_usage(exe: str, timeout: float) -> str:
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW",
                                           0x08000000)
+    if env is not None:
+        kwargs["env"] = env
     res = subprocess.run([exe, "usage", "--json"], capture_output=True,
                          text=True, encoding="utf-8", errors="replace",
                          stdin=subprocess.DEVNULL, timeout=timeout, **kwargs)
     return res.stdout if res.returncode == 0 else ""
 
 
-def fetch(timeout: float = 15.0) -> MuseUsage:
-    """Read the Muse allowance now (about a second). Never raises."""
+def fetch(timeout: float = 15.0, config_home: str = "") -> MuseUsage:
+    """Read the Muse allowance now (about a second). Never raises.
+    `config_home` asks with an account's own login instead (the binary
+    finds it through XDG_CONFIG_HOME, accounts.HOME_VAR)."""
     from . import providers
     now = time.time()
-    if not os.path.isfile(auth_path()):
+    if not os.path.isfile(auth_path(config_home)):
         return MuseUsage(fetched_at=now, error="no-auth")
     exe = providers.resolve_muse()
     # only the real binary: muse.cmd would run the launcher, and with it
@@ -157,7 +164,9 @@ def fetch(timeout: float = 15.0) -> MuseUsage:
             or not os.path.isfile(exe)):
         return MuseUsage(fetched_at=now, error="no-auth")
     try:
-        out = _run_usage(exe, timeout)
+        env = ({**os.environ, "XDG_CONFIG_HOME": config_home}
+               if config_home else None)
+        out = _run_usage(exe, timeout, env)
     except Exception as exc:  # noqa: BLE001 - a failed read is data
         return MuseUsage(fetched_at=now, error=type(exc).__name__.lower())
     try:

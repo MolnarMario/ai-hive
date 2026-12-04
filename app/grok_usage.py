@@ -96,8 +96,12 @@ class GrokUsage:
         return bool(self.limits) and not self.error
 
 
-def auth_path() -> Path:
-    """Grok CLI's local login file (never written by AI Hive)."""
+def auth_path(home: str = "") -> Path:
+    """Grok CLI's local login file (never written by AI Hive). `home` is an
+    account's own GROK_HOME (app/accounts.py), which no GROK_AUTH_PATH of
+    AI Hive's own environment may redirect."""
+    if home:
+        return Path(home) / "auth.json"
     configured = os.environ.get("GROK_AUTH_PATH", "").strip()
     if configured:
         return Path(configured).expanduser()
@@ -146,10 +150,10 @@ def _expired(entry: dict, now: float) -> bool:
     return expires is not None and expires <= now
 
 
-def _credentials() -> tuple[str, str, str, str]:
+def _credentials(home: str = "") -> tuple[str, str, str, str]:
     """Return token, user id, email and a safe error code. Never raises."""
     try:
-        auth = _read_json(auth_path())
+        auth = _read_json(auth_path(home))
     except (OSError, ValueError):
         return "", "", "", "no-auth"
     entries = [v for v in auth.values()
@@ -545,3 +549,25 @@ def format_limit(limit: GrokLimit, now: float | None = None,
         return (f"{head}, resets in {format_countdown_dh(until_reset)}"
                 f" on {reset:%d %b at %H:%M}")
     return f"{head}, resets in {format_countdown(until_reset)} at {reset:%H:%M}"
+
+
+def fetch_account(home: str, timeout: float = 6.0) -> GrokUsage:
+    """`fetch` for an extra account's own GROK_HOME (app/accounts.py), read
+    by Accounts and integrations. Kept apart from `fetch`, the top bar's
+    reading of the main login: nothing here ever starts Grok for an
+    account's token. Never raises."""
+    token, user_id, email, error = _credentials(home)
+    now = time.time()
+    if error:
+        return GrokUsage(fetched_at=now, error=error)
+    credits, credits_err = _get(CREDITS_URL, token, user_id, email, timeout)
+    monthly, monthly_err = _get(MONTHLY_URL, token, user_id, email, timeout)
+    if credits is None and monthly is None:
+        return GrokUsage(fetched_at=now, error=credits_err or monthly_err)
+    settings, _settings_err = _get(SETTINGS_URL, token, user_id, email, timeout)
+    reading = parse_billing(credits or {}, monthly or {}, _plan_name(settings),
+                            now)
+    if not reading.ok and (credits_err or monthly_err):
+        return GrokUsage(fetched_at=now, plan=reading.plan,
+                         error=credits_err or monthly_err)
+    return reading
