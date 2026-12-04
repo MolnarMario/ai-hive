@@ -261,24 +261,25 @@ def test_chime_toggles():
     The switch lives in the Options panel as a real track-and-thumb
     `ToggleSwitch` (green/slid-right when armed, grey/slid-left when off),
     label at `sound_label` and switch at `sound_btn`, `isChecked()` mirroring
-    the state the thumb is drawn in. The bell/muted-bell glyph is still in
+    the state the thumb is drawn in. The bell/muted-bell icon is still in
     the label, so the state is readable two ways."""
     from PySide6.QtWidgets import QApplication
+    from app.widgets import options_panel as op
     from app.widgets.main_window import TopBar
 
     QApplication.instance() or QApplication([])
     bar = TopBar()
     check("chime toggle: defaults to ON (bell glyph, lit)",
           bar._sound_on and bar.sound_btn.isChecked()
-          and "\U0001F514" in bar.sound_label.text()
-          and "Question chime" in bar.sound_label.text(),
-          bar.sound_label.text())
+          and bar.sound_label.icon() == op.ICON_BELL
+          and bar.sound_label.text() == "Question chime",
+          (bar.sound_label.icon(), bar.sound_label.text()))
     emitted = []
     bar.soundToggled.connect(emitted.append)
     bar.sound_btn.click()
     check("chime toggle: click mutes + emits False + shows muted glyph",
           emitted == [False] and not bar._sound_on
-          and "\U0001F515" in bar.sound_label.text()
+          and bar.sound_label.icon() == op.ICON_BELL_OFF
           and not bar.sound_btn.isChecked(), (emitted, bar._sound_on))
     bar.sound_btn.click()
     check("chime toggle: click again re-enables + emits True",
@@ -292,9 +293,9 @@ def test_chime_toggles():
     # the reply-finished chime: its own switch, OFF by default
     check("reply chime toggle: defaults to OFF (muted glyph, unlit)",
           not bar._reply_sound_on and not bar.reply_sound_btn.isChecked()
-          and "🔕" in bar.reply_sound_label.text()
-          and "Reply finished chime" in bar.reply_sound_label.text(),
-          bar.reply_sound_label.text())
+          and bar.reply_sound_label.icon() == op.ICON_BELL_OFF
+          and bar.reply_sound_label.text() == "Reply finished chime",
+          (bar.reply_sound_label.icon(), bar.reply_sound_label.text()))
     replied = []
     bar.replySoundToggled.connect(replied.append)
     bar.reply_sound_btn.click()

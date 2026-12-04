@@ -75,7 +75,8 @@ from .ornaments import (DropDownComboBox, LogoRoundel,
                         PageBorder, PlanUsageBadge, RefreshGlyphButton,
                         ToggleSwitch, close_on_anchor_press)
 from .header_icons import PlusButton, SidebarToggleButton
-from .options_panel import OptionsPanel
+from . import options_panel as op
+from .options_panel import OptionLabel, OptionsPanel
 from .sidebar import SIDEBAR_WIDTH, Sidebar, WorkspaceRail
 
 SIDEBAR_MIN, SIDEBAR_MAX = 170, 700  # drag bounds (ultrawide-friendly)
@@ -773,15 +774,14 @@ class TopBar(QFrame):
         # `setChecked`, `click`, `clicked`), so every caller below is
         # unchanged beyond the type.
 
-        def toggle_label(text: str) -> QLabel:
-            label = QLabel(text, self)
-            label.setObjectName("OptionsRowLabel")
-            return label
+        def toggle_label(icon: str) -> OptionLabel:
+            # the caption text is set by each row's `_refresh_*`
+            return OptionLabel(icon, "", self)
 
         # notification-chime mute toggle: rings when an agent raises "?"
         # (settles on a question). The bell glyph carries the state too.
         self._sound_on = True
-        self.sound_label = toggle_label("")
+        self.sound_label = toggle_label(op.ICON_BELL)
         self.sound_btn = ToggleSwitch(self)
         self.sound_btn.clicked.connect(self._on_sound_clicked)
         self._refresh_sound_btn()
@@ -790,7 +790,7 @@ class TopBar(QFrame):
         # agent finished what you asked". OFF by default, since a busy hive
         # finishes replies far more often than it asks questions.
         self._reply_sound_on = False
-        self.reply_sound_label = toggle_label("")
+        self.reply_sound_label = toggle_label(op.ICON_BELL)
         self.reply_sound_btn = ToggleSwitch(self)
         self.reply_sound_btn.clicked.connect(self._on_reply_sound_clicked)
         self._refresh_reply_sound_btn()
@@ -816,7 +816,7 @@ class TopBar(QFrame):
         # both are the same kind of thing: a signal that reaches the user when
         # the window is NOT the one they are looking at.
         self._taskbar_badge = True
-        self.taskbar_label = toggle_label("")
+        self.taskbar_label = toggle_label(op.ICON_TASKBAR)
         self.taskbar_btn = ToggleSwitch(self)
         self.taskbar_btn.clicked.connect(self._on_taskbar_clicked)
         self._refresh_taskbar_btn()
@@ -826,7 +826,7 @@ class TopBar(QFrame):
         # it is the user's decision, made once and persisted.
         self._auto_update = False
         self._install_state = ""
-        self.auto_update_label = toggle_label("")
+        self.auto_update_label = toggle_label(op.ICON_DOWNLOAD)
         self.auto_update_btn = ToggleSwitch(self)
         self.auto_update_btn.clicked.connect(self._on_auto_update_clicked)
         self._refresh_auto_update_btn()
@@ -835,7 +835,7 @@ class TopBar(QFrame):
         # pulling from GitHub, so this is what keeps a clone current, and it
         # never runs before the window is up.
         self._app_auto_update = True
-        self.app_auto_update_label = toggle_label("")
+        self.app_auto_update_label = toggle_label(op.ICON_UPDATE)
         self.app_auto_update_btn = ToggleSwitch(self)
         self.app_auto_update_btn.clicked.connect(
             self._on_app_auto_update_clicked)
@@ -844,7 +844,7 @@ class TopBar(QFrame):
         # "Sync workspaces with GitHub at launch". Default OFF: it moves the
         # user's project folders forward unattended, so the user arms it.
         self._workspace_auto_sync = False
-        self.workspace_auto_sync_label = toggle_label("")
+        self.workspace_auto_sync_label = toggle_label(op.ICON_SYNC)
         self.workspace_auto_sync_btn = ToggleSwitch(self)
         self.workspace_auto_sync_btn.clicked.connect(
             self._on_workspace_auto_sync_clicked)
@@ -853,7 +853,7 @@ class TopBar(QFrame):
         # "Keep the PC awake". Default OFF: it changes how the whole machine
         # behaves, so the user arms it.
         self._keep_awake = False
-        self.keep_awake_label = toggle_label("")
+        self.keep_awake_label = toggle_label(op.ICON_COFFEE)
         self.keep_awake_btn = ToggleSwitch(self)
         self.keep_awake_btn.clicked.connect(self._on_keep_awake_clicked)
         self._refresh_keep_awake_btn()
@@ -862,7 +862,7 @@ class TopBar(QFrame):
         # Claude agent in every git workspace, so it is the user's decision,
         # made once and persisted. Each workspace has its own toggle too.
         self._agent_lanes = False
-        self.agent_lanes_label = toggle_label("")
+        self.agent_lanes_label = toggle_label(op.ICON_BRANCH)
         self.agent_lanes_btn = ToggleSwitch(self)
         self.agent_lanes_btn.clicked.connect(self._on_agent_lanes_clicked)
         self._refresh_agent_lanes_btn()
@@ -870,7 +870,7 @@ class TopBar(QFrame):
         # "Confirm Ship finished lanes". Default ON. The dialog's "Don't ask
         # again" turns it off, and this switch is the way back.
         self._ship_confirm = True
-        self.ship_confirm_label = toggle_label("")
+        self.ship_confirm_label = toggle_label(op.ICON_SHIP)
         self.ship_confirm_btn = ToggleSwitch(self)
         self.ship_confirm_btn.clicked.connect(self._on_ship_confirm_clicked)
         self._refresh_ship_confirm_btn()
@@ -878,7 +878,7 @@ class TopBar(QFrame):
         # "Confirm Close merged agents": the same shape, its own switch, so
         # trusting one chip item never switches the other's dialog off.
         self._close_merged_confirm = True
-        self.close_merged_confirm_label = toggle_label("")
+        self.close_merged_confirm_label = toggle_label(op.ICON_CLOSE)
         self.close_merged_confirm_btn = ToggleSwitch(self)
         self.close_merged_confirm_btn.clicked.connect(
             self._on_close_merged_confirm_clicked)
@@ -892,7 +892,7 @@ class TopBar(QFrame):
         self._sleep_idle = False
         self._sleep_hours = SLEEP_HOURS_DEFAULT
         self._sleep_at_startup = True
-        self.sleep_idle_label = toggle_label("")
+        self.sleep_idle_label = toggle_label(op.ICON_MOON)
         self.sleep_idle_btn = ToggleSwitch(self)
         self.sleep_idle_btn.clicked.connect(self._on_sleep_idle_clicked)
 
@@ -915,7 +915,7 @@ class TopBar(QFrame):
             "Hours without activity before an agent is put to sleep, 1 to "
             f"{SLEEP_HOURS_MAX}. Activity is a reply it prints, a key you "
             "type into it, or a start. Looking at an agent is not.")
-        self.sleep_startup_label = toggle_label("")
+        self.sleep_startup_label = toggle_label(op.ICON_LOCK)
         self.sleep_startup_btn = ToggleSwitch(self)
         self.sleep_startup_btn.clicked.connect(
             self._on_sleep_startup_clicked)
@@ -982,28 +982,28 @@ class TopBar(QFrame):
         # "Show usage left": every pill states what remains instead of what
         # is spent. Default OFF, the wording the pills always had.
         self._usage_left = False
-        self.usage_left_label = toggle_label("")
+        self.usage_left_label = toggle_label(op.ICON_PIE)
         self.usage_left_btn = ToggleSwitch(self)
         self.usage_left_btn.clicked.connect(self._on_usage_left_clicked)
         self._refresh_usage_left_btn()
         # "Compact usage pills": percent in the ring, window and countdown
         # beside it, for a bar too narrow for the sentences. Default OFF.
         self._usage_compact = False
-        self.usage_compact_label = toggle_label("")
+        self.usage_compact_label = toggle_label(op.ICON_SHRINK)
         self.usage_compact_btn = ToggleSwitch(self)
         self.usage_compact_btn.clicked.connect(self._on_usage_compact_clicked)
         self._refresh_usage_compact_btn()
         # "Reply times": the date and time each finished reply is stamped with,
         # drawn inside every terminal. Default ON, the way it has always been.
         self._reply_stamps = True
-        self.reply_stamps_label = toggle_label("")
+        self.reply_stamps_label = toggle_label(op.ICON_CLOCK)
         self.reply_stamps_btn = ToggleSwitch(self)
         self.reply_stamps_btn.clicked.connect(self._on_reply_stamps_clicked)
         self._refresh_reply_stamps_btn()
         # "Fullscreen": the same toggle as F11, for whoever looks for it in
         # the menu. MainWindow's FullscreenController reflects its state.
         self._fullscreen = False
-        self.fullscreen_label = toggle_label("")
+        self.fullscreen_label = toggle_label(op.ICON_FULLSCREEN)
         self.fullscreen_btn = ToggleSwitch(self)
         self.fullscreen_btn.clicked.connect(self._on_fullscreen_clicked)
         self._refresh_fullscreen_btn()
@@ -1011,7 +1011,7 @@ class TopBar(QFrame):
         # ON. The switch is read by `app.tooltips`, which every tooltip goes
         # through, so one flag silences all of them.
         self._tooltips = True
-        self.tooltips_label = toggle_label("")
+        self.tooltips_label = toggle_label(op.ICON_MESSAGE)
         self.tooltips_btn = ToggleSwitch(self)
         self.tooltips_btn.clicked.connect(self._on_tooltips_clicked)
         self._refresh_tooltips_btn()
@@ -1019,7 +1019,7 @@ class TopBar(QFrame):
         # prose word in bold (TerminalView._word_starts_enabled). Default
         # OFF, an opt-in comfort setting.
         self._bold_word_starts = False
-        self.bold_word_starts_label = toggle_label("")
+        self.bold_word_starts_label = toggle_label(op.ICON_BOOK)
         self.bold_word_starts_btn = ToggleSwitch(self)
         self.bold_word_starts_btn.clicked.connect(
             self._on_bold_word_starts_clicked)
@@ -1072,10 +1072,10 @@ class TopBar(QFrame):
         # answerable at a glance from the switch alone, not a border colour.
         self._startup_recovery = True
         self._auto_continue = True
-        self.recover_label = toggle_label("")
+        self.recover_label = toggle_label(op.ICON_POWER)
         self.recover_btn = ToggleSwitch(self)
         self.recover_btn.clicked.connect(self._on_recover_clicked)
-        self.resume_label = toggle_label("")
+        self.resume_label = toggle_label(op.ICON_REFRESH)
         self.resume_btn = ToggleSwitch(self)
         self.resume_btn.clicked.connect(self._on_resume_clicked)
         self._refresh_recovery_btns()
@@ -1345,7 +1345,7 @@ class TopBar(QFrame):
 
     def _refresh_taskbar_btn(self) -> None:
         self.taskbar_btn.setChecked(self._taskbar_badge)
-        self.taskbar_label.setText("\U0001FA9F  Taskbar count")
+        self.taskbar_label.setText("Taskbar count")
         tip = (
             "Taskbar count: ON. The taskbar icon carries a badge with the "
             "number of agents working, blue when one of them is waiting on a "
@@ -1372,7 +1372,7 @@ class TopBar(QFrame):
 
     def _refresh_usage_left_btn(self) -> None:
         self.usage_left_btn.setChecked(self._usage_left)
-        self.usage_left_label.setText("◔  Show usage left")
+        self.usage_left_label.setText("Show usage left")
         tip = (
             "Show usage left: ON. Each usage pill counts down what remains of "
             "its window, \"Claude 79% left\", and its ring empties as you "
@@ -1398,7 +1398,7 @@ class TopBar(QFrame):
 
     def _refresh_usage_compact_btn(self) -> None:
         self.usage_compact_btn.setChecked(self._usage_compact)
-        self.usage_compact_label.setText("◑  Compact usage pills")
+        self.usage_compact_label.setText("Compact usage pills")
         tip = (
             "Compact usage pills: ON. Each pill shows its percent inside the "
             "ring, then its window and the time to the reset, \"5h 1h20m\". "
@@ -1423,7 +1423,7 @@ class TopBar(QFrame):
 
     def _refresh_reply_stamps_btn(self) -> None:
         self.reply_stamps_btn.setChecked(self._reply_stamps)
-        self.reply_stamps_label.setText("🕒  Reply times")
+        self.reply_stamps_label.setText("Reply times")
         tip = (
             "Reply times: ON. Each finished reply in a Claude, Codex or "
             "Gemini terminal carries the date and time it ended, on the row "
@@ -1448,7 +1448,7 @@ class TopBar(QFrame):
 
     def _refresh_fullscreen_btn(self) -> None:
         self.fullscreen_btn.setChecked(self._fullscreen)
-        self.fullscreen_label.setText("⛶  Fullscreen (F11)")
+        self.fullscreen_label.setText("Fullscreen (F11)")
         tip = (
             "Fullscreen: ON. Only the agent grid shows. Rest the cursor on "
             "the top or left edge to bring the bars back.\n"
@@ -1470,7 +1470,7 @@ class TopBar(QFrame):
 
     def _refresh_tooltips_btn(self) -> None:
         self.tooltips_btn.setChecked(self._tooltips)
-        self.tooltips_label.setText("💬  Tooltips")
+        self.tooltips_label.setText("Tooltips")
         tip = (
             "Tooltips: ON. Hovering a control explains what it does.\n"
             "Click to turn every tooltip off."
@@ -1498,7 +1498,7 @@ class TopBar(QFrame):
 
     def _refresh_bold_word_starts_btn(self) -> None:
         self.bold_word_starts_btn.setChecked(self._bold_word_starts)
-        self.bold_word_starts_label.setText("📖  Bionic reading")
+        self.bold_word_starts_label.setText("Bionic reading")
         # an opt-in comfort setting: the tests published so far show no
         # reading-speed gain, so the tip promises none
         why = (
@@ -1529,7 +1529,7 @@ class TopBar(QFrame):
 
     def _refresh_agent_lanes_btn(self) -> None:
         self.agent_lanes_btn.setChecked(self._agent_lanes)
-        self.agent_lanes_label.setText("⎇  Lanes in every workspace")
+        self.agent_lanes_label.setText("Lanes in every workspace")
         # "off" must read as safe for agents that already have a lane: the
         # switch sets the default for NEW agents only, and never moves,
         # deletes or silences an existing lane
@@ -1559,7 +1559,7 @@ class TopBar(QFrame):
 
     def _refresh_ship_confirm_btn(self) -> None:
         self.ship_confirm_btn.setChecked(self._ship_confirm)
-        self.ship_confirm_label.setText("⚑  Confirm Ship finished lanes")
+        self.ship_confirm_label.setText("Confirm Ship finished lanes")
         tip = (
             "Confirm Ship finished lanes: ON. Ship finished lanes on the "
             "integrator's chip lists the lanes and waits for your OK before "
@@ -1583,7 +1583,7 @@ class TopBar(QFrame):
     def _refresh_close_merged_confirm_btn(self) -> None:
         self.close_merged_confirm_btn.setChecked(self._close_merged_confirm)
         self.close_merged_confirm_label.setText(
-            "⚑  Confirm Close merged agents")
+            "Confirm Close merged agents")
         tip = (
             "Confirm Close merged agents: ON. Close merged agents on the "
             "integrator's chip lists the agents and waits for your OK before "
@@ -1642,7 +1642,7 @@ class TopBar(QFrame):
         hours = self._sleep_hours
         span = f"{hours} hour" + ("" if hours == 1 else "s")
         self.sleep_idle_btn.setChecked(self._sleep_idle)
-        self.sleep_idle_label.setText("☾  Sleep inactive agents")
+        self.sleep_idle_label.setText("Sleep inactive agents")
         tip = (
             f"Sleep inactive agents: ON. An agent with no activity for {span} "
             "is stopped to give its memory back. Its card turns black with "
@@ -1666,7 +1666,7 @@ class TopBar(QFrame):
         self.sleep_hours_dec_btn.setEnabled(hours > 1)
         self.sleep_hours_inc_btn.setEnabled(hours < SLEEP_HOURS_MAX)
         self.sleep_startup_btn.setChecked(self._sleep_at_startup)
-        self.sleep_startup_label.setText("↻  Keep them asleep at startup")
+        self.sleep_startup_label.setText("Keep them asleep at startup")
         tip = (
             "Keep them asleep at startup: ON. When AI Hive opens, an agent "
             "that was asleep when it closed, or had no activity for "
@@ -1721,7 +1721,7 @@ class TopBar(QFrame):
 
     def _refresh_auto_update_btn(self) -> None:
         self.auto_update_btn.setChecked(self._auto_update)
-        self.auto_update_label.setText("⬇  Check for CLI updates at start-up")
+        self.auto_update_label.setText("Check for CLI updates at start-up")
         # the tooltip states plainly what the armed switch does, because it
         # changes software on the user's machine rather than anything inside
         # the app. The detected install state is on the tooltip of the
@@ -1755,7 +1755,7 @@ class TopBar(QFrame):
     def _refresh_app_auto_update_btn(self) -> None:
         self.app_auto_update_btn.setChecked(self._app_auto_update)
         self.app_auto_update_label.setText(
-            "⬆  Update AI Hive in the background")
+            "Update AI Hive in the background")
         tip = (
             "Background updates: ON. A minute after AI Hive opens, and every "
             "hour after that, it checks GitHub for a newer AI Hive and "
@@ -1785,7 +1785,7 @@ class TopBar(QFrame):
     def _refresh_workspace_auto_sync_btn(self) -> None:
         self.workspace_auto_sync_btn.setChecked(self._workspace_auto_sync)
         self.workspace_auto_sync_label.setText(
-            "↻  Sync workspaces with GitHub at launch")
+            "Sync workspaces with GitHub at launch")
         tip = (
             "Sync at launch: ON. Once AI Hive has finished opening and your "
             "agents are back, it checks every workspace's folder against "
@@ -1816,7 +1816,7 @@ class TopBar(QFrame):
 
     def _refresh_keep_awake_btn(self) -> None:
         self.keep_awake_btn.setChecked(self._keep_awake)
-        self.keep_awake_label.setText("\u2615  Keep the PC awake")
+        self.keep_awake_label.setText("Keep the PC awake")
         tip = (
             "Keep the PC awake: ON. While AI Hive is open, Windows does not "
             "sleep on its idle timer, the way it stays awake for a playing "
@@ -1851,11 +1851,12 @@ class TopBar(QFrame):
         self._refresh_sound_btn()
 
     def _refresh_sound_btn(self) -> None:
-        # the switch itself says on/off; the bell/muted-bell glyph in the
+        # the switch itself says on/off; the bell/muted-bell icon in the
         # label is still a second, always-visible tell.
         self.sound_btn.setChecked(self._sound_on)
-        bell = "🔔" if self._sound_on else "🔕"
-        self.sound_label.setText(f"{bell}  Question chime")
+        self.sound_label.set_icon(
+            op.ICON_BELL if self._sound_on else op.ICON_BELL_OFF)
+        self.sound_label.setText("Question chime")
         tip = (
             "Question chime: ON. A rising \"bweep?\" plays when an agent "
             "settles on a question and needs you, even from another "
@@ -1874,8 +1875,9 @@ class TopBar(QFrame):
 
     def _refresh_reply_sound_btn(self) -> None:
         self.reply_sound_btn.setChecked(self._reply_sound_on)
-        bell = "🔔" if self._reply_sound_on else "🔕"
-        self.reply_sound_label.setText(f"{bell}  Reply finished chime")
+        self.reply_sound_label.set_icon(
+            op.ICON_BELL if self._reply_sound_on else op.ICON_BELL_OFF)
+        self.reply_sound_label.setText("Reply finished chime")
         tip = (
             "Reply finished chime: ON. A short \"ta-da!\" plays when an agent "
             "finishes a reply you asked for, even from another workspace.\n"
@@ -1964,7 +1966,7 @@ class TopBar(QFrame):
         # off) is the whole tell now - "will my work resume by itself?" is
         # answerable at a glance without reading a border colour or an LED.
         self.recover_btn.setChecked(self._startup_recovery)
-        self.recover_label.setText("⏻  Recover at start-up")
+        self.recover_label.setText("Recover at start-up")
         recover_tip = (
             "Recover at startup: ON. When AI Hive opens, agents whose work "
             "stopped because the plan limit ran out are continued "
@@ -1975,7 +1977,7 @@ class TopBar(QFrame):
         self.recover_btn.setToolTip(recover_tip)
         self.recover_label.setToolTip(recover_tip)
         self.resume_btn.setChecked(self._auto_continue)
-        self.resume_label.setText("\U0001F504  Resume on usage reset")
+        self.resume_label.setText("Resume on usage reset")
         resume_tip = (
             "Resume on limit reset: ON. While AI Hive is running, agents cut "
             "off mid-work by the plan limit are continued the moment the "

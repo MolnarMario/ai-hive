@@ -1105,6 +1105,12 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
     letter-spacing: 0.8px;
 }}
 #OptionsRowLabel {{ color: {p.TEXT}; font-size: 13px; }}
+/* a switch row's icon (options_panel.OptionLabel): one monochrome icon font,
+   a shade under the caption, so the column of icons reads as one set */
+#OptionsRowIcon {{
+    color: {p.TEXT_DIM}; font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets";
+    font-size: 14px;
+}}
 #OptionsSep {{ background: {p.BORDER}; border: none; max-height: 1px; }}
 #OptionsColSep {{ background: {p.BORDER}; border: none; max-width: 1px; }}
 /* the rows sit in a scroll area inside the popup; the panel's own fill
