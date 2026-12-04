@@ -820,3 +820,546 @@ def test_account_grok_live_session_in_its_own_folder():
           or not transcripts.is_grok_session_id(sid))
     check("grok live session: the main folder knows nothing of it",
           transcripts.grok_live_session(4242) != sid)
+
+
+# ------------------------------------------------- account fallback ---
+
+def _codex_usage(*pcts, resets=None):
+    from app import codex_usage
+    limits = [codex_usage.CodexLimit(float(p), resets, w)
+              for p, w in zip(pcts, (5 * 3600, 7 * 86400))]
+    return codex_usage.CodexUsage(
+        limit=limits[0] if limits else None,
+        secondary_limit=limits[1] if len(limits) > 1 else None,
+        fetched_at=1.0)
+
+
+def _codex_catalog(home: str, *slugs):
+    """A Codex login's own models_cache.json, `slugs` strongest first."""
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "models_cache.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump({"models": [{"slug": s, "display_name": s.upper(),
+                               "visibility": "list", "priority": i}
+                              for i, s in enumerate(slugs)]}, fh)
+
+
+def _codex_message(clock="5:47 AM"):
+    """Codex 0.172's limit error as its TUI wraps it on a narrow card."""
+    return ("\u25a0 You\u2019ve hit your usage limit. Upgrade to Pro "
+            "(https://chatgpt.com/explore/pro), visit\n"
+            "  https://chatgpt.com/settings/usage to purchase more credits "
+            "or try again at\n"
+            f"  {clock}.\n\n\u203a Ask Codex to do anything\n")
+
+
+def test_account_fallback_rules():
+    """Which login an out-of-usage agent can move to, which model it runs
+    there and when it may move back (app/account_fallback.py)."""
+    from app import account_fallback as af
+    from app import accounts, claude_usage
+
+    room, spent = _codex_usage(40, 70), _codex_usage(100, 70, resets=500.0)
+    check("fallback: a login under every limit has room",
+          af.has_room("openai", room) is True)
+    check("fallback: a spent window means no room, until its reset",
+          af.has_room("openai", spent) is False
+          and af.spent_until("openai", spent) == 500.0)
+    check("fallback: no reading is not room",
+          af.has_room("openai", None) is None
+          and af.has_room("openai", _codex_usage()) is None)
+    a = accounts.Account("a", "openai", "Work", "C:/x/a")
+    b = accounts.Account("b", "openai", "Side", "C:/x/b")
+    main = accounts.main_account("openai")
+    got = af.candidates("openai", {a: _codex_usage(60, 10),
+                                   b: _codex_usage(30, 20), main: spent})
+    check("fallback: candidates are the logins with room, the one whose "
+          "fullest limit is lowest first",
+          [c.account.id for c in got] == ["b", "a"]
+          and got[0].usage_text.startswith("5h 30%"),
+          [(c.account.id, c.usage_text) for c in got])
+
+    cat = (("Default", ""), ("GPT-6-Luna", "gpt-6-luna"),
+           ("GPT-6-Sol", "gpt-6-sol"))
+    check("fallback: the same model when the login lists it",
+          af.fallback_model("openai", "gpt-6-sol", cat) == ("gpt-6-sol",
+                                                            True))
+    check("fallback: else the strongest the login lists (its first)",
+          af.fallback_model("openai", "gpt-6.2-sol", cat)
+          == ("gpt-6-luna", False))
+    check("fallback: the CLI's default stays the default",
+          af.fallback_model("openai", "", cat) == ("", True))
+    claude = af.model_catalog("claude", None)
+    opus_spent = claude_usage.Usage(limits=(
+        claude_usage.Limit("five_hour", "Session", "5h", 10.0, None),
+        claude_usage.Limit("seven_day_opus", "Opus", "Opus", 100.0, None)))
+    blocked = af.unavailable_models("claude", opus_spent)
+    check("fallback: a Claude login whose Opus week is spent still has room",
+          af.has_room("claude", opus_spent) is True and blocked == {"opus"})
+    check("fallback: ...and Opus moves to the next model it runs",
+          af.fallback_model("claude", "opus", claude, blocked)
+          == ("sonnet", False))
+    check("fallback: an older Claude model the menu omits still runs",
+          af.fallback_model("claude", "claude-sonnet-4-5", claude)
+          == ("claude-sonnet-4-5", True))
+
+    rec = af.switch_back_record("", "gpt-6.2-sol", "", 1000.0, now=900.0)
+    check("fallback: the switch-back record round-trips its check",
+          af.clean_record(dict(rec)) == rec and af.clean_record("x") == {}
+          and af.clean_record({**rec, "model": 5}) == {}
+          and af.clean_record({**rec, "reset_at": True}) == {})
+    check("fallback: a record from before 'exact' trusts its clock, a bad "
+          "value does not",
+          af.clean_record({k: v for k, v in rec.items() if k != "exact"})
+          ["exact"] is True
+          and af.clean_record({**rec, "exact": "yes"})["exact"] is False)
+    check("fallback: switch back is due only past the reset and its grace",
+          not af.switch_back_due(rec, 1000.0)
+          and af.switch_back_due(rec, 1000.0 + af.SWITCH_BACK_GRACE_S)
+          and not af.switch_back_due({}, 5e9))
+    no_clock = af.switch_back_record("", "", "", None, now=900.0)
+    check("fallback: with no reset known, it looks after a full window",
+          not af.switch_back_due(no_clock, 901.0)
+          and af.switch_back_due(no_clock, 900.0 + af.SWITCH_BACK_UNKNOWN_S))
+
+
+def test_codex_usage_limit_latch():
+    """A Codex agent out of usage is latched like Claude's and agy's, but a
+    message `codex resume` redraws is history, and the user carrying on
+    by hand drops the latch."""
+    import time as _time
+    from app import limit_banner as lb
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+
+    line = lb.codex_banner_line(_codex_message())
+    check("codex-limit: the wrapped message reads as one line up to its "
+          "clock", line.startswith("You\u2019ve hit your usage limit")
+          and line.endswith("try again at 5:47 AM."), line)
+    check("codex-limit: prose about a limit is not one",
+          lb.codex_banner_line("I think you've hit your usage limit") == ""
+          and lb.codex_banner_line("Heads up, you've used over 90% of "
+                                   "your 5h limit") == "")
+    check("codex-limit: 'try again later' still reads, with no clock",
+          lb.codex_banner_line("\u25a0 You've hit your usage limit. Try "
+                               "again later.").endswith("later.")
+          and lb.codex_reset_at("Try again later.", 1.7e9) is None)
+    check("codex-limit: a reply quoting the words is not a cut-off",
+          lb.codex_banner_line("• You've hit your usage limit. Try "
+                               "again at 5:47 PM.") == "")
+    check("codex-limit: Codex is a limit provider now",
+          "openai" in lb.LIMIT_PROVIDERS)
+    wrapped = lb.codex_banner_line("\u25a0 You\u2019ve hit your usage limit. "
+                                   "Try again at 5:47\n  PM.\n")
+    check("codex-limit: a clock wrapped before its PM keeps the PM",
+          wrapped.endswith("5:47 PM.")
+          and _time.localtime(lb.codex_reset_at(
+              wrapped, _time.mktime((2026, 12, 3, 14, 0, 0, 0, 0, -1))))
+          .tm_hour == 17, wrapped)
+
+    spec = build_spec(AgentKind.OPENAI, "Cx", cwd=SCRATCH_CWD, pty=True)
+    a = TerminalAgent(spec)
+    writes = []
+    a.worker = type("W", (), {
+        "is_running": lambda s: True,
+        "write": lambda s, d: (writes.append(d), True)[1],
+        "start": lambda s: None, "dispose": lambda s: None})()
+    a._prompt_ready = True
+    a._session_started = _time.time() - 5
+    a._on_pty_output("pty", _codex_message())
+    check("codex-limit: a message before any submit is a resume's history",
+          not a.is_limit_blocked())
+    a._last_submit_ts = _time.time()
+    a._on_pty_output("pty", "\nworking\n")
+    check("codex-limit: ...and stays history once something is submitted",
+          not a.is_limit_blocked())
+    a._on_pty_output("pty", _codex_message("11:58 PM"))
+    check("codex-limit: a new message after a submit latches",
+          a.is_limit_blocked() and a.limit_window() == "usage"
+          and a.limit_resets_at() is not None)
+    check("codex-limit: a still-spent nudge answered by a new message is "
+          "still blocked", (a._on_pty_output("pty", _codex_message("11:59 PM"))
+                            or True) and a.recheck_limit() is True)
+    check("codex-limit: the same message still on screen means it went on",
+          a.recheck_limit() is False and not a.is_limit_blocked())
+    a._on_pty_output("pty", _codex_message("10:00 PM"))
+    check("codex-limit: latched again on a new cut-off",
+          a.is_limit_blocked())
+    a.write("/status\r")
+    check("codex-limit: an Enter before the reset (/status, say) keeps the "
+          "latch", a.is_limit_blocked())
+    a._limit_resets_at = _time.time() - 1
+    a.write("continue\r")
+    check("codex-limit: the user carrying on by hand drops the latch",
+          not a.is_limit_blocked())
+    a._on_pty_output("pty", _codex_message("10:00 PM"))
+    check("codex-limit: the same words answering that submit are a new "
+          "cut-off", a.is_limit_blocked())
+    a.note_limit_attempt()
+    a._last_submit_ts = _time.time()
+    a._on_pty_output("pty", _codex_message("10:00 PM"))
+    check("codex-limit: a nudge answered by the same words is still blocked",
+          a.recheck_limit() is True)
+
+    b = TerminalAgent(build_spec(AgentKind.OPENAI, "Cx2", cwd=SCRATCH_CWD,
+                                 pty=True))
+    b.worker = a.worker
+    b._prompt_ready = True
+    b._session_started = _time.time() - 5
+    b._last_submit_ts = _time.time()
+    check("codex-limit: a message cut at its first full stop is not whole",
+          not lb.codex_banner_complete("You've hit your usage limit.")
+          and lb.codex_banner_complete("You've hit your usage limit. "
+                                       "Upgrade to Plus to continue using "
+                                       "Codex (https://openai.com/chatgpt/"
+                                       "pricing).")
+          and lb.codex_banner_complete("You've hit your usage limit. Try "
+                                       "again at 5:47 PM."))
+    b._on_pty_output("pty", "\u25a0 You\u2019ve hit your us")
+    b._on_pty_output("pty", "age limit. Try again at 5:47")
+    c = TerminalAgent(build_spec(AgentKind.OPENAI, "Cx3", cwd=SCRATCH_CWD,
+                                 pty=True))
+    c.worker = a.worker
+    c._prompt_ready = True
+    c._session_started = _time.time() - 5
+    c._last_submit_ts = _time.time()
+    c._screen_tail = ("■ You’ve hit your usage limit. Try again "
+                      "at 5:47 PM.\n")
+    c._scrape_limit(settled=True)
+    check("codex-limit: an old message in view that did not arrive after the "
+          "submit is not latched", not c.is_limit_blocked())
+    check("codex-limit: a message still arriving is not latched yet",
+          not b.is_limit_blocked())
+    b._on_pty_output("pty", "\n  PM.\n")
+    check("codex-limit: ...and latches whole once it ends, read across the "
+          "split", b.is_limit_blocked()
+          and b._codex_limit_seq == 1
+          and _time.localtime(b.limit_resets_at()).tm_hour == 17)
+
+
+def test_account_fallback_offer_and_switch_back():
+    """A Codex agent out of usage is offered another login with room, moves
+    there on the strongest model that login lists and is asked to carry
+    on; with Move back on, it returns once its own login has room."""
+    import time
+    from PySide6.QtWidgets import QApplication
+    from app import account_fallback, accounts
+    from app.process_worker import AgentKind, AgentSpec, build_spec
+    from app.session_store import SessionStore
+    from app.terminal_agent import AgentStatus
+    from app.widgets import main_window as mw
+    from app.widgets.account_switch_dialog import AccountSwitchDialog
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    _clear_registry()
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-acc-fallback-"))
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
+    saved_poll = mw.ACCOUNT_CONTINUE_POLL_MS
+    mw.ACCOUNT_CONTINUE_POLL_MS = 10
+    main_home = accounts.main_home("openai")
+    made = []
+    try:
+        reg = accounts.Registry.load()
+        acc = reg.add("openai", "Work")
+        for home in (main_home, acc.home):
+            os.makedirs(home, exist_ok=True)
+            auth = os.path.join(home, "auth.json")
+            if not os.path.exists(auth):
+                Path(auth).write_text("{}")
+                made.append(auth)
+        _codex_catalog(acc.home, "gpt-6-luna", "gpt-6-sol")
+        readings = {"": _codex_usage(100, 50), acc.id: _codex_usage(20, 30)}
+        win._read_account_usage = lambda a: readings[a.id]
+
+        ws = win.manager.create_workspace("Fallback", SCRATCH_CWD)
+        spec = build_spec(AgentKind.OPENAI, "Cx", cwd=SCRATCH_CWD,
+                          model="gpt-6.2-sol")
+        agent = win.manager.add_terminal(ws.id, spec, autostart=False)
+        state = {"running": True}
+        agent.is_running = lambda: state["running"]
+        agent.status = AgentStatus.RUNNING
+        agent.stop_would_lose = lambda: ""
+        released, nudges = [], []
+
+        def fake_stop():
+            state["running"] = False
+            agent._set_status(AgentStatus.EXITED_OK)
+
+        def fake_release(run=False):
+            released.append(run)
+            state["running"] = True
+            agent._set_status(AgentStatus.RUNNING)
+        agent.stop = fake_stop
+        agent.release_start = fake_release
+        agent.prompt_ready = lambda: True
+        agent.is_busy = lambda: False
+        agent.nudge = lambda text, *a, **k: (nudges.append(text), True)[1]
+        agent.spec.session_id = "019a0000-1111-2222-3333-444455556666"
+
+        def wait_for(cond, secs=10):
+            deadline = time.monotonic() + secs
+            while not cond() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            return cond()
+
+        # the latch, as the live scrape sets it. First the other login can't
+        # be read (a 429): no offer, but it asks again
+        readings[acc.id] = None
+        agent._limit_blocked = True
+        agent._limit_resets_at = time.time() - 3600
+        agent._limit_cut_off_at = agent._limit_at = time.time() - 7200
+        win._offer_account_switch(ws.id, agent.id)
+        uid = agent.spec.uid
+        check("fallback: an unreadable login is asked again, not given up",
+              wait_for(lambda: uid not in win._account_offers)
+              and win._account_offer_tries.get(uid, (0, 0))[1] == 1
+              and uid not in win._account_offer_seen)
+        readings[acc.id] = _codex_usage(20, 30)
+        agent._limit_blocked = True
+        agent._limit_resets_at = time.time() - 3600
+        agent._limit_cut_off_at = agent._limit_at = time.time() - 7200
+        agent.limit_blocked_changed.emit(True)
+        uid = agent.spec.uid
+        check("fallback: the offer appears once another login has room",
+              wait_for(lambda: isinstance(win._account_offers.get(uid),
+                                          AccountSwitchDialog)))
+        dlg = win._account_offers.get(uid)
+        if dlg is None:
+            return
+        check("fallback: it offers the login with room, not the spent one",
+              dlg.candidate().account.id == acc.id
+              and dlg.account_box.count() == 1)
+        check("fallback: Work lacks GPT-6.2-Sol, so its strongest is picked",
+              dlg.model() == "gpt-6-luna"
+              and "strongest" in dlg.model_note.text())
+        check("fallback: Move back starts from the option (off)",
+              not dlg.back_box.isChecked())
+        dlg.back_box.setChecked(True)
+        pinned, agent.spec.session_id = agent.spec.session_id, ""
+        check("fallback: no switch before Codex's conversation is pinned",
+              win._fallback_switch(ws.id, agent, acc.id, "gpt-6-luna",
+                                   False) != ""
+              and agent.spec.account == "" and released == [])
+        agent.spec.session_id = pinned
+        dlg.switch_btn.click()
+        check("fallback: Switch moves the agent and closes the offer",
+              agent.spec.account == acc.id and released == [True]
+              and not dlg.isVisible())
+        check("fallback: it runs the picked model from the restart",
+              agent.spec.model == "gpt-6-luna"
+              and "gpt-6-luna" in agent.spec.args)
+        check("fallback: it resumes its own conversation",
+              agent.spec.resume is True)
+        rec = agent.spec.switch_back
+        check("fallback: where to move back is recorded with the old model",
+              rec.get("account") == "" and rec.get("model") == "gpt-6.2-sol")
+        check("fallback: the restarted agent is asked to carry on",
+              wait_for(lambda: nudges == [mw.ACCOUNT_CONTINUE_TEXT], 3))
+        again = AgentSpec.from_dict(agent.spec.to_dict())
+        check("fallback: the switch-back record survives a save",
+              again.switch_back == rec and again.account == acc.id)
+        check("fallback: the same cut-off is not offered twice",
+              not win._offer_account_switch(ws.id, agent.id))
+        card = win._card_for_agent(agent.id)
+        if card is not None:
+            real_draft = card.has_draft
+            card.has_draft = lambda: True
+            nudges.clear()
+            win._carry_on_after_switch(agent)
+            check("fallback: the carry-on line never joins the user's draft",
+                  nudges == [])
+            card.has_draft = real_draft
+        agent._last_submit_ts = time.time()
+        win._carry_on_after_switch(agent, time.time() - 5)
+        check("fallback: no carry-on line after the user sent their own",
+              nudges == [])
+        agent._last_submit_ts = 0.0
+        win._carry_on_after_switch(agent, 0.0, 5, agent.launched_at() - 1)
+        check("fallback: no carry-on line into a launch it was not made for",
+              nudges == [])
+        agent._last_submit_ts = 0.0
+
+        # an offer whose cut-off ended meanwhile is stale
+        agent._limit_blocked = True
+        win._account_offer_seen.clear()
+        readings[""] = _codex_usage(10, 10)
+        win._offer_account_switch(ws.id, agent.id)
+        check("fallback: a second cut-off gets its own offer",
+              wait_for(lambda: isinstance(win._account_offers.get(uid),
+                                          AccountSwitchDialog)))
+        stale = win._account_offers.get(uid)
+        agent._limit_blocked = False
+        check("fallback: Switch is refused once the agent carried on",
+              win._fallback_switch(ws.id, agent, "", "", False) != ""
+              and agent.spec.account == acc.id)
+        agent._limit_blocked = True
+        agent.clear_limit_block()
+        check("fallback: the offer closes when the cut-off ends",
+              wait_for(lambda: uid not in win._account_offers)
+              and (stale is None or not stale.isVisible()))
+
+        # switch back: off by default, then on with the main login spent
+        readings[""] = _codex_usage(100, 50)
+        agent._limit_blocked = False
+        agent.spec.switch_back = dict(rec, reset_at=time.time() - 600)
+        win._check_switch_backs(time.time())
+        check("fallback: no move back while the option is off",
+              not win._switch_back_jobs and agent.spec.account == acc.id)
+        win._account_switch_back = True
+        win._check_switch_backs(time.time())
+        check("fallback: a login still spent keeps the agent where it is",
+              wait_for(lambda: not win._switch_back_jobs)
+              and agent.spec.account == acc.id
+              and win._switch_back_next.get(uid, 0) > time.time())
+        readings[""] = None
+        win._switch_back_next.pop(uid, None)
+        win._check_switch_backs(time.time())
+        check("fallback: no reading, no move back",
+              wait_for(lambda: not win._switch_back_jobs)
+              and agent.spec.account == acc.id)
+        readings[""] = _codex_usage(3, 50)
+        win._switch_back_next.pop(uid, None)
+        agent.is_busy = lambda: True
+        win._check_switch_backs(time.time())
+        check("fallback: a working agent is never moved back",
+              not win._switch_back_jobs and agent.spec.account == acc.id)
+        agent.is_busy = lambda: False
+        agent._last_submit_ts = time.time()
+        check("fallback: never right after a line went in",
+              win._switch_back(ws.id, agent, agent.spec.switch_back) != ""
+              and agent.spec.account == acc.id)
+        agent._last_submit_ts = 0.0
+        win._check_switch_backs(time.time())
+        check("fallback: once its login has room, it moves back with its "
+              "old model",
+              wait_for(lambda: agent.spec.account == "")
+              and agent.spec.model == "gpt-6.2-sol"
+              and agent.spec.switch_back == {})
+        agent.spec.switch_back = dict(rec)
+        win._switch_agent_account(ws.id, agent, acc.id)
+        check("fallback: a move by hand drops the plan to move back",
+              agent.spec.switch_back == {})
+        from app import codex_usage
+        agent.spec.switch_back = dict(rec, reset_at=time.time() - 600,
+                                      exact=False)
+        readings[""] = codex_usage.CodexUsage(error="expired")
+        win._switch_back_next.pop(uid, None)
+        win._check_switch_backs(time.time())
+        check("fallback: an idle login behind a weekly bare clock stays put",
+              wait_for(lambda: not win._switch_back_jobs)
+              and agent.spec.account == acc.id)
+        agent.spec.switch_back = dict(rec, reset_at=time.time() - 600)
+        win._switch_back_next.pop(uid, None)
+        win._check_switch_backs(time.time())
+        check("fallback: an idle original login moves back on its clock",
+              wait_for(lambda: agent.spec.account == ""))
+    finally:
+        mw.ACCOUNT_CONTINUE_POLL_MS = saved_poll
+        for path in made:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        _clear_registry()
+        win.close()
+
+
+def test_review_retries_on_another_account():
+    """With Retry reviews on another account on, a reviewer that ran out of
+    usage runs again on the provider's next login, on the strongest model
+    that login lists when it lacks the reviewer's, and the review counts."""
+    from app import account_fallback, accounts, reviewers
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-review-acc-"))
+    work = tmp / "work"
+    _codex_catalog(str(work), "gpt-6-luna")
+    rows = {"openai": [
+        {"id": "", "label": "Main", "env": {}, "unset": ["CODEX_HOME"]},
+        {"id": "w", "label": "Work", "env": {"CODEX_HOME": str(work)},
+         "unset": []}]}
+    check("review retry: the file keeps only a login's folder variable",
+          reviewers.clean_accounts({"openai": [
+              {"label": "x", "env": {"PATH": "C:/evil"}, "unset": []},
+              rows["openai"][0], rows["openai"][1]]}) == rows
+          and reviewers.clean_accounts({"gemini": rows["openai"]}) == {})
+    check("review retry: a row with a malformed unset list is dropped, not "
+          "a crash",
+          reviewers.clean_accounts({"openai": [
+              {"label": "x", "env": {}, "unset": [{"a": 1}]},
+              rows["openai"][0], rows["openai"][1]]}) == rows)
+    path = str(tmp / "reviewers" / "u1.json")
+    reviewers.write_file(path, [{"provider": "openai",
+                                 "model": "gpt-6.2-sol", "effort": "high"}],
+                         accounts=rows)
+    runs = []
+    answers = {}
+
+    def fake_run(r, base, program, out, procs, env=None):
+        home = (env or {}).get("CODEX_HOME", "")
+        runs.append((r["model"], home))
+        if env is None:
+            out["code"], out["text"] = 1, ("ERROR: You've hit your usage "
+                                           "limit. Try again at 3:42 PM.")
+        else:
+            out["code"], out["text"] = answers.get(home, (0, "NO FINDINGS"))
+
+    saved = (reviewers._run_one, reviewers._program,
+             os.environ.get(reviewers.REVIEWERS_ENV),
+             os.environ.pop("CODEX_HOME", None))
+    reviewers._run_one = fake_run
+    reviewers._program = lambda provider, programs: "fake-" + provider
+    os.environ[reviewers.REVIEWERS_ENV] = path
+    import contextlib
+    import io
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = reviewers.main(["--base", "origin/main"])
+        text = buf.getvalue()
+        check("review retry: the review passes on the other login",
+              code == 0 and runs == [("gpt-6.2-sol", ""),
+                                     ("gpt-6-luna", str(work))], runs)
+        check("review retry: the output says which login and model reviewed",
+              "on the account Work with" in text and "strongest" in text,
+              text[-400:])
+        check("review retry: no limit note is left",
+              not os.path.exists(reviewers.limit_state_path(path)))
+        broken = tmp / "broken"
+        rows["openai"].insert(1, {"id": "b", "label": "Broken",
+                                  "env": {"CODEX_HOME": str(broken)},
+                                  "unset": []})
+        reviewers.write_file(path, [{"provider": "openai",
+                                     "model": "gpt-6.2-sol",
+                                     "effort": "high"}], accounts=rows)
+        answers[str(broken)] = (1, "Error: not logged in")
+        runs.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = reviewers.main(["--base", "origin/main"])
+        check("review retry: a login that fails otherwise is passed over",
+              code == 0 and [h for _m, h in runs]
+              == ["", str(broken), str(work)], runs)
+        answers[str(work)] = (1, "ERROR: You've hit your usage limit. "
+                                 "Try again at Dec 9th, 2026 9:00 AM.")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = reviewers.main(["--base", "origin/main"])
+        note = json.loads(Path(reviewers.limit_state_path(path)).read_text(
+            encoding="utf-8"))
+        check("review retry: with none finishing, the note waits for the "
+              "first login's own reset",
+              code == 1 and "3:42 PM" in note["reviewers"][0]["text"]
+              and "Dec 9th" not in note["reviewers"][0]["text"], note)
+        _clear_registry()
+        check("review retry: one login is nothing to retry on",
+              account_fallback.reviewer_accounts() == {})
+    finally:
+        reviewers._run_one, reviewers._program = saved[0], saved[1]
+        if saved[2] is None:
+            os.environ.pop(reviewers.REVIEWERS_ENV, None)
+        else:
+            os.environ[reviewers.REVIEWERS_ENV] = saved[2]
+        if saved[3] is not None:
+            os.environ["CODEX_HOME"] = saved[3]
+        _clear_registry()

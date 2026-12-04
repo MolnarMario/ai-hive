@@ -31,7 +31,7 @@ from enum import Enum
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
 from . import providers
-from . import reviewers
+from . import account_fallback, reviewers
 from .lanes import clean_lane
 
 DEFAULT_FONT_PX = 13
@@ -154,6 +154,30 @@ class AgentSpec:
     # Accounts and integrations' Move agents here. Additive in the session
     # file, read with a default (no version bump).
     account: str = ""
+    # the login an account fallback moved this agent off, to move it back
+    # once that login's limit resets (app/account_fallback.py: account,
+    # model, effort, reset_at, at), or {}. Set only when the user opted in
+    # to switching back. Additive, read with a check (no version bump).
+    switch_back: dict = field(default_factory=dict)
+
+    def set_model(self, model: str, effort: str | None = None) -> bool:
+        """Adopt `model` (and `effort`, when given) for the next launch and
+        REBUILD the provider args that carry them, as set_permission_mode
+        does. A custom command keeps its own model: the user's invocation
+        wins. Returns True when something changed."""
+        model = (model or "").strip()
+        effort = self.effort if effort is None else (effort or "").strip()
+        if (model, effort) == (self.model, self.effort):
+            return False
+        if self.kind not in AI_KINDS:
+            return False
+        self.model, self.effort = model, effort
+        self.program, self.args = providers.build_invocation(
+            self.provider, model=model, effort=effort,
+            custom_command=self.custom_command,
+            extra_args=list(self.user_args),
+            permission_mode=self.permission_mode)
+        return True
 
     def set_permission_mode(self, mode: str) -> bool:
         """Adopt `mode` as the startup permission mode and REBUILD the provider
@@ -345,6 +369,7 @@ class AgentSpec:
             "lane": dict(self.lane),
             "reviewers": [dict(r) for r in self.reviewers],
             "account": self.account,
+            "switch_back": dict(self.switch_back),
         }
 
     @staticmethod
@@ -370,6 +395,8 @@ class AgentSpec:
         spec.reviewers = reviewers.clean(d.get("reviewers")) or []
         account = d.get("account", "")
         spec.account = account if isinstance(account, str) else ""
+        spec.switch_back = account_fallback.clean_record(
+            d.get("switch_back"))
         # a file from before this key has only the live mode; keeping that
         # (build_spec's default) is what Restart did before it existed
         if "launch_permission_mode" in d:

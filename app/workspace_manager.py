@@ -184,6 +184,10 @@ class WorkspaceManager(QObject):
         # where agents' reviewers files go (_apply_reviewers); MainWindow
         # sets it to a folder next to the session
         self.reviewers_dir = ""
+        # {provider: logins} a reviewer that ran out of usage is retried on
+        # (account_fallback.reviewer_accounts), {} while the user's Retry
+        # reviews on another account is off. Set by MainWindow.
+        self.review_accounts: dict = {}
         # sidebar layout: ordered top-level nodes (workspaces + categories with
         # workspace children). Empty => all-uncategorized in _workspaces order.
         self._sidebar_nodes: list[dict] = []
@@ -435,6 +439,31 @@ class WorkspaceManager(QObject):
             self._touch(ws_id)
         return True
 
+    def set_agent_model(self, ws_id: str, agent_id: str, model: str,
+                        effort: str | None = None) -> bool:
+        """The model (and effort) the agent launches with from its next
+        start, saved at once like its account (an account fallback moves
+        both together). False when the agent is gone."""
+        agent = self.agent(ws_id, agent_id)
+        if agent is None:
+            return False
+        if agent.spec.set_model(model, effort):
+            self._touch(ws_id)
+        return True
+
+    def set_agent_switch_back(self, ws_id: str, agent_id: str,
+                              record: dict) -> bool:
+        """Remember (or, with {}, forget) the login to move the agent back
+        to once its limit resets (app/account_fallback.py). Saved at once:
+        an AI Hive restart in between must still move it back."""
+        agent = self.agent(ws_id, agent_id)
+        if agent is None or not isinstance(record, dict):
+            return False
+        if agent.spec.switch_back != record:
+            agent.spec.switch_back = dict(record)
+            self._touch(ws_id)
+        return True
+
     def _reviewers_changed(self, ws: Workspace) -> None:
         self._review_programs_cache = None   # a CLI may have been installed
         for agent in ws.agents:
@@ -497,7 +526,8 @@ class WorkspaceManager(QObject):
         role = ("integrator" if ws.integrator_uid == agent.spec.uid
                 else "lane")
         if not reviewers.write_file(path, rl, role,
-                                    self._review_programs()):
+                                    self._review_programs(),
+                                    accounts=self.review_accounts):
             self._audit(f"REVIEWERS-FAIL agent={agent.spec.name!r}: "
                         f"{path} could not be written")
         return rl
@@ -1726,6 +1756,8 @@ class WorkspaceManager(QObject):
                         # an agent that lost this would quietly move back
                         # onto the main login, whose limit it was moved off
                         "account": str(getattr(spec, "account", "") or ""),
+                        # ...and one that lost this would never move back
+                        "switch_back": self._switch_back_safe(spec),
                         "task": getattr(a, "current_task", ""),
                         "scheduled": self._scheduled_safe(a),
                         "running": True}
@@ -1733,6 +1765,15 @@ class WorkspaceManager(QObject):
                 self._audit(f"SAVE-DROP agent (even the minimal record failed) "
                             f"{type(exc2).__name__}: {exc2}")
                 return None
+
+    @staticmethod
+    def _switch_back_safe(spec) -> dict:
+        try:
+            from . import account_fallback
+            return account_fallback.clean_record(
+                getattr(spec, "switch_back", None))
+        except Exception:
+            return {}
 
     @staticmethod
     def _lane_safe(spec) -> dict:

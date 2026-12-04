@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QStackedWidget, QToolButton, QVBoxLayout, QWidget)
 
 from .. import __version__
+from .. import account_fallback
 from .. import accounts
 from .. import auto_ship
 from .. import chime
@@ -215,6 +216,21 @@ AUTO_CONTINUE_STAGGER_MS = 2000
 # ambiguous, and saying the limit reset removes the ambiguity for free.
 AUTO_CONTINUE_TEXT = ("The usage limit has reset. Continue the task you were "
                       "working on.")
+# typed into an agent an account fallback just moved off a spent login
+# (app/account_fallback.py), once its prompt is back
+ACCOUNT_CONTINUE_TEXT = ("You ran out of usage, so you now run on another "
+                         "account. Continue the task you were working on.")
+# how often, and how many times, the carry-on line is tried while the
+# restarted agent boots
+ACCOUNT_CONTINUE_POLL_MS = 1000
+# a cut-off whose other logins could not be read (a 429, a timeout) asks
+# again this often, this many times
+ACCOUNT_OFFER_RETRY_MS = 60_000
+ACCOUNT_OFFER_TRIES = 3
+# a switch back waits this long after any line went in, so a turn that has
+# not drawn anything yet is never stopped
+SWITCH_BACK_QUIET_S = 60
+ACCOUNT_CONTINUE_TRIES = 120
 # How often to check whether a cut-off agent's OWN stated reset time has
 # passed. This is the network-free trigger and the one that actually has to be
 # reliable: the usage endpoint 429s intermittently and its "cleared" edge can
@@ -4076,6 +4092,25 @@ class MainWindow(QMainWindow):
         # agent uid -> when it last moved to another login: a cut-off its
         # conversation recorded before that was the old login's
         self._account_switched_at: dict = {}
+        # Account fallback (app/account_fallback.py). uid -> the usage read
+        # (a Job) or the open offer dialog, one per agent at a time
+        self._account_offers: dict = {}
+        # uid -> the cut-off (ledger key) last offered for, so a re-latch of
+        # the same cut-off after Not now asks nothing again
+        self._account_offer_seen: dict = {}
+        # uid -> how many reads of the other logins came back unreadable
+        self._account_offer_tries: dict = {}
+        # uids whose account switch types the carry-on line once restarted
+        self._account_continue: set = set()
+        # switch back: uid -> earliest next look, and the reads in flight
+        self._switch_back_next: dict = {}
+        self._switch_back_jobs: dict = {}
+        # Options in Accounts and integrations, saved in the ui block
+        self._account_offer = True
+        self._account_switch_back = False
+        self._review_account_fallback = False
+        # read off the GUI thread; the smoke suite swaps in a stub
+        self._read_account_usage = accounts.fetch_usage
         # uids of agents Restart in another agent's lane is moving: {uid:
         # the lane record they join}. Read by _continue_adopt.
         self._lane_joining: dict = {}
@@ -5216,6 +5251,8 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(LIMIT_PHANTOM_CHECK_MS,
                               lambda: self._dismiss_if_phantom(ws_id, agent_id,
                                                                key))
+        # another login of the provider may still have room
+        self._offer_account_switch(ws_id, agent_id)
 
     def _dismiss_if_phantom(self, ws_id: str, agent_id: str, key: tuple) -> None:
         """Shortly after a live latch: was the interrupted turn something the
@@ -5333,6 +5370,7 @@ class MainWindow(QMainWindow):
 
         self._resume_blocked_agents(due=due)
         self._check_review_limits(now)
+        self._check_switch_backs(now)
 
     def _review_spent_until(self) -> dict:
         """{reviewer provider: reset epoch} for each provider whose usage
@@ -5845,11 +5883,14 @@ class MainWindow(QMainWindow):
             # pty's echo of the keystroke doesn't fake a "working" pulse),
             # whereas the text itself goes through `nudge` -> _write_task_to_pty,
             # which deliberately does NOT stamp, so the resumed work DOES pulse.
-            QTimer.singleShot(i * AUTO_CONTINUE_STAGGER_MS,
-                              lambda a=agent: self._auto_continue_agent(a))
+            QTimer.singleShot(
+                i * AUTO_CONTINUE_STAGGER_MS,
+                lambda a=agent, t=time.time(): self._auto_continue_agent(a, t))
 
-    def _auto_continue_agent(self, agent) -> None:
-        """Dismiss the limit prompt, then submit the go-ahead a beat later."""
+    def _auto_continue_agent(self, agent, claimed: float | None = None) -> None:
+        """Dismiss the limit prompt, then submit the go-ahead a beat later.
+        `claimed`: when the reset pass took the agent; a line the user sent
+        since then carries it on by hand and this one is dropped."""
         if self._closing or not agent.is_running():
             self._resume_pending.discard(agent.id)
             return
@@ -5943,9 +5984,23 @@ class MainWindow(QMainWindow):
                              f"not go in, so its text is left in the input "
                              f"box. {LEFT_TEXT_HELP}]")
 
+        queued = time.time() if claimed is None else claimed
+
         def send():
             if self._closing or not agent.is_running():
                 self._resume_pending.discard(agent.id)
+                return
+            if agent.last_submit_at() > queued:
+                # the user carried on by hand meanwhile
+                self._resume_pending.discard(agent.id)
+                return
+            card = self._card_for_agent(agent.id)
+            if card is not None and card.has_draft():
+                # the user is typing in it: ours would join theirs and send
+                # both. Not an attempt; the next tick looks again.
+                self._resume_pending.discard(agent.id)
+                self._limit_audit(f"NUDGE-SKIP agent={agent.spec.name} "
+                                  f"(the user is typing)")
                 return
             if not agent.nudge(AUTO_CONTINUE_TEXT, entered):
                 # not an attempt: note_limit_attempt only counts a nudge
@@ -9592,6 +9647,13 @@ class MainWindow(QMainWindow):
         self._auto_continue = bool(ui.get("auto_continue", True))
         self.top_bar.set_auto_continue(self._auto_continue)
         self._startup_recovery = bool(ui.get("startup_recovery", True))
+        # account fallback (app/account_fallback.py): the offer on by
+        # default, moving back and reviewer retries only when turned on
+        self._account_offer = ui.get("account_offer") is not False
+        self._account_switch_back = ui.get("account_switch_back") is True
+        self._review_account_fallback = (
+            ui.get("review_account_fallback") is True)
+        self._apply_review_fallback()
         self.top_bar.set_startup_recovery(self._startup_recovery)
         # AI Hive owns the terminal scrollback (Claude launches with the
         # classic renderer). Already seeded in __init__ -- the settings file is
@@ -9819,8 +9881,14 @@ class MainWindow(QMainWindow):
                 pass
         dlg = AccountsDialog(self._account_agents, self._switch_agent_account,
                              self._start_account_login, self,
-                             on_login=self._audit_account_login)
+                             on_login=self._audit_account_login,
+                             options=self.account_options,
+                             set_option=self.set_account_option,
+                             on_change=self._apply_review_fallback)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        # an account added or forgotten there changes where a review can be
+        # retried
+        dlg.finished.connect(lambda _r: self._apply_review_fallback())
         self._accounts_dialog = dlg
         dlg.show()
 
@@ -9883,6 +9951,9 @@ class MainWindow(QMainWindow):
         self._account_switched_at[agent.spec.uid] = time.time()
         if not self.manager.set_agent_account(ws_id, agent.id, account_id):
             return "This agent is gone."
+        # a move by hand ends any plan to move it back (an account fallback
+        # records its own after this)
+        self.manager.set_agent_switch_back(ws_id, agent.id, {})
         self._store_audit(f"ACCOUNT-SWITCH agent={agent.spec.name!r} "
                           f"provider={agent.spec.provider} "
                           f"account={account_id or 'main'}")
@@ -9915,9 +9986,383 @@ class MainWindow(QMainWindow):
                 pass
         agent = self.manager.agent(ws_id, agent_id)
         if agent is None or getattr(agent, "_disposing", False):
+            self._account_continue.discard(uid)
             return              # its card closed while it stopped
         agent.arm_resume()
         agent.release_start(run=True)
+        if uid in self._account_continue:
+            self._account_continue.discard(uid)
+            since, launch = time.time(), agent.launched_at()
+            QTimer.singleShot(
+                ACCOUNT_CONTINUE_POLL_MS * 3,
+                lambda a=agent, t=since, l=launch:
+                self._carry_on_after_switch(a, t, ACCOUNT_CONTINUE_TRIES, l))
+
+    # ------------------------------------------------- account fallback ---
+
+    def _offer_account_switch(self, ws_id: str, agent_id: str) -> bool:
+        """An agent was just cut off by its usage limit: read the usage of
+        its provider's other logins off the GUI thread and, when one has
+        room, offer to move it there (app/account_fallback.py). True when a
+        read started. Once per cut-off: Not now is not asked again until a
+        new one."""
+        if not self._account_offer or self._closing:
+            return False
+        agent = self.manager.agent(ws_id, agent_id)
+        if agent is None or not agent.is_limit_blocked():
+            return False
+        spec = agent.spec
+        if spec.provider not in accounts.SWITCHABLE:
+            return False
+        uid = spec.uid
+        if uid in self._account_offers or uid in self._account_switching:
+            return False
+        key = agent.limit_cut_off_at()
+        if self._account_offer_seen.get(uid) == key:
+            return False
+        targets = account_fallback.others(spec.provider, spec.account)
+        if not targets:
+            return False
+        self._account_offer_seen[uid] = key
+        from .self_update_dialog import Job
+        read = self._read_account_usage
+        job = Job(lambda: {acc: read(acc) for acc in targets}, self,
+                  name="ai-hive-account-offer", poll_ms=50)
+        self._account_offers[uid] = job
+        job.finished.connect(
+            lambda res, w=ws_id, a=agent_id, u=uid, s=spec.account, k=key:
+            self._on_offer_readings(w, a, u, res, s, k))
+        job.start()
+        return True
+
+    def _on_offer_readings(self, ws_id: str, agent_id: str, uid: str,
+                           readings, source: str = "",
+                           key: float | None = None) -> None:
+        self._account_offers.pop(uid, None)
+        if self._closing or not self._account_offer:
+            return
+        agent = self.manager.agent(ws_id, agent_id)
+        if agent is None or not agent.is_limit_blocked():
+            return
+        if key is not None and (agent.spec.account != source
+                                or agent.limit_cut_off_at() != key):
+            # moved, or a newer cut-off whose own read this one was in the
+            # way of: read again for the cut-off it is on now
+            self._offer_account_switch(ws_id, agent_id)
+            return
+        if not isinstance(readings, dict):
+            readings = {}
+        cands = account_fallback.candidates(agent.spec.provider, readings)
+        if not cands:
+            unread = not readings or any(
+                account_fallback.has_room(agent.spec.provider, u) is None
+                for u in readings.values())
+            was = self._account_offer_tries.get(uid)
+            tries = (was[1] if was and was[0] == key else 0) + 1
+            if unread and tries < ACCOUNT_OFFER_TRIES:
+                # a login that could not be read may have room: ask again
+                self._account_offer_tries[uid] = (key, tries)
+                self._account_offer_seen.pop(uid, None)
+                QTimer.singleShot(
+                    ACCOUNT_OFFER_RETRY_MS,
+                    lambda: self._offer_account_switch(ws_id, agent_id))
+            why = ("a login could not be read" if unread
+                   else "no other login has room")
+            self._store_audit(f"ACCOUNT-OFFER-NONE agent={agent.spec.name!r} "
+                              f"({why})")
+            return
+        self._account_offer_tries.pop(uid, None)
+        self._show_account_offer(ws_id, agent, cands)
+
+    @staticmethod
+    def _account_label(provider: str, account_id: str) -> str:
+        acc = accounts.find_account(provider, account_id)
+        return acc.label if acc is not None else (account_id or "Main")
+
+    def _show_account_offer(self, ws_id: str, agent, cands: list):
+        from .account_switch_dialog import AccountSwitchDialog
+        spec = agent.spec
+        prov = providers.get(spec.provider)
+        at = agent.limit_resets_at()
+        reset = ""
+        if at:
+            same_day = (time.strftime("%Y-%m-%d", time.localtime(at))
+                        == time.strftime("%Y-%m-%d"))
+            reset = ("at " + time.strftime("%H:%M", time.localtime(at))
+                     if same_day else
+                     "on " + time.strftime("%b %d at %H:%M",
+                                           time.localtime(at)))
+        dlg = AccountSwitchDialog(
+            spec.name, spec.provider,
+            prov.display if prov is not None else spec.provider,
+            self._account_label(spec.provider, spec.account), reset,
+            spec.model, cands,
+            lambda acc_id, model, back, a=agent:
+            self._fallback_switch(ws_id, a, acc_id, model, back),
+            switch_back_default=self._account_switch_back, parent=self)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        uid = spec.uid
+        self._account_offers[uid] = dlg
+        def ended(blocked, d=dlg):
+            # the cut-off is over (it carried on, or the limit reset): the
+            # offer is stale, and moving a working agent would be wrong
+            if not blocked:
+                try:
+                    d.reject()
+                except RuntimeError:
+                    pass
+        agent.limit_blocked_changed.connect(ended)
+
+        def closed(_r, u=uid, d=dlg, a=agent):
+            try:
+                a.limit_blocked_changed.disconnect(ended)
+            except (RuntimeError, TypeError):
+                pass
+            if self._account_offers.get(u) is d:
+                self._account_offers.pop(u, None)
+        dlg.finished.connect(closed)
+        self._store_audit(
+            f"ACCOUNT-OFFER agent={spec.name!r} provider={spec.provider} "
+            f"to={','.join(c.account.label for c in cands)}")
+        dlg.show()
+        return dlg
+
+    def _fallback_switch(self, ws_id: str, agent, account_id: str,
+                         model: str, back: bool) -> str:
+        """The offer's Switch and continue: run `model` on `account_id`
+        from the restart the move does, remember where to move back to
+        when asked, and type the carry-on line once it is back up. Returns
+        "" or why not (shown in the offer)."""
+        if self.manager.agent(ws_id, agent.id) is None:
+            return "This agent is gone."
+        spec = agent.spec
+        if account_id == spec.account:
+            return "The agent already runs on that account."
+        if not agent.is_limit_blocked():
+            return ("This agent is no longer stopped by its usage limit, so "
+                    "it stays where it is.")
+        if agent.id in self._resume_pending or agent.submit_in_flight():
+            return ("AI Hive is continuing this agent right now. Try again "
+                    "in a minute if it stops again.")
+        if spec.provider in ("openai", "muse") and not spec.session_id:
+            # the CLI picks the id and AI Hive pins it a few seconds after
+            # the session is written; without it the restart is a new chat
+            return ("AI Hive has not seen this conversation's id yet. Try "
+                    "again in a few seconds.")
+        old = (spec.account, spec.model, spec.effort)
+        reset_at = agent.limit_resets_at()
+        blocked = agent.is_limit_blocked()
+        key = self._ledger_key(agent) if blocked else None
+        tries = agent.limit_attempts()
+        running = agent.is_running()
+        self.manager.set_agent_model(ws_id, agent.id, model)
+        if running:
+            # before the switch: a stop that ends at once continues inside it
+            self._account_continue.add(spec.uid)
+        why = self._switch_agent_account(ws_id, agent, account_id)
+        if why:
+            self._account_continue.discard(spec.uid)
+            self.manager.set_agent_model(ws_id, agent.id, old[1], old[2])
+            return why
+        label = self._account_label(spec.provider, account_id)
+        if back:
+            exact = (agent.limit_reset_exact()
+                     or agent.limit_window() not in SEVEN_DAY_WINDOWS)
+            self.manager.set_agent_switch_back(
+                ws_id, agent.id, account_fallback.switch_back_record(
+                    old[0], old[1], old[2], reset_at, exact=exact))
+        if key is not None:
+            detail = f"moved to the account {label}"
+            limit_ledger.record_outcome(self._ledger_dir(), key,
+                                        limit_ledger.RESUMED, tries=tries,
+                                        detail=detail)
+            self._log_limit_outcome(agent, limit_ledger.RESUMED, tries, detail)
+        self._store_audit(
+            f"ACCOUNT-FALLBACK agent={spec.name!r} provider={spec.provider} "
+            f"from={old[0] or 'main'} to={account_id or 'main'} "
+            f"model={old[1] or 'default'}->{model or 'default'} "
+            f"back={'yes' if back else 'no'}")
+        return ""
+
+    def _carry_on_after_switch(self, agent, since: float = 0.0,
+                               left: int = ACCOUNT_CONTINUE_TRIES,
+                               launch: float | None = None) -> None:
+        """Type the carry-on line into an agent an account switch restarted,
+        once its prompt is live and quiet. Gives up (and says so on the
+        card) if it never gets there."""
+        if self._closing or getattr(agent, "_disposing", False):
+            return
+        if since and agent.last_submit_at() > since:
+            return      # the user sent their own line: that carries it on
+        if launch is None:
+            launch = agent.launched_at()
+        elif agent.launched_at() != launch:
+            return      # restarted meanwhile: not the conversation it moved
+        card = self._card_for_agent(agent.id)
+        if card is not None and card.has_draft():
+            # the user is typing: their prompt is theirs to send, and
+            # appending ours would submit both as one
+            self._store_audit(f"ACCOUNT-CONTINUE-SKIP agent="
+                              f"{agent.spec.name!r} (the user is typing)")
+            return
+        if agent.is_running() and agent.prompt_ready() and not agent.is_busy():
+            def entered(ok: bool, a=agent) -> None:
+                self._store_audit(f"ACCOUNT-CONTINUE agent={a.spec.name!r} "
+                                  f"{'sent' if ok else 'NOT submitted'}")
+                if not ok and a.typed_text_left():
+                    a.notice(f"[the carry-on line was typed but its Enter "
+                             f"could not go in. {LEFT_TEXT_HELP}]")
+            if agent.nudge(ACCOUNT_CONTINUE_TEXT, entered):
+                return
+        if left <= 1 or not (agent.is_running() or agent.status
+                             is AgentStatus.STARTING):
+            self._store_audit(f"ACCOUNT-CONTINUE-SKIP agent="
+                              f"{agent.spec.name!r} (its prompt never came "
+                              f"back)")
+            agent.notice("[moved to another account; type to carry on]")
+            return
+        QTimer.singleShot(
+            ACCOUNT_CONTINUE_POLL_MS,
+            lambda: self._carry_on_after_switch(agent, since, left - 1,
+                                                launch))
+
+    def _check_switch_backs(self, now: float) -> None:
+        """Once a minute: an agent an account fallback moved, whose own
+        login's limit should have reset by now, goes back when that login's
+        reading shows room and it is idle (opt-in, app/account_fallback.py)."""
+        if not self._account_switch_back or self._closing:
+            return
+        from .self_update_dialog import Job
+        for agent in self.manager.all_agents():
+            rec = agent.spec.switch_back
+            uid = agent.spec.uid
+            if (not rec or not account_fallback.switch_back_due(rec, now)
+                    or self._switch_back_next.get(uid, 0) > now
+                    or uid in self._switch_back_jobs
+                    or uid in self._account_switching or agent.is_busy()):
+                continue
+            ws = self.manager.workspace_of(agent.id)
+            acc = accounts.find_account(agent.spec.provider, rec["account"])
+            if ws is None:
+                continue
+            if acc is None:
+                self._store_audit(f"SWITCH-BACK-DROP agent="
+                                  f"{agent.spec.name!r} (the account is no "
+                                  f"longer in Accounts and integrations)")
+                self.manager.set_agent_switch_back(ws.id, agent.id, {})
+                continue
+            self._switch_back_next[uid] = (
+                now + account_fallback.SWITCH_BACK_RETRY_S)
+            read = self._read_account_usage
+            job = Job(lambda a=acc: read(a), self,
+                      name="ai-hive-switch-back", poll_ms=50)
+            self._switch_back_jobs[uid] = job
+            job.finished.connect(
+                lambda usage, w=ws.id, a=agent.id, u=uid, r=dict(rec):
+                self._on_switch_back_usage(w, a, u, usage, r))
+            job.start()
+
+    def _on_switch_back_usage(self, ws_id: str, agent_id: str, uid: str,
+                              usage, read: dict | None = None) -> None:
+        self._switch_back_jobs.pop(uid, None)
+        if self._closing or not self._account_switch_back:
+            return
+        agent = self.manager.agent(ws_id, agent_id)
+        if agent is None or not agent.spec.switch_back:
+            return
+        if read is not None and agent.spec.switch_back != read:
+            return      # it moved meanwhile: this reading is another plan's
+        rec = agent.spec.switch_back
+        provider = agent.spec.provider
+        room = (None if isinstance(usage, Exception)
+                else account_fallback.has_room(provider, usage))
+        now = time.time()
+        if room is False:
+            until = account_fallback.spent_until(provider, usage) or 0.0
+            self._switch_back_next[uid] = max(
+                now + account_fallback.SWITCH_BACK_RETRY_S,
+                until + account_fallback.SWITCH_BACK_GRACE_S)
+            return
+        # an idle login reads "expired" (Claude) or a 401 (Codex) until a
+        # CLI uses it again
+        idle = getattr(usage, "error", "") in ("expired", "http 401")
+        if room is None and not (idle and rec.get("reset_at")
+                                 and rec.get("exact", True)):
+            return      # no reading: moving on a guess could land it on a
+            #             login still spent. The next look decides.
+        # An idle login reads "expired" until a CLI uses it again, which
+        # only the move back does: past its stated reset, go by the clock.
+        model = rec.get("model") or (providers.user_default_model()
+                                     if provider == "claude" else "")
+        if model and any(f in model.lower() for f in
+                         account_fallback.unavailable_models(provider, usage)):
+            return      # that login has room, but not for its old model
+        why = self._switch_back(ws_id, agent, rec)
+        if why:
+            # busy or asking something: look again in a minute
+            self._switch_back_next[uid] = now + 60
+            self._store_audit(f"SWITCH-BACK-WAIT agent={agent.spec.name!r} "
+                              f"({why})")
+
+    def _switch_back(self, ws_id: str, agent, rec: dict) -> str:
+        """Move `agent` back to the login in `rec` with the model and effort
+        it ran there. "" or why not."""
+        spec = agent.spec
+        blocked, running = agent.is_limit_blocked(), agent.is_running()
+        if (agent.submit_in_flight() or agent.id in self._resume_pending
+                or time.time() - agent.last_submit_at() < SWITCH_BACK_QUIET_S
+                or (agent.turn_pending()
+                    and agent.last_submit_at() > agent.limit_cut_off_at())):
+            # a line just went in (the reset pass's continue, say) and its
+            # turn may not show as busy yet
+            return "a message just went in"
+        old = (spec.model, spec.effort)
+        self.manager.set_agent_model(ws_id, agent.id, rec["model"],
+                                     rec["effort"])
+        if running and blocked:
+            self._account_continue.add(spec.uid)
+        why = self._switch_agent_account(ws_id, agent, rec["account"])
+        if why:
+            self._account_continue.discard(spec.uid)
+            self.manager.set_agent_model(ws_id, agent.id, *old)
+            return why
+        self.manager.set_agent_switch_back(ws_id, agent.id, {})
+        label = self._account_label(spec.provider, rec["account"])
+        agent.notice(f"[moved back to the account {label}: its usage limit "
+                     f"has reset]")
+        self._store_audit(f"SWITCH-BACK agent={spec.name!r} "
+                          f"provider={spec.provider} "
+                          f"to={rec['account'] or 'main'}")
+        return ""
+
+    def account_options(self) -> dict:
+        """The account fallback switches, for Accounts and integrations."""
+        return {"account_offer": self._account_offer,
+                "account_switch_back": self._account_switch_back,
+                "review_account_fallback": self._review_account_fallback}
+
+    def set_account_option(self, key: str, on: bool) -> None:
+        on = bool(on)
+        if key == "account_offer":
+            self._account_offer = on
+        elif key == "account_switch_back":
+            self._account_switch_back = on
+        elif key == "review_account_fallback":
+            self._review_account_fallback = on
+            self._apply_review_fallback()
+        else:
+            return
+        self._store_audit(f"ACCOUNT-OPTION {key}={'on' if on else 'off'}")
+        self._schedule_save()
+
+    def _apply_review_fallback(self) -> None:
+        """Write the logins a reviewer may be retried on into every laned
+        agent's reviewers file, or take them out (app/reviewers.py)."""
+        self.manager.review_accounts = (
+            account_fallback.reviewer_accounts()
+            if self._review_account_fallback else {})
+        if self.manager.reviewers_dir:
+            self.manager.reapply_reviewers()
 
     def open_shortcuts_help(self) -> None:
         self.top_bar.options_panel.hide()
@@ -11753,6 +12198,9 @@ class MainWindow(QMainWindow):
             "sleep_at_startup": self._sleep_at_startup,
             "auto_continue": self._auto_continue,
             "startup_recovery": self._startup_recovery,
+            "account_offer": self._account_offer,
+            "account_switch_back": self._account_switch_back,
+            "review_account_fallback": self._review_account_fallback,
             "terminal_scrollback": self._terminal_scrollback,
             "window": {"w": w, "h": h, "maximized": maximized},
             # which workspaces have their inline file tree open (per-folder

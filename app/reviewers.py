@@ -296,18 +296,72 @@ def programs_env(programs: dict) -> str:
                        and v})
 
 
+# Retrying on another login. A reviewer that ran out of usage is run again
+# on the provider's other logins before the limit note is left, when the
+# user turned on Retry reviews on another account (app/account_fallback.py).
+# AI Hive lists them in the file (`accounts`: each login's folder variable,
+# nothing else, never a token); the runner tries them in order, skipping
+# the login it already ran on. A Codex login whose own catalog
+# (models_cache.json) lacks the reviewer's model runs the first model it
+# lists, the strongest, at the same effort, and the output says which
+# login and model reviewed. The one variable a login may set
+# (accounts.HOME_VAR):
+ACCOUNT_VARS = {"openai": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR"}
+
+
+def clean_accounts(value) -> dict:
+    """The `accounts` of a reviewers file, checked: {provider: [{"id",
+    "label", "env", "unset"}]} where env sets and unset removes only that
+    provider's folder variable, to an absolute path. Anything else is
+    dropped: the file only ever moves a reviewer to another login."""
+    out = {}
+    if not isinstance(value, dict):
+        return out
+    for provider, rows in value.items():
+        var = ACCOUNT_VARS.get(provider)
+        if var is None or not isinstance(rows, list):
+            continue
+        kept = []
+        for row in rows[:8]:
+            if not isinstance(row, dict):
+                continue
+            env, unset = row.get("env") or {}, row.get("unset") or []
+            name = row.get("label")
+            if (not isinstance(env, dict) or not isinstance(unset, list)
+                    or not isinstance(name, str)
+                    or not all(isinstance(u, str) for u in unset)):
+                continue
+            if set(env) - {var} or set(unset) - {var} or (
+                    bool(env) == bool(unset)):
+                continue
+            home = env.get(var, "")
+            if env and (not isinstance(home, str) or not os.path.isabs(home)):
+                continue
+            kept.append({"id": str(row.get("id") or "")[:80],
+                         "label": name[:60] or "account",
+                         "env": dict(env), "unset": list(unset)})
+        if len(kept) > 1:
+            out[provider] = kept
+    return out
+
+
 def write_file(path: str, reviewers, role: str = "lane",
-               programs: dict | None = None) -> bool:
+               programs: dict | None = None,
+               accounts: dict | None = None) -> bool:
     """Write an agent's reviewers for the runner, with the CLI paths AI
     Hive resolves now (a CLI installed after the agent started is found
-    at its next review). Rewritten only when it changed. False when it
-    could not be written."""
+    at its next review) and, when the user turned on Retry reviews on
+    another account, the logins to retry on. Rewritten only when it
+    changed. False when it could not be written."""
     if not path:
         return False
     rs = resolve(reviewers)
     data = {"version": FILE_VERSION, "role": role,
             "reviewers": [{**r, "label": label(r)} for r in rs],
             "programs": json.loads(programs_env(programs or {}))}
+    fallback = clean_accounts(accounts or {})
+    if fallback:
+        data["accounts"] = fallback
     text = json.dumps(data, indent=1)
     try:
         try:
@@ -344,7 +398,8 @@ def read_file(path: str) -> tuple:
         return [], {}, f"{path} lists no reviewer"
     rs = clean(data.get("reviewers"))
     programs = data.get("programs")
-    labels = {"programs": programs if isinstance(programs, dict) else {}}
+    labels = {"programs": programs if isinstance(programs, dict) else {},
+              "accounts": clean_accounts(data.get("accounts"))}
     for item in data.get("reviewers") or []:
         if isinstance(item, dict) and isinstance(item.get("label"), str):
             key = (item.get("provider"), item.get("model"), item.get("effort"))
@@ -672,25 +727,132 @@ def _child_env() -> dict:
                 ("CLAUDECODE", "CLAUDE_CODE", "CLAUDE_EFFORT"))}
 
 
+# Set when the run is interrupted: account retries start nothing more
+_STOPPED = threading.Event()
+
+
 def _run_one(r: dict, base: str, program: str, out: dict,
-             procs: list) -> None:
+             procs: list, env: dict | None = None) -> None:
     """Run one reviewer to completion; its output and exit code go in
     `out`, its process in `procs` (so an interrupted run can end it).
     Output goes to a temp file, not a pipe, so a chatty reviewer can't
-    block on a full pipe while the others run."""
+    block on a full pipe while the others run. `env`: another login's
+    environment (`_account_env`), else the runner's own."""
     try:
         with tempfile.TemporaryFile() as buf:
             proc = subprocess.Popen(
                 argv(r, base, program), stdin=subprocess.DEVNULL,
-                stdout=buf, stderr=subprocess.STDOUT, env=_child_env(),
+                stdout=buf, stderr=subprocess.STDOUT,
+                env=env if env is not None else _child_env(),
                 creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0)
             procs.append(proc)
+            if _STOPPED.is_set():
+                # Ctrl+C came after this one's Popen but its snapshot of
+                # `procs` may have been taken first: end it here
+                _kill_tree(proc)
             out["code"] = proc.wait()
             buf.seek(0)
             out["text"] = buf.read().decode("utf-8", errors="replace")
     except OSError as e:
         out["code"] = -1
         out["text"] = f"Could not start {program}: {e}"
+
+
+def _norm(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path)) if path else ""
+
+
+def _is_current(row: dict, var: str) -> bool:
+    """Whether `row` is the login this runner's reviewers already use."""
+    own = os.environ.get(var, "").strip()
+    if row["unset"]:
+        return not own
+    return bool(own) and _norm(row["env"][var]) == _norm(own)
+
+
+def _account_env(row: dict, var: str) -> dict:
+    env = _child_env()
+    for k in list(env):
+        if k.upper() == var:
+            del env[k]
+    env.update(row["env"])
+    return env
+
+
+def _codex_catalog(home: str) -> list:
+    """The model ids a Codex login's own catalog lists, strongest first
+    (providers.codex_available_models, which this script can't import).
+    [] when it has none, and then any model is worth a try."""
+    try:
+        with open(os.path.join(home, "models_cache.json"),
+                  encoding="utf-8") as f:
+            models = json.load(f).get("models")
+    except (OSError, ValueError, AttributeError):
+        return []
+    found = []
+    for m in models if isinstance(models, list) else ():
+        if (isinstance(m, dict) and m.get("visibility") == "list"
+                and isinstance(m.get("slug"), str)
+                and _TOKEN.fullmatch(m["slug"])):
+            prio = m.get("priority")
+            found.append((prio if type(prio) is int else 10 ** 9, m["slug"]))
+    return [slug for _p, slug in sorted(found, key=lambda x: x[0])]
+
+
+def _fallback_reviewer(r: dict, row: dict) -> dict:
+    """The reviewer to run on another login: the same, or for a Codex login
+    whose catalog lacks the model, its strongest at the same effort."""
+    if r["provider"] != "openai":
+        return dict(r)
+    home = (row["env"].get("CODEX_HOME")
+            or os.path.join(os.path.expanduser("~"), ".codex"))
+    catalog = _codex_catalog(home)
+    if not catalog or r["model"] in catalog:
+        return dict(r)
+    return {**r, "model": catalog[0]}
+
+
+def _retry_on_accounts(r: dict, base: str, program: str, out: dict,
+                       procs: list, rows: list) -> None:
+    """After `r` ran out of usage: run it on each other login in turn until
+    one finishes. A login that fails (out of usage too, or not signed in)
+    is noted and the next is tried. With none finishing, `out` keeps the
+    first login's own output, so the limit note waits for that login's
+    reset (the retry tries every login again then)."""
+    var = ACCOUNT_VARS[r["provider"]]
+    notes = []
+    for row in rows:
+        if _STOPPED.is_set():
+            return
+        if _is_current(row, var):
+            continue
+        r2 = _fallback_reviewer(r, row)
+        got = {"code": None, "text": ""}
+        _run_one(r2, base, program, got, procs, env=_account_env(row, var))
+        where = (f"on the account {row['label']}"
+                 + ("" if r2["model"] == r["model"]
+                    else f" with {model_label(r2['provider'], r2['model'])}"
+                    f" ({r2['effort']}), the strongest model it offers"))
+        if got["code"] != 0:
+            why = ("out of usage too" if hit_limit(got["text"])
+                   else f"failed (exit {got['code']})")
+            notes.append(f"[{REVIEW_COMMAND}: {where}: {why}]")
+            continue
+        out["code"], out["retried"] = got["code"], where
+        out["text"] = "\n".join(
+            notes + [f"[{REVIEW_COMMAND}: this reviewer ran out of usage, "
+                     f"so it ran again {where}]", got["text"]])
+        return
+    if notes:
+        out["text"] += "\n" + "\n".join(notes)
+
+
+def _wait(threads: list) -> None:
+    """Join `threads`; short joins, since a plain join() can't be
+    interrupted on Windows (KeyboardInterrupt reaches the caller)."""
+    while any(t.is_alive() for t in threads):
+        for t in threads:
+            t.join(0.5)
 
 
 def main(args=None) -> int:
@@ -723,6 +885,7 @@ def main(args=None) -> int:
         return 1
     # the file's paths are the newest; the launch's fill any gap
     programs = {**_env_programs(), **labels.pop("programs", {})}
+    fallback = labels.pop("accounts", {})
     # this run answers whatever an earlier one left: no nudge while it runs
     limit_path = limit_state_path(path)
     chain = _limit_chain(limit_path) + 1
@@ -762,11 +925,26 @@ def main(args=None) -> int:
             threads.append(t)
         results.append((r, out))
     try:
-        # short joins: a plain join() can't be interrupted on Windows
-        while any(t.is_alive() for t in threads):
-            for t in threads:
-                t.join(0.5)
+        _wait(threads)
+        # a reviewer out of usage tries the other logins, when allowed
+        retries = []
+        for r, out in results:
+            rows = fallback.get(r["provider"])
+            if (rows and out["code"] not in (0, None)
+                    and hit_limit(out["text"])):
+                print(f"{REVIEW_COMMAND}: {name(r)} ran out of usage; "
+                      f"trying it on your other "
+                      f"{PROVIDER_LABELS[r['provider']]} accounts.",
+                      flush=True)
+                t = threading.Thread(
+                    target=_retry_on_accounts,
+                    args=(r, base, _program(r["provider"], programs), out,
+                          procs, rows), daemon=True)
+                t.start()
+                retries.append(t)
+        _wait(retries)
     except KeyboardInterrupt:
+        _STOPPED.set()      # before the snapshot: a retry starts no more
         for proc in list(procs):
             _kill_tree(proc)
         print(f"\n{REVIEW_COMMAND}: interrupted; every reviewer was "
