@@ -5955,8 +5955,14 @@ class MainWindow(QMainWindow):
                              f"not go in, so its text is left in the input "
                              f"box. {LEFT_TEXT_HELP}]")
 
+        queued = time.time()
+
         def send():
             if self._closing or not agent.is_running():
+                self._resume_pending.discard(agent.id)
+                return
+            if agent.last_submit_at() > queued:
+                # the user carried on by hand meanwhile
                 self._resume_pending.discard(agent.id)
                 return
             card = self._card_for_agent(agent.id)
@@ -10232,7 +10238,9 @@ class MainWindow(QMainWindow):
                 now + account_fallback.SWITCH_BACK_RETRY_S,
                 until + account_fallback.SWITCH_BACK_GRACE_S)
             return
-        idle = getattr(usage, "error", "") == "expired"
+        # an idle login reads "expired" (Claude) or a 401 (Codex) until a
+        # CLI uses it again
+        idle = getattr(usage, "error", "") in ("expired", "http 401")
         if room is None and not (idle and rec.get("reset_at")
                                  and rec.get("exact", True)):
             return      # no reading: moving on a guess could land it on a
@@ -10257,7 +10265,9 @@ class MainWindow(QMainWindow):
         spec = agent.spec
         blocked, running = agent.is_limit_blocked(), agent.is_running()
         if (agent.submit_in_flight() or agent.id in self._resume_pending
-                or time.time() - agent.last_submit_at() < SWITCH_BACK_QUIET_S):
+                or time.time() - agent.last_submit_at() < SWITCH_BACK_QUIET_S
+                or (agent.turn_pending()
+                    and agent.last_submit_at() > agent.limit_cut_off_at())):
             # a line just went in (the reset pass's continue, say) and its
             # turn may not show as busy yet
             return "a message just went in"

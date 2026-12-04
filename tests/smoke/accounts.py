@@ -1017,6 +1017,17 @@ def test_codex_usage_limit_latch():
                                        "again at 5:47 PM."))
     b._on_pty_output("pty", "\u25a0 You\u2019ve hit your us")
     b._on_pty_output("pty", "age limit. Try again at 5:47")
+    c = TerminalAgent(build_spec(AgentKind.OPENAI, "Cx3", cwd=SCRATCH_CWD,
+                                 pty=True))
+    c.worker = a.worker
+    c._prompt_ready = True
+    c._session_started = _time.time() - 5
+    c._last_submit_ts = _time.time()
+    c._screen_tail = ("■ You’ve hit your usage limit. Try again "
+                      "at 5:47 PM.\n")
+    c._scrape_limit(settled=True)
+    check("codex-limit: an old message in view that did not arrive after the "
+          "submit is not latched", not c.is_limit_blocked())
     check("codex-limit: a message still arriving is not latched yet",
           not b.is_limit_blocked())
     b._on_pty_output("pty", "\n  PM.\n")

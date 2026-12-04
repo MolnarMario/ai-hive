@@ -3581,6 +3581,13 @@ class TerminalAgent(QObject):
             # a message that arrived after the last submit is a cut-off of
             # that turn, whatever its words: past the echo guard below
             menu = True
+        elif banner and self.spec.provider == "openai":
+            # Codex answers a turn with a new error cell, which counts as an
+            # arrival; one in view without that is a redraw of an old one
+            self._limit_last_banner = banner
+            self._note_limit_skip("a Codex usage message that did not "
+                                  "arrive after the last submit", banner)
+            return
         if banner and self.spec.provider == "gemini" and self._in_launch_replay():
             ok, resets_at = self._replay_cut_off(banner)
             if not ok:
