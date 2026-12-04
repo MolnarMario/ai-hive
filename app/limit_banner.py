@@ -680,9 +680,11 @@ def gemini_reset_at(text: str, now: float | None = None) -> float | None:
 # old account's cut-off.
 
 # "You've hit your usage limit" at the start of the (gutter-stripped,
-# despaced) line, either apostrophe. "■" is the error cell's glyph.
-CODEX_LIMIT_RE = re.compile(r"you['’]vehityourusagelimit")
-_CODEX_GUTTER = _GUTTER + "■▪"
+# despaced) line, either apostrophe. The error cell's "■" must lead it:
+# Codex draws its replies behind "•", and a reply quoting those words
+# (an agent working on this very feature) is not a cut-off.
+CODEX_LIMIT_RE = re.compile(r"■you['’]vehityourusagelimit")
+_CODEX_PHRASE_RE = re.compile(r"you['’]vehityourusagelimit")
 # a wide card prints the whole message, URLs included, on one row
 _CODEX_BANNER_MAX_CHARS = 400
 # rows to look past the matched one for the clock; the message wraps over
@@ -723,18 +725,18 @@ def codex_banner_line(text: str) -> str:
     or "" when `text` holds none. The LAST one wins, as in `banner_line`."""
     if not text:
         return ""
-    lines = [ln.lstrip(_CODEX_GUTTER).strip() for ln in text.splitlines()]
+    lines = [ln.strip() for ln in text.splitlines()]
     found = ""
     for i, line in enumerate(lines):
         if (len(line) > _CODEX_BANNER_MAX_CHARS
                 or not CODEX_LIMIT_RE.match(_despace(line))):
             continue
-        parts = [line]
+        parts = [line.lstrip("■ ").strip()]
         for cont in lines[i + 1:i + 1 + _CODEX_DETAIL_LINES]:
             if _codex_has_end(" ".join(parts)):
                 break
             if (not cont or cont.startswith(_CODEX_PROMPT)
-                    or CODEX_LIMIT_RE.match(_despace(cont))):
+                    or _CODEX_PHRASE_RE.match(_despace(cont.lstrip("■▪•")))):
                 break
             parts.append(cont)
         found = " ".join(parts)

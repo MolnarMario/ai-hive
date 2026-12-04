@@ -939,6 +939,9 @@ def test_codex_usage_limit_latch():
           lb.codex_banner_line("\u25a0 You've hit your usage limit. Try "
                                "again later.").endswith("later.")
           and lb.codex_reset_at("Try again later.", 1.7e9) is None)
+    check("codex-limit: a reply quoting the words is not a cut-off",
+          lb.codex_banner_line("• You've hit your usage limit. Try "
+                               "again at 5:47 PM.") == "")
     check("codex-limit: Codex is a limit provider now",
           "openai" in lb.LIMIT_PROVIDERS)
     wrapped = lb.codex_banner_line("\u25a0 You\u2019ve hit your usage limit. "
@@ -1096,7 +1099,7 @@ def test_account_fallback_offer_and_switch_back():
         uid = agent.spec.uid
         check("fallback: an unreadable login is asked again, not given up",
               wait_for(lambda: uid not in win._account_offers)
-              and win._account_offer_tries.get(uid) == 1
+              and win._account_offer_tries.get(uid, (0, 0))[1] == 1
               and uid not in win._account_offer_seen)
         readings[acc.id] = _codex_usage(20, 30)
         agent._limit_blocked = True
@@ -1217,6 +1220,13 @@ def test_account_fallback_offer_and_switch_back():
         win._switch_agent_account(ws.id, agent, acc.id)
         check("fallback: a move by hand drops the plan to move back",
               agent.spec.switch_back == {})
+        from app import codex_usage
+        agent.spec.switch_back = dict(rec, reset_at=time.time() - 600)
+        readings[""] = codex_usage.CodexUsage(error="expired")
+        win._switch_back_next.pop(uid, None)
+        win._check_switch_backs(time.time())
+        check("fallback: an idle original login moves back on its clock",
+              wait_for(lambda: agent.spec.account == ""))
     finally:
         mw.ACCOUNT_CONTINUE_POLL_MS = saved_poll
         for path in made:

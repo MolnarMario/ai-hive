@@ -5959,6 +5959,14 @@ class MainWindow(QMainWindow):
             if self._closing or not agent.is_running():
                 self._resume_pending.discard(agent.id)
                 return
+            card = self._card_for_agent(agent.id)
+            if card is not None and card.has_draft():
+                # the user is typing in it: ours would join theirs and send
+                # both. Not an attempt; the next tick looks again.
+                self._resume_pending.discard(agent.id)
+                self._limit_audit(f"NUDGE-SKIP agent={agent.spec.name} "
+                                  f"(the user is typing)")
+                return
             if not agent.nudge(AUTO_CONTINUE_TEXT, entered):
                 # not an attempt: note_limit_attempt only counts a nudge
                 # that went in
@@ -9933,10 +9941,11 @@ class MainWindow(QMainWindow):
         agent.release_start(run=True)
         if uid in self._account_continue:
             self._account_continue.discard(uid)
-            since = time.time()
+            since, launch = time.time(), agent.launched_at()
             QTimer.singleShot(
                 ACCOUNT_CONTINUE_POLL_MS * 3,
-                lambda a=agent, t=since: self._carry_on_after_switch(a, t))
+                lambda a=agent, t=since, l=launch:
+                self._carry_on_after_switch(a, t, ACCOUNT_CONTINUE_TRIES, l))
 
     # ------------------------------------------------- account fallback ---
 
@@ -9994,10 +10003,11 @@ class MainWindow(QMainWindow):
             unread = not readings or any(
                 account_fallback.has_room(agent.spec.provider, u) is None
                 for u in readings.values())
-            tries = self._account_offer_tries.get(uid, 0) + 1
+            was = self._account_offer_tries.get(uid)
+            tries = (was[1] if was and was[0] == key else 0) + 1
             if unread and tries < ACCOUNT_OFFER_TRIES:
                 # a login that could not be read may have room: ask again
-                self._account_offer_tries[uid] = tries
+                self._account_offer_tries[uid] = (key, tries)
                 self._account_offer_seen.pop(uid, None)
                 QTimer.singleShot(
                     ACCOUNT_OFFER_RETRY_MS,
@@ -10212,9 +10222,12 @@ class MainWindow(QMainWindow):
                 now + account_fallback.SWITCH_BACK_RETRY_S,
                 until + account_fallback.SWITCH_BACK_GRACE_S)
             return
-        if room is None:
+        idle = getattr(usage, "error", "") == "expired"
+        if room is None and not (idle and rec.get("reset_at")):
             return      # no reading: moving on a guess could land it on a
             #             login still spent. The next look decides.
+        # An idle login reads "expired" until a CLI uses it again, which
+        # only the move back does: past its stated reset, go by the clock.
         model = rec.get("model") or (providers.user_default_model()
                                      if provider == "claude" else "")
         if model and any(f in model.lower() for f in
