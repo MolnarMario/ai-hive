@@ -1311,7 +1311,7 @@ QTableWidget#AccountsTable {{
 QTableWidget#AccountsTable::item {{ padding: 0px 8px; border: none; }}
 QTableWidget#AccountsTable::item:selected {{ background: {p.BG_ACTIVE}; }}
 QTableWidget#AccountsTable QHeaderView::section {{
-    background: {p.BG_PANEL}; color: {p.TEXT_FAINT}; border: none;
+    background: {p.BG_PANEL}; color: {p.TEXT_DIM}; border: none;
     border-bottom: 1px solid {p.BORDER_SOFT}; padding: 4px 8px;
     font-size: 11px; font-weight: 600;
 }}

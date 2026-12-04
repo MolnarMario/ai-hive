@@ -833,13 +833,14 @@ def test_accounts_dialog():
               not dlg.sections["claude"].actions.isHidden()
               and not b["login"].isHidden() and not b["rename"].isHidden()
               and not b["forget"].isHidden()
-              and "Work" in dlg.sections["claude"].target.text())
+              and "Work" in dlg.sections["claude"].target.full_text())
         dlg.select("claude", "")
         check("dashboard: the main login hides rename, forget and sign in",
               b["rename"].isHidden() and b["forget"].isHidden()
               and b["login"].isHidden() and not b["move"].isHidden())
         dlg.select("claude", acc.id)
-        long_name = "Production coding account for engineering (Shared)"
+        # long enough to need shortening in any font
+        long_name = " ".join(["Production coding account (Shared)"] * 4)
         dlg.registry.rename("claude", acc.id, long_name)
         dlg._fill_tables()
         target = dlg.sections["claude"].target
@@ -857,9 +858,16 @@ def test_accounts_dialog():
         dlg._fill_tables()
         check("dashboard: an account name is shown as plain text",
               target.textFormat() == Qt.TextFormat.PlainText
-              and "<b>Work</b>" in target.full_text())
+              and "<b>Work</b>" in target.full_text()
+              and "&lt;b&gt;Work" in target.toolTip()
+              and "&lt;b&gt;Work" in t.item(1, 0).toolTip())
+        dlg.registry.rename("claude", acc.id, "Work")
+        dlg._fill_tables()
+        app.processEvents()
+        check("dashboard: a short name is not shortened when there is room",
+              target.text() == target.full_text())
         check("dashboard: the signed-in email shows in full on hover",
-              t.item(0, 1).toolTip() == "me@example.com")
+              "me@example.com" in t.item(0, 1).toolTip())
 
         dlg._pick_agents = lambda a, rows: [(w, ag) for w, ag, _n in rows
                                             if not ag.is_busy()]

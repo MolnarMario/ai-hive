@@ -46,6 +46,7 @@ No em dash in any string below: this is all read by the user.
 
 from __future__ import annotations
 
+import html
 import re
 
 from PySide6.QtCore import QEvent, QTimer, Qt
@@ -100,6 +101,13 @@ def provider_name(key: str) -> str:
     return prov.display if prov is not None else key
 
 
+def plain_tip(text: str) -> str:
+    """A tooltip that shows `text` literally: Qt renders a tooltip that
+    looks like markup as rich text, so a name like <b>x</b> came out bold."""
+    return ("<qt>" + html.escape(text).replace("\n", "<br>") + "</qt>"
+            if text else "")
+
+
 def usage_peak(text: str):
     """The highest percent in a usage text ('5h 87%, 7d 16%' -> 87.0), or
     None when it names none."""
@@ -118,14 +126,15 @@ class _ElidedLabel(QLabel):
         super().__init__(parent)
         self._full = ""
         self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored,
+        # Preferred: the whole text when the row has room, shrinking
+        # toward minimumSizeHint only when the buttons need the space
+        self.setSizePolicy(QSizePolicy.Policy.Preferred,
                            QSizePolicy.Policy.Preferred)
 
     def set_full_text(self, text: str) -> None:
         self._full = text
-        self.setToolTip(text)
-        self.setMinimumWidth(min(self.fontMetrics().horizontalAdvance(text),
-                                 60))
+        self.setToolTip(plain_tip(text))
+        self.updateGeometry()
         self._elide()
 
     def full_text(self) -> str:
@@ -134,6 +143,12 @@ class _ElidedLabel(QLabel):
     def sizeHint(self):
         hint = super().sizeHint()
         hint.setWidth(self.fontMetrics().horizontalAdvance(self._full) + 8)
+        return hint
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        hint.setWidth(min(self.fontMetrics().horizontalAdvance(self._full),
+                          60))
         return hint
 
     def resizeEvent(self, event):
@@ -185,6 +200,14 @@ class AccountsDialog(QDialog):
         self.setWindowTitle("Accounts and integrations")
         self.setMinimumSize(760, 520)
         self.resize(840, 820)
+        screen = ((parent.screen() if parent is not None else None)
+                  or self.screen())
+        if screen is not None:
+            # leave room for the frame: Qt moves a dialog onto the screen
+            # but never shrinks it, so Close could open below a 768p one
+            room = screen.availableGeometry()
+            self.resize(min(self.width(), room.width() - 40),
+                        min(self.height(), room.height() - 80))
         self._agents = agents
         self._switch = switch
         self._login = login
@@ -354,7 +377,7 @@ class AccountsDialog(QDialog):
         row.setSpacing(6)
         sec.target = _ElidedLabel(sec.actions)
         sec.target.setObjectName("AccountsTarget")
-        row.addWidget(sec.target, 1)
+        row.addWidget(sec.target)
         specs = (
             ("login", "Sign in", "Open this account's sign-in in a console "
              "window. Only for an account that is not signed in: signing in "
@@ -411,13 +434,14 @@ class AccountsDialog(QDialog):
                 for c, text in enumerate(cells):
                     item = QTableWidgetItem(text)
                     if c == 0:
-                        item.setToolTip(f"{acc.label}\nFolder: {acc.home}"
-                                        if acc.home else acc.label)
+                        item.setToolTip(plain_tip(
+                            f"{acc.label}\nFolder: {acc.home}"
+                            if acc.home else acc.label))
                     elif c == 1 and text != CHECKING:
                         # the full login (it may be elided) and any note
                         note = st.note if st is not None else ""
-                        item.setToolTip("\n".join(
-                            t for t in dict.fromkeys((text, note)) if t))
+                        item.setToolTip(plain_tip("\n".join(
+                            t for t in dict.fromkeys((text, note)) if t)))
                     self._style_cell(item, c, text, st)
                     table.setItem(r, c, item)
             table.resizeColumnToContents(0)
