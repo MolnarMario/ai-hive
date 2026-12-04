@@ -151,6 +151,11 @@ class OptionLabel(QWidget):
     def setText(self, text: str) -> None:
         self.text_label.setText(text)
 
+    def setToolTip(self, tip: str) -> None:
+        # on the caption too, where a screen reader reads it with the text
+        super().setToolTip(tip)
+        self.text_label.setToolTip(tip)
+
 
 COLUMN_MIN_W = 280
 COLUMN_GAP = 12
