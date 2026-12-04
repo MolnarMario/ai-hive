@@ -705,11 +705,17 @@ _UNIT_S = {"day": 86400, "d": 86400, "hour": 3600, "hr": 3600, "h": 3600,
            "minute": 60, "min": 60, "m": 60, "second": 1, "sec": 1, "s": 1}
 
 
+# The message ends its sentence after the clock ("... try again at 5:47
+# AM."), so the join stops only at that full stop: a row that wraps between
+# "5:47" and "AM" would otherwise read as 05:47.
+_CODEX_END_RE = re.compile(r"try\s*again\s*(?:(?:at|in).*\d.*\.\s*$|later)",
+                           re.I)
+
+
 def _codex_has_end(text: str) -> bool:
     """Whether the joined message already reaches its reset (or says it
     has none)."""
-    return bool(_TRY_AT_RE.search(text) or _TRY_IN_RE.search(text)
-                or re.search(r"try\s*again\s*later", text, re.I))
+    return bool(_CODEX_END_RE.search(text))
 
 
 def codex_banner_line(text: str) -> str:

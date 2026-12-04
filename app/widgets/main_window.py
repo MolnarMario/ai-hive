@@ -10012,9 +10012,24 @@ class MainWindow(QMainWindow):
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         uid = spec.uid
         self._account_offers[uid] = dlg
-        dlg.finished.connect(
-            lambda _r, u=uid, d=dlg: self._account_offers.pop(u, None)
-            if self._account_offers.get(u) is d else None)
+        def ended(blocked, d=dlg):
+            # the cut-off is over (it carried on, or the limit reset): the
+            # offer is stale, and moving a working agent would be wrong
+            if not blocked:
+                try:
+                    d.reject()
+                except RuntimeError:
+                    pass
+        agent.limit_blocked_changed.connect(ended)
+
+        def closed(_r, u=uid, d=dlg, a=agent):
+            try:
+                a.limit_blocked_changed.disconnect(ended)
+            except (RuntimeError, TypeError):
+                pass
+            if self._account_offers.get(u) is d:
+                self._account_offers.pop(u, None)
+        dlg.finished.connect(closed)
         self._store_audit(
             f"ACCOUNT-OFFER agent={spec.name!r} provider={spec.provider} "
             f"to={','.join(c.account.label for c in cands)}")
@@ -10032,6 +10047,9 @@ class MainWindow(QMainWindow):
         spec = agent.spec
         if account_id == spec.account:
             return "The agent already runs on that account."
+        if not agent.is_limit_blocked():
+            return ("This agent is no longer stopped by its usage limit, so "
+                    "it stays where it is.")
         old = (spec.account, spec.model, spec.effort)
         reset_at = agent.limit_resets_at()
         blocked = agent.is_limit_blocked()
@@ -10071,6 +10089,13 @@ class MainWindow(QMainWindow):
         once its prompt is live and quiet. Gives up (and says so on the
         card) if it never gets there."""
         if self._closing or getattr(agent, "_disposing", False):
+            return
+        card = self._card_for_agent(agent.id)
+        if card is not None and card.has_draft():
+            # the user is typing: their prompt is theirs to send, and
+            # appending ours would submit both as one
+            self._store_audit(f"ACCOUNT-CONTINUE-SKIP agent="
+                              f"{agent.spec.name!r} (the user is typing)")
             return
         if agent.is_running() and agent.prompt_ready() and not agent.is_busy():
             if agent.nudge(ACCOUNT_CONTINUE_TEXT):
@@ -10141,8 +10166,14 @@ class MainWindow(QMainWindow):
                 now + account_fallback.SWITCH_BACK_RETRY_S,
                 until + account_fallback.SWITCH_BACK_GRACE_S)
             return
-        if room is None and not rec.get("reset_at"):
-            return      # no reading and no clock: the next look decides
+        if room is None:
+            return      # no reading: moving on a guess could land it on a
+            #             login still spent. The next look decides.
+        model = rec.get("model") or (providers.user_default_model()
+                                     if provider == "claude" else "")
+        if model and any(f in model.lower() for f in
+                         account_fallback.unavailable_models(provider, usage)):
+            return      # that login has room, but not for its old model
         why = self._switch_back(ws_id, agent, rec)
         if why:
             # busy or asking something: look again in a minute

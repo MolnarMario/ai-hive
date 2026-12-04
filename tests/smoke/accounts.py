@@ -941,6 +941,13 @@ def test_codex_usage_limit_latch():
           and lb.codex_reset_at("Try again later.", 1.7e9) is None)
     check("codex-limit: Codex is a limit provider now",
           "openai" in lb.LIMIT_PROVIDERS)
+    wrapped = lb.codex_banner_line("\u25a0 You\u2019ve hit your usage limit. "
+                                   "Try again at 5:47\n  PM.\n")
+    check("codex-limit: a clock wrapped before its PM keeps the PM",
+          wrapped.endswith("5:47 PM.")
+          and _time.localtime(lb.codex_reset_at(
+              wrapped, _time.mktime((2026, 12, 3, 14, 0, 0, 0, 0, -1))))
+          .tm_hour == 17, wrapped)
 
     spec = build_spec(AgentKind.OPENAI, "Cx", cwd=SCRATCH_CWD, pty=True)
     a = TerminalAgent(spec)
@@ -973,6 +980,14 @@ def test_codex_usage_limit_latch():
     a.write("continue\r")
     check("codex-limit: the user carrying on by hand drops the latch",
           not a.is_limit_blocked())
+    a._on_pty_output("pty", _codex_message("10:00 PM"))
+    check("codex-limit: the same words answering that submit are a new "
+          "cut-off", a.is_limit_blocked())
+    a.note_limit_attempt()
+    a._last_submit_ts = _time.time()
+    a._on_pty_output("pty", _codex_message("10:00 PM"))
+    check("codex-limit: a nudge answered by the same words is still blocked",
+          a.recheck_limit() is True)
 
 
 def test_account_fallback_offer_and_switch_back():
@@ -1083,8 +1098,37 @@ def test_account_fallback_offer_and_switch_back():
               again.switch_back == rec and again.account == acc.id)
         check("fallback: the same cut-off is not offered twice",
               not win._offer_account_switch(ws.id, agent.id))
+        card = win._card_for_agent(agent.id)
+        if card is not None:
+            real_draft = card.has_draft
+            card.has_draft = lambda: True
+            nudges.clear()
+            win._carry_on_after_switch(agent)
+            check("fallback: the carry-on line never joins the user's draft",
+                  nudges == [])
+            card.has_draft = real_draft
+
+        # an offer whose cut-off ended meanwhile is stale
+        agent._limit_blocked = True
+        win._account_offer_seen.clear()
+        readings[""] = _codex_usage(10, 10)
+        win._offer_account_switch(ws.id, agent.id)
+        check("fallback: a second cut-off gets its own offer",
+              wait_for(lambda: isinstance(win._account_offers.get(uid),
+                                          AccountSwitchDialog)))
+        stale = win._account_offers.get(uid)
+        agent._limit_blocked = False
+        check("fallback: Switch is refused once the agent carried on",
+              win._fallback_switch(ws.id, agent, "", "", False) != ""
+              and agent.spec.account == acc.id)
+        agent._limit_blocked = True
+        agent.clear_limit_block()
+        check("fallback: the offer closes when the cut-off ends",
+              wait_for(lambda: uid not in win._account_offers)
+              and (stale is None or not stale.isVisible()))
 
         # switch back: off by default, then on with the main login spent
+        readings[""] = _codex_usage(100, 50)
         agent._limit_blocked = False
         agent.spec.switch_back = dict(rec, reset_at=time.time() - 600)
         win._check_switch_backs(time.time())
@@ -1096,6 +1140,12 @@ def test_account_fallback_offer_and_switch_back():
               wait_for(lambda: not win._switch_back_jobs)
               and agent.spec.account == acc.id
               and win._switch_back_next.get(uid, 0) > time.time())
+        readings[""] = None
+        win._switch_back_next.pop(uid, None)
+        win._check_switch_backs(time.time())
+        check("fallback: no reading, no move back",
+              wait_for(lambda: not win._switch_back_jobs)
+              and agent.spec.account == acc.id)
         readings[""] = _codex_usage(3, 50)
         win._switch_back_next.pop(uid, None)
         agent.is_busy = lambda: True
@@ -1147,14 +1197,16 @@ def test_review_retries_on_another_account():
                                  "model": "gpt-6.2-sol", "effort": "high"}],
                          accounts=rows)
     runs = []
+    answers = {}
 
     def fake_run(r, base, program, out, procs, env=None):
-        runs.append((r["model"], (env or {}).get("CODEX_HOME", "")))
+        home = (env or {}).get("CODEX_HOME", "")
+        runs.append((r["model"], home))
         if env is None:
             out["code"], out["text"] = 1, ("ERROR: You've hit your usage "
                                            "limit. Try again at 3:42 PM.")
         else:
-            out["code"], out["text"] = 0, "NO FINDINGS"
+            out["code"], out["text"] = answers.get(home, (0, "NO FINDINGS"))
 
     saved = (reviewers._run_one, reviewers._program,
              os.environ.get(reviewers.REVIEWERS_ENV),
@@ -1177,6 +1229,30 @@ def test_review_retries_on_another_account():
               text[-400:])
         check("review retry: no limit note is left",
               not os.path.exists(reviewers.limit_state_path(path)))
+        broken = tmp / "broken"
+        rows["openai"].insert(1, {"id": "b", "label": "Broken",
+                                  "env": {"CODEX_HOME": str(broken)},
+                                  "unset": []})
+        reviewers.write_file(path, [{"provider": "openai",
+                                     "model": "gpt-6.2-sol",
+                                     "effort": "high"}], accounts=rows)
+        answers[str(broken)] = (1, "Error: not logged in")
+        runs.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = reviewers.main(["--base", "origin/main"])
+        check("review retry: a login that fails otherwise is passed over",
+              code == 0 and [h for _m, h in runs]
+              == ["", str(broken), str(work)], runs)
+        answers[str(work)] = (1, "ERROR: You've hit your usage limit. "
+                                 "Try again at Dec 9th, 2026 9:00 AM.")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = reviewers.main(["--base", "origin/main"])
+        note = json.loads(Path(reviewers.limit_state_path(path)).read_text(
+            encoding="utf-8"))
+        check("review retry: with none finishing, the note waits for the "
+              "first login's own reset",
+              code == 1 and "3:42 PM" in note["reviewers"][0]["text"]
+              and "Dec 9th" not in note["reviewers"][0]["text"], note)
         _clear_registry()
         check("review retry: one login is nothing to retry on",
               account_fallback.reviewer_accounts() == {})

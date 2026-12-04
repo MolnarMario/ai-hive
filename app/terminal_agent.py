@@ -435,7 +435,8 @@ class _PendingSubmit:
 from .limit_banner import (LIMIT_MENU_RE, LIMIT_PROVIDERS,  # noqa: F401
                            banner_clock_key, banner_clock_text, banner_due_now,
                            banner_line, banner_reset_at, banner_window,
-                           codex_banner_line, codex_reset_at,
+                           CODEX_LIMIT_RE, codex_banner_line,
+                           codex_reset_at,
                            gemini_banner_line, gemini_reset_at,
                            is_limit_screen, parse_reset_clock,
                            reset_is_dated, same_banner)
@@ -825,6 +826,14 @@ class TerminalAgent(QObject):
         # cut-off, kept ACROSS clear_limit_block so the same line still on
         # screen can't re-latch the agent we just resumed (see _scrape_limit)
         self._limit_last_banner = ""
+        # Codex: when its limit message last ARRIVED in the stream, and the
+        # arrival the current latch is on. Codex prints the same words for
+        # two cut-offs of one window ("try again later", or a reset that
+        # did not move), so for it a new arrival is the identity, not the
+        # text (`_codex_fresh_limit`). 0.0 = none.
+        self._codex_limit_drawn = 0.0
+        self._codex_limit_seq = 0       # arrivals counted, in order
+        self._codex_latched_draw = 0    # the arrival (seq) latched on
         # ...and the reset clock that latch stated plus the epoch it resolved
         # to. A second line naming the same clock around that time is the same
         # cut-off drawn a different way (see `_echoes_last_clock`).
@@ -3558,6 +3567,11 @@ class TerminalAgent(QObject):
                                   "conversation, before anything was "
                                   "submitted", banner)
             return
+        fresh = banner and self._codex_fresh_limit()
+        if fresh:
+            # a message that arrived after the last submit is a cut-off of
+            # that turn, whatever its words: past the echo guard below
+            menu = True
         if banner and self.spec.provider == "gemini" and self._in_launch_replay():
             ok, resets_at = self._replay_cut_off(banner)
             if not ok:
@@ -3598,6 +3612,7 @@ class TerminalAgent(QObject):
         self._limit_blocked = True
         self._limit_at = time.time()
         self._limit_cut_off_at = self._limit_at   # seen as it happened
+        self._codex_latched_draw = self._codex_limit_seq
         self._remember_limit_echo(banner, banner_clock_text(region) or banner,
                                   resets_at)
         self._limit_banner = banner
@@ -3612,6 +3627,14 @@ class TerminalAgent(QObject):
         # sense but the source, so it answers to the toggle that owns those.
         self._limit_from_startup = from_replay
         self.limit_blocked_changed.emit(True)
+
+    def _codex_fresh_limit(self) -> bool:
+        """A Codex limit message arrived after the last line submitted and
+        after the one the current latch is on: Codex answered that submit
+        with a cut-off."""
+        drawn = self._codex_limit_drawn
+        return bool(drawn and drawn >= self._last_submit_ts > 0.0
+                    and self._codex_limit_seq > self._codex_latched_draw)
 
     def _remember_limit_echo(self, banner: str, clock_text: str,
                              resets_at: float | None) -> None:
@@ -4041,9 +4064,14 @@ class TerminalAgent(QObject):
             region = self._tail_lines(40, skip_blank=True)
             if self.spec.provider == "gemini":
                 banner = gemini_banner_line(region)
+                new = banner and not same_banner(banner,
+                                                 self._limit_last_banner)
             else:
                 banner = codex_banner_line(region)
-            if banner and not same_banner(banner, self._limit_last_banner):
+                new = banner and self._codex_fresh_limit()
+                if new:
+                    self._codex_latched_draw = self._codex_limit_seq
+            if new:
                 self._limit_last_banner = banner
                 self._limit_banner = banner
                 resets_at = (gemini_reset_at(banner)
@@ -4157,6 +4185,10 @@ class TerminalAgent(QObject):
         # rolling escape-stripped tail for waiting-for-input detection (the idle
         # timer scans it once output settles — see _screen_waiting)
         self._screen_tail = (self._screen_tail + stripped)[-4000:]
+        if (self.spec.provider == "openai"
+                and CODEX_LIMIT_RE.search(_despace(stripped))):
+            self._codex_limit_drawn = time.time()
+            self._codex_limit_seq += 1
         if self._pending_submits:
             self._watch_task_echo(stripped)
         # latch a plan-limit cut-off the INSTANT it is drawn — see _scrape_limit

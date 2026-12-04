@@ -112,8 +112,9 @@ switching projects never pauses anything.
   effort. Opt in to move agents back once their own limit resets, and to
   retry a review on another login when the reviewer runs out.
 - **Auto-continue after a limit resets.** Claude, Codex and Gemini agents
-  cut off by a spent plan limit continue by themselves when the window reopens, and again at the
-  next launch if the PC was off. A review stopped by a reviewer's usage
+  cut off by a spent plan limit continue by themselves when the window
+  reopens. Claude and Gemini agents are also continued at the next launch
+  if the PC was off. A review stopped by a reviewer's usage
   limit runs again by itself once that limit resets.
 - **Scheduled messages.** Type a prompt and press Ctrl+Shift+Enter to send
   it in 20 minutes, or at 03:30. Chain agents while you sleep.

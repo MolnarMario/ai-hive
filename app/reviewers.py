@@ -670,8 +670,10 @@ def _fallback_reviewer(r: dict, row: dict) -> dict:
 def _retry_on_accounts(r: dict, base: str, program: str, out: dict,
                        procs: list, rows: list) -> None:
     """After `r` ran out of usage: run it on each other login in turn until
-    one finishes or fails for another reason. `out` becomes that run's
-    result, with a line saying where it ran, or keeps the last limit."""
+    one finishes. A login that fails (out of usage too, or not signed in)
+    is noted and the next is tried. With none finishing, `out` keeps the
+    first login's own output, so the limit note waits for that login's
+    reset (the retry tries every login again then)."""
     var = ACCOUNT_VARS[r["provider"]]
     notes = []
     for row in rows:
@@ -684,9 +686,10 @@ def _retry_on_accounts(r: dict, base: str, program: str, out: dict,
                  + ("" if r2["model"] == r["model"]
                     else f" with {model_label(r2['provider'], r2['model'])}"
                     f" ({r2['effort']}), the strongest model it offers"))
-        if got["code"] != 0 and hit_limit(got["text"]):
-            notes.append(f"[{REVIEW_COMMAND}: {where}: out of usage too]")
-            out["text"] += "\n" + got["text"]
+        if got["code"] != 0:
+            why = ("out of usage too" if hit_limit(got["text"])
+                   else f"failed (exit {got['code']})")
+            notes.append(f"[{REVIEW_COMMAND}: {where}: {why}]")
             continue
         out["code"], out["retried"] = got["code"], where
         out["text"] = "\n".join(
