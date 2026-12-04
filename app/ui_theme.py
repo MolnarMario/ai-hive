@@ -1309,7 +1309,13 @@ QTableWidget#AccountsTable {{
     selection-background-color: {p.BG_ACTIVE}; selection-color: {p.TEXT};
 }}
 QTableWidget#AccountsTable::item {{ padding: 0px 8px; border: none; }}
-QTableWidget#AccountsTable::item:selected {{ background: {p.BG_ACTIVE}; }}
+/* the fill alone is 1.1:1 to 1.3:1 against the other rows: an accent edge
+   above and below marks which account the buttons act on */
+QTableWidget#AccountsTable::item:selected {{
+    background: {p.BG_ACTIVE};
+    border-top: 1px solid {p.ACCENT_GOLD_DIM};
+    border-bottom: 1px solid {p.ACCENT_GOLD_DIM};
+}}
 QTableWidget#AccountsTable QHeaderView::section {{
     background: {p.BG_PANEL}; color: {p.TEXT_DIM}; border: none;
     border-bottom: 1px solid {p.BORDER_SOFT}; padding: 4px 8px;

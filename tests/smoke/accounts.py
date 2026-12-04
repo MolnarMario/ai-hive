@@ -722,6 +722,11 @@ def test_accounts_dialog_usage_colors():
     check("usage colors: Default is bold text color, not the accent",
           item.foreground().color().name() == Palette.TEXT.lower()
           and item.font().bold())
+    from PySide6.QtGui import QTextDocument
+    doc = QTextDocument()
+    doc.setHtml(ad.plain_tip("<b>Work</b>" + chr(10) + "C:/Foo  Bar"))
+    check("tooltips: names, line breaks and double spaces show literally",
+          doc.toPlainText() == "<b>Work</b>" + chr(10) + "C:/Foo  Bar")
     check("usage colors: a missing login reads yellow",
           fg("not signed in", 1, accounts.Status(False)) ==
           Palette.YELLOW.lower())

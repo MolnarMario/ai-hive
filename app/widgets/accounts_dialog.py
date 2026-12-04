@@ -88,8 +88,10 @@ FALLBACK_OPTIONS = (
 COL_USAGE, COL_AGENTS, COL_ACTIVE = 3, 4, 5
 # usage at or above these percents reads yellow, then red
 WARN_PCT, FULL_PCT = 75, 90
-# the widest the Account column grows for a long name
-NAME_COL_PX = 180
+# the widest the Account, Plan and Usage columns grow, so a long name,
+# plan or four usage windows leave room for the login (each elides, full
+# text on hover)
+COL_CAP_PX = {0: 180, 2: 160, COL_USAGE: 180}
 _PCT = re.compile(r"(\d+(?:\.\d+)?)%")
 # how often an open dialog looks for a login that a sign-in console finished
 LOGIN_POLL_MS = 2000
@@ -104,7 +106,8 @@ def provider_name(key: str) -> str:
 def plain_tip(text: str) -> str:
     """A tooltip that shows `text` literally: Qt renders a tooltip that
     looks like markup as rich text, so a name like <b>x</b> came out bold."""
-    return ("<qt>" + html.escape(text).replace("\n", "<br>") + "</qt>"
+    # pre: rich text collapses runs of spaces, and a folder path keeps them
+    return ("<p style='white-space:pre'>" + html.escape(text) + "</p>"
             if text else "")
 
 
@@ -356,9 +359,10 @@ class AccountsDialog(QDialog):
         head_view.setHighlightSections(False)
         head_view.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         head_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        # sized in _fill_tables, capped so a long name leaves room for the
-        # login
-        head_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        # sized in _fill_tables, capped so they leave room for the login
+        for col in COL_CAP_PX:
+            head_view.setSectionResizeMode(
+                col, QHeaderView.ResizeMode.Interactive)
         table.itemSelectionChanged.connect(lambda k=key: self._sync_buttons(k))
         sec.table = table
         box.addWidget(table)
@@ -442,10 +446,13 @@ class AccountsDialog(QDialog):
                         note = st.note if st is not None else ""
                         item.setToolTip(plain_tip("\n".join(
                             t for t in dict.fromkeys((text, note)) if t)))
+                    elif c in (2, COL_USAGE) and text != CHECKING:
+                        item.setToolTip(plain_tip(text))
                     self._style_cell(item, c, text, st)
                     table.setItem(r, c, item)
-            table.resizeColumnToContents(0)
-            table.setColumnWidth(0, min(table.columnWidth(0), NAME_COL_PX))
+            for col, cap in COL_CAP_PX.items():
+                table.resizeColumnToContents(col)
+                table.setColumnWidth(col, min(table.columnWidth(col), cap))
             table.setFixedHeight(table.horizontalHeader().height()
                                  + table.rowHeight(0) * max(1, len(sec.rows))
                                  + 2 * table.frameWidth() + 2)
