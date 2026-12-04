@@ -641,6 +641,12 @@ def _same_dir(a: str, b: str) -> bool:
         return False
 
 
+def is_worktree_of(root: str, repo: str) -> bool:
+    """`root` is a checkout of `repo` (_is_worktree), for callers outside
+    this module. False for an empty path."""
+    return bool(root and repo) and _is_worktree(root, repo)
+
+
 def _is_worktree(root: str, repo: str) -> bool:
     """`root` is a checkout of `repo`: its own top folder, with `repo`'s
     git common dir. The shape alone (a `.git` and a matching toplevel) also
@@ -1274,11 +1280,11 @@ def hide_in_lane(root: str, pattern: str) -> bool:
         return False
     path = os.path.join(gd.out, LANE_EXCLUDES)
     lines = []
-    # the user's own excludes file, which ours replaces in this worktree:
-    # read from the global and system config by name, since the merged
+    # the excludes file ours replaces in this worktree: read from the
+    # repo's, the global and the system config by name, since the merged
     # value names ours once it is set
     source = ""
-    for scope in ("--global", "--system"):
+    for scope in ("--local", "--global", "--system"):
         r = git(["config", scope, "--path", "--get", "core.excludesFile"],
                 root)
         if r.ok and r.out:
@@ -1790,15 +1796,19 @@ def _done_issues(root: str, snap: LaneSnap, cache) -> list:
         return issues + cache[key]
     found = []
     t = git(["rev-parse", f"{snap.done}^{{tree}}"], root)
+    # only a review against the lane's own base counts: `--base HEAD`
+    # reviews an empty diff
+    bases = {b for b in (snap.base_ref, snap.base) if b}
     seen = [r for r in reviewers.read_receipts(git_dir)
-            if t.ok and r.get("tree") == t.out]
+            if t.ok and r.get("tree") == t.out and r.get("base") in bases]
     if not seen:
         found.append("unreviewed")
     else:
-        base_sha = seen[-1].get("base_sha") or ""
-        if (isinstance(base_sha, str) and base_sha and git(
+        base_sha = seen[-1].get("base_sha")
+        # passes only when git confirms the flag holds that base
+        if not (isinstance(base_sha, str) and base_sha and git(
                 ["merge-base", "--is-ancestor", base_sha, snap.done],
-                root).rc == 1):
+                root).rc == 0):
             found.append("base")
     if cache is not None:
         cache[key] = found

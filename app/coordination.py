@@ -514,14 +514,29 @@ def write_muse_rules(lane_root: str, text: str) -> str:
                 f"write")
     if not lanes.hide_in_lane(lane_root, "/" + MUSE_RULES_FILENAME):
         return f"git could not be told to ignore {MUSE_RULES_FILENAME}"
+    # the repo's own .gitignore outranks the excludes file, and a
+    # `!/AGENTS.md` there would put the rules in the next `git add -A`
+    if lanes.git(["check-ignore", "-q", "--", MUSE_RULES_FILENAME],
+                 lane_root).rc != 0:
+        return (f"the repository's .gitignore keeps {MUSE_RULES_FILENAME} "
+                f"from being ignored")
     if current == text:
         return ""
+    import tempfile
+    tmp = ""
     try:
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        # a name of its own: a fixed one could be a file of the lane's
+        fd, tmp = tempfile.mkstemp(prefix=".aihive-rules-", suffix=".tmp",
+                                   dir=lane_root)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
         os.replace(tmp, path)
     except OSError:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         return f"{MUSE_RULES_FILENAME} could not be written"
     return ""
 

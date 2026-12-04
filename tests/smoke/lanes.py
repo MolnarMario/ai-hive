@@ -4897,6 +4897,21 @@ def test_task_done_is_verified():
     check("verify: merge the base, review again, flag: it passes",
           snap().done_issues == [], snap().done_issues)
 
+    _commit(root, "g.txt", "1\n", "more work")
+    reviewers.write_receipt(root, "HEAD")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "again\n\nTask done")
+    check("verify: a review against the lane's own HEAD (an empty diff) "
+          "never counts", snap().done_issues == ["unreviewed"],
+          snap().done_issues)
+    _reviewed(root)
+    _git(root, "commit", "-q", "--allow-empty", "-m", "again\n\nTask done")
+    before = reviewers.reviewed_state(root, "origin/main")
+    _commit(root, "late.txt", "1\n", "a lane mate's commit mid-review")
+    check("verify: a commit that landed while the reviewers ran gets no "
+          "receipt", not reviewers.write_receipt(root, "origin/main",
+                                                 state=before))
+    _git(root, "reset", "-q", "--hard", "HEAD~1")
+
     git_dir = _git(root, "rev-parse", "--absolute-git-dir")
     check("verify: the receipt lives in the lane's own git folder, never "
           "in its files", os.path.isfile(reviewers.receipt_path(git_dir))
@@ -8078,6 +8093,16 @@ def test_muse_lanes_get_their_rules_file():
           "--trust-workspace" in args
           and args.index("--trust-workspace") < args.index("resume")
           and text not in args, args)
+    custom = build_spec(AgentKind.MUSE, "Agent 12", cwd=lane["root"],
+                        args=["--workspace", "C:/p", "--workspace=C:/p",
+                              "--model", "muse-spark-1.3"])
+    custom.system_prompt = text
+    check("muse lane: a --workspace of the card's own is dropped, so muse "
+          "trusts and works in the lane", not any(
+              a.startswith("--workspace") or a == "C:/p"
+              for a in custom.effective_args())
+          and "muse-spark-1.3" in custom.effective_args(),
+          custom.effective_args())
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-muse-lane-"))
     work = _make_repo(tmp)
@@ -8116,6 +8141,14 @@ def test_muse_lanes_get_their_rules_file():
           "tracks its own" in why
           and (Path(b["root"]) / "AGENTS.md").read_text()
           == "the project's rules\n", why)
+    c = _lane_for(work, "Muse C", "a05e03" + "0" * 26)
+    _commit(c["root"], ".gitignore", ".venv/\nnode_modules/\nbuild/\n"
+            "!/AGENTS.md\n", "unignore")
+    why = coordination.write_muse_rules(c["root"], text)
+    check("muse lane: a .gitignore that un-ignores AGENTS.md gets no rules "
+          "file", ".gitignore" in why
+          and not (Path(c["root"]) / "AGENTS.md").exists(), why)
+    _drop_lane_folder(c["root"])
     check("muse lane: the dialog check sees a tracked AGENTS.md",
           mw._muse_lane_blocked(b["root"])
           and not mw._muse_lane_blocked(str(work)))
@@ -8164,6 +8197,28 @@ def test_muse_lanes_get_their_rules_file():
                           or lanes.same_path(lane_["root"], b["root"])
                           for _l, lane_ in win._joinable_lanes(ws)),
                   win._joinable_lanes(ws))
+            rules.write_text("merged in from the base\n", encoding="utf-8")
+            _git(a["root"], "add", "-f", "AGENTS.md")
+            _git(a["root"], "commit", "-q", "-m", "the base tracks it")
+            win.manager._coordinate_before_start(ws.id, x)
+            check("muse lane: every start checks the file again, so a "
+                  "tracked one that replaced it is never trusted",
+                  x.spec.system_prompt == ""
+                  and "--trust-workspace" not in x.spec.effective_args(),
+                  x.spec.effective_args())
+            _git(a["root"], "reset", "-q", "--hard", "HEAD~1")
+            win.manager._coordinate_before_start(ws.id, x)
+            check("muse lane: ...and once it is gone, the rules come back",
+                  rules.is_file() and x.spec.system_prompt != "")
+            foreign = dict(a, root=str(tmp / "not-a-lane"))
+            os.makedirs(foreign["root"])
+            zs = build_spec(AgentKind.MUSE, "Muse Z", cwd=foreign["root"])
+            zs.uid, zs.lane = "a05e09" + "0" * 26, foreign
+            z = win.manager.add_terminal(ws.id, zs, autostart=False)
+            check("muse lane: a folder that is not the lane's worktree gets "
+                  "no rules file and no trust",
+                  z.spec.system_prompt == ""
+                  and not (Path(foreign["root"]) / "AGENTS.md").exists())
             win.manager.clear_agent_lane(ws.id, x.id)
             check("muse lane: an agent that leaves its lane is no longer "
                   "trusted", x.spec.system_prompt == ""

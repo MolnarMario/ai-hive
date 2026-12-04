@@ -1552,8 +1552,13 @@ class WorkspaceManager(QObject):
         text = coordination.system_prompt_text(
             ws.name, agent.spec.name, ws.board.path, lane=agent.spec.lane,
             aware=True, provider="muse", reviewer_list=rl)
-        why = coordination.write_muse_rules(
-            agent.spec.lane.get("root", ""), text)
+        root = agent.spec.lane.get("root", "")
+        # never into a folder that is not this lane's worktree: a restore
+        # can find another checkout at a kept lane path, held for repair
+        if not lanes.is_worktree_of(root, agent.spec.lane.get("repo", "")):
+            why = "the lane folder is missing or is not this lane"
+        else:
+            why = coordination.write_muse_rules(root, text)
         if why:
             self._coordination_pending.add(agent.id)
             if why != self._muse_rules_failed.get(agent.id):
@@ -1573,10 +1578,19 @@ class WorkspaceManager(QObject):
                                  agent: TerminalAgent) -> None:
         """An agent is starting: give it the board `_apply_coordination`
         skipped while the workspace folder was away (ws.board.ensure() fails
-        on a missing project folder). Its own folder may never have been."""
+        on a missing project folder). Its own folder may never have been.
+        A laned Muse agent is checked on every start: it launches trusted,
+        and its lane's AGENTS.md may since have been replaced (a merge of a
+        base that tracks one), so the file is checked again first."""
+        ws = self.workspace(ws_id)
+        if (agent.spec.provider == "muse" and agent.spec.lane
+                and agent.id not in self._coordination_pending
+                and ws is not None and agent in ws.agents):
+            self._apply_muse_rules(ws, agent, self._apply_reviewers(
+                ws, agent), True)
+            return
         if agent.id not in self._coordination_pending:
             return
-        ws = self.workspace(ws_id)
         if ws is None or agent not in ws.agents:
             return
         missed = self._board_missed.get(ws_id)

@@ -432,10 +432,28 @@ def clear_limit_state(path: str) -> None:
 
 # ------------------------------------------------ the review receipt ---
 
+def _git_exe(cwd: str) -> str:
+    """git's absolute path from PATH, never a git in `cwd`: this runs inside
+    a lane under a pre-approved command, so a repository must not be able
+    to put its own git.exe there (_program does the same for reviewers)."""
+    here = os.path.normcase(os.path.abspath(cwd))
+    dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
+            if d and os.path.isabs(d)
+            and os.path.normcase(os.path.abspath(d)) != here]
+    found = shutil.which("git", path=os.pathsep.join(dirs)) or ""
+    if found and os.path.normcase(os.path.dirname(
+            os.path.abspath(found))) == here:
+        return ""
+    return found
+
+
 def _git_out(args: list, cwd: str) -> str:
     """One git read in `cwd`: its stripped stdout, "" on any failure."""
+    exe = _git_exe(cwd)
+    if not exe:
+        return ""
     try:
-        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+        r = subprocess.run([exe, *args], cwd=cwd, capture_output=True,
                            text=True, encoding="utf-8", errors="replace",
                            timeout=30, stdin=subprocess.DEVNULL,
                            creationflags=(_CREATE_NO_WINDOW
@@ -463,23 +481,41 @@ def read_receipts(git_dir: str) -> list:
         else []
 
 
-def write_receipt(cwd: str, base: str, now: float | None = None) -> bool:
+def reviewed_state(cwd: str, base: str) -> dict:
+    """What a review is about to see: {"tree", "head", "base", "base_sha"},
+    read before the reviewers start, or {} when git can't say. A receipt
+    records this, never HEAD at the end: a lane mate's commit during the
+    review was never reviewed."""
+    tree = _git_out(["rev-parse", "HEAD^{tree}"], cwd)
+    head = _git_out(["rev-parse", "HEAD"], cwd)
+    base_sha = _git_out(["rev-parse", "--verify", "--quiet",
+                         base + "^{commit}"], cwd)
+    if not (tree and head and base_sha):
+        return {}
+    return {"tree": tree, "head": head, "base": base, "base_sha": base_sha}
+
+
+def write_receipt(cwd: str, base: str, now: float | None = None,
+                  state: dict | None = None) -> bool:
     """Record that every reviewer finished on the committed state of the
     worktree at `cwd`: its HEAD's tree, and the commit `base` named. AI
     Hive checks a "Task done" commit against these (lanes._done_issues):
     the flag counts as reviewed only when the flagged commit's files are
     exactly what a finished review saw. Kept in the worktree's own git
     folder (per lane, never in the files a commit takes), the newest
-    RECEIPT_KEEP. False when it could not be read or written."""
+    RECEIPT_KEEP. `state` is reviewed_state() from before the reviewers
+    ran, and what is recorded: the worktree's HEAD must not have moved
+    since, or nothing is. The base may have (another lane's fetch moves
+    a shared origin/main); the receipt keeps the one reviewed against.
+    False when it could not be read or written."""
     git_dir = _git_out(["rev-parse", "--absolute-git-dir"], cwd)
-    tree = _git_out(["rev-parse", "HEAD^{tree}"], cwd)
-    head = _git_out(["rev-parse", "HEAD"], cwd)
-    if not (git_dir and tree and head):
+    now_state = reviewed_state(cwd, base)
+    state = now_state if state is None else state
+    if (not git_dir or not now_state or not state
+            or state["head"] != now_state["head"]
+            or state["tree"] != now_state["tree"]):
         return False
-    entry = {"tree": tree, "head": head, "base": base,
-             "base_sha": _git_out(["rev-parse", "--verify", "--quiet",
-                                   base + "^{commit}"], cwd),
-             "at": time.time() if now is None else now}
+    entry = {**state, "at": time.time() if now is None else now}
     reviews = read_receipts(git_dir)[-(RECEIPT_KEEP - 1):] + [entry]
     path = receipt_path(git_dir)
     try:
@@ -676,6 +712,8 @@ def main(args=None) -> int:
              if len(rs) > 1 else "."), flush=True)
     results, threads, procs = [], [], []
     started = time.time()
+    # what the reviewers see: a receipt is only for this (write_receipt)
+    before = reviewed_state(os.getcwd(), base)
     for r in rs:
         out = {"code": None, "text": ""}
         program = _program(r["provider"], programs)
@@ -738,7 +776,7 @@ def main(args=None) -> int:
               f"for you, then run {REVIEW_COMMAND} again.")
         return 1
     print(f"{REVIEW_COMMAND}: every reviewer finished.")
-    if write_receipt(os.getcwd(), base):
+    if before and write_receipt(os.getcwd(), base, state=before):
         print(f"{REVIEW_COMMAND}: AI Hive recorded this review for your "
               f"commit {_git_out(['rev-parse', '--short', 'HEAD'], os.getcwd())}"
               f". A \"Task done\" commit counts as reviewed only when its "
@@ -747,9 +785,10 @@ def main(args=None) -> int:
               f"before you flag.")
     else:
         print(f"{REVIEW_COMMAND}: AI Hive could not record this review "
-              f"(the folder's git data could not be read or written), so "
-              f"a \"Task done\" flag will show as not reviewed. Tell the "
-              f"user.")
+              f"(the folder's git data could not be read or written, or "
+              f"a commit landed while the reviewers ran), so a "
+              f"\"Task done\" flag on it will show as not reviewed. Run "
+              f"the review again, and tell the user if this repeats.")
     return 0
 
 
