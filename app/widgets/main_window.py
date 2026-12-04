@@ -4996,8 +4996,14 @@ class MainWindow(QMainWindow):
         # 2. ACT ON THE MOST RECENT WINDOW ONLY. Agents stopped by one window
         #    all state the same reset clock, so they group; anything from an
         #    earlier window is history that has already had its chance.
-        newest = limit_ledger.latest_window([r for _a, r, _i in found])
-        newest_keys = {tuple(r["key"]) for r in newest}
+        #    Per login (app/accounts.py): each account has its own windows,
+        #    so one login's newest cut-off never makes another's history.
+        by_login: dict[tuple, list] = {}
+        for agent, record, _info in found:
+            login = (agent.spec.provider, agent.spec.account or "")
+            by_login.setdefault(login, []).append(record)
+        newest_keys = {tuple(r["key"]) for records in by_login.values()
+                       for r in limit_ledger.latest_window(records)}
         closed = limit_ledger.closed_keys(
             limit_ledger.read_all(self._ledger_dir()))
 
