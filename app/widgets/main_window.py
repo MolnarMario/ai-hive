@@ -210,6 +210,10 @@ ACCOUNT_CONTINUE_TEXT = ("You ran out of usage, so you now run on another "
 # how often, and how many times, the carry-on line is tried while the
 # restarted agent boots
 ACCOUNT_CONTINUE_POLL_MS = 1000
+# a cut-off whose other logins could not be read (a 429, a timeout) asks
+# again this often, this many times
+ACCOUNT_OFFER_RETRY_MS = 60_000
+ACCOUNT_OFFER_TRIES = 3
 # a switch back waits this long after any line went in, so a turn that has
 # not drawn anything yet is never stopped
 SWITCH_BACK_QUIET_S = 60
@@ -4068,6 +4072,8 @@ class MainWindow(QMainWindow):
         # uid -> the cut-off (ledger key) last offered for, so a re-latch of
         # the same cut-off after Not now asks nothing again
         self._account_offer_seen: dict = {}
+        # uid -> how many reads of the other logins came back unreadable
+        self._account_offer_tries: dict = {}
         # uids whose account switch types the carry-on line once restarted
         self._account_continue: set = set()
         # switch back: uid -> earliest next look, and the reads in flight
@@ -9964,28 +9970,44 @@ class MainWindow(QMainWindow):
                   name="ai-hive-account-offer", poll_ms=50)
         self._account_offers[uid] = job
         job.finished.connect(
-            lambda res, w=ws_id, a=agent_id, u=uid:
-            self._on_offer_readings(w, a, u, res))
+            lambda res, w=ws_id, a=agent_id, u=uid, s=spec.account, k=key:
+            self._on_offer_readings(w, a, u, res, s, k))
         job.start()
         return True
 
     def _on_offer_readings(self, ws_id: str, agent_id: str, uid: str,
-                           readings) -> None:
+                           readings, source: str = "",
+                           key: tuple | None = None) -> None:
         self._account_offers.pop(uid, None)
-        if self._closing:
+        if self._closing or not self._account_offer:
             return
         agent = self.manager.agent(ws_id, agent_id)
         if agent is None or not agent.is_limit_blocked():
             return
+        if key is not None and (agent.spec.account != source
+                                or tuple(self._ledger_key(agent)) != key):
+            return      # moved, or a newer cut-off: its own read decides
         if not isinstance(readings, dict):
-            self._store_audit(f"ACCOUNT-OFFER-FAIL agent={agent.spec.name!r} "
-                              f"{readings!r}")
-            return
+            readings = {}
         cands = account_fallback.candidates(agent.spec.provider, readings)
         if not cands:
+            unread = not readings or any(
+                account_fallback.has_room(agent.spec.provider, u) is None
+                for u in readings.values())
+            tries = self._account_offer_tries.get(uid, 0) + 1
+            if unread and tries < ACCOUNT_OFFER_TRIES:
+                # a login that could not be read may have room: ask again
+                self._account_offer_tries[uid] = tries
+                self._account_offer_seen.pop(uid, None)
+                QTimer.singleShot(
+                    ACCOUNT_OFFER_RETRY_MS,
+                    lambda: self._offer_account_switch(ws_id, agent_id))
+            why = ("a login could not be read" if unread
+                   else "no other login has room")
             self._store_audit(f"ACCOUNT-OFFER-NONE agent={agent.spec.name!r} "
-                              f"(no other login has room)")
+                              f"({why})")
             return
+        self._account_offer_tries.pop(uid, None)
         self._show_account_offer(ws_id, agent, cands)
 
     @staticmethod
@@ -10055,6 +10077,9 @@ class MainWindow(QMainWindow):
         if not agent.is_limit_blocked():
             return ("This agent is no longer stopped by its usage limit, so "
                     "it stays where it is.")
+        if agent.id in self._resume_pending or agent.submit_in_flight():
+            return ("AI Hive is continuing this agent right now. Try again "
+                    "in a minute if it stops again.")
         old = (spec.account, spec.model, spec.effort)
         reset_at = agent.limit_resets_at()
         blocked = agent.is_limit_blocked()
@@ -10105,8 +10130,13 @@ class MainWindow(QMainWindow):
                               f"{agent.spec.name!r} (the user is typing)")
             return
         if agent.is_running() and agent.prompt_ready() and not agent.is_busy():
-            if agent.nudge(ACCOUNT_CONTINUE_TEXT):
-                self._store_audit(f"ACCOUNT-CONTINUE agent={agent.spec.name!r}")
+            def entered(ok: bool, a=agent) -> None:
+                self._store_audit(f"ACCOUNT-CONTINUE agent={a.spec.name!r} "
+                                  f"{'sent' if ok else 'NOT submitted'}")
+                if not ok and a.typed_text_left():
+                    a.notice(f"[the carry-on line was typed but its Enter "
+                             f"could not go in. {LEFT_TEXT_HELP}]")
+            if agent.nudge(ACCOUNT_CONTINUE_TEXT, entered):
                 return
         if left <= 1 or not (agent.is_running() or agent.status
                              is AgentStatus.STARTING):

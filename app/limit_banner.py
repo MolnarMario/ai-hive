@@ -746,7 +746,9 @@ def codex_banner_complete(line: str) -> bool:
     writes the cell in one piece, but a read can end inside it, and a
     latch on "... try again at 5:47" would read the reset as 05:47 when
     "PM." is still on its way."""
-    return line.rstrip().endswith(".")
+    # its clause about the reset, or the plain-plan form that has none and
+    # ends on its pricing link: "... (https://openai.com/chatgpt/pricing)."
+    return _codex_has_end(line) or line.rstrip().endswith(").")
 
 
 def codex_banner_in(text: str) -> bool:

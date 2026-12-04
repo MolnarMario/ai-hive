@@ -999,6 +999,14 @@ def test_codex_usage_limit_latch():
     b._prompt_ready = True
     b._session_started = _time.time() - 5
     b._last_submit_ts = _time.time()
+    check("codex-limit: a message cut at its first full stop is not whole",
+          not lb.codex_banner_complete("You've hit your usage limit.")
+          and lb.codex_banner_complete("You've hit your usage limit. "
+                                       "Upgrade to Plus to continue using "
+                                       "Codex (https://openai.com/chatgpt/"
+                                       "pricing).")
+          and lb.codex_banner_complete("You've hit your usage limit. Try "
+                                       "again at 5:47 PM."))
     b._on_pty_output("pty", "\u25a0 You\u2019ve hit your us")
     b._on_pty_output("pty", "age limit. Try again at 5:47")
     check("codex-limit: a message still arriving is not latched yet",
@@ -1078,7 +1086,19 @@ def test_account_fallback_offer_and_switch_back():
                 time.sleep(0.01)
             return cond()
 
-        # the latch, as the live scrape sets it
+        # the latch, as the live scrape sets it. First the other login can't
+        # be read (a 429): no offer, but it asks again
+        readings[acc.id] = None
+        agent._limit_blocked = True
+        agent._limit_resets_at = time.time() - 3600
+        agent._limit_cut_off_at = agent._limit_at = time.time() - 7200
+        win._offer_account_switch(ws.id, agent.id)
+        uid = agent.spec.uid
+        check("fallback: an unreadable login is asked again, not given up",
+              wait_for(lambda: uid not in win._account_offers)
+              and win._account_offer_tries.get(uid) == 1
+              and uid not in win._account_offer_seen)
+        readings[acc.id] = _codex_usage(20, 30)
         agent._limit_blocked = True
         agent._limit_resets_at = time.time() - 3600
         agent._limit_cut_off_at = agent._limit_at = time.time() - 7200
