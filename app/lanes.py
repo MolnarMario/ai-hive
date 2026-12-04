@@ -73,7 +73,11 @@ app/lane_service.py polls it off the LaneOps queue. The same read finds the
 lane's newest commit whose message has a line saying just "Task done"
 (`DONE_GREP`): the agent's flag that its slice of work is finished. A flag
 that came in by merging another lane's branch is that lane's, not this
-one's (`_own_flag`). The
+one's (`_own_flag`). The flag is only the agent's word, so AI Hive checks
+it (`_done_issues`): a finished `aihive-review` must have seen exactly the
+flagged commit's files, against a base the flag contains, with nothing
+left uncommitted. A flag that fails shows as "done-unverified", and
+Auto-ship waits for it. The
 lane chip shows it, and the integrator ships it when the user asks, or
 when the user's Auto-ship sees every lane it waits for done
 (app/auto_ship.py).
@@ -115,6 +119,12 @@ CREATE_NO_WINDOW = 0x08000000
 # matches it per line, so a subject that mentions it in passing doesn't count.
 DONE_MARK = "Task done"
 DONE_GREP = r"^[[:space:]]*task done[.!]?[[:space:]]*$"
+# what AI Hive checks a flag for (_done_issues), worded for the chip
+DONE_ISSUES = {
+    "unreviewed": "no finished aihive-review saw these exact files",
+    "base": "the base it was reviewed against was never merged in",
+    "dirty": "uncommitted changes are left in the lane",
+}
 
 # reflog actions that record a commit made in the lane. The branch's
 # creation ("branch: Created from") and a fast-forward to the base ("merge
@@ -1318,6 +1328,9 @@ class LaneSnap:
     done: str = ""
     # with `done`: the paths that commit changed since its fork from the base
     done_paths: list = field(default_factory=list)
+    # with `done`: what AI Hive could not verify about the flag, as
+    # DONE_ISSUES keys (_done_issues). Empty for a flag that checks out.
+    done_issues: list = field(default_factory=list)
     # with nothing ahead of the base: the newest commit made in the lane,
     # once the base has it (_landed_commit). Its agent's work is merged.
     landed: str = ""
@@ -1387,8 +1400,18 @@ class LaneView:
     error: str = ""
     head: str = ""
     done: str = ""
+    done_issues: list = field(default_factory=list)
     landed: str = ""
     read_at: float = 0.0
+
+    @property
+    def verified(self) -> bool:
+        """A "Task done" flag that passed AI Hive's own checks."""
+        return bool(self.done) and not self.done_issues
+
+    def issues_text(self) -> str:
+        """The failed checks of a done flag, for a tooltip or a log."""
+        return "; ".join(DONE_ISSUES.get(k, k) for k in self.done_issues)
 
     @property
     def state(self) -> str:
@@ -1399,9 +1422,13 @@ class LaneView:
         merges clean is something to know, not a blocker. A real conflict
         outranks done. On a done lane the overlaps' conflict levels come
         from the flagged commit, the one the integrator merges
-        (RepoSnapshot.ship_overlaps)."""
+        (RepoSnapshot.ship_overlaps). A flag AI Hive could not verify
+        (`done_issues`) is "done-unverified": the agent said done, but
+        skipped its review or left work uncommitted."""
         if any(o.level == CONFLICTS for o in self.overlaps):
             return "conflict"
+        if self.done and self.done_issues:
+            return "done-unverified"
         if self.overlaps:
             return "done-overlap" if self.done else "overlap"
         return "done" if self.done else "clean"
@@ -1457,6 +1484,7 @@ class RepoSnapshot:
                         committed=list(s.committed),
                         overlaps=list(ovs),
                         error=s.error, head=s.head, done=s.done,
+                        done_issues=list(s.done_issues),
                         landed=s.landed, read_at=s.read_at)
 
     def index(self) -> dict:
@@ -1528,6 +1556,8 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
                 elif snap.done:
                     snap.done_paths = _done_paths(root, snap.done,
                                                   snap.base_ref, cache)
+                if snap.done:
+                    snap.done_issues = _done_issues(root, snap, cache)
             elif snap.role != INTEGRATOR_ROLE:
                 snap.landed = _landed_commit(root, snap.branch, snap.base,
                                              snap.base_ref, cache)
@@ -1653,6 +1683,53 @@ def _done_commit(root: str, head: str, base_ref: str, cache,
     if cache is not None:
         cache[key] = done
     return done
+
+
+def _done_issues(root: str, snap: LaneSnap, cache) -> list:
+    """What AI Hive can't verify about a lane's "Task done" flag, as
+    DONE_ISSUES keys. The flag is the agent's own word, and an agent that
+    skipped its review (or never had the lane rules) used to light the
+    chip green all the same. `aihive-review` records each review that ran
+    to the end in the worktree's git folder (reviewers.write_receipt):
+    - "unreviewed": no finished review saw exactly the flagged commit's
+      files (its tree), so a fix made after the last review, or no review
+      at all, shows.
+    - "base": the newest such review ran against a base commit the flag
+      does not contain: the lane never merged the base it was reviewed
+      against.
+    - "dirty": uncommitted changes while the flag is the head.
+    Cached by (flag, receipt file's mtime); "dirty" is read fresh."""
+    from . import reviewers
+    issues = ["dirty"] if snap.done == snap.head and snap.dirty else []
+    gkey = ("gitdir", _norm(root))
+    git_dir = cache.get(gkey, "") if cache is not None else ""
+    if not git_dir:
+        r = git(["rev-parse", "--absolute-git-dir"], root)
+        git_dir = r.out if r.ok else ""
+        if git_dir and cache is not None:
+            cache[gkey] = git_dir
+    try:
+        stamp = os.stat(reviewers.receipt_path(git_dir)).st_mtime_ns
+    except (OSError, ValueError):
+        stamp = 0
+    key = ("done_issues", snap.done, git_dir, stamp)
+    if cache is not None and key in cache:
+        return issues + cache[key]
+    found = []
+    t = git(["rev-parse", f"{snap.done}^{{tree}}"], root)
+    seen = [r for r in reviewers.read_receipts(git_dir)
+            if t.ok and r.get("tree") == t.out]
+    if not seen:
+        found.append("unreviewed")
+    else:
+        base_sha = seen[-1].get("base_sha") or ""
+        if (isinstance(base_sha, str) and base_sha and git(
+                ["merge-base", "--is-ancestor", base_sha, snap.done],
+                root).rc == 1):
+            found.append("base")
+    if cache is not None:
+        cache[key] = found
+    return issues + found
 
 
 def _done_paths(root: str, done: str, base_ref: str, cache) -> list:

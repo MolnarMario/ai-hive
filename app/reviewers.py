@@ -47,6 +47,13 @@ the user reran by hand is never nudged again. A failure that is not a
 limit (not installed, not signed in) leaves no note: waiting would not
 fix it.
 
+A review that runs to the end leaves a receipt in the worktree's own git
+folder (write_receipt, aihive-review.json): the commit it saw (its tree)
+and the base commit. AI Hive checks each "Task done" flag against those
+(lanes._done_issues), so a flag no finished review saw shows as not
+verified instead of green. It goes in the git folder, never the files,
+so no commit can take it, and a lane two agents share has one list.
+
 Stdlib-only and import-free at the top, like session_hook: the
 `aihive-review` shim runs this file as a script, and it must start fast.
 """
@@ -79,6 +86,11 @@ LIMIT_VERSION = 1
 # how much of a limited reviewer's output the note keeps (its reset time
 # is in the last lines)
 LIMIT_TEXT_CHARS = 2000
+# <worktree git folder>/aihive-review.json: the reviews that ran to the end
+# (write_receipt), what AI Hive checks a "Task done" flag against
+RECEIPT_FILE = "aihive-review.json"
+RECEIPT_VERSION = 1
+RECEIPT_KEEP = 20
 # A reviewer's output that says it ran out of usage. Codex: "You've hit
 # your usage limit. ... try again at 3:42 PM." Claude -p: "You've hit your
 # session limit \xb7 resets 5pm (Europe/Budapest)", "You're out of usage
@@ -418,6 +430,69 @@ def clear_limit_state(path: str) -> None:
         pass
 
 
+# ------------------------------------------------ the review receipt ---
+
+def _git_out(args: list, cwd: str) -> str:
+    """One git read in `cwd`: its stripped stdout, "" on any failure."""
+    try:
+        r = subprocess.run(["git", *args], cwd=cwd, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace",
+                           timeout=30, stdin=subprocess.DEVNULL,
+                           creationflags=(_CREATE_NO_WINDOW
+                                          if os.name == "nt" else 0))
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def receipt_path(git_dir: str) -> str:
+    return os.path.join(git_dir, RECEIPT_FILE) if git_dir else ""
+
+
+def read_receipts(git_dir: str) -> list:
+    """The finished reviews recorded in a worktree's git folder, oldest
+    first: [{"tree", "head", "base", "base_sha", "at"}]. [] for none."""
+    try:
+        with open(receipt_path(git_dir), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    got = data.get("reviews") if isinstance(data, dict) else None
+    return [r for r in got if isinstance(r, dict)
+            and isinstance(r.get("tree"), str)] if isinstance(got, list) \
+        else []
+
+
+def write_receipt(cwd: str, base: str, now: float | None = None) -> bool:
+    """Record that every reviewer finished on the committed state of the
+    worktree at `cwd`: its HEAD's tree, and the commit `base` named. AI
+    Hive checks a "Task done" commit against these (lanes._done_issues):
+    the flag counts as reviewed only when the flagged commit's files are
+    exactly what a finished review saw. Kept in the worktree's own git
+    folder (per lane, never in the files a commit takes), the newest
+    RECEIPT_KEEP. False when it could not be read or written."""
+    git_dir = _git_out(["rev-parse", "--absolute-git-dir"], cwd)
+    tree = _git_out(["rev-parse", "HEAD^{tree}"], cwd)
+    head = _git_out(["rev-parse", "HEAD"], cwd)
+    if not (git_dir and tree and head):
+        return False
+    entry = {"tree": tree, "head": head, "base": base,
+             "base_sha": _git_out(["rev-parse", "--verify", "--quiet",
+                                   base + "^{commit}"], cwd),
+             "at": time.time() if now is None else now}
+    reviews = read_receipts(git_dir)[-(RECEIPT_KEEP - 1):] + [entry]
+    path = receipt_path(git_dir)
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"version": RECEIPT_VERSION, "reviews": reviews}, f,
+                      indent=1)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
 # -------------------------------------------------------------- shims ---
 
 def write_shims(bin_dir: str, python_exe: str = "") -> bool:
@@ -663,6 +738,18 @@ def main(args=None) -> int:
               f"for you, then run {REVIEW_COMMAND} again.")
         return 1
     print(f"{REVIEW_COMMAND}: every reviewer finished.")
+    if write_receipt(os.getcwd(), base):
+        print(f"{REVIEW_COMMAND}: AI Hive recorded this review for your "
+              f"commit {_git_out(['rev-parse', '--short', 'HEAD'], os.getcwd())}"
+              f". A \"Task done\" commit counts as reviewed only when its "
+              f"files are exactly the ones this review saw, with nothing "
+              f"left uncommitted, so commit any fix and review again "
+              f"before you flag.")
+    else:
+        print(f"{REVIEW_COMMAND}: AI Hive could not record this review "
+              f"(the folder's git data could not be read or written), so "
+              f"a \"Task done\" flag will show as not reviewed. Tell the "
+              f"user.")
     return 0
 
 

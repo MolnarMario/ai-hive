@@ -78,6 +78,9 @@ This file holds only the rules that protect user data or fail silently.
 - Shipping lanes (`docs/agents/integration.md`): a laned agent flags
   finished work with a commit line of just `Task done` (`lanes.DONE_GREP`),
   after it merges the newest base and its own review comes back clean.
+  The flag is the agent's word: AI Hive verifies it (`lanes._done_issues`)
+  against the receipts `aihive-review` leaves in the lane's git folder
+  (`reviewers.write_receipt`), and Auto-ship waits for an unverified one.
   Every review, lane or integrator, is the one command
   `aihive-review --base <ref>` (`app/reviewers.py`, pre-approved exactly by
   `session_hook.LANE_REVIEW_COMMANDS`). It runs the reviewers the user

@@ -1434,6 +1434,13 @@ def _commit(cwd, path: str, text: str, msg: str = "change") -> None:
     _git(cwd, "commit", "-q", "-m", msg)
 
 
+def _reviewed(root, base: str = "origin/main") -> None:
+    """Record a finished aihive-review of the lane's HEAD, as the review
+    runner does when every reviewer finishes (reviewers.write_receipt)."""
+    from app import reviewers
+    assert reviewers.write_receipt(str(root), base)
+
+
 def _entry(uid: str, name: str, lane: dict, ws_id: str = "ws") -> dict:
     return {"uid": uid, "agent": name, "ws_id": ws_id, "lane": lane}
 
@@ -4824,6 +4831,89 @@ def test_task_done_flag_core():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_task_done_is_verified():
+    """A "Task done" flag is the agent's word: AI Hive checks it against
+    the reviews aihive-review recorded (reviewers.write_receipt). A flag
+    with no finished review of its exact files, one reviewed against a
+    base it never merged, or one with work left uncommitted shows its
+    failed checks (`done_issues`), turns the chip "done-unverified", and
+    holds auto-ship. A review followed by an empty flag commit, the lane
+    prompt's flow, passes."""
+    from app import auto_ship, lanes, reviewers
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-done-verify-"))
+    work = _make_repo(tmp)
+    a = _lane_for(work, "Agent A", "d0e7a1" + "0" * 26)
+    ea = _entry("A", "Agent A", a)
+    root = a["root"]
+
+    def snap():
+        return lanes.lane_snap(ea, {})
+
+    _commit(root, "f.txt", "1\n", "feature\n\nTask done")
+    s = snap()
+    check("verify: a flag with no review at all is unreviewed",
+          s.done and s.done_issues == ["unreviewed"], s.done_issues)
+    view = lanes.RepoSnapshot(repo=str(work), lanes=[s]).view("A")
+    check("verify: ...its view is not verified and its chip says so",
+          not view.verified and view.state == "done-unverified"
+          and "aihive-review" in view.issues_text(), view.issues_text())
+
+    _git(root, "reset", "-q", "--soft", "HEAD~1")
+    _git(root, "commit", "-q", "-m", "feature")
+    _reviewed(root)
+    _git(root, "commit", "-q", "--allow-empty", "-m", "clean\n\nTask done")
+    s = snap()
+    check("verify: a finished review, then an empty flag, passes",
+          s.done and s.done_issues == [], s.done_issues)
+    view = lanes.RepoSnapshot(repo=str(work), lanes=[s]).view("A")
+    check("verify: ...and its chip is the plain green done",
+          view.verified and view.state == "done", view.state)
+
+    (Path(root) / "left.txt").write_text("forgot\n")
+    check("verify: an uncommitted file under the flag fails it",
+          snap().done_issues == ["dirty"], snap().done_issues)
+    (Path(root) / "left.txt").unlink()
+
+    _commit(root, "f.txt", "2\n", "a fix after the review\n\nTask done")
+    check("verify: a fix committed after the last review is unreviewed",
+          snap().done_issues == ["unreviewed"], snap().done_issues)
+
+    # main moves on; the agent reviews against it without merging it in
+    _push_to_base(tmp, work, "main.txt", "m\n")
+    _git(root, "fetch", "-q", "origin")
+    _reviewed(root)
+    _git(root, "commit", "-q", "--allow-empty", "-m", "clean\n\nTask done")
+    check("verify: a review against a base the lane never merged fails",
+          snap().done_issues == ["base"], snap().done_issues)
+    _git(root, "merge", "-q", "--no-edit", "origin/main")
+    _reviewed(root)
+    _git(root, "commit", "-q", "--allow-empty", "-m", "clean\n\nTask done")
+    check("verify: merge the base, review again, flag: it passes",
+          snap().done_issues == [], snap().done_issues)
+
+    git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+    check("verify: the receipt lives in the lane's own git folder, never "
+          "in its files", os.path.isfile(reviewers.receipt_path(git_dir))
+          and not (Path(root) / reviewers.RECEIPT_FILE).exists()
+          and _git(root, "status", "--porcelain") == "")
+    for _ in range(reviewers.RECEIPT_KEEP + 3):
+        reviewers.write_receipt(root, "origin/main")
+    check("verify: the receipt keeps only the newest reviews",
+          len(reviewers.read_receipts(git_dir)) == reviewers.RECEIPT_KEEP)
+
+    unchecked = lanes.LaneView(uid="a", branch="hive/a", root="C:/l/a",
+                               ahead=1, done="1" * 40, head="1" * 40,
+                               done_issues=["unreviewed"])
+    p = auto_ship.plan([auto_ship.Lane(uids=("a",), name="A", root="C:/l/a",
+                                       view=unchecked)],
+                       auto_ship.clean({"on": True}))
+    check("verify: auto-ship waits for an unverified flag, and says why",
+          not p.ready and len(p.waiting) == 1
+          and "not verified" in p.waiting[0], p.waiting)
+    _drop_lane_folder(root)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_task_done_empty_flag_beside_other_empty_flags():
     """A lane's empty "Task done" commit stands for the work before it. Git
     gives every empty commit the same patch id, so once another lane's empty
@@ -5023,6 +5113,7 @@ def test_done_chip_follows_the_flagged_commit():
 
     # A flags work on x.txt, then starts on a.txt, which B changes too
     _commit(a["root"], "x.txt", "x\n", "x feature\n\nTask done")
+    _reviewed(a["root"])
     _commit(a["root"], "a.txt", "A's next thing\n", "wip")
     _commit(b["root"], "a.txt", "B's version\n", "b")
     snap = lanes.snapshot_repo(str(work), [ea, eb])
@@ -5542,6 +5633,25 @@ def test_task_done_waits_for_the_user():
         tip = card.lane_mark.toolTip()
         check("task done: a done lane that merges clean says nothing about "
               "conflicts", "conflicts with another lane" not in tip, tip)
+        check("task done: a verified flag's tooltip raises no doubt",
+              "could not verify" not in tip, tip)
+        card.set_lane_view(dataclasses.replace(
+            views[a.spec.uid], overlaps=[clash],
+            done_issues=["unreviewed", "dirty"]))
+        tip = card.lane_mark.toolTip()
+        check("task done: an unverified flag shows its own chip and a "
+              "question mark", card.lane_mark.property("lane")
+              == "done-unverified" and "✓?" in card.lane_mark.text(),
+              (card.lane_mark.property("lane"), card.lane_mark.text()))
+        check("task done: ...its tooltip names each failed check",
+              "could not verify" in tip and "aihive-review" in tip
+              and "uncommitted" in tip, tip)
+        rule = qss.split('#CardLane[lane="done-unverified"]',
+                         1)[-1].split("}", 1)[0]
+        check("task done: the unverified chip has a dashed border",
+              "dashed" in rule, rule)
+        card.set_lane_view(dataclasses.replace(views[a.spec.uid],
+                                               overlaps=[clash]))
         # a red done lane read as "fix me first": the conflict is the
         # integrator's to resolve when it ships the lane
         card.set_lane_view(dataclasses.replace(views[a.spec.uid],

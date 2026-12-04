@@ -150,6 +150,11 @@ def plan(lanes_: list, cfg) -> Plan:
             out.waiting.append(f"{ln.name}: its lane could not be read")
         elif not v.done:
             out.waiting.append(f"{ln.name} is not done yet")
+        elif v.done_issues:
+            # the agent's flag alone: no finished review of those files,
+            # or work left uncommitted (lanes._done_issues)
+            out.waiting.append(f"{ln.name}'s \"Task done\" is not "
+                               f"verified: {v.issues_text()}")
         elif ln.working:
             out.waiting.append(f"{ln.name} is still working")
         elif v.head and v.head != v.done:

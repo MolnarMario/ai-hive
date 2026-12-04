@@ -289,7 +289,9 @@ Lanes are for git projects where several agents change code at once.
    unless you pick others: **Reviewers** beside the Lanes toggle for the
    workspace, `⚖` in a card's `⋯` or its lane chip's menu for one agent),
    fixes what it finds, and commits `Task done`. Its chip gets a check mark
-   and turns green. A Codex lane gets no overlap notices, since those run
+   and turns green. AI Hive checks the flag itself: a `Task done` no
+   finished review saw, or one with work left uncommitted, shows `✓?` on a
+   dashed chip that says what is missing, and Auto-ship waits for it. A Codex lane gets no overlap notices, since those run
    on Claude Code hooks, and Codex's sandbox keeps `.git` read-only, so its
    commits and merges in the lane go through Codex's approval (answered by
    its auto-reviewer when you set `approvals_reviewer = "auto_review"`).

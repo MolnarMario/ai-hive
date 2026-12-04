@@ -7788,6 +7788,14 @@ class MainWindow(QMainWindow):
         text = (f"Ship the finished lanes now: {lanes_at}. Merge each of "
                 f"those \"Task done\" commits into one integrate/ branch and "
                 f"follow your integrator instructions through to the merge.")
+        unchecked = [f"{view.branch} ({view.issues_text()})"
+                     for _a, view in done if view.done_issues]
+        if unchecked:
+            # the user shipped them anyway: the integrator's review of the
+            # PR is then the first one that work gets
+            text += (" AI Hive could not verify the flag of "
+                     + ", ".join(unchecked) + ", so review that work with "
+                     "extra care.")
         if only is not None:
             text = ("The user turned on auto-ship for these lanes and may "
                     "be away, so this is their request: " + text)
@@ -8246,7 +8254,7 @@ class MainWindow(QMainWindow):
         for ln in self._auto_ship_lanes(ws, agent):
             v = ln.view
             if v is not None and v.done:
-                status = "done"
+                status = "done" if v.verified else "done, not verified"
             elif ln.working:
                 status = "working"
             elif v is not None and not (v.ahead or v.dirty):
@@ -8695,11 +8703,16 @@ class MainWindow(QMainWindow):
                 continue
             self._done_seen.add(key)
             self._store_audit(f"LANE-DONE agent={agent.spec.name!r} "
-                              f"branch={view.branch} sha={view.done[:7]}")
+                              f"branch={view.branch} sha={view.done[:7]}"
+                              + (f" unverified={','.join(view.done_issues)}"
+                                 if view.done_issues else ""))
             if self.event_hub is not None:
+                what = f"marked its work done at {view.done[:7]}"
+                if view.done_issues:
+                    what += f", not verified: {view.issues_text()}"
                 self.event_hub.lane_event(
-                    agent, f"marked its work done at {view.done[:7]}",
-                    {"branch": view.branch, "sha": view.done})
+                    agent, what, {"branch": view.branch, "sha": view.done,
+                                  "unverified": list(view.done_issues)})
 
     def _refresh_idle_lanes(self, ws_id: str, views: dict) -> None:
         """Keep idle lanes fresh (spec Phase 3): a lane with nothing of its
