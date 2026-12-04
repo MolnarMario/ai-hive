@@ -1578,6 +1578,14 @@ def test_account_fallback_moves_by_itself():
                                    and "Cz" in l for l in audit))
               and late.spec.account == "")
 
+        # a weekly window's bare clock that has passed proves nothing
+        weekly = rig("Cv", "gpt-6-sol")
+        weekly._limit_window = "weekly"
+        weekly._limit_reset_exact = False
+        cut_off(weekly, resets_in=-60)
+        check("auto move: a passed weekly bare clock still moves it",
+              wait_for(lambda: weekly.spec.account == acc.id))
+
         # option off: the offer, and nothing moves by itself
         win.set_account_option("account_auto_move", False)
         asked = rig("Cw", "gpt-6-sol")

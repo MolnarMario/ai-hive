@@ -10137,8 +10137,8 @@ class MainWindow(QMainWindow):
             # work or Claude's own background notification, or which login
             # it was cut off on
             why = "checking that the cut-off stopped real work"
-        elif (agent.last_submit_at() > max(agent.limit_cut_off_at(),
-                                           agent.limit_latched_at())
+        elif (agent.last_submit_at() > (agent.limit_cut_off_at()
+                                        or agent.limit_latched_at())
               and (agent.turn_pending() or agent.is_busy())):
             # a line went in since (the user's own, a /status): a restart
             # now could stop its turn before it shows as busy
@@ -10146,10 +10146,13 @@ class MainWindow(QMainWindow):
         elif self._maybe_draft(agent):
             why = "Send or clear what is typed in this agent's box first."
             if was is None or was[5] != why:
-                label = cand.account.label
+                # Codex's empty box shows a hint AI Hive can't tell from
+                # text, so only a line going in says the box is clear there
+                how = ("sent or cleared" if spec.provider == "claude" else
+                       "sent, or once you press Enter in an empty box")
                 agent.notice(f"[out of usage: AI Hive moves this agent to "
-                             f"the account {label} once what is typed in "
-                             f"its box is sent or cleared]")
+                             f"the account {cand.account.label} once what "
+                             f"is typed in its box is {how}]")
         else:
             catalog = account_fallback.model_catalog(spec.provider,
                                                      cand.account)
@@ -10197,9 +10200,12 @@ class MainWindow(QMainWindow):
             # start, with no carry-on line, so it is the user's to make
             return "the agent is stopped"
         at = agent.limit_resets_at()
-        if at and time.time() >= at:
+        if (at and time.time() >= at
+                and (agent.limit_reset_exact()
+                     or agent.limit_window() not in SEVEN_DAY_WINDOWS)):
             # the plan-limit auto-continue carries it on where it is,
-            # without spending another login
+            # without spending another login. A weekly window's bare clock
+            # may be days out (_check_limit_resets), so it proves nothing.
             return "its own limit has reset"
         cut = max(agent.limit_cut_off_at(), agent.limit_latched_at())
         switched = self._account_switched_at.get(spec.uid, 0.0)
@@ -10212,6 +10218,12 @@ class MainWindow(QMainWindow):
             info = transcripts.limit_cut_off(spec.cwd, spec.session_id)
             if info and info.get("synthetic"):
                 return "the cut turn was Claude's own background notification"
+            if info and (info.get("carried_on_at") or 0) >                     agent.limit_latched_at():
+                # work written after the latch: it carried on (Claude's own
+                # auto-continue, say), and the latch only waits for
+                # _clear_carried_on_latches. "not cut_off" alone proves
+                # nothing: a banner not flushed yet reads the same.
+                return "the conversation carried on"
             if info and info.get("at") and info["at"] <= switched:
                 return "a cut-off from before its last move"
         return ""
