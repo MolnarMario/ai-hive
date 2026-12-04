@@ -8163,6 +8163,24 @@ def test_muse_lanes_get_their_rules_file():
           "file, and the one AI Hive wrote before goes", ".gitignore" in why
           and not (Path(c["root"]) / "AGENTS.md").exists(), why)
     _drop_lane_folder(c["root"])
+    # an excludesFile set in an included config file (dotfiles): the lane's
+    # copy must still carry it, or a .env it lists shows up untracked
+    (tmp / "dotfiles-ignore").write_text(".env\n", encoding="utf-8")
+    (tmp / "dotfiles.gitconfig").write_text(
+        "[core]\n\texcludesFile = "
+        + str(tmp / "dotfiles-ignore").replace("\\", "/") + "\n",
+        encoding="utf-8")
+    _git(work, "config", "include.path",
+         str(tmp / "dotfiles.gitconfig").replace("\\", "/"))
+    d = _lane_for(work, "Muse D", "a05e04" + "0" * 26)
+    (Path(d["root"]) / ".env").write_text("SECRET=1\n")
+    check("muse lane: an excludesFile from an included config still "
+          "ignores its files in the lane",
+          coordination.write_muse_rules(d["root"], text) == ""
+          and ".env" not in _git(d["root"], "status", "--porcelain"),
+          _git(d["root"], "status", "--porcelain"))
+    _git(work, "config", "--unset", "include.path")
+    _drop_lane_folder(d["root"])
     check("muse lane: the dialog check sees a tracked AGENTS.md",
           mw._muse_lane_blocked(b["root"])
           and not mw._muse_lane_blocked(str(work)))
@@ -8206,6 +8224,13 @@ def test_muse_lanes_get_their_rules_file():
             check("muse lane: ...and the card says why", any(
                 "tracks its own" in t and "Task done" in t for t in told),
                 told)
+            win.manager._board_missed.pop(ws.id, None)
+            win.manager._coordinate_before_start(ws.id, y)
+            check("muse lane: a Muse rules failure on start does not "
+                  "throttle the workspace's board retry",
+                  y.id in win.manager._coordination_pending
+                  and ws.id not in win.manager._board_missed,
+                  win.manager._board_missed)
             check("muse lane: a Muse agent's lane is never offered to share",
                   not any(lanes.same_path(lane_["root"], a["root"])
                           or lanes.same_path(lane_["root"], b["root"])

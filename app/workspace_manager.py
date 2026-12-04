@@ -1635,7 +1635,10 @@ class WorkspaceManager(QObject):
                 < terminal_agent.FOLDER_RECHECK_S):
             return
         self._apply_coordination(ws, agent)
-        if agent.id in self._coordination_pending:
+        # a Muse agent whose lane rules failed stays pending too, but that
+        # says nothing about the folder: it must not throttle the others
+        if (agent.id in self._coordination_pending
+                and agent.id not in self._muse_rules_failed):
             self._board_missed[ws_id] = time.monotonic()
         else:
             self._board_missed.pop(ws_id, None)

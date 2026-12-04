@@ -1285,7 +1285,8 @@ def hide_in_lane(root: str, pattern: str) -> bool:
     # value names ours once it is set
     source = ""
     for scope in ("--local", "--global", "--system"):
-        r = git(["config", scope, "--path", "--get", "core.excludesFile"],
+        r = git(["config", scope, "--includes", "--path", "--get",
+                 "core.excludesFile"],
                 root)
         if r.ok and r.out:
             source = r.out
