@@ -833,6 +833,16 @@ def test_accounts_dialog():
               b["rename"].isHidden() and b["forget"].isHidden()
               and b["login"].isHidden() and not b["move"].isHidden())
         dlg.select("claude", acc.id)
+        long_name = "Production coding account for engineering (Shared)"
+        dlg.registry.rename("claude", acc.id, long_name)
+        dlg._fill_tables()
+        target = dlg.sections["claude"].target
+        check("dashboard: a long account name is shortened under the table",
+              len(target.text()) < len(long_name)
+              and target.text().endswith("...")
+              and target.toolTip() == long_name)
+        check("dashboard: the signed-in email shows in full on hover",
+              t.item(0, 1).toolTip() == "me@example.com")
 
         dlg._pick_agents = lambda a, rows: [(w, ag) for w, ag, _n in rows
                                             if not ag.is_busy()]

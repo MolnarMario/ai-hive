@@ -48,7 +48,7 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog,
                                QDialogButtonBox,
@@ -87,6 +87,8 @@ FALLBACK_OPTIONS = (
 COL_USAGE, COL_AGENTS, COL_ACTIVE = 3, 4, 5
 # usage at or above these percents reads yellow, then red
 WARN_PCT, FULL_PCT = 75, 90
+# the longest account name the row of buttons spells out in full
+TARGET_CHARS = 24
 _PCT = re.compile(r"(\d+(?:\.\d+)?)%")
 # how often an open dialog looks for a login that a sign-in console finished
 LOGIN_POLL_MS = 2000
@@ -280,11 +282,12 @@ class AccountsDialog(QDialog):
         table.verticalHeader().setDefaultSectionSize(30)
         table.setShowGrid(False)
         table.setWordWrap(False)
+        # an email squeezed by a wide Usage column keeps both its ends
+        table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         table.setItemDelegate(_KeepColorDelegate(table))
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         head_view = table.horizontalHeader()
         head_view.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft
                                       | Qt.AlignmentFlag.AlignVCenter)
@@ -369,6 +372,8 @@ class AccountsDialog(QDialog):
                         item.setToolTip(f"Folder: {acc.home}")
                     elif c == 1 and st is not None and st.note:
                         item.setToolTip(st.note)
+                    elif c == 1 and text != CHECKING:
+                        item.setToolTip(text)
                     self._style_cell(item, c, text, st)
                     table.setItem(r, c, item)
             table.setFixedHeight(table.horizontalHeader().height()
@@ -487,8 +492,13 @@ class AccountsDialog(QDialog):
         b["forget"].setEnabled(added)
         shown = any(not b[n].isHidden() for n in
                     ("login", "active", "move", "rename", "forget"))
-        sec.target.setText(f"Selected: {acc.label}" if acc is not None
-                           else "")
+        # a long name would widen the panel and push the buttons out of
+        # the window (the scroll area has no horizontal bar)
+        label = acc.label if acc is not None else ""
+        if len(label) > TARGET_CHARS:
+            label = label[:TARGET_CHARS - 3].rstrip() + "..."
+        sec.target.setText(f"Selected: {label}" if acc is not None else "")
+        sec.target.setToolTip(acc.label if acc is not None else "")
         sec.actions.setVisible(shown)
 
     # ------------------------------------------------------------ actions
@@ -708,6 +718,14 @@ class AccountsDialog(QDialog):
             self.refresh()
         if all(now.values()):
             self._poll.stop()
+
+    def changeEvent(self, event) -> None:
+        """A theme switch while the dialog is open: the cells' state colors
+        are brushes taken from the old Palette, so paint them again."""
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.StyleChange and getattr(
+                self, "sections", None) and getattr(self, "_poll", None):
+            self._fill_tables()
 
     def done(self, r: int) -> None:
         self._poll.stop()
