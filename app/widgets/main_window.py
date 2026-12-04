@@ -232,7 +232,7 @@ ACCOUNT_OFFER_TRIES = 3
 # again this often while the same cut-off stands, on the same readings while
 # they are younger than ACCOUNT_AUTO_FRESH_S and on new ones after that
 ACCOUNT_AUTO_RETRY_MS = 5000
-ACCOUNT_AUTO_FRESH_S = 300
+ACCOUNT_AUTO_FRESH_S = 60
 # a switch back waits this long after any line went in, so a turn that has
 # not drawn anything yet is never stopped
 SWITCH_BACK_QUIET_S = 60
@@ -10141,12 +10141,12 @@ class MainWindow(QMainWindow):
             # an old banner drawn again reads like a fresh latch: wait for
             # the conversation to show this cut-off (or the latch to go)
             why = "waiting for the conversation to show the cut-off"
-        elif (agent.last_submit_at() > (agent.limit_cut_off_at()
-                                        or agent.limit_latched_at())
-              and (agent.turn_pending() or agent.is_busy())):
-            # a line went in since (the user's own, a /status): a restart
-            # now could stop its turn before it shows as busy
-            why = "a line went in after the cut-off"
+        elif agent.turn_pending() or agent.is_busy():
+            # Claude's grace window lets the cut turn finish its step, and a
+            # line sent since (the user's own, a /status) may not show as
+            # busy yet: a restart now would stop either. A turn counts as
+            # ended TURN_QUIET_S after its last output at the latest.
+            why = "its turn has not ended yet"
         elif self._maybe_draft(agent):
             why = "Send or clear what is typed in this agent's box first."
             if was is None or was[5] != why:

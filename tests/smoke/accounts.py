@@ -1566,7 +1566,8 @@ def test_account_fallback_moves_by_itself():
         sent.turn_pending = lambda: turn["open"]
         sent._last_submit_ts = time.time()
         cut_off(sent)
-        check("auto move: a line sent after the cut-off is never stopped",
+        check("auto move: a turn still open after the cut-off is never "
+              "stopped",
               wait_for(lambda: any("ACCOUNT-AUTO-WAIT" in l and "Cs" in l
                                    for l in audit))
               and sent.spec.account == "" and sent.rig["released"] == [])
