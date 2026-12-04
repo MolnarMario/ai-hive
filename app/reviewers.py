@@ -47,15 +47,6 @@ the user reran by hand is never nudged again. A failure that is not a
 limit (not installed, not signed in) leaves no note: waiting would not
 fix it.
 
-Before leaving that note, a reviewer that ran out of usage is retried on
-the provider's other logins, when the user turned on Retry reviews on
-another account (app/account_fallback.py). AI Hive lists them in the file
-(`accounts`: each login's folder variable, nothing else, never a token),
-and the runner tries them in order, skipping the login it already ran on.
-A Codex login whose own catalog (models_cache.json) lacks the reviewer's
-model runs the first model it lists, the strongest, at the same effort,
-and the output says which login and model reviewed.
-
 Stdlib-only and import-free at the top, like session_hook: the
 `aihive-review` shim runs this file as a script, and it must start fast.
 """
@@ -293,7 +284,16 @@ def programs_env(programs: dict) -> str:
                        and v})
 
 
-# the one variable a reviewer's login may set (accounts.HOME_VAR)
+# Retrying on another login. A reviewer that ran out of usage is run again
+# on the provider's other logins before the limit note is left, when the
+# user turned on Retry reviews on another account (app/account_fallback.py).
+# AI Hive lists them in the file (`accounts`: each login's folder variable,
+# nothing else, never a token); the runner tries them in order, skipping
+# the login it already ran on. A Codex login whose own catalog
+# (models_cache.json) lacks the reviewer's model runs the first model it
+# lists, the strongest, at the same effort, and the output says which
+# login and model reviewed. The one variable a login may set
+# (accounts.HOME_VAR):
 ACCOUNT_VARS = {"openai": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR"}
 
 
