@@ -303,6 +303,28 @@ class AgentSpec:
             # that exact session; root options may sit before it. A card
             # with no pin starts fresh rather than `resume --last`, the
             # folder's newest session, which may be a folder-mate's.
+            if self.lane:
+                # a laned card works in its lane: a --workspace of the
+                # card's own would send muse to another folder (and trust
+                # it, below), so it goes, as grok's --cwd does
+                kept, skip = [], False
+                for arg in args:
+                    if skip:
+                        skip = False
+                    elif arg == "--workspace":
+                        skip = True
+                    elif not arg.startswith("--workspace="):
+                        kept.append(arg)
+                args = kept
+            if (self.system_prompt and "--trust-workspace" not in args
+                    and "--yolo" not in args):
+                # a laned Muse agent whose rules are written: they are the
+                # AGENTS.md at the lane's root (coordination.
+                # muse_lane_text), which muse loads only in a trusted
+                # workspace. A root option, so it goes before `resume`.
+                # Custom command or not, like Codex's rules: a lane without
+                # them never learns its review or Task done step.
+                args += ["--trust-workspace"]
             if self.resume and self.session_id:
                 args += ["resume", self.session_id]
         return args

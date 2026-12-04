@@ -78,6 +78,9 @@ This file holds only the rules that protect user data or fail silently.
 - Shipping lanes (`docs/agents/integration.md`): a laned agent flags
   finished work with a commit line of just `Task done` (`lanes.DONE_GREP`),
   after it merges the newest base and its own review comes back clean.
+  The flag is the agent's word: AI Hive verifies it (`lanes._done_issues`)
+  against the receipts `aihive-review` leaves in the lane's git folder
+  (`reviewers.write_receipt`), and Auto-ship waits for an unverified one.
   Every review, lane or integrator, is the one command
   `aihive-review --base <ref>` (`app/reviewers.py`, pre-approved exactly by
   `session_hook.LANE_REVIEW_COMMANDS`). It runs the reviewers the user
@@ -89,7 +92,12 @@ This file holds only the rules that protect user data or fail silently.
   bridge op may. A Gemini lane's
   instructions reach agy as the `AGENTS.md` of its own `--add-dir` folder
   (`coordination.write_gemini_rules`): agy has no system-prompt flag. A
-  Grok lane's go in one grok `--rules` argument (`coordination.grok_lane_text`). How an agent acts on a
+  Grok lane's go in one grok `--rules` argument (`coordination.grok_lane_text`).
+  A Muse lane's are the `AGENTS.md` at its lane root, which git ignores in
+  that lane only (`lanes.hide_in_lane`, a per-worktree `core.excludesFile`),
+  launched with `--trust-workspace` (`coordination.write_muse_rules`): never
+  over a tracked or foreign `AGENTS.md`, never for a workspace nested in
+  the repo (muse reads rules at its cwd), and a Muse lane is never shared. How an agent acts on a
   review (the agent judges, the reviewer suggests) is written once, in
   `coordination.REVIEW_RULES`; docs point there. A Codex lane's
   instructions reach it as one `-c developer_instructions=` argument:

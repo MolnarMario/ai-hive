@@ -1173,6 +1173,12 @@ def test_lanes_window():
             check("lanes dialog: a Grok agent gets a lane too, ticked by "
                   "the same default", cb.isChecked() and cb.isEnabled()
                   and dlg.wants_lane())
+        muse = dlg.kind_combo.findData(AgentKind.MUSE)
+        if muse >= 0:
+            dlg.kind_combo.setCurrentIndex(muse)
+            check("lanes dialog: a Muse agent gets a lane too, ticked by "
+                  "the same default", cb.isChecked() and cb.isEnabled()
+                  and dlg.wants_lane())
         dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(AgentKind.CLAUDE))
         check("lanes dialog: back on Claude it is ticked again",
               cb.isChecked() and cb.isEnabled())
@@ -1432,6 +1438,13 @@ def _commit(cwd, path: str, text: str, msg: str = "change") -> None:
     p.write_text(text)
     _git(cwd, "add", "-A")
     _git(cwd, "commit", "-q", "-m", msg)
+
+
+def _reviewed(root, base: str = "origin/main") -> None:
+    """Record a finished aihive-review of the lane's HEAD, as the review
+    runner does when every reviewer finishes (reviewers.write_receipt)."""
+    from app import reviewers
+    assert reviewers.write_receipt(str(root), base)
 
 
 def _entry(uid: str, name: str, lane: dict, ws_id: str = "ws") -> dict:
@@ -2548,6 +2561,15 @@ def test_lanes_window_fixes():
               "inside the repository" in cb.toolTip(), cb.toolTip())
         cb.setChecked(True)
         check("lanes-fix: ...which the user can still tick", dlg.wants_lane())
+        from app.process_worker import AgentKind
+        muse = dlg.kind_combo.findData(AgentKind.MUSE)
+        if muse >= 0:
+            dlg.kind_combo.setCurrentIndex(muse)
+            check("lanes-fix: a nested workspace gives a Muse agent no "
+                  "lane, and says why (muse reads its rules at its "
+                  "workspace's top folder)", not cb.isEnabled()
+                  and not dlg.wants_lane() and "top folder" in cb.toolTip(),
+                  cb.toolTip())
         dlg.deleteLater()
         top = AddTerminalDialog("Agent 9", cwd=str(work), lane_default=True,
                                 repo_root=str(work))
@@ -4824,6 +4846,108 @@ def test_task_done_flag_core():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_task_done_is_verified():
+    """A "Task done" flag is the agent's word: AI Hive checks it against
+    the reviews aihive-review recorded (reviewers.write_receipt). A flag
+    with no finished review of its exact files, one reviewed against a
+    base it never merged, or one with work left uncommitted shows its
+    failed checks (`done_issues`), turns the chip "done-unverified", and
+    holds auto-ship. A review followed by an empty flag commit, the lane
+    prompt's flow, passes."""
+    from app import auto_ship, lanes, reviewers
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-done-verify-"))
+    work = _make_repo(tmp)
+    a = _lane_for(work, "Agent A", "d0e7a1" + "0" * 26)
+    ea = _entry("A", "Agent A", a)
+    root = a["root"]
+
+    def snap():
+        return lanes.lane_snap(ea, {})
+
+    _commit(root, "f.txt", "1\n", "feature\n\nTask done")
+    s = snap()
+    check("verify: a flag with no review at all is unreviewed",
+          s.done and s.done_issues == ["unreviewed"], s.done_issues)
+    view = lanes.RepoSnapshot(repo=str(work), lanes=[s]).view("A")
+    check("verify: ...its view is not verified and its chip says so",
+          not view.verified and view.state == "done-unverified"
+          and "aihive-review" in view.issues_text(), view.issues_text())
+
+    _git(root, "reset", "-q", "--soft", "HEAD~1")
+    _git(root, "commit", "-q", "-m", "feature")
+    _reviewed(root)
+    _git(root, "commit", "-q", "--allow-empty", "-m", "clean\n\nTask done")
+    s = snap()
+    check("verify: a finished review, then an empty flag, passes",
+          s.done and s.done_issues == [], s.done_issues)
+    view = lanes.RepoSnapshot(repo=str(work), lanes=[s]).view("A")
+    check("verify: ...and its chip is the plain green done",
+          view.verified and view.state == "done", view.state)
+
+    (Path(root) / "left.txt").write_text("forgot\n")
+    check("verify: an uncommitted file under the flag fails it",
+          snap().done_issues == ["dirty"], snap().done_issues)
+    (Path(root) / "left.txt").unlink()
+
+    _commit(root, "f.txt", "2\n", "a fix after the review\n\nTask done")
+    check("verify: a fix committed after the last review is unreviewed",
+          snap().done_issues == ["unreviewed"], snap().done_issues)
+
+    # main moves on; the agent reviews against it without merging it in
+    _push_to_base(tmp, work, "main.txt", "m\n")
+    _git(root, "fetch", "-q", "origin")
+    _reviewed(root)
+    _git(root, "commit", "-q", "--allow-empty", "-m", "clean\n\nTask done")
+    check("verify: a review against a base the lane never merged fails",
+          snap().done_issues == ["base"], snap().done_issues)
+    _git(root, "merge", "-q", "--no-edit", "origin/main")
+    _reviewed(root)
+    _git(root, "commit", "-q", "--allow-empty", "-m", "clean\n\nTask done")
+    check("verify: merge the base, review again, flag: it passes",
+          snap().done_issues == [], snap().done_issues)
+
+    _commit(root, "g.txt", "1\n", "more work")
+    reviewers.write_receipt(root, "HEAD")
+    reviewers.write_receipt(root, "main")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "again\n\nTask done")
+    check("verify: a review against the lane's own HEAD (an empty diff), "
+          "or a local main while origin/main is the base, never counts",
+          snap().done_issues == ["unreviewed"], snap().done_issues)
+    _reviewed(root)
+    _git(root, "commit", "-q", "--allow-empty", "-m", "again\n\nTask done")
+    before = reviewers.reviewed_state(root, "origin/main")
+    _commit(root, "late.txt", "1\n", "a lane mate's commit mid-review")
+    check("verify: a commit that landed while the reviewers ran gets no "
+          "receipt", not reviewers.write_receipt(root, "origin/main",
+                                                 state=before))
+    _git(root, "reset", "-q", "--hard", "HEAD~1")
+
+    check("verify: a lane's git folder takes a receipt, a folder outside "
+          "git does not", reviewers.receipt_writable(root)
+          and not reviewers.receipt_writable(str(tmp)))
+    git_dir = _git(root, "rev-parse", "--absolute-git-dir")
+    check("verify: the receipt lives in the lane's own git folder, never "
+          "in its files", os.path.isfile(reviewers.receipt_path(git_dir))
+          and not (Path(root) / reviewers.RECEIPT_FILE).exists()
+          and _git(root, "status", "--porcelain") == "")
+    for _ in range(reviewers.RECEIPT_KEEP + 3):
+        reviewers.write_receipt(root, "origin/main")
+    check("verify: the receipt keeps only the newest reviews",
+          len(reviewers.read_receipts(git_dir)) == reviewers.RECEIPT_KEEP)
+
+    unchecked = lanes.LaneView(uid="a", branch="hive/a", root="C:/l/a",
+                               ahead=1, done="1" * 40, head="1" * 40,
+                               done_issues=["unreviewed"])
+    p = auto_ship.plan([auto_ship.Lane(uids=("a",), name="A", root="C:/l/a",
+                                       view=unchecked)],
+                       auto_ship.clean({"on": True}))
+    check("verify: auto-ship waits for an unverified flag, and says why",
+          not p.ready and len(p.waiting) == 1
+          and "not verified" in p.waiting[0], p.waiting)
+    _drop_lane_folder(root)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_task_done_empty_flag_beside_other_empty_flags():
     """A lane's empty "Task done" commit stands for the work before it. Git
     gives every empty commit the same patch id, so once another lane's empty
@@ -5023,6 +5147,7 @@ def test_done_chip_follows_the_flagged_commit():
 
     # A flags work on x.txt, then starts on a.txt, which B changes too
     _commit(a["root"], "x.txt", "x\n", "x feature\n\nTask done")
+    _reviewed(a["root"])
     _commit(a["root"], "a.txt", "A's next thing\n", "wip")
     _commit(b["root"], "a.txt", "B's version\n", "b")
     snap = lanes.snapshot_repo(str(work), [ea, eb])
@@ -5542,6 +5667,25 @@ def test_task_done_waits_for_the_user():
         tip = card.lane_mark.toolTip()
         check("task done: a done lane that merges clean says nothing about "
               "conflicts", "conflicts with another lane" not in tip, tip)
+        check("task done: a verified flag's tooltip raises no doubt",
+              "could not verify" not in tip, tip)
+        card.set_lane_view(dataclasses.replace(
+            views[a.spec.uid], overlaps=[clash],
+            done_issues=["unreviewed", "dirty"]))
+        tip = card.lane_mark.toolTip()
+        check("task done: an unverified flag shows its own chip and a "
+              "question mark", card.lane_mark.property("lane")
+              == "done-unverified" and "✓?" in card.lane_mark.text(),
+              (card.lane_mark.property("lane"), card.lane_mark.text()))
+        check("task done: ...its tooltip names each failed check",
+              "could not verify" in tip and "aihive-review" in tip
+              and "uncommitted" in tip, tip)
+        rule = qss.split('#CardLane[lane="done-unverified"]',
+                         1)[-1].split("}", 1)[0]
+        check("task done: the unverified chip has a dashed border",
+              "dashed" in rule, rule)
+        card.set_lane_view(dataclasses.replace(views[a.spec.uid],
+                                               overlaps=[clash]))
         # a red done lane read as "fix me first": the conflict is the
         # integrator's to resolve when it ships the lane
         card.set_lane_view(dataclasses.replace(views[a.spec.uid],
@@ -7919,6 +8063,206 @@ def test_gemini_lanes_get_the_review():
         app.processEvents()
 
 
+def test_muse_lanes_get_their_rules_file():
+    """A Muse agent can have a lane of its own. muse takes no per-run
+    instructions, so its lane rules are the AGENTS.md at the lane's root,
+    which git ignores in that lane only (a per-worktree excludes file),
+    and the card launches with --trust-workspace so muse loads it. Never
+    over a tracked or foreign AGENTS.md, and a Muse lane is never
+    shared."""
+    from PySide6.QtWidgets import QApplication
+    from app import coordination, lanes, reviewers
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets import main_window as mw
+    from main import create_main_window
+
+    lane = {"root": "C:/p.lanes/x-12", "branch": "hive/x-12", "base": "main",
+            "repo": "C:/p"}
+    text = coordination.system_prompt_text(
+        "WS", "Agent 12", "C:/p/.aihive/board.md", lane=lane, aware=True,
+        provider="muse")
+    cmd = reviewers.prompt_command("origin/main")
+    check("muse lane: the rules file is AI Hive's, with the lane flow",
+          text.startswith(coordination.MUSE_RULES_MARK)
+          and 0 < text.find("merge origin/main into your") < text.find(cmd)
+          < text.find(f"line of just {lanes.DONE_MARK}")
+          and "never edit, add or commit" in text, text[:300])
+    check("muse lane: a Muse agent without a lane gets no rules",
+          coordination.system_prompt_text(
+              "WS", "Agent 12", "C:/p/.aihive/board.md", lane={},
+              provider="muse") == "")
+
+    spec = build_spec(AgentKind.MUSE, "Agent 12", cwd=lane["root"],
+                      model="muse-spark-1.3")
+    check("muse lane: no rules, no trust flag",
+          "--trust-workspace" not in spec.effective_args())
+    spec.system_prompt = text
+    spec.session_id = "01a239ba-72e1-7bd3-940c-6963ca325271"
+    spec.resume = True
+    args = spec.effective_args()
+    check("muse lane: a laned card launches trusted, a root option ahead "
+          "of resume, and the text itself never goes on the command line",
+          "--trust-workspace" in args
+          and args.index("--trust-workspace") < args.index("resume")
+          and text not in args, args)
+    custom = build_spec(AgentKind.MUSE, "Agent 12", cwd=lane["root"],
+                        args=["--workspace", "C:/p", "--workspace=C:/p",
+                              "--model", "muse-spark-1.3"])
+    custom.system_prompt, custom.lane = text, dict(lane)
+    check("muse lane: a --workspace of the card's own is dropped, so muse "
+          "trusts and works in the lane", not any(
+              a.startswith("--workspace") or a == "C:/p"
+              for a in custom.effective_args())
+          and "muse-spark-1.3" in custom.effective_args(),
+          custom.effective_args())
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-muse-lane-"))
+    work = _make_repo(tmp)
+    a = _lane_for(work, "Muse A", "a05e01" + "0" * 26)
+    root = Path(a["root"])
+    rules = root / coordination.MUSE_RULES_FILENAME
+    check("muse lane: the rules are written at the lane's root",
+          coordination.write_muse_rules(a["root"], text) == ""
+          and rules.read_text(encoding="utf-8") == text)
+    check("muse lane: git ignores them in the lane",
+          _git(root, "status", "--porcelain") == ""
+          and lanes.lane_snap(_entry("A", "Muse A", a), {}).dirty == [])
+    (work / "AGENTS.md").write_text("main's own\n")
+    check("muse lane: ...and only there: an AGENTS.md in the main checkout "
+          "still shows", "AGENTS.md" in _git(work, "status", "--porcelain"))
+    (work / "AGENTS.md").unlink()
+    check("muse lane: a second write changes nothing",
+          coordination.write_muse_rules(a["root"], text) == "")
+    check("muse lane: empty text removes the file AI Hive wrote",
+          coordination.write_muse_rules(a["root"], "") == ""
+          and not rules.exists())
+    rules.write_text("somebody's notes\n", encoding="utf-8")
+    why = coordination.write_muse_rules(a["root"], text)
+    check("muse lane: an AGENTS.md AI Hive did not write is left alone",
+          "did not write" in why
+          and rules.read_text(encoding="utf-8") == "somebody's notes\n", why)
+    check("muse lane: ...even by an empty write",
+          coordination.write_muse_rules(a["root"], "") == ""
+          and rules.exists())
+    rules.unlink()
+
+    b = _lane_for(work, "Muse B", "a05e02" + "0" * 26)
+    _commit(b["root"], "AGENTS.md", "the project's rules\n", "rules")
+    why = coordination.write_muse_rules(b["root"], text)
+    check("muse lane: never over a tracked AGENTS.md",
+          "tracks its own" in why
+          and (Path(b["root"]) / "AGENTS.md").read_text()
+          == "the project's rules\n", why)
+    c = _lane_for(work, "Muse C", "a05e03" + "0" * 26)
+    _commit(c["root"], ".gitignore", ".venv/\nnode_modules/\nbuild/\n"
+            "!/AGENTS.md\n", "unignore")
+    (Path(c["root"]) / "AGENTS.md").write_text(text, encoding="utf-8")
+    why = coordination.write_muse_rules(c["root"], text)
+    check("muse lane: a .gitignore that un-ignores AGENTS.md gets no rules "
+          "file, and the one AI Hive wrote before goes", ".gitignore" in why
+          and not (Path(c["root"]) / "AGENTS.md").exists(), why)
+    _drop_lane_folder(c["root"])
+    check("muse lane: the dialog check sees a tracked AGENTS.md",
+          mw._muse_lane_blocked(b["root"])
+          and not mw._muse_lane_blocked(str(work)))
+    check("muse lane: the New Agent dialog and Ctrl+Shift+T may give a "
+          "Muse agent a lane", AgentKind.MUSE in mw.LANE_KINDS)
+
+    app = QApplication.instance() or QApplication([])
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    try:
+        with _stub_starts():
+            xs = build_spec(AgentKind.MUSE, "Muse A", cwd=a["root"])
+            xs.uid, xs.lane = "a05e01" + "0" * 26, a
+            x = win.manager.add_terminal(ws.id, xs, autostart=False)
+            app.processEvents()
+            check("muse lane: the manager writes a laned Muse agent's rules "
+                  "and launches it trusted",
+                  rules.is_file() and cmd in rules.read_text(encoding="utf-8")
+                  and "--trust-workspace" in x.spec.effective_args(),
+                  x.spec.effective_args())
+            audited = []
+            win.manager.audit = audited.append
+            ys = build_spec(AgentKind.MUSE, "Muse B", cwd=b["root"])
+            ys.uid, ys.lane = "a05e02" + "0" * 26, b
+            y = win.manager.add_terminal(ws.id, ys, autostart=False)
+            check("muse lane: a lane whose repo tracks AGENTS.md gets no "
+                  "rules and no trust, audited once",
+                  y.spec.system_prompt == ""
+                  and "--trust-workspace" not in y.spec.effective_args()
+                  and sum("MUSE-RULES-FAIL" in ln for ln in audited) == 1,
+                  audited)
+            told = []
+            y.notice = told.append
+            win.manager._apply_coordination(ws, y)
+            check("muse lane: the same failure again is not told twice",
+                  told == [] and sum("MUSE-RULES-FAIL" in ln
+                                     for ln in audited) == 1, told)
+            win.manager._muse_rules_failed.pop(y.id, None)
+            win.manager._apply_coordination(ws, y)
+            check("muse lane: ...and the card says why", any(
+                "tracks its own" in t and "Task done" in t for t in told),
+                told)
+            check("muse lane: a Muse agent's lane is never offered to share",
+                  not any(lanes.same_path(lane_["root"], a["root"])
+                          or lanes.same_path(lane_["root"], b["root"])
+                          for _l, lane_ in win._joinable_lanes(ws)),
+                  win._joinable_lanes(ws))
+            rules.write_text("merged in from the base\n", encoding="utf-8")
+            _git(a["root"], "add", "-f", "AGENTS.md")
+            _git(a["root"], "commit", "-q", "-m", "the base tracks it")
+            win.manager._coordinate_before_start(ws.id, x)
+            check("muse lane: every start checks the file again, so a "
+                  "tracked one that replaced it is never trusted",
+                  x.spec.system_prompt == ""
+                  and "--trust-workspace" not in x.spec.effective_args(),
+                  x.spec.effective_args())
+            _git(a["root"], "reset", "-q", "--hard", "HEAD~1")
+            win.manager._coordinate_before_start(ws.id, x)
+            check("muse lane: ...and once it is gone, the rules come back",
+                  rules.is_file() and x.spec.system_prompt != "")
+            fails = sum("MUSE-RULES-FAIL" in ln for ln in audited)
+            coming = dict(a, root=str(tmp / "lane-being-created"))
+            ns = build_spec(AgentKind.MUSE, "Muse N", cwd=str(work))
+            ns.uid, ns.lane = "a05e08" + "0" * 26, coming
+            n = win.manager.add_terminal(ws.id, ns, autostart=False)
+            check("muse lane: a lane still being created waits quietly, "
+                  "with no failure audited or told",
+                  n.spec.system_prompt == ""
+                  and n.id in win.manager._coordination_pending
+                  and sum("MUSE-RULES-FAIL" in ln for ln in audited)
+                  == fails, audited)
+            plain = build_spec(AgentKind.MUSE, "Muse P", cwd=a["root"],
+                               args=["--workspace", "C:/elsewhere"])
+            plain.lane = dict(a)
+            check("muse lane: a laned card drops its own --workspace even "
+                  "with no rules", "--workspace" not in plain.effective_args()
+                  and "--trust-workspace" not in plain.effective_args(),
+                  plain.effective_args())
+            foreign = dict(a, root=str(tmp / "not-a-lane"))
+            os.makedirs(foreign["root"])
+            zs = build_spec(AgentKind.MUSE, "Muse Z", cwd=foreign["root"])
+            zs.uid, zs.lane = "a05e09" + "0" * 26, foreign
+            z = win.manager.add_terminal(ws.id, zs, autostart=False)
+            check("muse lane: a folder that is not the lane's worktree gets "
+                  "no rules file and no trust",
+                  z.spec.system_prompt == ""
+                  and not (Path(foreign["root"]) / "AGENTS.md").exists())
+            win.manager.clear_agent_lane(ws.id, x.id)
+            check("muse lane: an agent that leaves its lane is no longer "
+                  "trusted", x.spec.system_prompt == ""
+                  and "--trust-workspace" not in x.spec.effective_args())
+    finally:
+        win.close()
+        app.processEvents()
+    for lane_ in (a, b):
+        _drop_lane_folder(lane_["root"])
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_grok_lanes_get_the_review():
     """A Grok agent can have a lane like a Claude, Codex or Gemini agent,
     and gets the Codex lane's flow: merge the newest base, `aihive-review`,
@@ -8508,6 +8852,21 @@ def test_shared_lane_window():
               seen["shell"] == (False, None) and not shell_agent.spec.lane,
               seen["shell"])
         win._close_agent(ws.id, shell_agent.id)
+
+        # Muse's rules are its lane's AGENTS.md: it never shares one
+        def muse(d):
+            d.kind_combo.setCurrentIndex(
+                d.kind_combo.findData(AgentKind.MUSE))
+            d.join_combo.setCurrentIndex(1)
+            seen["muse"] = (d.join_combo.isEnabled(), d.join_lane(),
+                            d.join_combo.toolTip())
+            if d.lane_check is not None:
+                d.lane_check.setChecked(False)
+        for extra in run_dialog(muse):
+            win._close_agent(ws.id, extra.id)
+        check("shared lane: Share lane is off for a Muse agent, and says why",
+              seen["muse"][:2] == (False, None)
+              and "AGENTS.md" in seen["muse"][2], seen["muse"])
 
         # Ship lists a lane once, whoever of its agents flagged it
         for a in (first, mate):

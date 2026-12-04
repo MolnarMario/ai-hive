@@ -202,6 +202,9 @@ class WorkspaceManager(QObject):
         # agents whose board setup was skipped because the workspace folder
         # was missing (_apply_coordination): retried when they start
         self._coordination_pending: set[str] = set()
+        # agent id -> why its Muse lane rules could not be written, so a
+        # retry that fails the same way is not audited and told again
+        self._muse_rules_failed: dict[str, str] = {}
         # ws id -> monotonic end of the last start-time board retry that
         # found the folder away: agents starting in a row look once
         self._board_missed: dict[str, float] = {}
@@ -1459,6 +1462,9 @@ class WorkspaceManager(QObject):
                     lane=agent.spec.lane, aware=True, provider="openai",
                     reviewer_list=rl)
             return
+        if agent.spec.provider == "muse":
+            self._apply_muse_rules(ws, agent, rl, folder_ok)
+            return
         if (agent.spec.provider not in ("claude", "gemini", "grok")
                 or ws.board is None):
             return
@@ -1528,14 +1534,70 @@ class WorkspaceManager(QObject):
                                 and ws.integrator_uid == agent.spec.uid),
                 reviewer_list=rl)
 
+    def _apply_muse_rules(self, ws: Workspace, agent: TerminalAgent, rl,
+                          folder_ok: bool) -> None:
+        """A laned Muse agent's lane rules (coordination.muse_lane_text) go
+        in the AGENTS.md at its lane's root, the one place muse reads
+        per-project rules, and the card launches trusted so muse loads it
+        (process_worker: spec.system_prompt set means --trust-workspace).
+        One without a lane gets neither, as before. A file that could not
+        be written (the lane folder away, or the repo's own AGENTS.md in
+        the way) is retried at the next start, and the agent is told."""
+        agent.spec.system_prompt = ""
+        if not agent.spec.lane or ws.board is None:
+            self._coordination_pending.discard(agent.id)
+            return
+        if folder_ok:
+            ws.board.ensure()   # the text only names the roster's path
+        text = coordination.system_prompt_text(
+            ws.name, agent.spec.name, ws.board.path, lane=agent.spec.lane,
+            aware=True, provider="muse", reviewer_list=rl)
+        root = agent.spec.lane.get("root", "")
+        if not os.path.isdir(root):
+            # a new lane is still being created (the card is added first,
+            # set_agent_lane comes back here once it exists), or a restore
+            # found it away and repair will bring it back: the start
+            # checks again, and nothing is wrong yet to tell anyone
+            self._coordination_pending.add(agent.id)
+            return
+        # never into a folder that is not this lane's worktree: a restore
+        # can find another checkout at a kept lane path, held for repair
+        if not lanes.is_worktree_of(root, agent.spec.lane.get("repo", "")):
+            why = "the lane folder is missing or is not this lane"
+        else:
+            why = coordination.write_muse_rules(root, text)
+        if why:
+            self._coordination_pending.add(agent.id)
+            if why != self._muse_rules_failed.get(agent.id):
+                self._muse_rules_failed[agent.id] = why
+                self._audit(f"MUSE-RULES-FAIL agent={agent.spec.name!r}: "
+                            f"{why}")
+                agent.notice(f"[AI Hive could not give this Muse agent its "
+                             f"lane rules: {why}. It works in its lane "
+                             f"without them, so its \"Task done\" will not "
+                             f"verify.]")
+            return
+        self._muse_rules_failed.pop(agent.id, None)
+        self._coordination_pending.discard(agent.id)
+        agent.spec.system_prompt = text
+
     def _coordinate_before_start(self, ws_id: str,
                                  agent: TerminalAgent) -> None:
         """An agent is starting: give it the board `_apply_coordination`
         skipped while the workspace folder was away (ws.board.ensure() fails
-        on a missing project folder). Its own folder may never have been."""
+        on a missing project folder). Its own folder may never have been.
+        A laned Muse agent is checked on every start: it launches trusted,
+        and its lane's AGENTS.md may since have been replaced (a merge of a
+        base that tracks one), so the file is checked again first."""
+        ws = self.workspace(ws_id)
+        if (agent.spec.provider == "muse" and agent.spec.lane
+                and agent.id not in self._coordination_pending
+                and ws is not None and agent in ws.agents):
+            self._apply_muse_rules(ws, agent, self._apply_reviewers(
+                ws, agent), True)
+            return
         if agent.id not in self._coordination_pending:
             return
-        ws = self.workspace(ws_id)
         if ws is None or agent not in ws.agents:
             return
         missed = self._board_missed.get(ws_id)

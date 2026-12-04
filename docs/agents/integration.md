@@ -6,6 +6,16 @@ main and its reviewers have reviewed it ("Lane agents" below), with a commit who
 (`lanes.DONE_GREP`), puts a check mark on the lane chip, turns it green and
 logs it. That is all it does. A flag never tells the integrator.
 
+The flag is only the agent's word, so AI Hive checks it
+(`lanes._done_issues`). Every `aihive-review` that runs to the end records
+the reviewed commit's tree and base in the lane's own git folder
+(`reviewers.write_receipt`). A flag whose files no finished review saw,
+whose review ran against a base it never merged, or with uncommitted
+changes under it shows `✓?` on a dashed chip, names the failed checks in
+its tooltip, and holds Auto-ship. Ship finished lanes still offers it
+(the user decides), and the request tells the integrator which flags
+AI Hive could not verify.
+
 The user decides when there is enough finished work for a pull request and
 asks the integrator to ship it, in their own words or with Ship finished
 lanes in the integrator's lane chip menu. That item types one request into
@@ -109,7 +119,9 @@ every other lane in the batch waits.
 6. Once the review is clean, flag the work with a commit whose last line
    is just `Task done`, `git commit --allow-empty` when nothing is left to
    commit. Name in its body each finding you rejected and why, so the
-   integrator can carry it into the pull request.
+   integrator can carry it into the pull request. The flag counts as
+   reviewed only when its files are exactly what the last finished
+   review saw, so commit every fix before that review, never after it.
 
 If a reviewer is missing or keeps failing, leave the flag off and tell the
 user the work isn't reviewed, so they can pick other reviewers.

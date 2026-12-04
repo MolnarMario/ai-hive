@@ -242,7 +242,9 @@ class ActivityPanel(QFrame):
                   f"{len(view.dirty)} uncommitted"]
         lines = [f"{head}  {' '.join(counts)}"]
         if view.done:
-            lines.append(f"  \u2713 done at {view.done[:7]}")
+            lines.append(f"  \u2713 done at {view.done[:7]}"
+                         + (f", not verified: {view.issues_text()}"
+                            if view.done_issues else ""))
         elif view.merged:
             lines.append(f"  merged at {view.merged[:7]}")
         for o in view.overlaps[:6]:

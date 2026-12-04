@@ -939,6 +939,13 @@ TerminalCard[focused="true"] {{ border: 1px solid {p.ACCENT_ORANGE}; }}
     background: rgba(70,170,90,0.30); color: {p.TEXT};
     border-color: {p.YELLOW};
 }}
+/* a "Task done" AI Hive could not verify (no finished review of those
+   files, or work left uncommitted): a faint green with a dashed amber
+   border, "said done, not checked" */
+#CardLane[lane="done-unverified"] {{
+    background: rgba(70,170,90,0.12); color: {p.TEXT};
+    border: 1px dashed {p.ACCENT_ORANGE};
+}}
 /* after the state rules: equal specificity, so the later rule wins and a
    coloured chip still shows it is clickable */
 #CardLane:hover {{ border-color: {p.ACCENT_GOLD_DIM}; }}

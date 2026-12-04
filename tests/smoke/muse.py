@@ -86,7 +86,8 @@ def test_muse_provider_and_launch_flags():
     it launches the muse-bin-<version>.exe its launcher would run (never
     muse.cmd, whose cmd.exe would take Ctrl+C), and its model and effort
     become --model and --reasoning-effort. A token muse doesn't take never
-    reaches it. It gets no lane: muse has no way to receive lane rules."""
+    reaches it. It may get a lane of its own (its rules are an AGENTS.md
+    in the lane, tests/smoke/lanes.py), but no Restart in own lane."""
     from app import providers
     from app.process_worker import AI_KINDS, PTY_ONLY_KINDS, AgentKind, build_spec
     from app.widgets import main_window as mw
@@ -97,7 +98,8 @@ def test_muse_provider_and_launch_flags():
     listed = [kind for _g, entries in mw.KIND_GROUPS for _l, kind in entries]
     check("muse: the New Agent dialog offers it",
           AgentKind.MUSE in listed)
-    check("muse: no lanes for Muse", AgentKind.MUSE not in mw.LANE_KINDS
+    check("muse: a lane from New Agent, but no Restart in own lane",
+          AgentKind.MUSE in mw.LANE_KINDS
           and AgentKind.MUSE not in mw.ADOPT_KINDS)
 
     with tempfile.TemporaryDirectory(prefix="ai-hive-muse-") as tmp:

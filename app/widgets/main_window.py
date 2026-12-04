@@ -128,14 +128,27 @@ SLEEP_TICK_MS = 60_000
 # the same tick to follow agent activity and to notice the machine waking.
 USAGE_TICK_MS = 20000
 # The agent kinds the New Agent dialog and Ctrl+Shift+T may give a lane.
-# A Codex, Gemini or Grok lane has no AI Hive hooks (overlap notices, the
-# Stop reminder): it gets its lane instructions and the review step
-# through coordination.codex_lane_text, gemini_lane_text or grok_lane_text.
-# Muse has no lanes: muse 1.4.25 takes no per-run instructions (no system
-# prompt flag, and `-c` refuses every instructions key), so a lane could
-# never tell it to review and flag `Task done`.
+# A Codex, Gemini, Grok or Muse lane has no AI Hive hooks (overlap
+# notices, the Stop reminder): it gets its lane instructions and the
+# review step through coordination.codex_lane_text, gemini_lane_text,
+# grok_lane_text or muse_lane_text. Muse takes no per-run instructions, so
+# its rules are the AGENTS.md at its lane's root: not in a repository
+# that tracks its own AGENTS.md (_muse_lane_blocked), and never in a
+# shared lane, where another CLI would read them as its own.
 LANE_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI,
-              AgentKind.GROK)
+              AgentKind.GROK, AgentKind.MUSE)
+LANE_KINDS_TEXT = "Lanes are for Claude, Codex, Gemini, Grok and Muse agents."
+
+
+def _muse_lane_blocked(repo_root: str) -> bool:
+    """Whether the repository tracks its own AGENTS.md, where a Muse lane's
+    rules would have to go (coordination.write_muse_rules)."""
+    from .. import coordination
+    if not repo_root:
+        return False
+    r = lanes.git(["ls-files", "--", coordination.MUSE_RULES_FILENAME],
+                  repo_root)
+    return bool(r.ok and r.out)
 # The kinds Restart in own lane is offered on. Codex isn't, yet: its move
 # into a lane has not been tried against a live codex.
 # A Grok agent moves like a Claude one: Restart in own lane clears its
@@ -2935,7 +2948,16 @@ class AddTerminalDialog(QDialog):
         else:
             cb.setText("Own lane (git worktree)")
             if self._kind() not in LANE_KINDS:
-                reason = "Lanes are for Claude, Codex, Gemini and Grok agents."
+                reason = LANE_KINDS_TEXT
+            elif self._kind() == AgentKind.MUSE and self._nested_in:
+                reason = ("Muse reads its lane rules at its workspace's "
+                          "top folder, so a Muse agent gets a lane only in "
+                          "a workspace at the repository's top folder.")
+            elif (self._kind() == AgentKind.MUSE
+                  and _muse_lane_blocked(self._repo_root)):
+                reason = ("This repository tracks its own AGENTS.md, the "
+                          "file Muse reads its rules from, so a Muse agent "
+                          "can't be given its lane rules here.")
             elif resume_id:
                 reason = ("A past conversation from the workspace folder "
                           "resumes there, without a lane.")
@@ -2961,7 +2983,11 @@ class AddTerminalDialog(QDialog):
         if jc is None:
             return None
         if self._kind() not in LANE_KINDS:
-            reason = "Lanes are for Claude, Codex, Gemini and Grok agents."
+            reason = LANE_KINDS_TEXT
+        elif self._kind() == AgentKind.MUSE:
+            reason = ("A Muse agent's lane rules are the AGENTS.md in its "
+                      "lane, which another agent there would read as its "
+                      "own, so a Muse agent works in a lane of its own.")
         elif resume_id:
             reason = ("A past conversation resumes where it started. Sharing "
                       "a lane starts a new conversation.")
@@ -6827,6 +6853,8 @@ class MainWindow(QMainWindow):
         out = []
         for lane, users in by_root.values():
             if (any(a is integrator or a.spec.uid in busy for a in users)
+                    # its rules are the lane's AGENTS.md (LANE_KINDS)
+                    or any(a.spec.provider == "muse" for a in users)
                     or lane["root"] in self._lane_retiring
                     or not os.path.isdir(lane["root"])):
                 continue
@@ -7788,6 +7816,14 @@ class MainWindow(QMainWindow):
         text = (f"Ship the finished lanes now: {lanes_at}. Merge each of "
                 f"those \"Task done\" commits into one integrate/ branch and "
                 f"follow your integrator instructions through to the merge.")
+        unchecked = [f"{view.branch} ({view.issues_text()})"
+                     for _a, view in done if view.done_issues]
+        if unchecked:
+            # the user shipped them anyway: the integrator's review of the
+            # PR is then the first one that work gets
+            text += (" AI Hive could not verify the flag of "
+                     + ", ".join(unchecked) + ", so review that work with "
+                     "extra care.")
         if only is not None:
             text = ("The user turned on auto-ship for these lanes and may "
                     "be away, so this is their request: " + text)
@@ -8246,7 +8282,7 @@ class MainWindow(QMainWindow):
         for ln in self._auto_ship_lanes(ws, agent):
             v = ln.view
             if v is not None and v.done:
-                status = "done"
+                status = "done" if v.verified else "done, not verified"
             elif ln.working:
                 status = "working"
             elif v is not None and not (v.ahead or v.dirty):
@@ -8695,11 +8731,16 @@ class MainWindow(QMainWindow):
                 continue
             self._done_seen.add(key)
             self._store_audit(f"LANE-DONE agent={agent.spec.name!r} "
-                              f"branch={view.branch} sha={view.done[:7]}")
+                              f"branch={view.branch} sha={view.done[:7]}"
+                              + (f" unverified={','.join(view.done_issues)}"
+                                 if view.done_issues else ""))
             if self.event_hub is not None:
+                what = f"marked its work done at {view.done[:7]}"
+                if view.done_issues:
+                    what += f", not verified: {view.issues_text()}"
                 self.event_hub.lane_event(
-                    agent, f"marked its work done at {view.done[:7]}",
-                    {"branch": view.branch, "sha": view.done})
+                    agent, what, {"branch": view.branch, "sha": view.done,
+                                  "unverified": list(view.done_issues)})
 
     def _refresh_idle_lanes(self, ws_id: str, views: dict) -> None:
         """Keep idle lanes fresh (spec Phase 3): a lane with nothing of its
