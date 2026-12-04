@@ -8,6 +8,19 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.72.0
+
+- More than one account per AI: Options > Accounts and integrations shows
+  which AI CLIs are installed and signed in, with each login's plan and
+  usage. Add a second Claude, Codex, Grok or Muse login, pick it in New
+  Agent, or move running agents onto it when a limit runs low; each agent
+  keeps its own conversation and nothing gets logged out.
+- An expired Grok sign-in now renews by itself: when no Grok agent is
+  running, AI Hive has Grok refresh it in the background at most once an
+  hour, so the Grok pill keeps its number.
+- Several Muse agents started at once in one folder now each keep their
+  own conversation, instead of two cards picking up the same one.
+
 ## 0.71.0
 
 - Muse Code by Meta is now an agent you can pick in New Agent. Its cards
