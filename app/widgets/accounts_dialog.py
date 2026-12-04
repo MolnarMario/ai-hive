@@ -19,10 +19,10 @@ read off the GUI thread. The user can:
   (MainWindow._switch_agent_account). A working agent can't be picked.
 * Rename, Forget. Forget keeps the folder and its login on disk, and is
   refused while an agent still runs on the account.
-* When an agent runs out of usage (app/account_fallback.py): offer to move
-  it to another login with room (on by default), move it back once its own
-  login's limit resets (off), and retry a review that ran out of usage on
-  another login (off). `options()` -> {key: bool} and `set_option(key,
+* When an agent runs out of usage (app/account_fallback.py): move it to
+  another login with room by itself (on by default; off, AI Hive offers the
+  move instead), move it back once its own login's limit resets (off), and
+  retry a review that ran out of usage on another login (on). `options()` -> {key: bool} and `set_option(key,
   on)` are the window's (MainWindow.account_options / set_account_option).
 
 Gemini (agy) keeps one Google login per Windows user, so its section only
@@ -66,12 +66,14 @@ from .self_update_dialog import Job
 COLUMNS = ("Account", "Signed in as", "Plan", "Usage", "Agents", "New agents")
 # (key, text, tooltip) of the account fallback switches
 FALLBACK_OPTIONS = (
-    ("account_offer", "Offer to move an agent that runs out of usage to "
+    ("account_auto_move", "Move an agent that runs out of usage to "
      "another account with room",
      "When an agent's account runs out of usage and another of your "
-     "accounts for that provider still has room, AI Hive asks whether to "
-     "move the agent there and which model to run. Nothing moves until you "
-     "say so."),
+     "accounts for that provider still has room, AI Hive restarts the "
+     "agent there in its own conversation and asks it to carry on: the "
+     "same model when that account offers it, else the strongest it offers, "
+     "at the same effort. The card says where it went and why. Never while "
+     "you are typing in the card. Off, AI Hive asks first."),
     ("account_switch_back", "Move agents back when their own account's "
      "limit resets",
      "An agent you moved off a spent account goes back to it, with the "

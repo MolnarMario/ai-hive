@@ -1126,7 +1126,8 @@ def test_codex_usage_limit_latch():
 
 
 def test_account_fallback_offer_and_switch_back():
-    """A Codex agent out of usage is offered another login with room, moves
+    """With the automatic move off, a Codex agent out of usage is offered
+    another login with room, moves
     there on the strongest model that login lists and is asked to carry
     on; with Move back on, it returns once its own login has room."""
     import time
@@ -1144,6 +1145,8 @@ def test_account_fallback_offer_and_switch_back():
     _clear_registry()
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-acc-fallback-"))
     win = create_main_window(SessionStore(path=tmp / "s.json"))
+    # the offer: what a cut-off brings with the automatic move off
+    win._account_auto_move = False
     saved_poll = mw.ACCOUNT_CONTINUE_POLL_MS
     mw.ACCOUNT_CONTINUE_POLL_MS = 10
     main_home = accounts.main_home("openai")
@@ -1346,6 +1349,379 @@ def test_account_fallback_offer_and_switch_back():
               wait_for(lambda: agent.spec.account == ""))
     finally:
         mw.ACCOUNT_CONTINUE_POLL_MS = saved_poll
+        for path in made:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        _clear_registry()
+        win.close()
+
+
+def test_account_fallback_moves_by_itself():
+    """With Move an agent that runs out of usage on (the default), a cut-off
+    agent moves to another login with room with no dialog: the same model
+    when that login lists it, else its strongest, a notice on the card, an
+    auto=yes audit line and one carry-on line. Off, the offer comes back.
+    An explicit off in an older session stays off."""
+    import time
+    from PySide6.QtWidgets import QApplication
+    from app import accounts
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.terminal_agent import AgentStatus
+    from app.widgets import main_window as mw
+    from app.widgets.account_switch_dialog import AccountSwitchDialog
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    _clear_registry()
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-acc-auto-"))
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
+    saved = (mw.ACCOUNT_CONTINUE_POLL_MS, mw.ACCOUNT_AUTO_RETRY_MS)
+    mw.ACCOUNT_CONTINUE_POLL_MS = 10
+    mw.ACCOUNT_AUTO_RETRY_MS = 20
+    main_home = accounts.main_home("openai")
+    made = []
+    audit = []
+    real_audit = win._store_audit
+
+    def log(line):
+        audit.append(line)
+        real_audit(line)
+    win._store_audit = log
+    try:
+        check("auto move: a fresh window moves agents and retries reviews",
+              win._account_auto_move and win._review_account_fallback)
+        reg = accounts.Registry.load()
+        acc = reg.add("openai", "Work")
+        third = reg.add("openai", "Spare")
+        for home in (main_home, acc.home, third.home):
+            os.makedirs(home, exist_ok=True)
+            auth = os.path.join(home, "auth.json")
+            if not os.path.exists(auth):
+                Path(auth).write_text("{}")
+                made.append(auth)
+        _codex_catalog(acc.home, "gpt-6-luna", "gpt-6-sol")
+        _codex_catalog(third.home, "gpt-6-luna")
+
+        # the options as a session loads them
+        win._restore_ui_state({"ui": {}})
+        check("auto move: a session without the keys loads both on",
+              win._account_auto_move and win._review_account_fallback)
+        check("auto move: a new agent's reviewers file lists the other "
+              "logins by default",
+              len(win.manager.review_accounts.get("openai", [])) == 3)
+        win._restore_ui_state({"ui": {"account_offer": False,
+                                      "review_account_fallback": False}})
+        check("auto move: an older session's offer off loads as no move",
+              not win._account_auto_move and not win._account_offer
+              and not win._review_account_fallback
+              and win.manager.review_accounts == {})
+        check("auto move: the saved options keep the off",
+              win._session_payload()["ui"].get("account_auto_move") is False)
+        win._restore_ui_state({"ui": {"account_offer": False,
+                                      "account_auto_move": True}})
+        check("auto move: the new key wins over the old one",
+              win._account_auto_move)
+        win.set_account_option("account_auto_move", False)
+        check("auto move: turning it off brings the offer back",
+              not win._account_auto_move and win._account_offer
+              and win.account_options().get("account_auto_move") is False)
+        win.set_account_option("account_auto_move", True)
+
+        readings = {"": _codex_usage(100, 50), acc.id: _codex_usage(20, 30),
+                    third.id: _codex_usage(60, 30)}
+        win._read_account_usage = lambda a: readings[a.id]
+        ws = win.manager.create_workspace("Auto", SCRATCH_CWD)
+
+        def wait_for(cond, secs=10):
+            deadline = time.monotonic() + secs
+            while not cond() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            return cond()
+
+        def rig(name, model):
+            spec = build_spec(AgentKind.OPENAI, name, cwd=SCRATCH_CWD,
+                              model=model)
+            agent = win.manager.add_terminal(ws.id, spec, autostart=False)
+            state = {"running": True}
+            agent.is_running = lambda: state["running"]
+            agent.status = AgentStatus.RUNNING
+            agent.stop_would_lose = lambda: ""
+            agent.rig = {"released": [], "nudges": [], "notices": []}
+
+            def fake_stop():
+                state["running"] = False
+                agent._set_status(AgentStatus.EXITED_OK)
+
+            def fake_release(run=False):
+                agent.rig["released"].append(run)
+                state["running"] = True
+                agent._session_started = time.time()
+                agent._set_status(AgentStatus.RUNNING)
+            agent.stop = fake_stop
+            agent.release_start = fake_release
+            agent.prompt_ready = lambda: True
+            agent.is_busy = lambda: False
+            agent.nudge = lambda text, *a, **k: (
+                agent.rig["nudges"].append(text), True)[1]
+            real_notice = agent.notice
+            agent.notice = lambda text: (agent.rig["notices"].append(text),
+                                         real_notice(text))
+            agent.spec.session_id = "019a0000-1111-2222-3333-44445555666" + \
+                str(len(ws.agents))
+            return agent
+
+        def cut_off(agent, resets_in=3600):
+            agent._limit_blocked = True
+            agent._limit_resets_at = time.time() + resets_in
+            agent._limit_cut_off_at = agent._limit_at = time.time() - 60
+            agent.limit_blocked_changed.emit(True)
+
+        def no_dialog():
+            return not any(isinstance(v, AccountSwitchDialog)
+                           for v in win._account_offers.values())
+
+        # nobody has room, then nobody can be read: no move
+        agent = rig("Cx", "gpt-6.2-sol")
+        uid = agent.spec.uid
+        lane_before = (agent.spec.cwd, dict(agent.spec.lane))
+        readings[acc.id] = _codex_usage(100, 30)
+        readings[third.id] = _codex_usage(100, 30)
+        cut_off(agent)
+        check("auto move: no login with room, no move",
+              wait_for(lambda: any("ACCOUNT-OFFER-NONE" in l
+                                   and "no other login has room" in l
+                                   for l in audit))
+              and agent.spec.account == "" and no_dialog()
+              and uid not in win._account_offer_tries)
+        audit.clear()
+        readings[acc.id] = None
+        readings[third.id] = None
+        win._account_offer_seen.clear()
+        win._offer_account_switch(ws.id, agent.id)
+        check("auto move: unreadable logins are no target and are read again",
+              wait_for(lambda: any("ACCOUNT-OFFER-NONE" in l
+                                   and "could not be read" in l
+                                   for l in audit))
+              and agent.spec.account == ""
+              and win._account_offer_tries.get(uid, (0, 0))[1] == 1
+              and uid not in win._account_offer_seen)
+
+        # the user is typing: it waits, then moves once the box is clear
+        readings[acc.id] = _codex_usage(20, 30)
+        readings[third.id] = _codex_usage(60, 30)
+        card = win._card_for_agent(agent.id)
+        draft = {"on": True}
+        if card is not None:
+            card.has_draft = lambda: draft["on"]
+        audit.clear()
+        win._account_offer_seen.clear()
+        win._offer_account_switch(ws.id, agent.id)
+        if card is not None:
+            check("auto move: no move while the user is typing in the card",
+                  wait_for(lambda: uid in win._account_auto_wait)
+                  and agent.spec.account == "" and no_dialog()
+                  and any("ACCOUNT-AUTO-WAIT" in l for l in audit))
+            time.sleep(0.1)
+            app.processEvents()
+            check("auto move: the wait is logged once, not every retry",
+                  sum("ACCOUNT-AUTO-WAIT" in l for l in audit) == 1
+                  and agent.spec.account == "")
+            win.set_account_option("account_auto_move", False)
+            check("auto move: turned off while it waits, the offer comes "
+                  "for that cut-off",
+                  wait_for(lambda: isinstance(win._account_offers.get(uid),
+                                              AccountSwitchDialog))
+                  and uid not in win._account_auto_wait
+                  and agent.spec.account == "")
+            dlg = win._account_offers.get(uid)
+            if dlg is not None:
+                dlg.reject()
+            wait_for(lambda: uid not in win._account_offers)
+            win.set_account_option("account_auto_move", True)
+            win._account_offer_seen.clear()
+            win._offer_account_switch(ws.id, agent.id)
+            wait_for(lambda: uid in win._account_auto_wait)
+            draft["on"] = False
+        check("auto move: it moves to the login with the most room, no dialog",
+              wait_for(lambda: agent.spec.account == acc.id)
+              and agent.rig["released"] == [True] and no_dialog())
+        check("auto move: that login lacks its model, so its strongest runs",
+              agent.spec.model == "gpt-6-luna"
+              and "gpt-6-luna" in agent.spec.args)
+        check("auto move: it resumes its own conversation in its own folder",
+              agent.spec.resume is True
+              and (agent.spec.cwd, dict(agent.spec.lane)) == lane_before)
+        check("auto move: the card says where it went, why and on what",
+              any("moved to the account Work: Main ran out of usage, "
+                  "resets " in n and "GPT-6-LUNA" in n
+                  for n in agent.rig["notices"]))
+        check("auto move: the audit line says auto=yes",
+              any("ACCOUNT-FALLBACK" in l and "auto=yes" in l
+                  and f"to={acc.id}" in l for l in audit))
+        check("auto move: with Move back off, no plan to move back",
+              agent.spec.switch_back == {})
+        check("auto move: the carry-on line is typed once",
+              wait_for(lambda: agent.rig["nudges"]
+                       == [mw.ACCOUNT_CONTINUE_TEXT], 3))
+        time.sleep(0.1)
+        app.processEvents()
+        check("auto move: and only once", agent.rig["nudges"]
+              == [mw.ACCOUNT_CONTINUE_TEXT])
+        # the plan-limit auto-continue claimed it before the move
+        win._resume_pending.add(agent.id)
+        win._auto_continue_agent(agent, agent.launched_at() - 5)
+        check("auto move: an auto-continue claimed before the move types "
+              "nothing", agent.rig["nudges"] == [mw.ACCOUNT_CONTINUE_TEXT]
+              and agent.id not in win._resume_pending)
+        agent._limit_blocked = True
+        check("auto move: one cut-off moves it at most once",
+              not win._offer_account_switch(ws.id, agent.id)
+              and agent.spec.account == acc.id)
+        # the banner of the login it left, latched again after the move
+        win._account_offer_seen.clear()
+        agent._limit_cut_off_at = time.time() - 600
+        agent.rig["released"].clear()
+        audit.clear()
+        win._offer_account_switch(ws.id, agent.id)
+        check("auto move: a cut-off from before the move moves nothing",
+              wait_for(lambda: any("ACCOUNT-AUTO-SKIP" in l for l in audit))
+              and agent.spec.account == acc.id
+              and agent.rig["released"] == [])
+        # a real cut-off on Work: on to Spare, never back to the spent Main
+        agent._limit_blocked = False
+        win._account_switched_at[uid] = time.time() - 120
+        # the carry-on line went in on Work before this cut-off
+        agent._last_submit_ts = time.time() - 90
+        cut_off(agent)
+        check("auto move: a new cut-off moves it on to a third login, not "
+              "back to the spent one",
+              wait_for(lambda: agent.spec.account == third.id))
+
+        # same model when that login lists it; Move back records the plan
+        win._account_switch_back = True
+        other = rig("Cy", "gpt-6-sol")
+        cut_off(other)
+        check("auto move: the same model when that login lists it",
+              wait_for(lambda: other.spec.account == acc.id)
+              and other.spec.model == "gpt-6-sol"
+              and not any("GPT" in n for n in other.rig["notices"]))
+        check("auto move: with Move back on, the plan to move back is kept",
+              other.spec.switch_back.get("account") == ""
+              and other.spec.switch_back.get("model") == "gpt-6-sol")
+        other._limit_blocked = False
+        win._account_switched_at[other.spec.uid] = time.time() - 120
+        other._last_submit_ts = time.time() - 90
+        cut_off(other)
+        check("auto move: a second hop keeps the plan to go back to the "
+              "first login",
+              wait_for(lambda: other.spec.account == third.id)
+              and other.spec.switch_back.get("account") == ""
+              and other.spec.switch_back.get("model") == "gpt-6-sol")
+        # Spare runs out too, and Main has room again: home, on its model
+        readings[""] = _codex_usage(10, 10)
+        other._limit_blocked = False
+        win._account_switched_at[other.spec.uid] = time.time() - 120
+        other._last_submit_ts = time.time() - 90
+        cut_off(other)
+        check("auto move: a hop back to the first login restores its model "
+              "and ends the plan",
+              wait_for(lambda: other.spec.account == "")
+              and other.spec.model == "gpt-6-sol"
+              and other.spec.switch_back == {}
+              and any("the model it had there" in n
+                      for n in other.rig["notices"]))
+        readings[""] = _codex_usage(100, 50)
+        # a confirmed offer follows its own checkbox, not the kept plan
+        other.spec.switch_back = {"v": 1, "account": acc.id, "model": "x",
+                                  "effort": "", "reset_at": 0.0, "at": 1.0,
+                                  "exact": True}
+        other._limit_blocked = True
+        check("auto move: an offer confirmed without Move back keeps no plan",
+              win._fallback_switch(ws.id, other, third.id, "gpt-6-luna",
+                                   False) == ""
+              and other.spec.switch_back == {})
+        win._account_switch_back = False
+
+        # a line went in after the cut-off: its turn is not stopped
+        sent = rig("Cs", "gpt-6-sol")
+        audit.clear()
+        turn = {"open": True}
+        sent.turn_pending = lambda: turn["open"]
+        sent._last_submit_ts = time.time()
+        cut_off(sent)
+        check("auto move: a turn still open after the cut-off is never "
+              "stopped",
+              wait_for(lambda: any("ACCOUNT-AUTO-WAIT" in l and "Cs" in l
+                                   for l in audit))
+              and sent.spec.account == "" and sent.rig["released"] == [])
+        turn["open"] = False
+        check("auto move: once that turn ended and it is still cut off, it "
+              "moves", wait_for(lambda: sent.spec.account == acc.id))
+
+        # keys typed since the last line, in a box that shows anything
+        # (Codex's has no caret-readable draft): held, with a notice
+        keyed = rig("Ck", "gpt-6-sol")
+        kcard = win._card_for_agent(keyed.id)
+        if kcard is not None:
+            kcard.has_draft = lambda: False
+            kcard.input_box_has_text = lambda: True
+            keyed._last_key_ts = time.time()
+            cut_off(keyed)
+            check("auto move: keys typed and not sent hold the move",
+                  wait_for(lambda: keyed.spec.uid in win._account_auto_wait)
+                  and keyed.spec.account == ""
+                  and any("once what is typed in its box is sent" in n
+                          for n in keyed.rig["notices"]))
+            keyed._last_submit_ts = time.time()
+            check("auto move: sent, it moves",
+                  wait_for(lambda: keyed.spec.account == acc.id))
+
+        # stopped by hand while the readings were out: not moved
+        stopped = rig("Cq", "gpt-6-sol")
+        stopped.is_running = lambda: False
+        audit.clear()
+        cut_off(stopped)
+        check("auto move: a stopped agent is left to the user",
+              wait_for(lambda: any("ACCOUNT-AUTO-SKIP" in l and "Cq" in l
+                                   and "stopped" in l for l in audit))
+              and stopped.spec.account == "")
+
+        # its own limit has already reset: the auto-continue's, not a move
+        late = rig("Cz", "gpt-6-sol")
+        cut_off(late, resets_in=-60)
+        check("auto move: a cut-off past its own reset stays put",
+              wait_for(lambda: any("ACCOUNT-AUTO-SKIP" in l
+                                   and "Cz" in l for l in audit))
+              and late.spec.account == "")
+
+        # a weekly window's bare clock that has passed proves nothing
+        weekly = rig("Cv", "gpt-6-sol")
+        weekly._limit_window = "weekly"
+        weekly._limit_reset_exact = False
+        cut_off(weekly, resets_in=-60)
+        check("auto move: a passed weekly bare clock still moves it",
+              wait_for(lambda: weekly.spec.account == acc.id))
+
+        # option off: the offer, and nothing moves by itself
+        win.set_account_option("account_auto_move", False)
+        asked = rig("Cw", "gpt-6-sol")
+        cut_off(asked)
+        check("auto move: off, the offer dialog appears instead",
+              wait_for(lambda: isinstance(
+                  win._account_offers.get(asked.spec.uid),
+                  AccountSwitchDialog)))
+        check("auto move: off, nothing moves by itself",
+              asked.spec.account == "" and asked.rig["released"] == [])
+        dlg = win._account_offers.get(asked.spec.uid)
+        if dlg is not None:
+            dlg.reject()
+    finally:
+        mw.ACCOUNT_CONTINUE_POLL_MS, mw.ACCOUNT_AUTO_RETRY_MS = saved
         for path in made:
             try:
                 os.remove(path)

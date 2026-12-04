@@ -2977,6 +2977,11 @@ class TerminalAgent(QObject):
         """Wall time the current child process was started, or 0.0."""
         return self._session_started
 
+    def last_key_at(self) -> float:
+        """Wall time the user last sent a key to the child (a focus report
+        aside), 0.0 if never."""
+        return self._last_key_ts
+
     def last_submit_at(self) -> float:
         """Wall time a line was last submitted to this agent's child (typed,
         a task or a nudge), or 0.0 if none was this run."""

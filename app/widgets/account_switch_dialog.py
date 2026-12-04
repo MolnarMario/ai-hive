@@ -1,8 +1,10 @@
 """The offer to move an agent that ran out of usage onto another login of
 its provider (app/account_fallback.py has the rules).
 
-MainWindow opens one, non-modal, per agent, once it has read the usage of
-the provider's other logins and at least one has room. It lists those
+With the automatic move off (Accounts and integrations), MainWindow opens
+one, non-modal, per agent, once it has read the usage of the provider's
+other logins and at least one has room. With it on, the agent moves with
+this dialog's first picks and no dialog (`MainWindow._auto_move`). It lists those
 logins with their usage, most room first, and the model the agent would
 run there: the same one when that login can run it, else the strongest the
 login offers (`account_fallback.fallback_model`), with a line saying so.
