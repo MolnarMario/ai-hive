@@ -210,6 +210,9 @@ ACCOUNT_CONTINUE_TEXT = ("You ran out of usage, so you now run on another "
 # how often, and how many times, the carry-on line is tried while the
 # restarted agent boots
 ACCOUNT_CONTINUE_POLL_MS = 1000
+# a switch back waits this long after any line went in, so a turn that has
+# not drawn anything yet is never stopped
+SWITCH_BACK_QUIET_S = 60
 ACCOUNT_CONTINUE_TRIES = 120
 # How often to check whether a cut-off agent's OWN stated reset time has
 # passed. This is the network-free trigger and the one that actually has to be
@@ -9924,8 +9927,10 @@ class MainWindow(QMainWindow):
         agent.release_start(run=True)
         if uid in self._account_continue:
             self._account_continue.discard(uid)
-            QTimer.singleShot(ACCOUNT_CONTINUE_POLL_MS * 3,
-                              lambda a=agent: self._carry_on_after_switch(a))
+            since = time.time()
+            QTimer.singleShot(
+                ACCOUNT_CONTINUE_POLL_MS * 3,
+                lambda a=agent, t=since: self._carry_on_after_switch(a, t))
 
     # ------------------------------------------------- account fallback ---
 
@@ -10083,13 +10088,15 @@ class MainWindow(QMainWindow):
             f"back={'yes' if back else 'no'}")
         return ""
 
-    def _carry_on_after_switch(self, agent,
+    def _carry_on_after_switch(self, agent, since: float = 0.0,
                                left: int = ACCOUNT_CONTINUE_TRIES) -> None:
         """Type the carry-on line into an agent an account switch restarted,
         once its prompt is live and quiet. Gives up (and says so on the
         card) if it never gets there."""
         if self._closing or getattr(agent, "_disposing", False):
             return
+        if since and agent.last_submit_at() > since:
+            return      # the user sent their own line: that carries it on
         card = self._card_for_agent(agent.id)
         if card is not None and card.has_draft():
             # the user is typing: their prompt is theirs to send, and
@@ -10108,8 +10115,9 @@ class MainWindow(QMainWindow):
                               f"back)")
             agent.notice("[moved to another account; type to carry on]")
             return
-        QTimer.singleShot(ACCOUNT_CONTINUE_POLL_MS,
-                          lambda: self._carry_on_after_switch(agent, left - 1))
+        QTimer.singleShot(
+            ACCOUNT_CONTINUE_POLL_MS,
+            lambda: self._carry_on_after_switch(agent, since, left - 1))
 
     def _check_switch_backs(self, now: float) -> None:
         """Once a minute: an agent an account fallback moved, whose own
@@ -10143,18 +10151,20 @@ class MainWindow(QMainWindow):
                       name="ai-hive-switch-back", poll_ms=50)
             self._switch_back_jobs[uid] = job
             job.finished.connect(
-                lambda usage, w=ws.id, a=agent.id, u=uid:
-                self._on_switch_back_usage(w, a, u, usage))
+                lambda usage, w=ws.id, a=agent.id, u=uid, r=dict(rec):
+                self._on_switch_back_usage(w, a, u, usage, r))
             job.start()
 
     def _on_switch_back_usage(self, ws_id: str, agent_id: str, uid: str,
-                              usage) -> None:
+                              usage, read: dict | None = None) -> None:
         self._switch_back_jobs.pop(uid, None)
         if self._closing or not self._account_switch_back:
             return
         agent = self.manager.agent(ws_id, agent_id)
         if agent is None or not agent.spec.switch_back:
             return
+        if read is not None and agent.spec.switch_back != read:
+            return      # it moved meanwhile: this reading is another plan's
         rec = agent.spec.switch_back
         provider = agent.spec.provider
         room = (None if isinstance(usage, Exception)
@@ -10186,6 +10196,11 @@ class MainWindow(QMainWindow):
         it ran there. "" or why not."""
         spec = agent.spec
         blocked, running = agent.is_limit_blocked(), agent.is_running()
+        if (agent.submit_in_flight() or agent.id in self._resume_pending
+                or time.time() - agent.last_submit_at() < SWITCH_BACK_QUIET_S):
+            # a line just went in (the reset pass's continue, say) and its
+            # turn may not show as busy yet
+            return "a message just went in"
         old = (spec.model, spec.effort)
         self.manager.set_agent_model(ws_id, agent.id, rec["model"],
                                      rec["effort"])

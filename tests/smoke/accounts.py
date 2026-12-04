@@ -977,6 +977,10 @@ def test_codex_usage_limit_latch():
     a._on_pty_output("pty", _codex_message("10:00 PM"))
     check("codex-limit: latched again on a new cut-off",
           a.is_limit_blocked())
+    a.write("/status\r")
+    check("codex-limit: an Enter before the reset (/status, say) keeps the "
+          "latch", a.is_limit_blocked())
+    a._limit_resets_at = _time.time() - 1
     a.write("continue\r")
     check("codex-limit: the user carrying on by hand drops the latch",
           not a.is_limit_blocked())
@@ -988,6 +992,22 @@ def test_codex_usage_limit_latch():
     a._on_pty_output("pty", _codex_message("10:00 PM"))
     check("codex-limit: a nudge answered by the same words is still blocked",
           a.recheck_limit() is True)
+
+    b = TerminalAgent(build_spec(AgentKind.OPENAI, "Cx2", cwd=SCRATCH_CWD,
+                                 pty=True))
+    b.worker = a.worker
+    b._prompt_ready = True
+    b._session_started = _time.time() - 5
+    b._last_submit_ts = _time.time()
+    b._on_pty_output("pty", "\u25a0 You\u2019ve hit your us")
+    b._on_pty_output("pty", "age limit. Try again at 5:47")
+    check("codex-limit: a message still arriving is not latched yet",
+          not b.is_limit_blocked())
+    b._on_pty_output("pty", "\n  PM.\n")
+    check("codex-limit: ...and latches whole once it ends, read across the "
+          "split", b.is_limit_blocked()
+          and b._codex_limit_seq == 1
+          and _time.localtime(b.limit_resets_at()).tm_hour == 17)
 
 
 def test_account_fallback_offer_and_switch_back():
@@ -1107,6 +1127,11 @@ def test_account_fallback_offer_and_switch_back():
             check("fallback: the carry-on line never joins the user's draft",
                   nudges == [])
             card.has_draft = real_draft
+        agent._last_submit_ts = time.time()
+        win._carry_on_after_switch(agent, time.time() - 5)
+        check("fallback: no carry-on line after the user sent their own",
+              nudges == [])
+        agent._last_submit_ts = 0.0
 
         # an offer whose cut-off ended meanwhile is stale
         agent._limit_blocked = True
@@ -1153,6 +1178,11 @@ def test_account_fallback_offer_and_switch_back():
         check("fallback: a working agent is never moved back",
               not win._switch_back_jobs and agent.spec.account == acc.id)
         agent.is_busy = lambda: False
+        agent._last_submit_ts = time.time()
+        check("fallback: never right after a line went in",
+              win._switch_back(ws.id, agent, agent.spec.switch_back) != ""
+              and agent.spec.account == acc.id)
+        agent._last_submit_ts = 0.0
         win._check_switch_backs(time.time())
         check("fallback: once its login has room, it moves back with its "
               "old model",

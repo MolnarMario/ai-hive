@@ -123,6 +123,11 @@ def unavailable_models(provider: str, usage) -> frozenset:
                      if _key(l) in CLAUDE_MODEL_LIMITS and _spent(l))
 
 
+def model_blocked(value: str, unavailable) -> bool:
+    """Whether `value` is of a model family in `unavailable`."""
+    return _blocked(value, unavailable)
+
+
 def _blocked(value: str, unavailable) -> bool:
     low = (value or "").lower()
     return any(family in low for family in unavailable)

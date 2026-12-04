@@ -136,6 +136,10 @@ class AccountSwitchDialog(QDialog):
         values = [v for _l, v in self.catalog]
         for label, value in self.catalog:
             self.model_box.addItem(label, value)
+            if value and account_fallback.model_blocked(value, unavailable):
+                # that login's reading says it can't run this model now
+                item = self.model_box.model().item(self.model_box.count() - 1)
+                item.setEnabled(False)
         if pick not in values:
             # a model the CLI takes but the menu doesn't list
             self.model_box.addItem(pick or "Default", pick)

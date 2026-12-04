@@ -435,8 +435,8 @@ class _PendingSubmit:
 from .limit_banner import (LIMIT_MENU_RE, LIMIT_PROVIDERS,  # noqa: F401
                            banner_clock_key, banner_clock_text, banner_due_now,
                            banner_line, banner_reset_at, banner_window,
-                           CODEX_LIMIT_RE, codex_banner_line,
-                           codex_reset_at,
+                           CODEX_LIMIT_RE, codex_banner_complete,
+                           codex_banner_line, codex_reset_at,
                            gemini_banner_line, gemini_reset_at,
                            is_limit_screen, parse_reset_clock,
                            reset_is_dated, same_banner)
@@ -834,6 +834,7 @@ class TerminalAgent(QObject):
         self._codex_limit_drawn = 0.0
         self._codex_limit_seq = 0       # arrivals counted, in order
         self._codex_latched_draw = 0    # the arrival (seq) latched on
+        self._codex_scan_carry = ""     # despaced end of the last read
         # ...and the reset clock that latch stated plus the epoch it resolved
         # to. A second line naming the same clock around that time is the same
         # cut-off drawn a different way (see `_echoes_last_clock`).
@@ -1608,13 +1609,17 @@ class TerminalAgent(QObject):
         if submit:
             self._note_submit()
         ok = self.worker.write(data)
-        if submit and ok and self._limit_blocked \
-                and self.spec.provider == "openai":
-            # The user carried on by hand (after the reset, or on another
-            # model). Codex keeps no record AI Hive reads to see that, so
-            # without this the latch would outlive the work and the reset
-            # pass would type its continue line into a finished agent. The
-            # echo guard stays: the old message is still on screen.
+        if (submit and ok and self._limit_blocked
+                and self.spec.provider == "openai"
+                and self._limit_resets_at
+                and time.time() >= self._limit_resets_at):
+            # The user carried on by hand after the reset. Codex keeps no
+            # record AI Hive reads to see that, so without this the latch
+            # would outlive the work and the reset pass would type its
+            # continue line into a finished agent. Before the reset an
+            # Enter is more likely /status or a blank line, and the latch
+            # stays. If the limit is still spent, the new message latches
+            # again (`_codex_fresh_limit`).
             self.clear_limit_block()
         if submit and ok:
             self._typed_left = False   # the user sent what was in the box
@@ -2659,6 +2664,11 @@ class TerminalAgent(QObject):
         command = self.remote_control_command()
         return bool(command) and self.nudge(command)
 
+    def last_submit_at(self) -> float:
+        """Walltime a line last went in (typed, a task or a nudge), 0.0 for
+        none yet."""
+        return self._last_submit_ts
+
     def submit_in_flight(self) -> bool:
         """A typed task or nudge is still waiting for its Enter. Typing
         another now would join it into one prompt."""
@@ -3421,7 +3431,7 @@ class TerminalAgent(QObject):
         self._emit_waiting()
         # ...and is this the plan-limit banner? Latch it NOW, while the frame is
         # current; by reset time the rolling tail no longer holds it.
-        self._scrape_limit()
+        self._scrape_limit(settled=True)
         # ...and did we MISS the prompt going live? _on_pty_output decides
         # readiness once per burst against a 600-char tail, so a footer followed
         # by more than that in the same burst is never seen — and if the child
@@ -3509,7 +3519,7 @@ class TerminalAgent(QObject):
         it didn't say. The network-free half of the auto-continue trigger."""
         return self._limit_resets_at
 
-    def _scrape_limit(self) -> None:
+    def _scrape_limit(self, settled: bool = False) -> None:
         """Latch the plan-limit banner off the screen tail.
 
         Called on EVERY output burst, not only on the idle-timer settle. The
@@ -3553,7 +3563,7 @@ class TerminalAgent(QObject):
         # _tail_lines.
         region = self._tail_lines(40, skip_blank=True)
         menu, banner, window, resets_at, exact = \
-            self._read_limit_screen(region)
+            self._read_limit_screen(region, settled)
         from_replay = False
         if (banner and self.spec.provider == "openai"
                 and self._last_submit_ts < self._session_started):
@@ -3627,6 +3637,17 @@ class TerminalAgent(QObject):
         # sense but the source, so it answers to the toggle that owns those.
         self._limit_from_startup = from_replay
         self.limit_blocked_changed.emit(True)
+
+    def _note_codex_limit_arrival(self, stripped: str) -> None:
+        """Count a Codex limit message arriving in this read, including one
+        whose words a read boundary split (the end of the last read is
+        carried over, and only a match reaching into this read counts)."""
+        carry = self._codex_scan_carry
+        text = carry + _despace(stripped)
+        if any(m.end() > len(carry) for m in CODEX_LIMIT_RE.finditer(text)):
+            self._codex_limit_drawn = time.time()
+            self._codex_limit_seq += 1
+        self._codex_scan_carry = text[-40:]
 
     def _codex_fresh_limit(self) -> bool:
         """A Codex limit message arrived after the last line submitted and
@@ -3747,7 +3768,7 @@ class TerminalAgent(QObject):
             return False, None
         return True, time.time()
 
-    def _read_limit_screen(self, region: str) -> tuple:
+    def _read_limit_screen(self, region: str, settled: bool = True) -> tuple:
         """`(menu, banner, window, resets_at, exact)` for whichever CLI this
         agent is. `exact` says the reset can be trusted as stated (see
         `_limit_reset_exact`).
@@ -3782,6 +3803,10 @@ class TerminalAgent(QObject):
             # clock is dated whenever the reset is on another day, so it is
             # exact; "try again in ..." is resolved now, like agy's.
             banner = codex_banner_line(region)
+            if banner and not settled and not codex_banner_complete(banner):
+                # the rest of the message (its clock's AM/PM) is still on
+                # its way: the next read, or the settle, finishes it
+                banner = ""
             return False, banner, ("usage" if banner else ""), \
                 (codex_reset_at(banner, time.time()) if banner else None), \
                 True
@@ -4185,10 +4210,8 @@ class TerminalAgent(QObject):
         # rolling escape-stripped tail for waiting-for-input detection (the idle
         # timer scans it once output settles — see _screen_waiting)
         self._screen_tail = (self._screen_tail + stripped)[-4000:]
-        if (self.spec.provider == "openai"
-                and CODEX_LIMIT_RE.search(_despace(stripped))):
-            self._codex_limit_drawn = time.time()
-            self._codex_limit_seq += 1
+        if self.spec.provider == "openai":
+            self._note_codex_limit_arrival(stripped)
         if self._pending_submits:
             self._watch_task_echo(stripped)
         # latch a plan-limit cut-off the INSTANT it is drawn — see _scrape_limit
