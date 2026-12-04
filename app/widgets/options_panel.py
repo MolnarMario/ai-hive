@@ -49,16 +49,113 @@ computes its own size hint from the body's because `QScrollArea.sizeHint` is
 bounded to 24 lines of text. The rows are children of their column widget,
 so tests ask `panel.isAncestorOf(w)`, not `w.parent() is panel`.
 
+ONE ICON FONT FOR EVERY ROW. The switch rows used to lead with a glyph typed
+into the label text, and Windows drew some of those (bell, coffee, taskbar,
+arrows) as colour emoji and the rest as thin text symbols, so the column of
+icons was a jumble of styles and sizes. `OptionLabel` draws its icon from the
+Windows icon font instead (Segoe Fluent Icons, or Segoe MDL2 Assets, which
+shares its code points, on Windows 10), in the row's own text colour and in a
+fixed-width slot, so every icon matches and every caption starts at the same
+x. With neither font installed the slot hides and the row is text only: a
+private-use code point in any other font draws as an empty box.
+
 No em dash in any string below: this is all read by the user.
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QRect, QSize, Qt
+from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (QApplication, QBoxLayout, QFrame, QHBoxLayout,
                                QLabel, QScrollArea, QVBoxLayout, QWidget)
 
 from .ornaments import anchored_popup_pos, popup_bounds
+
+# Row icons, as code points in the Windows icon font (see the module
+# docstring). Named for what they show, not for the row, so a row can swap one.
+ICON_POWER = ""
+ICON_REFRESH = ""
+ICON_COFFEE = ""
+ICON_BELL = ""
+ICON_BELL_OFF = ""
+ICON_PIE = ""
+ICON_SHRINK = ""
+ICON_TASKBAR = ""
+ICON_UPDATE = ""
+ICON_SYNC = ""
+ICON_DOWNLOAD = ""
+ICON_BRANCH = ""
+ICON_SHIP = ""
+ICON_CLOSE = ""
+ICON_MOON = ""
+ICON_LOCK = ""
+ICON_FULLSCREEN = ""
+ICON_CLOCK = ""
+ICON_MESSAGE = ""
+ICON_BOOK = ""
+
+ICON_FONTS = ("Segoe Fluent Icons", "Segoe MDL2 Assets")
+_icon_family: str | None = None
+
+
+def icon_family() -> str:
+    """The first installed icon font, or "" when there is none. Looked up
+    once: the font list does not change while the app runs."""
+    global _icon_family
+    if _icon_family is None:
+        installed = set(QFontDatabase.families())
+        _icon_family = next((f for f in ICON_FONTS if f in installed), "")
+    return _icon_family
+
+
+class OptionLabel(QWidget):
+    """A switch row's caption: a fixed-width icon slot, then the text.
+
+    Mirrors the slice of `QLabel` the top bar uses (`text`, `setText`), so
+    the caption stays one widget to place, show, hide and give a tooltip
+    (the slot and the text have none of their own, so hovering either shows
+    the row's). The text label keeps the `OptionsRowLabel` name the QSS
+    and the font-size check look for."""
+
+    ICON_SLOT_W = 20
+
+    def __init__(self, icon: str = "", text: str = "", parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.icon_label = QLabel(self)
+        self.icon_label.setObjectName("OptionsRowIcon")
+        self.icon_label.setFixedWidth(self.ICON_SLOT_W)
+        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # the font itself comes from `#OptionsRowIcon` in the QSS: the
+        # sheet's `*` rule would override a setFont here
+        if not icon_family():
+            self.icon_label.setVisible(False)
+        self.text_label = QLabel(self)
+        self.text_label.setObjectName("OptionsRowLabel")
+        lay.addWidget(self.icon_label)
+        lay.addWidget(self.text_label)
+        self.set_icon(icon)
+        self.setText(text)
+
+    def icon(self) -> str:
+        return self.icon_label.text()
+
+    def set_icon(self, glyph: str) -> None:
+        self.icon_label.setText(glyph)
+
+    def text(self) -> str:
+        return self.text_label.text()
+
+    def setText(self, text: str) -> None:
+        self.text_label.setText(text)
+
+    def setToolTip(self, tip: str) -> None:
+        # on the caption too, where a screen reader reads it with the text
+        super().setToolTip(tip)
+        self.text_label.setToolTip(tip)
+
 
 COLUMN_MIN_W = 280
 COLUMN_GAP = 12
@@ -126,7 +223,11 @@ class OptionsPanel(QWidget):
         self._lay = QVBoxLayout(self._col)
         self._lay.setContentsMargins(0, 0, 0, 0)
         self._lay.setSpacing(4)
-        self._cols_lay.addWidget(self._col, 1, Qt.AlignmentFlag.AlignTop)
+        # no stretch factor: equal factors split the width evenly, and the
+        # explicit minimum above lets that squeeze the wider column under
+        # its hint, clipping its longest caption. Without one each column
+        # gets its own hint.
+        self._cols_lay.addWidget(self._col, 0, Qt.AlignmentFlag.AlignTop)
         return self._col
 
     def add_section(self, title: str) -> QLabel:

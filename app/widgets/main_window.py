@@ -75,7 +75,8 @@ from .ornaments import (DropDownComboBox, LogoRoundel,
                         PageBorder, PlanUsageBadge, RefreshGlyphButton,
                         ToggleSwitch, close_on_anchor_press)
 from .header_icons import PlusButton, SidebarToggleButton
-from .options_panel import OptionsPanel
+from . import options_panel as op
+from .options_panel import OptionLabel, OptionsPanel
 from .sidebar import SIDEBAR_WIDTH, Sidebar, WorkspaceRail
 
 SIDEBAR_MIN, SIDEBAR_MAX = 170, 700  # drag bounds (ultrawide-friendly)
@@ -227,6 +228,15 @@ ACCOUNT_CONTINUE_POLL_MS = 1000
 # again this often, this many times
 ACCOUNT_OFFER_RETRY_MS = 60_000
 ACCOUNT_OFFER_TRIES = 3
+# an automatic move the agent refused for now (the user is typing, a
+# carry-on is in flight, Codex has not pinned its conversation yet) is tried
+# again this often while the same cut-off stands, on the same readings while
+# they are younger than ACCOUNT_AUTO_FRESH_S and on new ones after that
+ACCOUNT_AUTO_RETRY_MS = 5000
+ACCOUNT_AUTO_FRESH_S = 60
+# a key typed this recently may not be drawn in the box yet (a paste still
+# echoing): an empty-looking box is not trusted to hold no draft until then
+ACCOUNT_KEY_ECHO_S = 2.0
 # a switch back waits this long after any line went in, so a turn that has
 # not drawn anything yet is never stopped
 SWITCH_BACK_QUIET_S = 60
@@ -773,15 +783,14 @@ class TopBar(QFrame):
         # `setChecked`, `click`, `clicked`), so every caller below is
         # unchanged beyond the type.
 
-        def toggle_label(text: str) -> QLabel:
-            label = QLabel(text, self)
-            label.setObjectName("OptionsRowLabel")
-            return label
+        def toggle_label(icon: str) -> OptionLabel:
+            # the caption text is set by each row's `_refresh_*`
+            return OptionLabel(icon, "", self)
 
         # notification-chime mute toggle: rings when an agent raises "?"
         # (settles on a question). The bell glyph carries the state too.
         self._sound_on = True
-        self.sound_label = toggle_label("")
+        self.sound_label = toggle_label(op.ICON_BELL)
         self.sound_btn = ToggleSwitch(self)
         self.sound_btn.clicked.connect(self._on_sound_clicked)
         self._refresh_sound_btn()
@@ -790,7 +799,7 @@ class TopBar(QFrame):
         # agent finished what you asked". OFF by default, since a busy hive
         # finishes replies far more often than it asks questions.
         self._reply_sound_on = False
-        self.reply_sound_label = toggle_label("")
+        self.reply_sound_label = toggle_label(op.ICON_BELL)
         self.reply_sound_btn = ToggleSwitch(self)
         self.reply_sound_btn.clicked.connect(self._on_reply_sound_clicked)
         self._refresh_reply_sound_btn()
@@ -816,7 +825,7 @@ class TopBar(QFrame):
         # both are the same kind of thing: a signal that reaches the user when
         # the window is NOT the one they are looking at.
         self._taskbar_badge = True
-        self.taskbar_label = toggle_label("")
+        self.taskbar_label = toggle_label(op.ICON_TASKBAR)
         self.taskbar_btn = ToggleSwitch(self)
         self.taskbar_btn.clicked.connect(self._on_taskbar_clicked)
         self._refresh_taskbar_btn()
@@ -826,7 +835,7 @@ class TopBar(QFrame):
         # it is the user's decision, made once and persisted.
         self._auto_update = False
         self._install_state = ""
-        self.auto_update_label = toggle_label("")
+        self.auto_update_label = toggle_label(op.ICON_DOWNLOAD)
         self.auto_update_btn = ToggleSwitch(self)
         self.auto_update_btn.clicked.connect(self._on_auto_update_clicked)
         self._refresh_auto_update_btn()
@@ -835,7 +844,7 @@ class TopBar(QFrame):
         # pulling from GitHub, so this is what keeps a clone current, and it
         # never runs before the window is up.
         self._app_auto_update = True
-        self.app_auto_update_label = toggle_label("")
+        self.app_auto_update_label = toggle_label(op.ICON_UPDATE)
         self.app_auto_update_btn = ToggleSwitch(self)
         self.app_auto_update_btn.clicked.connect(
             self._on_app_auto_update_clicked)
@@ -844,7 +853,7 @@ class TopBar(QFrame):
         # "Sync workspaces with GitHub at launch". Default OFF: it moves the
         # user's project folders forward unattended, so the user arms it.
         self._workspace_auto_sync = False
-        self.workspace_auto_sync_label = toggle_label("")
+        self.workspace_auto_sync_label = toggle_label(op.ICON_SYNC)
         self.workspace_auto_sync_btn = ToggleSwitch(self)
         self.workspace_auto_sync_btn.clicked.connect(
             self._on_workspace_auto_sync_clicked)
@@ -853,7 +862,7 @@ class TopBar(QFrame):
         # "Keep the PC awake". Default OFF: it changes how the whole machine
         # behaves, so the user arms it.
         self._keep_awake = False
-        self.keep_awake_label = toggle_label("")
+        self.keep_awake_label = toggle_label(op.ICON_COFFEE)
         self.keep_awake_btn = ToggleSwitch(self)
         self.keep_awake_btn.clicked.connect(self._on_keep_awake_clicked)
         self._refresh_keep_awake_btn()
@@ -862,7 +871,7 @@ class TopBar(QFrame):
         # Claude agent in every git workspace, so it is the user's decision,
         # made once and persisted. Each workspace has its own toggle too.
         self._agent_lanes = False
-        self.agent_lanes_label = toggle_label("")
+        self.agent_lanes_label = toggle_label(op.ICON_BRANCH)
         self.agent_lanes_btn = ToggleSwitch(self)
         self.agent_lanes_btn.clicked.connect(self._on_agent_lanes_clicked)
         self._refresh_agent_lanes_btn()
@@ -870,7 +879,7 @@ class TopBar(QFrame):
         # "Confirm Ship finished lanes". Default ON. The dialog's "Don't ask
         # again" turns it off, and this switch is the way back.
         self._ship_confirm = True
-        self.ship_confirm_label = toggle_label("")
+        self.ship_confirm_label = toggle_label(op.ICON_SHIP)
         self.ship_confirm_btn = ToggleSwitch(self)
         self.ship_confirm_btn.clicked.connect(self._on_ship_confirm_clicked)
         self._refresh_ship_confirm_btn()
@@ -878,7 +887,7 @@ class TopBar(QFrame):
         # "Confirm Close merged agents": the same shape, its own switch, so
         # trusting one chip item never switches the other's dialog off.
         self._close_merged_confirm = True
-        self.close_merged_confirm_label = toggle_label("")
+        self.close_merged_confirm_label = toggle_label(op.ICON_CLOSE)
         self.close_merged_confirm_btn = ToggleSwitch(self)
         self.close_merged_confirm_btn.clicked.connect(
             self._on_close_merged_confirm_clicked)
@@ -892,7 +901,7 @@ class TopBar(QFrame):
         self._sleep_idle = False
         self._sleep_hours = SLEEP_HOURS_DEFAULT
         self._sleep_at_startup = True
-        self.sleep_idle_label = toggle_label("")
+        self.sleep_idle_label = toggle_label(op.ICON_MOON)
         self.sleep_idle_btn = ToggleSwitch(self)
         self.sleep_idle_btn.clicked.connect(self._on_sleep_idle_clicked)
 
@@ -915,7 +924,7 @@ class TopBar(QFrame):
             "Hours without activity before an agent is put to sleep, 1 to "
             f"{SLEEP_HOURS_MAX}. Activity is a reply it prints, a key you "
             "type into it, or a start. Looking at an agent is not.")
-        self.sleep_startup_label = toggle_label("")
+        self.sleep_startup_label = toggle_label(op.ICON_LOCK)
         self.sleep_startup_btn = ToggleSwitch(self)
         self.sleep_startup_btn.clicked.connect(
             self._on_sleep_startup_clicked)
@@ -982,28 +991,28 @@ class TopBar(QFrame):
         # "Show usage left": every pill states what remains instead of what
         # is spent. Default OFF, the wording the pills always had.
         self._usage_left = False
-        self.usage_left_label = toggle_label("")
+        self.usage_left_label = toggle_label(op.ICON_PIE)
         self.usage_left_btn = ToggleSwitch(self)
         self.usage_left_btn.clicked.connect(self._on_usage_left_clicked)
         self._refresh_usage_left_btn()
         # "Compact usage pills": percent in the ring, window and countdown
         # beside it, for a bar too narrow for the sentences. Default OFF.
         self._usage_compact = False
-        self.usage_compact_label = toggle_label("")
+        self.usage_compact_label = toggle_label(op.ICON_SHRINK)
         self.usage_compact_btn = ToggleSwitch(self)
         self.usage_compact_btn.clicked.connect(self._on_usage_compact_clicked)
         self._refresh_usage_compact_btn()
         # "Reply times": the date and time each finished reply is stamped with,
         # drawn inside every terminal. Default ON, the way it has always been.
         self._reply_stamps = True
-        self.reply_stamps_label = toggle_label("")
+        self.reply_stamps_label = toggle_label(op.ICON_CLOCK)
         self.reply_stamps_btn = ToggleSwitch(self)
         self.reply_stamps_btn.clicked.connect(self._on_reply_stamps_clicked)
         self._refresh_reply_stamps_btn()
         # "Fullscreen": the same toggle as F11, for whoever looks for it in
         # the menu. MainWindow's FullscreenController reflects its state.
         self._fullscreen = False
-        self.fullscreen_label = toggle_label("")
+        self.fullscreen_label = toggle_label(op.ICON_FULLSCREEN)
         self.fullscreen_btn = ToggleSwitch(self)
         self.fullscreen_btn.clicked.connect(self._on_fullscreen_clicked)
         self._refresh_fullscreen_btn()
@@ -1011,7 +1020,7 @@ class TopBar(QFrame):
         # ON. The switch is read by `app.tooltips`, which every tooltip goes
         # through, so one flag silences all of them.
         self._tooltips = True
-        self.tooltips_label = toggle_label("")
+        self.tooltips_label = toggle_label(op.ICON_MESSAGE)
         self.tooltips_btn = ToggleSwitch(self)
         self.tooltips_btn.clicked.connect(self._on_tooltips_clicked)
         self._refresh_tooltips_btn()
@@ -1019,7 +1028,7 @@ class TopBar(QFrame):
         # prose word in bold (TerminalView._word_starts_enabled). Default
         # OFF, an opt-in comfort setting.
         self._bold_word_starts = False
-        self.bold_word_starts_label = toggle_label("")
+        self.bold_word_starts_label = toggle_label(op.ICON_BOOK)
         self.bold_word_starts_btn = ToggleSwitch(self)
         self.bold_word_starts_btn.clicked.connect(
             self._on_bold_word_starts_clicked)
@@ -1072,10 +1081,10 @@ class TopBar(QFrame):
         # answerable at a glance from the switch alone, not a border colour.
         self._startup_recovery = True
         self._auto_continue = True
-        self.recover_label = toggle_label("")
+        self.recover_label = toggle_label(op.ICON_POWER)
         self.recover_btn = ToggleSwitch(self)
         self.recover_btn.clicked.connect(self._on_recover_clicked)
-        self.resume_label = toggle_label("")
+        self.resume_label = toggle_label(op.ICON_REFRESH)
         self.resume_btn = ToggleSwitch(self)
         self.resume_btn.clicked.connect(self._on_resume_clicked)
         self._refresh_recovery_btns()
@@ -1345,7 +1354,7 @@ class TopBar(QFrame):
 
     def _refresh_taskbar_btn(self) -> None:
         self.taskbar_btn.setChecked(self._taskbar_badge)
-        self.taskbar_label.setText("\U0001FA9F  Taskbar count")
+        self.taskbar_label.setText("Taskbar count")
         tip = (
             "Taskbar count: ON. The taskbar icon carries a badge with the "
             "number of agents working, blue when one of them is waiting on a "
@@ -1372,7 +1381,7 @@ class TopBar(QFrame):
 
     def _refresh_usage_left_btn(self) -> None:
         self.usage_left_btn.setChecked(self._usage_left)
-        self.usage_left_label.setText("◔  Show usage left")
+        self.usage_left_label.setText("Show usage left")
         tip = (
             "Show usage left: ON. Each usage pill counts down what remains of "
             "its window, \"Claude 79% left\", and its ring empties as you "
@@ -1398,7 +1407,7 @@ class TopBar(QFrame):
 
     def _refresh_usage_compact_btn(self) -> None:
         self.usage_compact_btn.setChecked(self._usage_compact)
-        self.usage_compact_label.setText("◑  Compact usage pills")
+        self.usage_compact_label.setText("Compact usage pills")
         tip = (
             "Compact usage pills: ON. Each pill shows its percent inside the "
             "ring, then its window and the time to the reset, \"5h 1h20m\". "
@@ -1423,7 +1432,7 @@ class TopBar(QFrame):
 
     def _refresh_reply_stamps_btn(self) -> None:
         self.reply_stamps_btn.setChecked(self._reply_stamps)
-        self.reply_stamps_label.setText("🕒  Reply times")
+        self.reply_stamps_label.setText("Reply times")
         tip = (
             "Reply times: ON. Each finished reply in a Claude, Codex or "
             "Gemini terminal carries the date and time it ended, on the row "
@@ -1448,7 +1457,7 @@ class TopBar(QFrame):
 
     def _refresh_fullscreen_btn(self) -> None:
         self.fullscreen_btn.setChecked(self._fullscreen)
-        self.fullscreen_label.setText("⛶  Fullscreen (F11)")
+        self.fullscreen_label.setText("Fullscreen (F11)")
         tip = (
             "Fullscreen: ON. Only the agent grid shows. Rest the cursor on "
             "the top or left edge to bring the bars back.\n"
@@ -1470,7 +1479,7 @@ class TopBar(QFrame):
 
     def _refresh_tooltips_btn(self) -> None:
         self.tooltips_btn.setChecked(self._tooltips)
-        self.tooltips_label.setText("💬  Tooltips")
+        self.tooltips_label.setText("Tooltips")
         tip = (
             "Tooltips: ON. Hovering a control explains what it does.\n"
             "Click to turn every tooltip off."
@@ -1498,7 +1507,7 @@ class TopBar(QFrame):
 
     def _refresh_bold_word_starts_btn(self) -> None:
         self.bold_word_starts_btn.setChecked(self._bold_word_starts)
-        self.bold_word_starts_label.setText("📖  Bionic reading")
+        self.bold_word_starts_label.setText("Bionic reading")
         # an opt-in comfort setting: the tests published so far show no
         # reading-speed gain, so the tip promises none
         why = (
@@ -1529,7 +1538,7 @@ class TopBar(QFrame):
 
     def _refresh_agent_lanes_btn(self) -> None:
         self.agent_lanes_btn.setChecked(self._agent_lanes)
-        self.agent_lanes_label.setText("⎇  Lanes in every workspace")
+        self.agent_lanes_label.setText("Lanes in every workspace")
         # "off" must read as safe for agents that already have a lane: the
         # switch sets the default for NEW agents only, and never moves,
         # deletes or silences an existing lane
@@ -1559,7 +1568,7 @@ class TopBar(QFrame):
 
     def _refresh_ship_confirm_btn(self) -> None:
         self.ship_confirm_btn.setChecked(self._ship_confirm)
-        self.ship_confirm_label.setText("⚑  Confirm Ship finished lanes")
+        self.ship_confirm_label.setText("Confirm Ship finished lanes")
         tip = (
             "Confirm Ship finished lanes: ON. Ship finished lanes on the "
             "integrator's chip lists the lanes and waits for your OK before "
@@ -1583,7 +1592,7 @@ class TopBar(QFrame):
     def _refresh_close_merged_confirm_btn(self) -> None:
         self.close_merged_confirm_btn.setChecked(self._close_merged_confirm)
         self.close_merged_confirm_label.setText(
-            "⚑  Confirm Close merged agents")
+            "Confirm Close merged agents")
         tip = (
             "Confirm Close merged agents: ON. Close merged agents on the "
             "integrator's chip lists the agents and waits for your OK before "
@@ -1642,7 +1651,7 @@ class TopBar(QFrame):
         hours = self._sleep_hours
         span = f"{hours} hour" + ("" if hours == 1 else "s")
         self.sleep_idle_btn.setChecked(self._sleep_idle)
-        self.sleep_idle_label.setText("☾  Sleep inactive agents")
+        self.sleep_idle_label.setText("Sleep inactive agents")
         tip = (
             f"Sleep inactive agents: ON. An agent with no activity for {span} "
             "is stopped to give its memory back. Its card turns black with "
@@ -1666,7 +1675,7 @@ class TopBar(QFrame):
         self.sleep_hours_dec_btn.setEnabled(hours > 1)
         self.sleep_hours_inc_btn.setEnabled(hours < SLEEP_HOURS_MAX)
         self.sleep_startup_btn.setChecked(self._sleep_at_startup)
-        self.sleep_startup_label.setText("↻  Keep them asleep at startup")
+        self.sleep_startup_label.setText("Keep them asleep at startup")
         tip = (
             "Keep them asleep at startup: ON. When AI Hive opens, an agent "
             "that was asleep when it closed, or had no activity for "
@@ -1721,7 +1730,7 @@ class TopBar(QFrame):
 
     def _refresh_auto_update_btn(self) -> None:
         self.auto_update_btn.setChecked(self._auto_update)
-        self.auto_update_label.setText("⬇  Check for CLI updates at start-up")
+        self.auto_update_label.setText("Check for CLI updates at start-up")
         # the tooltip states plainly what the armed switch does, because it
         # changes software on the user's machine rather than anything inside
         # the app. The detected install state is on the tooltip of the
@@ -1755,7 +1764,7 @@ class TopBar(QFrame):
     def _refresh_app_auto_update_btn(self) -> None:
         self.app_auto_update_btn.setChecked(self._app_auto_update)
         self.app_auto_update_label.setText(
-            "⬆  Update AI Hive in the background")
+            "Update AI Hive in the background")
         tip = (
             "Background updates: ON. A minute after AI Hive opens, and every "
             "hour after that, it checks GitHub for a newer AI Hive and "
@@ -1785,7 +1794,7 @@ class TopBar(QFrame):
     def _refresh_workspace_auto_sync_btn(self) -> None:
         self.workspace_auto_sync_btn.setChecked(self._workspace_auto_sync)
         self.workspace_auto_sync_label.setText(
-            "↻  Sync workspaces with GitHub at launch")
+            "Sync workspaces with GitHub at launch")
         tip = (
             "Sync at launch: ON. Once AI Hive has finished opening and your "
             "agents are back, it checks every workspace's folder against "
@@ -1816,7 +1825,7 @@ class TopBar(QFrame):
 
     def _refresh_keep_awake_btn(self) -> None:
         self.keep_awake_btn.setChecked(self._keep_awake)
-        self.keep_awake_label.setText("\u2615  Keep the PC awake")
+        self.keep_awake_label.setText("Keep the PC awake")
         tip = (
             "Keep the PC awake: ON. While AI Hive is open, Windows does not "
             "sleep on its idle timer, the way it stays awake for a playing "
@@ -1851,11 +1860,12 @@ class TopBar(QFrame):
         self._refresh_sound_btn()
 
     def _refresh_sound_btn(self) -> None:
-        # the switch itself says on/off; the bell/muted-bell glyph in the
+        # the switch itself says on/off; the bell/muted-bell icon in the
         # label is still a second, always-visible tell.
         self.sound_btn.setChecked(self._sound_on)
-        bell = "🔔" if self._sound_on else "🔕"
-        self.sound_label.setText(f"{bell}  Question chime")
+        self.sound_label.set_icon(
+            op.ICON_BELL if self._sound_on else op.ICON_BELL_OFF)
+        self.sound_label.setText("Question chime")
         tip = (
             "Question chime: ON. A rising \"bweep?\" plays when an agent "
             "settles on a question and needs you, even from another "
@@ -1874,8 +1884,9 @@ class TopBar(QFrame):
 
     def _refresh_reply_sound_btn(self) -> None:
         self.reply_sound_btn.setChecked(self._reply_sound_on)
-        bell = "🔔" if self._reply_sound_on else "🔕"
-        self.reply_sound_label.setText(f"{bell}  Reply finished chime")
+        self.reply_sound_label.set_icon(
+            op.ICON_BELL if self._reply_sound_on else op.ICON_BELL_OFF)
+        self.reply_sound_label.setText("Reply finished chime")
         tip = (
             "Reply finished chime: ON. A short \"ta-da!\" plays when an agent "
             "finishes a reply you asked for, even from another workspace.\n"
@@ -1964,7 +1975,7 @@ class TopBar(QFrame):
         # off) is the whole tell now - "will my work resume by itself?" is
         # answerable at a glance without reading a border colour or an LED.
         self.recover_btn.setChecked(self._startup_recovery)
-        self.recover_label.setText("⏻  Recover at start-up")
+        self.recover_label.setText("Recover at start-up")
         recover_tip = (
             "Recover at startup: ON. When AI Hive opens, agents whose work "
             "stopped because the plan limit ran out are continued "
@@ -1975,7 +1986,7 @@ class TopBar(QFrame):
         self.recover_btn.setToolTip(recover_tip)
         self.recover_label.setToolTip(recover_tip)
         self.resume_btn.setChecked(self._auto_continue)
-        self.resume_label.setText("\U0001F504  Resume on usage reset")
+        self.resume_label.setText("Resume on usage reset")
         resume_tip = (
             "Resume on limit reset: ON. While AI Hive is running, agents cut "
             "off mid-work by the plan limit are continued the moment the "
@@ -2211,8 +2222,10 @@ class AddTerminalDialog(QDialog):
     The picker's list is read on a worker thread: over a folder with a
     hundred transcripts the read took 60 ms warm and 230 ms cold, on every
     opening, before the dialog appeared. Until it arrives the picker says
-    "Loading conversations" and OK is off for Claude, so Enter can't start
-    a fresh conversation the user meant to resume. `busy_ids` and
+    "Loading conversations" and can't be opened, but OK works and starts a
+    new conversation, the picker's own default. OK used to wait for the
+    list, and on the first opening after AI Hive starts (cold caches, every
+    restored agent replaying its screen) that wait was seconds. `busy_ids` and
     `live_lane_roots` may be callables. The read starts with what they say
     then, so it skips parsing those transcripts, and they are asked again
     when the list arrives: an agent that started meanwhile holds its
@@ -2801,10 +2814,6 @@ class AddTerminalDialog(QDialog):
         """True while the resume list is being read."""
         return self._resume_job is not None
 
-    def _resume_held(self) -> bool:
-        # OK waits for the list only where there is a list to wait for
-        return self._kind() == AgentKind.CLAUDE and self.resume_pending()
-
     def _ensure_resume_loaded(self) -> None:
         """Start reading the resume picker's list, once per dialog: every past
         conversation in this workspace's folder and in the repo's lanes. The
@@ -2899,11 +2908,6 @@ class AddTerminalDialog(QDialog):
         self.layout().activate()    # adjustSize alone reads the stale hint
         self.adjustSize()
         self.move(self.pos() + center - self.frameGeometry().center())
-
-    def accept(self) -> None:
-        if self._resume_held():
-            return              # Enter before the list arrives does nothing
-        super().accept()
 
     def done(self, r: int) -> None:
         # a list that arrives after the dialog closed is dropped: its Job
@@ -3030,7 +3034,7 @@ class AddTerminalDialog(QDialog):
             prov = providers.get(AI_KINDS[self._kind()])
             if not providers.detected(prov.key):
                 ok = bool(self.command_edit.text().strip())
-        self._ok_btn.setEnabled(ok and not self._resume_held())
+        self._ok_btn.setEnabled(ok)
 
     def _browse(self) -> None:
         pattern = ("Python scripts (*.py);;All files (*)"
@@ -4105,10 +4109,20 @@ class MainWindow(QMainWindow):
         # switch back: uid -> earliest next look, and the reads in flight
         self._switch_back_next: dict = {}
         self._switch_back_jobs: dict = {}
-        # Options in Accounts and integrations, saved in the ui block
+        # uid -> (cut-off key, candidates, when read, last reason) of an
+        # automatic move waiting for the agent to let it happen
+        self._account_auto_wait: dict = {}
+        # uid -> (cut-off key, reason) last said on the card and in the
+        # audit: a wait outlives its entry when the readings are refreshed
+        self._account_auto_said: dict = {}
+        # Options in Accounts and integrations, saved in the ui block.
+        # _account_auto_move: a cut-off agent moves by itself. Off, the
+        # offer dialog asks instead, unless _account_offer (the switch of
+        # the time before automatic moves, no longer shown) is off too.
+        self._account_auto_move = True
         self._account_offer = True
         self._account_switch_back = False
-        self._review_account_fallback = False
+        self._review_account_fallback = True
         # read off the GUI thread; the smoke suite swaps in a stub
         self._read_account_usage = accounts.fetch_usage
         # uids of agents Restart in another agent's lane is moving: {uid:
@@ -5873,6 +5887,9 @@ class MainWindow(QMainWindow):
                         else self._auto_continue)
                    and a.limit_retry_ready(LIMIT_RETRY_S, LIMIT_MAX_TRIES)
                    and a.id not in self._resume_pending
+                   # an account move is restarting it, and types its own
+                   # carry-on line
+                   and a.spec.uid not in self._account_switching
                    and not self._leave_to_claude(a, now)
                    and (due is None or due(a))]
         for i, agent in enumerate(blocked):
@@ -5894,6 +5911,12 @@ class MainWindow(QMainWindow):
         `claimed`: when the reset pass took the agent; a line the user sent
         since then carries it on by hand and this one is dropped."""
         if self._closing or not agent.is_running():
+            self._resume_pending.discard(agent.id)
+            return
+        if (agent.spec.uid in self._account_switching
+                or (claimed is not None and agent.launched_at() > claimed)):
+            # restarted since the claim (an account move, say, which types
+            # its own carry-on line): the cut-off it was claimed for is gone
             self._resume_pending.discard(agent.id)
             return
         # An agent recovered at startup may still be booting its TUI. Don't
@@ -9649,12 +9672,17 @@ class MainWindow(QMainWindow):
         self._auto_continue = bool(ui.get("auto_continue", True))
         self.top_bar.set_auto_continue(self._auto_continue)
         self._startup_recovery = bool(ui.get("startup_recovery", True))
-        # account fallback (app/account_fallback.py): the offer on by
-        # default, moving back and reviewer retries only when turned on
+        # account fallback (app/account_fallback.py): the automatic move
+        # and reviewer retries on by default, moving back only when turned
+        # on. A session from before the automatic move that turned the offer
+        # off keeps both off: an explicit "no" never becomes a move.
         self._account_offer = ui.get("account_offer") is not False
+        auto = ui.get("account_auto_move")
+        self._account_auto_move = (auto if isinstance(auto, bool)
+                                   else self._account_offer)
         self._account_switch_back = ui.get("account_switch_back") is True
         self._review_account_fallback = (
-            ui.get("review_account_fallback") is True)
+            ui.get("review_account_fallback") is not False)
         self._apply_review_fallback()
         self.top_bar.set_startup_recovery(self._startup_recovery)
         # AI Hive owns the terminal scrollback (Claude launches with the
@@ -10002,13 +10030,18 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------- account fallback ---
 
+    def _account_fallback_on(self) -> bool:
+        """Whether a cut-off reads the other logins at all: to move the
+        agent (the default) or to offer the move."""
+        return self._account_auto_move or self._account_offer
+
     def _offer_account_switch(self, ws_id: str, agent_id: str) -> bool:
         """An agent was just cut off by its usage limit: read the usage of
         its provider's other logins off the GUI thread and, when one has
-        room, offer to move it there (app/account_fallback.py). True when a
-        read started. Once per cut-off: Not now is not asked again until a
-        new one."""
-        if not self._account_offer or self._closing:
+        room, move it there (`_auto_move`), or with the automatic move off,
+        offer to (app/account_fallback.py). True when a read started. Once
+        per cut-off: a move or a Not now is not repeated until a new one."""
+        if not self._account_fallback_on() or self._closing:
             return False
         agent = self.manager.agent(ws_id, agent_id)
         if agent is None or not agent.is_limit_blocked():
@@ -10041,7 +10074,7 @@ class MainWindow(QMainWindow):
                            readings, source: str = "",
                            key: float | None = None) -> None:
         self._account_offers.pop(uid, None)
-        if self._closing or not self._account_offer:
+        if self._closing or not self._account_fallback_on():
             return
         agent = self.manager.agent(ws_id, agent_id)
         if agent is None or not agent.is_limit_blocked():
@@ -10074,7 +10107,212 @@ class MainWindow(QMainWindow):
                               f"({why})")
             return
         self._account_offer_tries.pop(uid, None)
-        self._show_account_offer(ws_id, agent, cands)
+        if self._account_auto_move:
+            self._auto_move(ws_id, agent, cands, key)
+        else:
+            self._show_account_offer(ws_id, agent, cands)
+
+    def _auto_move(self, ws_id: str, agent, cands: list, key,
+                   read_at: float | None = None) -> str:
+        """Move a cut-off agent to the login with the most room, as Switch
+        and continue would with the offer's own picks: the same model when
+        that login lists it, else its strongest, the same effort, and the
+        carry-on line once it is back up. Never mid-turn (a cut-off agent
+        is not in one) and never over the user's draft: a refusal that may
+        pass is tried again (`_retry_auto_move`). Returns "" or why not."""
+        spec = agent.spec
+        uid = spec.uid
+        now = time.time()
+        read_at = now if read_at is None else read_at
+        self._account_auto_wait.pop(uid, None)
+        said = self._account_auto_said.get(uid)
+        cand = cands[0]
+        young = (spec.provider == "claude" and now - agent.limit_latched_at()
+                 < LIMIT_PHANTOM_CHECK_MS / 1000)
+        skip = "" if young else self._auto_move_skip(agent)
+        if skip:
+            self._store_audit(f"ACCOUNT-AUTO-SKIP agent={spec.name!r} "
+                              f"({skip})")
+            return skip
+        if young:
+            # its transcript may not say yet whether the cut turn was real
+            # work or Claude's own background notification, or which login
+            # it was cut off on
+            why = "checking that the cut-off stopped real work"
+        elif self._cut_off_unconfirmed(agent):
+            # an old banner drawn again reads like a fresh latch: wait for
+            # the conversation to show this cut-off (or the latch to go)
+            why = "waiting for the conversation to show the cut-off"
+        elif agent.turn_pending() or agent.is_busy():
+            # Claude's grace window lets the cut turn finish its step, and a
+            # line sent since (the user's own, a /status) may not show as
+            # busy yet: a restart now would stop either. A turn counts as
+            # ended TURN_QUIET_S after its last output at the latest.
+            why = "its turn has not ended yet"
+        elif self._maybe_draft(agent):
+            why = "Send or clear what is typed in this agent's box first."
+            if said != (key, why):
+                # Codex's empty box shows a hint AI Hive can't tell from
+                # text, so only a line going in says the box is clear there
+                how = ("sent or cleared" if spec.provider == "claude" else
+                       "sent, or once you press Enter in an empty box")
+                agent.notice(f"[out of usage: AI Hive moves this agent to "
+                             f"the account {cand.account.label} once what "
+                             f"is typed in its box is {how}]")
+        elif self._key_unechoed(agent):
+            why = "a key just typed may not be drawn in its box yet"
+        else:
+            catalog = account_fallback.model_catalog(spec.provider,
+                                                     cand.account)
+            unavailable = account_fallback.unavailable_models(spec.provider,
+                                                              cand.usage)
+            home = dict(spec.switch_back or {})
+            effort, why_model = None, "the strongest it offers"
+            if home.get("account") == cand.account.id:
+                # back on the login it started on: with the model and
+                # effort it had there, when that login can run it now
+                model, same = account_fallback.fallback_model(
+                    spec.provider, home.get("model", ""), catalog,
+                    unavailable)
+                if same:
+                    effort = home.get("effort", "")
+                    why_model = "the model it had there"
+                same = model == spec.model
+            else:
+                model, same = account_fallback.fallback_model(
+                    spec.provider, spec.model, catalog, unavailable)
+            why = self._fallback_switch(
+                ws_id, agent, cand.account.id, model,
+                self._account_switch_back, auto=True, effort=effort,
+                model_label=("" if same else
+                             f"{account_fallback.model_label(catalog, model)}"
+                             f", {why_model}"))
+        if not why:
+            return ""
+        if agent.is_limit_blocked() and self.manager.agent(
+                ws_id, agent.id) is not None:
+            if said != (key, why):
+                self._store_audit(f"ACCOUNT-AUTO-WAIT agent={spec.name!r} "
+                                  f"to={cand.account.id or 'main'} ({why})")
+                self._account_auto_said[uid] = (key, why)
+            self._account_auto_wait[uid] = (ws_id, agent.id, key, cands,
+                                            read_at, why)
+            QTimer.singleShot(
+                ACCOUNT_AUTO_RETRY_MS,
+                lambda: self._retry_auto_move(ws_id, agent.id, uid, key))
+        return why
+
+    @staticmethod
+    def _cut_off_unconfirmed(agent) -> bool:
+        """A Claude agent whose conversation does not end on a cut-off.
+        None (no transcript to read) is no evidence either way."""
+        if agent.spec.provider != "claude":
+            return False
+        info = transcripts.limit_cut_off(agent.spec.cwd,
+                                         agent.spec.session_id)
+        return info is not None and not info.get("cut_off")
+
+    def _maybe_draft(self, agent) -> bool:
+        """The user may have typed text into this agent's box and not sent
+        it. `has_draft` reads Claude's box from the caret and sees no box in
+        Codex's, so keys typed since the last line went in count too: in
+        Claude's while the box shows anything at all, in any other always
+        (Codex's empty-box hint reads as text anyway, and a multi-line draft
+        with the caret on a blank row reads as an empty box)."""
+        card = self._card_for_agent(agent.id)
+        if card is None:
+            return False
+        if card.has_draft():
+            return True
+        since = max(agent.last_submit_at(), agent.launched_at())
+        return agent.last_key_at() > since and (
+            agent.spec.provider != "claude" or card.input_box_has_text())
+
+    @staticmethod
+    def _key_unechoed(agent) -> bool:
+        """A key typed since the last line went in, so recently that the box
+        may not show it yet: `_maybe_draft` would read the box as empty and
+        a restart would lose what was typed."""
+        since = max(agent.last_submit_at(), agent.launched_at())
+        key = agent.last_key_at()
+        return key > since and time.time() - key < ACCOUNT_KEY_ECHO_S
+
+    def _auto_move_skip(self, agent) -> str:
+        """Why this cut-off is not one to move the agent for, or ""."""
+        spec = agent.spec
+        if not agent.is_running():
+            # stopped by hand: a move would only take effect at its next
+            # start, with no carry-on line, so it is the user's to make
+            return "the agent is stopped"
+        at = agent.limit_resets_at()
+        if (at and time.time() >= at
+                and (agent.limit_reset_exact()
+                     or agent.limit_window() not in SEVEN_DAY_WINDOWS)):
+            # the plan-limit auto-continue carries it on where it is,
+            # without spending another login. A weekly window's bare clock
+            # may be days out (_check_limit_resets), so it proves nothing.
+            return "its own limit has reset"
+        cut = max(agent.limit_cut_off_at(), agent.limit_latched_at())
+        switched = self._account_switched_at.get(spec.uid, 0.0)
+        if switched and (cut <= switched
+                         or agent.last_submit_at() <= switched):
+            # nothing has run on this login yet: the banner of the login it
+            # was moved off, drawn again by the resumed conversation
+            return "a cut-off from before its last move"
+        if spec.provider == "claude":
+            info = transcripts.limit_cut_off(spec.cwd, spec.session_id)
+            if info and info.get("synthetic"):
+                return "the cut turn was Claude's own background notification"
+            if info and info.get("auto") == "cancelled":
+                said = info.get("auto_at") or 0.0
+                esc = self._app_esc_at.get(agent.id, 0.0)
+                if (said >= agent.session_started_at() and not (
+                        esc and esc - 1 <= said <= esc + APP_ESC_WINDOW_S)):
+                    # the user's Esc on Claude's own continue: they want it
+                    # parked (_leave_to_claude)
+                    return "the user cancelled Claude's own continue"
+            if info and ((info.get("carried_on_at") or 0)
+                         > agent.limit_latched_at()):
+                # work written after the latch: it carried on (Claude's own
+                # auto-continue, say), and the latch only waits for
+                # _clear_carried_on_latches. "not cut_off" alone proves
+                # nothing: a banner not flushed yet reads the same.
+                return "the conversation carried on"
+            if info and info.get("at") and info["at"] <= switched:
+                return "a cut-off from before its last move"
+        return ""
+
+    def _retry_auto_move(self, ws_id: str, agent_id: str, uid: str,
+                         key) -> None:
+        """An automatic move the agent refused a moment ago, while the same
+        cut-off still stands: again on the same readings, or on fresh ones
+        once those are old."""
+        wait = self._account_auto_wait.get(uid)
+        if wait is None or wait[2] != key:
+            return
+        agent = self.manager.agent(ws_id, agent_id)
+        if (self._closing or not self._account_auto_move or agent is None
+                or not agent.is_limit_blocked()
+                or agent.limit_cut_off_at() != key):
+            self._account_auto_wait.pop(uid, None)
+            return
+        if time.time() - wait[4] > ACCOUNT_AUTO_FRESH_S:
+            self._account_auto_wait.pop(uid, None)
+            self._account_offer_seen.pop(uid, None)
+            self._offer_account_switch(ws_id, agent_id)
+            return
+        self._auto_move(ws_id, agent, wait[3], key, wait[4])
+
+    @staticmethod
+    def _reset_text(at: float | None) -> str:
+        """"at 17:31" today, "on Dec 05 at 09:00" later, "" when unknown."""
+        if not at:
+            return ""
+        same_day = (time.strftime("%Y-%m-%d", time.localtime(at))
+                    == time.strftime("%Y-%m-%d"))
+        return ("at " + time.strftime("%H:%M", time.localtime(at))
+                if same_day else
+                "on " + time.strftime("%b %d at %H:%M", time.localtime(at)))
 
     @staticmethod
     def _account_label(provider: str, account_id: str) -> str:
@@ -10085,15 +10323,7 @@ class MainWindow(QMainWindow):
         from .account_switch_dialog import AccountSwitchDialog
         spec = agent.spec
         prov = providers.get(spec.provider)
-        at = agent.limit_resets_at()
-        reset = ""
-        if at:
-            same_day = (time.strftime("%Y-%m-%d", time.localtime(at))
-                        == time.strftime("%Y-%m-%d"))
-            reset = ("at " + time.strftime("%H:%M", time.localtime(at))
-                     if same_day else
-                     "on " + time.strftime("%b %d at %H:%M",
-                                           time.localtime(at)))
+        reset = self._reset_text(agent.limit_resets_at())
         dlg = AccountSwitchDialog(
             spec.name, spec.provider,
             prov.display if prov is not None else spec.provider,
@@ -10130,11 +10360,16 @@ class MainWindow(QMainWindow):
         return dlg
 
     def _fallback_switch(self, ws_id: str, agent, account_id: str,
-                         model: str, back: bool) -> str:
-        """The offer's Switch and continue: run `model` on `account_id`
-        from the restart the move does, remember where to move back to
-        when asked, and type the carry-on line once it is back up. Returns
-        "" or why not (shown in the offer)."""
+                         model: str, back: bool, auto: bool = False,
+                         model_label: str = "",
+                         effort: str | None = None) -> str:
+        """The offer's Switch and continue, and the automatic move
+        (`auto`): run `model` on `account_id` from the restart the move
+        does, remember where to move back to when asked, and type the
+        carry-on line once it is back up. `model_label` names a model the
+        move changed and why, for the card's notice; `effort` replaces the
+        effort too. Returns "" or why not (shown
+        in the offer)."""
         if self.manager.agent(ws_id, agent.id) is None:
             return "This agent is gone."
         spec = agent.spec
@@ -10157,7 +10392,11 @@ class MainWindow(QMainWindow):
         key = self._ledger_key(agent) if blocked else None
         tries = agent.limit_attempts()
         running = agent.is_running()
-        self.manager.set_agent_model(ws_id, agent.id, model)
+        # an automatic move off a login it was itself moved to keeps the
+        # plan to go back to where it started (_switch_agent_account drops
+        # it); a move the user confirms follows the offer's checkbox
+        prior = dict(spec.switch_back or {}) if auto else {}
+        self.manager.set_agent_model(ws_id, agent.id, model, effort)
         if running:
             # before the switch: a stop that ends at once continues inside it
             self._account_continue.add(spec.uid)
@@ -10167,14 +10406,28 @@ class MainWindow(QMainWindow):
             self.manager.set_agent_model(ws_id, agent.id, old[1], old[2])
             return why
         label = self._account_label(spec.provider, account_id)
-        if back:
+        if auto:
+            # never silent: where it went, and why
+            when = self._reset_text(reset_at)
+            note = (f"[moved to the account {label}: "
+                    f"{self._account_label(spec.provider, old[0])} ran out "
+                    f"of usage{', resets ' + when if when else ''}")
+            if model_label:
+                note += f". Now on {model_label}"
+            agent.notice(note + "]")
+        if prior:
+            if prior.get("account") != account_id:
+                self.manager.set_agent_switch_back(ws_id, agent.id, prior)
+            # else it is back where it started: nothing left to go back to
+        elif back:
             exact = (agent.limit_reset_exact()
                      or agent.limit_window() not in SEVEN_DAY_WINDOWS)
             self.manager.set_agent_switch_back(
                 ws_id, agent.id, account_fallback.switch_back_record(
                     old[0], old[1], old[2], reset_at, exact=exact))
         if key is not None:
-            detail = f"moved to the account {label}"
+            detail = (f"moved to the account {label}"
+                      f"{' automatically' if auto else ''}")
             limit_ledger.record_outcome(self._ledger_dir(), key,
                                         limit_ledger.RESUMED, tries=tries,
                                         detail=detail)
@@ -10183,7 +10436,7 @@ class MainWindow(QMainWindow):
             f"ACCOUNT-FALLBACK agent={spec.name!r} provider={spec.provider} "
             f"from={old[0] or 'main'} to={account_id or 'main'} "
             f"model={old[1] or 'default'}->{model or 'default'} "
-            f"back={'yes' if back else 'no'}")
+            f"back={'yes' if back else 'no'} auto={'yes' if auto else 'no'}")
         return ""
 
     def _carry_on_after_switch(self, agent, since: float = 0.0,
@@ -10200,14 +10453,20 @@ class MainWindow(QMainWindow):
             launch = agent.launched_at()
         elif agent.launched_at() != launch:
             return      # restarted meanwhile: not the conversation it moved
-        card = self._card_for_agent(agent.id)
-        if card is not None and card.has_draft():
+        if self._maybe_draft(agent):
             # the user is typing: their prompt is theirs to send, and
             # appending ours would submit both as one
             self._store_audit(f"ACCOUNT-CONTINUE-SKIP agent="
                               f"{agent.spec.name!r} (the user is typing)")
+            card = self._card_for_agent(agent.id)
+            if card is None or not card.has_draft():
+                # only keys typed into a box that shows something (Codex's
+                # empty-box hint reads as text): a stray key must not leave
+                # it idle on the new login without a word
+                agent.notice("[moved to another account; type to carry on]")
             return
-        if agent.is_running() and agent.prompt_ready() and not agent.is_busy():
+        if (agent.is_running() and agent.prompt_ready()
+                and not agent.is_busy() and not self._key_unechoed(agent)):
             def entered(ok: bool, a=agent) -> None:
                 self._store_audit(f"ACCOUNT-CONTINUE agent={a.spec.name!r} "
                                   f"{'sent' if ok else 'NOT submitted'}")
@@ -10339,14 +10598,25 @@ class MainWindow(QMainWindow):
 
     def account_options(self) -> dict:
         """The account fallback switches, for Accounts and integrations."""
-        return {"account_offer": self._account_offer,
+        return {"account_auto_move": self._account_auto_move,
                 "account_switch_back": self._account_switch_back,
                 "review_account_fallback": self._review_account_fallback}
 
     def set_account_option(self, key: str, on: bool) -> None:
         on = bool(on)
-        if key == "account_offer":
-            self._account_offer = on
+        if key == "account_auto_move":
+            self._account_auto_move = on
+            # the user chose between moving and asking: off asks again,
+            # even where an older session had turned the offer off
+            self._account_offer = True
+            if not on:
+                # a move waiting on the agent becomes the offer, so the
+                # user still gets to choose for that cut-off
+                waiting = list(self._account_auto_wait.items())
+                self._account_auto_wait.clear()
+                for u, w in waiting:
+                    self._account_offer_seen.pop(u, None)
+                    self._offer_account_switch(w[0], w[1])
         elif key == "account_switch_back":
             self._account_switch_back = on
         elif key == "review_account_fallback":
@@ -12224,6 +12494,7 @@ class MainWindow(QMainWindow):
             "auto_continue": self._auto_continue,
             "startup_recovery": self._startup_recovery,
             "account_offer": self._account_offer,
+            "account_auto_move": self._account_auto_move,
             "account_switch_back": self._account_switch_back,
             "review_account_fallback": self._review_account_fallback,
             "terminal_scrollback": self._terminal_scrollback,
