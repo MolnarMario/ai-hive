@@ -227,6 +227,12 @@ ACCOUNT_CONTINUE_POLL_MS = 1000
 # again this often, this many times
 ACCOUNT_OFFER_RETRY_MS = 60_000
 ACCOUNT_OFFER_TRIES = 3
+# an automatic move the agent refused for now (the user is typing, a
+# carry-on is in flight, Codex has not pinned its conversation yet) is tried
+# again this often while the same cut-off stands, on the same readings while
+# they are younger than ACCOUNT_AUTO_FRESH_S and on new ones after that
+ACCOUNT_AUTO_RETRY_MS = 5000
+ACCOUNT_AUTO_FRESH_S = 300
 # a switch back waits this long after any line went in, so a turn that has
 # not drawn anything yet is never stopped
 SWITCH_BACK_QUIET_S = 60
@@ -4105,10 +4111,17 @@ class MainWindow(QMainWindow):
         # switch back: uid -> earliest next look, and the reads in flight
         self._switch_back_next: dict = {}
         self._switch_back_jobs: dict = {}
-        # Options in Accounts and integrations, saved in the ui block
+        # uid -> (cut-off key, candidates, when read, last reason) of an
+        # automatic move waiting for the agent to let it happen
+        self._account_auto_wait: dict = {}
+        # Options in Accounts and integrations, saved in the ui block.
+        # _account_auto_move: a cut-off agent moves by itself. Off, the
+        # offer dialog asks instead, unless _account_offer (the switch of
+        # the time before automatic moves, no longer shown) is off too.
+        self._account_auto_move = True
         self._account_offer = True
         self._account_switch_back = False
-        self._review_account_fallback = False
+        self._review_account_fallback = True
         # read off the GUI thread; the smoke suite swaps in a stub
         self._read_account_usage = accounts.fetch_usage
         # uids of agents Restart in another agent's lane is moving: {uid:
@@ -5873,6 +5886,9 @@ class MainWindow(QMainWindow):
                         else self._auto_continue)
                    and a.limit_retry_ready(LIMIT_RETRY_S, LIMIT_MAX_TRIES)
                    and a.id not in self._resume_pending
+                   # an account move is restarting it, and types its own
+                   # carry-on line
+                   and a.spec.uid not in self._account_switching
                    and not self._leave_to_claude(a, now)
                    and (due is None or due(a))]
         for i, agent in enumerate(blocked):
@@ -5894,6 +5910,12 @@ class MainWindow(QMainWindow):
         `claimed`: when the reset pass took the agent; a line the user sent
         since then carries it on by hand and this one is dropped."""
         if self._closing or not agent.is_running():
+            self._resume_pending.discard(agent.id)
+            return
+        if (agent.spec.uid in self._account_switching
+                or (claimed is not None and agent.launched_at() > claimed)):
+            # restarted since the claim (an account move, say, which types
+            # its own carry-on line): the cut-off it was claimed for is gone
             self._resume_pending.discard(agent.id)
             return
         # An agent recovered at startup may still be booting its TUI. Don't
@@ -9649,12 +9671,17 @@ class MainWindow(QMainWindow):
         self._auto_continue = bool(ui.get("auto_continue", True))
         self.top_bar.set_auto_continue(self._auto_continue)
         self._startup_recovery = bool(ui.get("startup_recovery", True))
-        # account fallback (app/account_fallback.py): the offer on by
-        # default, moving back and reviewer retries only when turned on
+        # account fallback (app/account_fallback.py): the automatic move
+        # and reviewer retries on by default, moving back only when turned
+        # on. A session from before the automatic move that turned the offer
+        # off keeps both off: an explicit "no" never becomes a move.
         self._account_offer = ui.get("account_offer") is not False
+        auto = ui.get("account_auto_move")
+        self._account_auto_move = (auto if isinstance(auto, bool)
+                                   else self._account_offer)
         self._account_switch_back = ui.get("account_switch_back") is True
         self._review_account_fallback = (
-            ui.get("review_account_fallback") is True)
+            ui.get("review_account_fallback") is not False)
         self._apply_review_fallback()
         self.top_bar.set_startup_recovery(self._startup_recovery)
         # AI Hive owns the terminal scrollback (Claude launches with the
@@ -10002,13 +10029,18 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------- account fallback ---
 
+    def _account_fallback_on(self) -> bool:
+        """Whether a cut-off reads the other logins at all: to move the
+        agent (the default) or to offer the move."""
+        return self._account_auto_move or self._account_offer
+
     def _offer_account_switch(self, ws_id: str, agent_id: str) -> bool:
         """An agent was just cut off by its usage limit: read the usage of
         its provider's other logins off the GUI thread and, when one has
-        room, offer to move it there (app/account_fallback.py). True when a
-        read started. Once per cut-off: Not now is not asked again until a
-        new one."""
-        if not self._account_offer or self._closing:
+        room, move it there (`_auto_move`), or with the automatic move off,
+        offer to (app/account_fallback.py). True when a read started. Once
+        per cut-off: a move or a Not now is not repeated until a new one."""
+        if not self._account_fallback_on() or self._closing:
             return False
         agent = self.manager.agent(ws_id, agent_id)
         if agent is None or not agent.is_limit_blocked():
@@ -10041,7 +10073,7 @@ class MainWindow(QMainWindow):
                            readings, source: str = "",
                            key: float | None = None) -> None:
         self._account_offers.pop(uid, None)
-        if self._closing or not self._account_offer:
+        if self._closing or not self._account_fallback_on():
             return
         agent = self.manager.agent(ws_id, agent_id)
         if agent is None or not agent.is_limit_blocked():
@@ -10074,7 +10106,92 @@ class MainWindow(QMainWindow):
                               f"({why})")
             return
         self._account_offer_tries.pop(uid, None)
-        self._show_account_offer(ws_id, agent, cands)
+        if self._account_auto_move:
+            self._auto_move(ws_id, agent, cands, key)
+        else:
+            self._show_account_offer(ws_id, agent, cands)
+
+    def _auto_move(self, ws_id: str, agent, cands: list, key,
+                   read_at: float | None = None) -> str:
+        """Move a cut-off agent to the login with the most room, as Switch
+        and continue would with the offer's own picks: the same model when
+        that login lists it, else its strongest, the same effort, and the
+        carry-on line once it is back up. Never mid-turn (a cut-off agent
+        is not in one) and never over the user's draft: a refusal that may
+        pass is tried again (`_retry_auto_move`). Returns "" or why not."""
+        spec = agent.spec
+        uid = spec.uid
+        read_at = time.time() if read_at is None else read_at
+        was = self._account_auto_wait.pop(uid, None)
+        at = agent.limit_resets_at()
+        if at and time.time() >= at:
+            # its own limit should be back: the plan-limit auto-continue
+            # carries it on where it is, without spending another login
+            self._store_audit(f"ACCOUNT-AUTO-SKIP agent={spec.name!r} (its "
+                              f"own limit has reset)")
+            return "its own limit has reset"
+        cut = agent.limit_cut_off_at()
+        if cut and cut <= self._account_switched_at.get(uid, 0.0):
+            # the banner of the login it was just moved off, drawn again by
+            # the resumed conversation: not a cut-off of this login
+            self._store_audit(f"ACCOUNT-AUTO-SKIP agent={spec.name!r} (a "
+                              f"cut-off from before its last move)")
+            return "a cut-off from before its last move"
+        cand = cands[0]
+        catalog = account_fallback.model_catalog(spec.provider, cand.account)
+        unavailable = account_fallback.unavailable_models(spec.provider,
+                                                          cand.usage)
+        model, same = account_fallback.fallback_model(
+            spec.provider, spec.model, catalog, unavailable)
+        why = self._fallback_switch(ws_id, agent, cand.account.id, model,
+                                    self._account_switch_back, auto=True,
+                                    model_label=(
+                                        "" if same else account_fallback
+                                        .model_label(catalog, model)))
+        if not why:
+            return ""
+        if agent.is_limit_blocked() and self.manager.agent(
+                ws_id, agent.id) is not None:
+            if was is None or was[3] != why:
+                self._store_audit(f"ACCOUNT-AUTO-WAIT agent={spec.name!r} "
+                                  f"to={cand.account.id or 'main'} ({why})")
+            self._account_auto_wait[uid] = (key, cands, read_at, why)
+            QTimer.singleShot(
+                ACCOUNT_AUTO_RETRY_MS,
+                lambda: self._retry_auto_move(ws_id, agent.id, uid, key))
+        return why
+
+    def _retry_auto_move(self, ws_id: str, agent_id: str, uid: str,
+                         key) -> None:
+        """An automatic move the agent refused a moment ago, while the same
+        cut-off still stands: again on the same readings, or on fresh ones
+        once those are old."""
+        wait = self._account_auto_wait.get(uid)
+        if wait is None or wait[0] != key:
+            return
+        agent = self.manager.agent(ws_id, agent_id)
+        if (self._closing or not self._account_auto_move or agent is None
+                or not agent.is_limit_blocked()
+                or agent.limit_cut_off_at() != key):
+            self._account_auto_wait.pop(uid, None)
+            return
+        if time.time() - wait[2] > ACCOUNT_AUTO_FRESH_S:
+            self._account_auto_wait.pop(uid, None)
+            self._account_offer_seen.pop(uid, None)
+            self._offer_account_switch(ws_id, agent_id)
+            return
+        self._auto_move(ws_id, agent, wait[1], key, wait[2])
+
+    @staticmethod
+    def _reset_text(at: float | None) -> str:
+        """"at 17:31" today, "on Dec 05 at 09:00" later, "" when unknown."""
+        if not at:
+            return ""
+        same_day = (time.strftime("%Y-%m-%d", time.localtime(at))
+                    == time.strftime("%Y-%m-%d"))
+        return ("at " + time.strftime("%H:%M", time.localtime(at))
+                if same_day else
+                "on " + time.strftime("%b %d at %H:%M", time.localtime(at)))
 
     @staticmethod
     def _account_label(provider: str, account_id: str) -> str:
@@ -10085,15 +10202,7 @@ class MainWindow(QMainWindow):
         from .account_switch_dialog import AccountSwitchDialog
         spec = agent.spec
         prov = providers.get(spec.provider)
-        at = agent.limit_resets_at()
-        reset = ""
-        if at:
-            same_day = (time.strftime("%Y-%m-%d", time.localtime(at))
-                        == time.strftime("%Y-%m-%d"))
-            reset = ("at " + time.strftime("%H:%M", time.localtime(at))
-                     if same_day else
-                     "on " + time.strftime("%b %d at %H:%M",
-                                           time.localtime(at)))
+        reset = self._reset_text(agent.limit_resets_at())
         dlg = AccountSwitchDialog(
             spec.name, spec.provider,
             prov.display if prov is not None else spec.provider,
@@ -10130,11 +10239,14 @@ class MainWindow(QMainWindow):
         return dlg
 
     def _fallback_switch(self, ws_id: str, agent, account_id: str,
-                         model: str, back: bool) -> str:
-        """The offer's Switch and continue: run `model` on `account_id`
-        from the restart the move does, remember where to move back to
-        when asked, and type the carry-on line once it is back up. Returns
-        "" or why not (shown in the offer)."""
+                         model: str, back: bool, auto: bool = False,
+                         model_label: str = "") -> str:
+        """The offer's Switch and continue, and the automatic move
+        (`auto`): run `model` on `account_id` from the restart the move
+        does, remember where to move back to when asked, and type the
+        carry-on line once it is back up. `model_label` names a model the
+        move changed, for the card's notice. Returns "" or why not (shown
+        in the offer)."""
         if self.manager.agent(ws_id, agent.id) is None:
             return "This agent is gone."
         spec = agent.spec
@@ -10167,6 +10279,15 @@ class MainWindow(QMainWindow):
             self.manager.set_agent_model(ws_id, agent.id, old[1], old[2])
             return why
         label = self._account_label(spec.provider, account_id)
+        if auto:
+            # never silent: where it went, and why
+            when = self._reset_text(reset_at)
+            note = (f"[moved to the account {label}: "
+                    f"{self._account_label(spec.provider, old[0])} ran out "
+                    f"of usage{', resets ' + when if when else ''}")
+            if model_label:
+                note += f". Now on {model_label}, the strongest it offers"
+            agent.notice(note + "]")
         if back:
             exact = (agent.limit_reset_exact()
                      or agent.limit_window() not in SEVEN_DAY_WINDOWS)
@@ -10174,7 +10295,8 @@ class MainWindow(QMainWindow):
                 ws_id, agent.id, account_fallback.switch_back_record(
                     old[0], old[1], old[2], reset_at, exact=exact))
         if key is not None:
-            detail = f"moved to the account {label}"
+            detail = (f"moved to the account {label}"
+                      f"{' automatically' if auto else ''}")
             limit_ledger.record_outcome(self._ledger_dir(), key,
                                         limit_ledger.RESUMED, tries=tries,
                                         detail=detail)
@@ -10183,7 +10305,7 @@ class MainWindow(QMainWindow):
             f"ACCOUNT-FALLBACK agent={spec.name!r} provider={spec.provider} "
             f"from={old[0] or 'main'} to={account_id or 'main'} "
             f"model={old[1] or 'default'}->{model or 'default'} "
-            f"back={'yes' if back else 'no'}")
+            f"back={'yes' if back else 'no'} auto={'yes' if auto else 'no'}")
         return ""
 
     def _carry_on_after_switch(self, agent, since: float = 0.0,
@@ -10339,14 +10461,19 @@ class MainWindow(QMainWindow):
 
     def account_options(self) -> dict:
         """The account fallback switches, for Accounts and integrations."""
-        return {"account_offer": self._account_offer,
+        return {"account_auto_move": self._account_auto_move,
                 "account_switch_back": self._account_switch_back,
                 "review_account_fallback": self._review_account_fallback}
 
     def set_account_option(self, key: str, on: bool) -> None:
         on = bool(on)
-        if key == "account_offer":
-            self._account_offer = on
+        if key == "account_auto_move":
+            self._account_auto_move = on
+            # the user chose between moving and asking: off asks again,
+            # even where an older session had turned the offer off
+            self._account_offer = True
+            if not on:
+                self._account_auto_wait.clear()
         elif key == "account_switch_back":
             self._account_switch_back = on
         elif key == "review_account_fallback":
@@ -12224,6 +12351,7 @@ class MainWindow(QMainWindow):
             "auto_continue": self._auto_continue,
             "startup_recovery": self._startup_recovery,
             "account_offer": self._account_offer,
+            "account_auto_move": self._account_auto_move,
             "account_switch_back": self._account_switch_back,
             "review_account_fallback": self._review_account_fallback,
             "terminal_scrollback": self._terminal_scrollback,

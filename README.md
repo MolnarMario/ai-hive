@@ -142,11 +142,13 @@ switching projects never pauses anything.
   running agents onto it when a limit runs low; each keeps its own
   conversation. Gemini's agy keeps one Google login per Windows user.
 - **Switch accounts when one runs out.** When a Claude or Codex agent's
-  login runs out of usage and another login of that AI still has room, AI Hive offers to
-  move the agent there and asks it to carry on. It keeps the model when
-  that login offers it, else picks the strongest one it does, at the same
-  effort. Opt in to move agents back once their own limit resets, and to
-  retry a review on another login when the reviewer runs out.
+  login runs out of usage and another login of that AI still has room, AI
+  Hive moves the agent there by itself and asks it to carry on, and the
+  card says where it went and why. It keeps the model when that login
+  offers it, else picks the strongest one it does, at the same effort. A
+  review whose reviewer runs out is retried on another login too. Turn the
+  move off in Accounts and integrations to be asked first instead, and opt
+  in to move agents back once their own limit resets.
 - **Auto-continue after a limit resets.** Claude, Codex and Gemini agents
   cut off by a spent plan limit continue by themselves when the window
   reopens. Claude and Gemini agents are also continued at the next launch
