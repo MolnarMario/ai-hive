@@ -1798,16 +1798,18 @@ def _done_issues(root: str, snap: LaneSnap, cache) -> list:
         stamp = os.stat(reviewers.receipt_path(git_dir)).st_mtime_ns
     except (OSError, ValueError):
         stamp = 0
-    key = ("done_issues", snap.done, git_dir, stamp)
+    key = ("done_issues", snap.done, git_dir, stamp, snap.base_ref)
     if cache is not None and key in cache:
         return issues + cache[key]
     found = []
     t = git(["rev-parse", f"{snap.done}^{{tree}}"], root)
-    # only a review against the lane's own base counts: `--base HEAD`
-    # reviews an empty diff
-    bases = {b for b in (snap.base_ref, snap.base) if b}
+    # only a review against the lane's own base ref counts: `--base HEAD`
+    # reviews an empty diff, and a stale local main passes for merged
+    # while origin/main has moved on (base_ref is the local branch only
+    # in a repo with no remote one)
     seen = [r for r in reviewers.read_receipts(git_dir)
-            if t.ok and r.get("tree") == t.out and r.get("base") in bases]
+            if t.ok and r.get("tree") == t.out and snap.base_ref
+            and r.get("base") == snap.base_ref]
     if not seen:
         found.append("unreviewed")
     else:

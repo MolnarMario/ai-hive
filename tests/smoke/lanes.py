@@ -4899,10 +4899,11 @@ def test_task_done_is_verified():
 
     _commit(root, "g.txt", "1\n", "more work")
     reviewers.write_receipt(root, "HEAD")
+    reviewers.write_receipt(root, "main")
     _git(root, "commit", "-q", "--allow-empty", "-m", "again\n\nTask done")
-    check("verify: a review against the lane's own HEAD (an empty diff) "
-          "never counts", snap().done_issues == ["unreviewed"],
-          snap().done_issues)
+    check("verify: a review against the lane's own HEAD (an empty diff), "
+          "or a local main while origin/main is the base, never counts",
+          snap().done_issues == ["unreviewed"], snap().done_issues)
     _reviewed(root)
     _git(root, "commit", "-q", "--allow-empty", "-m", "again\n\nTask done")
     before = reviewers.reviewed_state(root, "origin/main")
@@ -8096,6 +8097,14 @@ def test_muse_lanes_get_their_rules_file():
     custom = build_spec(AgentKind.MUSE, "Agent 12", cwd=lane["root"],
                         args=["--workspace", "C:/p", "--workspace=C:/p",
                               "--model", "muse-spark-1.3"])
+    nested = build_spec(AgentKind.MUSE, "Agent 12",
+                        cwd=lane["root"] + "/sub")
+    nested.system_prompt, nested.lane = text, dict(lane)
+    args = nested.effective_args()
+    check("muse lane: a nested workspace's card names the lane root as "
+          "muse's workspace, where the rules sit",
+          args[args.index("--workspace") + 1] == lane["root"]
+          and "--trust-workspace" in args, args)
     custom.system_prompt, custom.lane = text, dict(lane)
     check("muse lane: a --workspace of the card's own is dropped, so muse "
           "trusts and works in the lane", not any(
@@ -8144,9 +8153,10 @@ def test_muse_lanes_get_their_rules_file():
     c = _lane_for(work, "Muse C", "a05e03" + "0" * 26)
     _commit(c["root"], ".gitignore", ".venv/\nnode_modules/\nbuild/\n"
             "!/AGENTS.md\n", "unignore")
+    (Path(c["root"]) / "AGENTS.md").write_text(text, encoding="utf-8")
     why = coordination.write_muse_rules(c["root"], text)
     check("muse lane: a .gitignore that un-ignores AGENTS.md gets no rules "
-          "file", ".gitignore" in why
+          "file, and the one AI Hive wrote before goes", ".gitignore" in why
           and not (Path(c["root"]) / "AGENTS.md").exists(), why)
     _drop_lane_folder(c["root"])
     check("muse lane: the dialog check sees a tracked AGENTS.md",

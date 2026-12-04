@@ -518,6 +518,13 @@ def write_muse_rules(lane_root: str, text: str) -> str:
     # `!/AGENTS.md` there would put the rules in the next `git add -A`
     if lanes.git(["check-ignore", "-q", "--", MUSE_RULES_FILENAME],
                  lane_root).rc != 0:
+        if current is not None:
+            # ours (checked above) and no longer ignored: the next
+            # `git add -A` would take it
+            try:
+                os.remove(path)
+            except OSError:
+                pass
         return (f"the repository's .gitignore keeps {MUSE_RULES_FILENAME} "
                 f"from being ignored")
     if current == text:

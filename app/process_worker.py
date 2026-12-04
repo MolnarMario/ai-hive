@@ -32,7 +32,7 @@ from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signa
 
 from . import providers
 from . import reviewers
-from .lanes import clean_lane
+from .lanes import clean_lane, same_path
 
 DEFAULT_FONT_PX = 13
 
@@ -316,6 +316,12 @@ class AgentSpec:
                     elif not arg.startswith("--workspace="):
                         kept.append(arg)
                 args = kept
+                root = self.lane.get("root", "")
+                if root and self.cwd and not same_path(root, self.cwd):
+                    # a nested workspace starts in its folder inside the
+                    # lane, but muse takes its cwd as the workspace root,
+                    # and the rules sit at the lane's root: name it
+                    args += ["--workspace", root]
             if (self.system_prompt and "--trust-workspace" not in args
                     and "--yolo" not in args):
                 # a laned Muse agent whose rules are written: they are the
