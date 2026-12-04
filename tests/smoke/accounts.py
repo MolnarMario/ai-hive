@@ -1443,6 +1443,21 @@ def test_account_fallback_moves_by_itself():
             check("auto move: the wait is logged once, not every retry",
                   sum("ACCOUNT-AUTO-WAIT" in l for l in audit) == 1
                   and agent.spec.account == "")
+            win.set_account_option("account_auto_move", False)
+            check("auto move: turned off while it waits, the offer comes "
+                  "for that cut-off",
+                  wait_for(lambda: isinstance(win._account_offers.get(uid),
+                                              AccountSwitchDialog))
+                  and uid not in win._account_auto_wait
+                  and agent.spec.account == "")
+            dlg = win._account_offers.get(uid)
+            if dlg is not None:
+                dlg.reject()
+            wait_for(lambda: uid not in win._account_offers)
+            win.set_account_option("account_auto_move", True)
+            win._account_offer_seen.clear()
+            win._offer_account_switch(ws.id, agent.id)
+            wait_for(lambda: uid in win._account_auto_wait)
             draft["on"] = False
         check("auto move: it moves to the login with the most room, no dialog",
               wait_for(lambda: agent.spec.account == acc.id)
@@ -1455,7 +1470,7 @@ def test_account_fallback_moves_by_itself():
               and (agent.spec.cwd, dict(agent.spec.lane)) == lane_before)
         check("auto move: the card says where it went, why and on what",
               any("moved to the account Work: Main ran out of usage, "
-                  "resets at " in n and "GPT-6-LUNA" in n
+                  "resets " in n and "GPT-6-LUNA" in n
                   for n in agent.rig["notices"]))
         check("auto move: the audit line says auto=yes",
               any("ACCOUNT-FALLBACK" in l and "auto=yes" in l
@@ -1492,6 +1507,8 @@ def test_account_fallback_moves_by_itself():
         # a real cut-off on Work: on to Spare, never back to the spent Main
         agent._limit_blocked = False
         win._account_switched_at[uid] = time.time() - 120
+        # the carry-on line went in on Work before this cut-off
+        agent._last_submit_ts = time.time() - 90
         cut_off(agent)
         check("auto move: a new cut-off moves it on to a third login, not "
               "back to the spent one",
@@ -1509,6 +1526,16 @@ def test_account_fallback_moves_by_itself():
               other.spec.switch_back.get("account") == ""
               and other.spec.switch_back.get("model") == "gpt-6-sol")
         win._account_switch_back = False
+
+        # a line went in after the cut-off: that turn is not stopped
+        sent = rig("Cs", "gpt-6-sol")
+        audit.clear()
+        sent._last_submit_ts = time.time()
+        cut_off(sent)
+        check("auto move: a line sent after the cut-off is never stopped",
+              wait_for(lambda: any("ACCOUNT-AUTO-SKIP" in l and "Cs" in l
+                                   for l in audit))
+              and sent.spec.account == "" and sent.rig["released"] == [])
 
         # its own limit has already reset: the auto-continue's, not a move
         late = rig("Cz", "gpt-6-sol")

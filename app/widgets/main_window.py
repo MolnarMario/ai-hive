@@ -10121,45 +10121,72 @@ class MainWindow(QMainWindow):
         pass is tried again (`_retry_auto_move`). Returns "" or why not."""
         spec = agent.spec
         uid = spec.uid
-        read_at = time.time() if read_at is None else read_at
+        now = time.time()
+        read_at = now if read_at is None else read_at
         was = self._account_auto_wait.pop(uid, None)
-        at = agent.limit_resets_at()
-        if at and time.time() >= at:
-            # its own limit should be back: the plan-limit auto-continue
-            # carries it on where it is, without spending another login
-            self._store_audit(f"ACCOUNT-AUTO-SKIP agent={spec.name!r} (its "
-                              f"own limit has reset)")
-            return "its own limit has reset"
-        cut = agent.limit_cut_off_at()
-        if cut and cut <= self._account_switched_at.get(uid, 0.0):
-            # the banner of the login it was just moved off, drawn again by
-            # the resumed conversation: not a cut-off of this login
-            self._store_audit(f"ACCOUNT-AUTO-SKIP agent={spec.name!r} (a "
-                              f"cut-off from before its last move)")
-            return "a cut-off from before its last move"
+        skip = self._auto_move_skip(agent)
+        if skip:
+            self._store_audit(f"ACCOUNT-AUTO-SKIP agent={spec.name!r} "
+                              f"({skip})")
+            return skip
         cand = cands[0]
-        catalog = account_fallback.model_catalog(spec.provider, cand.account)
-        unavailable = account_fallback.unavailable_models(spec.provider,
-                                                          cand.usage)
-        model, same = account_fallback.fallback_model(
-            spec.provider, spec.model, catalog, unavailable)
-        why = self._fallback_switch(ws_id, agent, cand.account.id, model,
-                                    self._account_switch_back, auto=True,
-                                    model_label=(
-                                        "" if same else account_fallback
-                                        .model_label(catalog, model)))
+        if (spec.provider == "claude" and now - agent.limit_latched_at()
+                < LIMIT_PHANTOM_CHECK_MS / 1000):
+            # its transcript may not say yet whether the cut turn was real
+            # work or Claude's own background notification
+            why = "checking that the cut-off stopped real work"
+        else:
+            catalog = account_fallback.model_catalog(spec.provider,
+                                                     cand.account)
+            unavailable = account_fallback.unavailable_models(spec.provider,
+                                                              cand.usage)
+            model, same = account_fallback.fallback_model(
+                spec.provider, spec.model, catalog, unavailable)
+            why = self._fallback_switch(
+                ws_id, agent, cand.account.id, model,
+                self._account_switch_back, auto=True,
+                model_label=("" if same else account_fallback.model_label(
+                    catalog, model)))
         if not why:
             return ""
         if agent.is_limit_blocked() and self.manager.agent(
                 ws_id, agent.id) is not None:
-            if was is None or was[3] != why:
+            if was is None or was[5] != why:
                 self._store_audit(f"ACCOUNT-AUTO-WAIT agent={spec.name!r} "
                                   f"to={cand.account.id or 'main'} ({why})")
-            self._account_auto_wait[uid] = (key, cands, read_at, why)
+            self._account_auto_wait[uid] = (ws_id, agent.id, key, cands,
+                                            read_at, why)
             QTimer.singleShot(
                 ACCOUNT_AUTO_RETRY_MS,
                 lambda: self._retry_auto_move(ws_id, agent.id, uid, key))
         return why
+
+    def _auto_move_skip(self, agent) -> str:
+        """Why this cut-off is not one to move the agent for, or ""."""
+        spec = agent.spec
+        at = agent.limit_resets_at()
+        if at and time.time() >= at:
+            # the plan-limit auto-continue carries it on where it is,
+            # without spending another login
+            return "its own limit has reset"
+        cut = max(agent.limit_cut_off_at(), agent.limit_latched_at())
+        if agent.last_submit_at() > cut:
+            # the user (or AI Hive) sent a line since: a restart now could
+            # stop that turn before it shows as busy
+            return "a line went in after the cut-off"
+        switched = self._account_switched_at.get(spec.uid, 0.0)
+        if switched and (cut <= switched
+                         or agent.last_submit_at() <= switched):
+            # nothing has run on this login yet: the banner of the login it
+            # was moved off, drawn again by the resumed conversation
+            return "a cut-off from before its last move"
+        if spec.provider == "claude":
+            info = transcripts.limit_cut_off(spec.cwd, spec.session_id)
+            if info and info.get("synthetic"):
+                return "the cut turn was Claude's own background notification"
+            if info and info.get("at") and info["at"] <= switched:
+                return "a cut-off from before its last move"
+        return ""
 
     def _retry_auto_move(self, ws_id: str, agent_id: str, uid: str,
                          key) -> None:
@@ -10167,7 +10194,7 @@ class MainWindow(QMainWindow):
         cut-off still stands: again on the same readings, or on fresh ones
         once those are old."""
         wait = self._account_auto_wait.get(uid)
-        if wait is None or wait[0] != key:
+        if wait is None or wait[2] != key:
             return
         agent = self.manager.agent(ws_id, agent_id)
         if (self._closing or not self._account_auto_move or agent is None
@@ -10175,12 +10202,12 @@ class MainWindow(QMainWindow):
                 or agent.limit_cut_off_at() != key):
             self._account_auto_wait.pop(uid, None)
             return
-        if time.time() - wait[2] > ACCOUNT_AUTO_FRESH_S:
+        if time.time() - wait[4] > ACCOUNT_AUTO_FRESH_S:
             self._account_auto_wait.pop(uid, None)
             self._account_offer_seen.pop(uid, None)
             self._offer_account_switch(ws_id, agent_id)
             return
-        self._auto_move(ws_id, agent, wait[1], key, wait[2])
+        self._auto_move(ws_id, agent, wait[3], key, wait[4])
 
     @staticmethod
     def _reset_text(at: float | None) -> str:
@@ -10473,7 +10500,13 @@ class MainWindow(QMainWindow):
             # even where an older session had turned the offer off
             self._account_offer = True
             if not on:
+                # a move waiting on the agent becomes the offer, so the
+                # user still gets to choose for that cut-off
+                waiting = list(self._account_auto_wait.items())
                 self._account_auto_wait.clear()
+                for u, w in waiting:
+                    self._account_offer_seen.pop(u, None)
+                    self._offer_account_switch(w[0], w[1])
         elif key == "account_switch_back":
             self._account_switch_back = on
         elif key == "review_account_fallback":
