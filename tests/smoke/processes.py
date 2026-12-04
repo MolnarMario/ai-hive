@@ -39,9 +39,15 @@ def test_winjob_process_ids():
         for p in procs:
             check(f"winjob: assign succeeds for a live child (pid {p.pid})",
                   job.assign(p.pid))
+        # A venv's python.exe is a launcher that starts the real python as
+        # its child; a child started after the assign joins the job too.
+        from app.process_worker import process_parent_id
+        own = {p.pid for p in procs}
+        ids = job.process_ids()
         check("winjob: process_ids lists both assigned processes",
-              sorted(job.process_ids()) == sorted(p.pid for p in procs),
-              job.process_ids())
+              own <= set(ids)
+              and all(process_parent_id(i) in own for i in set(ids) - own),
+              ids)
     finally:
         job.terminate_tree()
         for p in procs:
