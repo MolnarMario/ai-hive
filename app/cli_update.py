@@ -806,9 +806,9 @@ def default_targets() -> list:
         targets.append(_claude_target(claude))
     gemini = providers.resolve_program("gemini") if \
         providers.detected("gemini") else ""
-    # only `agy` self-updates. The provider also answers to a plain `gemini`
-    # binary, which knows no `update` subcommand, so it gets no target rather
-    # than a guessed command.
+    # only `agy` self-updates. The provider resolves to agy alone, but a path
+    # that isn't agy gets no target rather than a guessed command: the npm
+    # `gemini` CLI knows no `update` subcommand.
     if gemini and os.path.basename(gemini).lower().startswith("agy"):
         targets.append(Target(
             key="gemini", label=LABELS["gemini"], exe=gemini,

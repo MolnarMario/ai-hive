@@ -156,7 +156,7 @@ switching projects never pauses anything.
   limit runs again by itself once that limit resets.
 - **Scheduled messages.** Type a prompt and press Ctrl+Shift+Enter to send
   it in 20 minutes, or at 03:30. Chain agents while you sleep.
-- **Remote control.** `⇄` in a Claude or Gemini card's `⋯` hands that
+- **Remote control.** Remote control in a Claude or Gemini card's `⋯` hands that
   conversation to your phone or browser (the CLI's own `/remote-control`):
   carry on from the Claude app or claude.ai/code while the card keeps
   running here.
@@ -361,7 +361,7 @@ Lanes are for git projects where several agents change code at once.
 3. The other agents work as usual. When one finishes, it merges the newest
    `main`, gets a review from its reviewers (GPT-6.2-Sol at high effort
    unless you pick others: **Reviewers** beside the Lanes toggle for the
-   workspace, `⚖` in a card's `⋯` or its lane chip's menu for one agent),
+   workspace, Reviewers in a card's `⋯` or its lane chip's menu for one agent),
    fixes what it finds, and commits `Task done`. Its chip gets a check mark
    and turns green. AI Hive checks the flag itself: a `Task done` no
    finished review saw, or one with work left uncommitted, shows `✓?` on a
@@ -512,7 +512,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6196 checks drive the real app headlessly with real child processes, in up
+6220 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

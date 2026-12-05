@@ -46,7 +46,8 @@ from ..tiling import compute_grid, explicit_grid, parse_layout
 from ..ui_theme import Palette, repolish
 from ..workspace_manager import Workspace
 from .grid_selector import GridButton
-from .header_icons import ICON_SIZE, IconLabel, IconToolButton
+from .header_icons import (PATH_ICON_SIZE, IconLabel, IconToolButton,
+                           PathIconButton)
 from .lanes_help import show_lanes_explainer
 from .ornaments import (ToggleSwitch, anchored_popup_pos,
                         close_on_anchor_press)
@@ -390,8 +391,8 @@ class WorkspacePage(QWidget):
 
         # line icons, not the 🗀/🗑 font glyphs: those drew thinner than the
         # Lanes/Layout/Map icons on the same row (header_icons)
-        folder_icon = IconLabel("folder", "", header)
-        folder_icon.setFixedWidth(ICON_SIZE)
+        folder_icon = IconLabel("folder", "", header, PATH_ICON_SIZE)
+        folder_icon.setFixedWidth(PATH_ICON_SIZE)
         self.path_label = QLabel(self.workspace.project_path, header)
         self.path_label.setObjectName("WsHeaderPath")
         self.path_label.setToolTip(self.workspace.project_path)
@@ -401,8 +402,12 @@ class WorkspacePage(QWidget):
         self.path_label.setMinimumWidth(PATH_MIN_W)
 
         def tool(text, tip, obj="", icon="", hover_ink=""):
-            b = (IconToolButton(icon, header, hover_ink) if icon
-                 else QToolButton(header))
+            if icon:
+                # textless: the larger icon beside the path
+                b = (IconToolButton(icon, header, hover_ink, text_height=True)
+                     if text else PathIconButton(icon, header, hover_ink))
+            else:
+                b = QToolButton(header)
             b.setText(text)
             b.setToolTip(tip)
             if obj:
@@ -512,6 +517,12 @@ class WorkspacePage(QWidget):
         hl.addWidget(self.map_btn)
         hl.addWidget(self.activity_btn)
         hl.addWidget(self.add_agent_btn)
+        # a header a little too narrow first trims these buttons' side
+        # padding (`tight`), and only then drops labels (`_fit_header`)
+        self._tight_buttons = (
+            self.repo_btn, self.repo_activity_btn, self.reviewers_btn,
+            self.open_btn, self.change_btn, self.grid_button, self.map_btn,
+            self.activity_btn, self.add_agent_btn)
         # (button, label, compact label): on a header too narrow for every
         # label these drop to their icon (`_fit_header`), so New Agent and
         # the terminal button never push the sidebar off a laptop screen
@@ -522,8 +533,11 @@ class WorkspacePage(QWidget):
         # screen readers keep the full name while only the icon shows
         for btn, full, _ in self._compact_labels:
             btn.setAccessibleName(full.lstrip("＋ "))
+        # 0: full, 1: tight padding, 2: tight and icons only
+        self._header_level = 0
         self._header_compact = False
-        self._compact_extra = None   # px the labels add; None: measure again
+        # each tight button's width at every level; None: measure again
+        self._level_widths = None
         # kept for `_elide_path`: the space the path label may claim is the
         # header's width minus every OTHER item in this same row
         self._header_lay = hl
@@ -755,42 +769,56 @@ class WorkspacePage(QWidget):
                 + hl.spacing() * len(others)
                 + sum(w.sizeHint().width() for w in others))
 
-    def _set_header_compact(self, on: bool) -> None:
-        self._header_compact = on
+    def _set_header_level(self, level: int) -> None:
+        self._header_level = level
+        self._header_compact = compact = level >= 2
         for btn, full, short in self._compact_labels:
-            btn.setText(short if on else full)
-            btn.setProperty("compact", on)
+            btn.setText(short if compact else full)
+            btn.setProperty("compact", compact)
+        for btn in self._tight_buttons:
+            btn.setProperty("tight", level >= 1)
             repolish(btn)
 
+    def _header_need(self, level: int) -> int:
+        """The width the header row needs at `level`, path minimum included.
+        Measured from the row as it stands, adjusted by what each visible
+        tight button would gain or lose; a button's padding is the same
+        whatever its text (Open repo / Connect to repo)."""
+        cur = self._header_level
+        delta = sum(w[cur] - w[level]
+                    for b, w in self._level_widths.items()
+                    if b.isVisibleTo(self.header))
+        return self._header_used() - delta + PATH_MIN_W
+
     def _fit_header(self) -> None:
-        """Labels on Map, Activity and New Agent while the full row fits,
-        icons only when it doesn't. The header's minimum is the compact row,
-        so the splitter can narrow the page into compact mode instead of
-        squeezing the sidebar."""
+        """Full labels and padding while the full row fits, then trimmed
+        side padding, and icons only for Map, Activity and New Agent when
+        even that doesn't fit. The header's minimum is the compact row, so
+        the splitter can narrow the page instead of squeezing the sidebar."""
         if getattr(self, "_header_lay", None) is None:
             return
-        if self._compact_extra is None:
-            was = self._header_compact
-            self._set_header_compact(False)
-            full = sum(b.sizeHint().width() for b, _, _ in self._compact_labels)
-            self._set_header_compact(True)
-            short = sum(b.sizeHint().width() for b, _, _ in self._compact_labels)
-            self._set_header_compact(was)
-            self._compact_extra = max(0, full - short)
-        compact_need = self._header_used() + PATH_MIN_W
-        if not self._header_compact:
-            compact_need -= self._compact_extra
-        if self.header.minimumWidth() != compact_need:
-            self.header.setMinimumWidth(compact_need)
-        compact = self.width() < compact_need + self._compact_extra
-        if compact != self._header_compact:
-            self._set_header_compact(compact)
+        if self._level_widths is None:
+            was = self._header_level
+            widths = {b: [] for b in self._tight_buttons}
+            for level in range(3):
+                self._set_header_level(level)
+                for b, w in widths.items():
+                    w.append(b.sizeHint().width())
+            self._set_header_level(was)
+            self._level_widths = widths
+        need = [self._header_need(level) for level in range(3)]
+        if self.header.minimumWidth() != need[2]:
+            self.header.setMinimumWidth(need[2])
+        width = self.width()
+        level = 0 if width >= need[0] else 1 if width >= need[1] else 2
+        if level != self._header_level:
+            self._set_header_level(level)
 
     def changeEvent(self, event):
         super().changeEvent(event)
         # a theme or font change gives the labels new widths
         if event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange):
-            self._compact_extra = None
+            self._level_widths = None
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

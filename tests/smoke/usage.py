@@ -2566,6 +2566,21 @@ def test_usage_pills_compact():
     check("usage-compact: the tooltip keeps the full wording",
           "34% used" in b.toolTip() and "resets in" in b.toolTip(),
           b.toolTip())
+    import math as _math
+    from PySide6.QtGui import QFontMetrics
+    sizes, misfits = {}, []
+    inner_r = (b._C_RING - b._RING_PEN) / 2.0
+    for n in ("1", "8", "28", "99", "100"):
+        f = b._ring_number_font(n, b._C_RING)
+        sizes[n] = f.pixelSize()
+        box = QFontMetrics(f, b).tightBoundingRect(n)
+        # every corner of the digits' box stays inside the stroke
+        if _math.hypot(box.width() / 2.0, box.height() / 2.0) > inner_r:
+            misfits.append((n, f.pixelSize(), box.width(), box.height()))
+    check("usage-compact: the ring's number is big, and fits inside the ring",
+          sizes["1"] >= 11 and sizes["28"] >= 10 and sizes["99"] >= 10
+          and sizes["100"] >= b._C_NUM_MIN_PX and not misfits,
+          (sizes, misfits))
     b.set_show_left(True)
     check("usage-compact: Show usage left flips the ring's number",
           b._c_num == "66" and b._text == "5h 18m", (b._c_num, b._text))

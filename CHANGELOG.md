@@ -8,6 +8,16 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.75.0
+
+- Gemini agents run only on Google's Antigravity CLI (agy). An agent no
+  longer launches the old npm `gemini` CLI by mistake when agy is off the
+  PATH, and New Agent shows how to install agy when it is missing.
+- The percent inside a compact usage ring is bigger and easier to read.
+- The icons in a card's hover tray now match the Options panel's icons.
+- A narrow workspace header trims button padding before it drops labels,
+  and the folder, terminal and trash icons beside the path are larger.
+
 ## 0.74.2
 
 - The install guide in the README now works on a brand-new Windows PC when an agent follows it: it handles the Microsoft Store Python stub and a stale PATH, warns about the large download, and includes a desktop shortcut with the AI Hive icon.
