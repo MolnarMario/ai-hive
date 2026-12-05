@@ -28,6 +28,7 @@ from ..terminal_agent import (ANSWER_TEXT, BUSY_IDLE_MS, FOCUS_REPORTS,
                               STREAM_SYSTEM, AgentStatus, TerminalAgent)
 from ..ui_theme import Palette, repolish
 from .header_icons import LaneChip
+from .options_panel import icon_family
 from .ornaments import BootVeil, ElidingLabel, close_on_anchor_press
 from .terminal_view import is_answer_echo, is_reply_footer
 
@@ -317,14 +318,44 @@ class _CardHeader(QFrame):
         super().mouseReleaseEvent(event)
 
 
-class _MaximizeButton(QToolButton):
-    """The maximize / restore button: four diagonal arrows. Maximize points
-    them out at the corners, restore points them in at the middle.
+# The "⋯" tray's icons, from the Windows icon font the Options panel's rows
+# use (options_panel.icon_family), so the card and the Options panel share one
+# set: one stroke, one size, and a picture for each action rather than a
+# symbol to decode (the old flag, scales and arrows said little about Make
+# integrator, Reviewers and Remote control). Each is (icon-font code point,
+# Segoe UI Symbol glyph): the second is drawn only on a system with neither
+# icon font, where a private-use code point would draw as an empty box. The
+# QSS gives these buttons the icon font first and Segoe UI Symbol after it.
+# A-/A+ stay text: the icon font's FontDecrease/FontIncrease are an "A" with
+# a caret too small to read at this size.
+_TRAY_ICONS = {
+    "CardStop": ("", "■"),            # Stop
+    "CardRestart": ("", "↻"),         # Refresh
+    "CardAdopt": ("", "⎇"),           # the Options panel's lanes icon
+    "CardJoinLane": ("", "⇉"),        # People: a lane shared
+    "CardIntegrator": ("", "⚑"),      # the ship: it ships the lanes
+    "CardReviewers": ("", "⚖"),       # a clipboard checklist
+    "CardScheduleSend": ("", "⏱"),    # Stopwatch: a countdown
+    "CardRemoteControl": ("", "⇄"),   # phone and screen: hand it over
+    "CardMaximize": ("", ""),         # FullScreen
+    "CardRestore": ("", ""),          # BackToWindow
+}
 
-    It paints the icon itself, in the header's own inks (CARDHEAD_SUB, then
-    CARDHEAD_FG while hovered), read from Palette at paint time. A font glyph
-    took its color from QSS and had no form for this pair, and a pixmap would
-    need rebuilding on every theme change."""
+
+def _tray_icon(name: str) -> str:
+    """The tray button's glyph: the icon font's when it is installed, else
+    the Segoe UI Symbol fallback."""
+    glyph, fallback = _TRAY_ICONS[name]
+    return glyph if icon_family() else fallback
+
+
+class _MaximizeButton(QToolButton):
+    """The maximize / restore button. With the icon font it is that font's
+    FullScreen / BackToWindow glyph, like every other tray icon
+    (`_TRAY_ICONS`). Without it, the button paints four diagonal arrows:
+    maximize points them out at the corners, restore points them in at the
+    middle, in the header's own inks (CARDHEAD_SUB, then CARDHEAD_FG while
+    hovered), read from Palette at paint time."""
 
     _BOX = 16   # icon edge in px; the 24-unit drawing below is scaled to it
     # the top-left arrow on a 24 grid, the other three mirror about 12:
@@ -335,19 +366,31 @@ class _MaximizeButton(QToolButton):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.restored = False
+        self._glyphs = bool(icon_family())
+        self._sync_glyph()
+
+    def _sync_glyph(self) -> None:
+        if self._glyphs:
+            self.setText(_tray_icon(
+                "CardRestore" if self.restored else "CardMaximize"))
 
     def set_restored(self, on: bool) -> None:
         if on != self.restored:
             self.restored = on
+            self._sync_glyph()
             self.update()
 
     def sizeHint(self):
+        if self._glyphs:
+            return super().sizeHint()
         # an iconless, textless QToolButton collapses to its padding; match
         # the height of the glyph buttons beside it (about 26px)
         return QSize(self._BOX + 12, self._BOX + 10)
 
     def paintEvent(self, event):
-        super().paintEvent(event)   # the QSS hover plate
+        super().paintEvent(event)   # the QSS hover plate, and the glyph
+        if self._glyphs:
+            return
         tail, tip, head = self._IN if self.restored else self._OUT
         ink = Palette.CARDHEAD_FG if self.underMouse() else Palette.CARDHEAD_SUB
         p = QPainter(self)
@@ -1150,39 +1193,45 @@ class TerminalCard(QFrame):
         # start again. A line console has no per-command Ctrl+C, so its Stop
         # (graceful, stdin EOF) is the only way to end a child but Restart.
         self.btn_stop = (None if self.is_pty else
-                         tool("■", "CardStop", "Stop (graceful, stdin EOF)",
+                         tool(_tray_icon("CardStop"), "CardStop",
+                              "Stop (graceful, stdin EOF)",
                               self.header_tools))
         # Restart is "close this card, open a new agent like it": see
         # TerminalAgent.restart for what it resets. It also starts a stopped
         # agent, and so does any keystroke in the terminal, so there is no
         # separate Start button.
-        self.btn_restart = tool("↻", "CardRestart",
+        self.btn_restart = tool(_tray_icon("CardRestart"), "CardRestart",
                                 "Restart (replace with a fresh agent)",
                                 self.header_tools)
         # lane scopes: an existing agent moves into its own worktree. Label
         # and tooltip come from integration_info each time the tray opens.
-        self.btn_adopt = tool("⎇", "CardAdopt", "Restart in own lane",
+        self.btn_adopt = tool(_tray_icon("CardAdopt"), "CardAdopt",
+                              "Restart in own lane",
                               self.header_tools)
         # ...or into a lane another agent already works in, shared
-        self.btn_join = tool("⇉", "CardJoinLane",
+        self.btn_join = tool(_tray_icon("CardJoinLane"), "CardJoinLane",
                              "Restart in another agent's lane",
                              self.header_tools)
         # agent lanes Phase 3: one integrator per workspace
-        self.btn_integrator = tool("⚑", "CardIntegrator", "Make integrator",
-                                   self.header_tools)
+        self.btn_integrator = tool(_tray_icon("CardIntegrator"),
+                                   "CardIntegrator",
+                                   "Make integrator", self.header_tools)
         # a laned card's own reviewers (app/reviewers.py); label and tooltip
         # come from integration_info each time the tray opens
-        self.btn_reviewers = tool("⚖", "CardReviewers", "Reviewers",
-                                  self.header_tools)
+        self.btn_reviewers = tool(_tray_icon("CardReviewers"),
+                                  "CardReviewers",
+                                  "Reviewers", self.header_tools)
         # the discoverable half of Ctrl+Shift+Enter (which needs the terminal
         # focused and something typed); this opens the same dialog empty
-        self.btn_sched = tool("⏱", "CardScheduleSend",
+        self.btn_sched = tool(_tray_icon("CardScheduleSend"),
+                              "CardScheduleSend",
                               "Send a message on a countdown",
                               self.header_tools)
         # hands this session to the provider's own app or website
         # (providers.REMOTE_CONTROL_COMMANDS); offered only where the CLI
         # has a per-session command, its tooltip set as the tray opens
-        self.btn_remote = tool("⇄", "CardRemoteControl", "Remote control",
+        self.btn_remote = tool(_tray_icon("CardRemoteControl"),
+                               "CardRemoteControl", "Remote control",
                                self.header_tools)
         self.btn_font_dec = tool("A−", "CardFontDec", "Smaller font (Ctrl+-)",
                                  self.header_tools)

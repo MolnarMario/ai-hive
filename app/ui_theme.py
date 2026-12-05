@@ -1028,23 +1028,28 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
 #CardJoinLane:disabled,
 #CardIntegrator:disabled, #CardReviewers:disabled,
 #CardRemoteControl:disabled {{ color: {p.TEXT_FAINT}; }}
-/* the action glyphs have color-emoji forms (U+25B6, U+23F1). Segoe UI Symbol
-   draws all of them as one-color outlines that take `color`; left to
-   fallback, Windows can pick the emoji, which ignores it. */
+/* the tray's icons come from the Windows icon font the Options panel's rows
+   use (terminal_card._TRAY_ICONS), one stroke and size for the set. Segoe UI
+   Symbol is for a system with neither icon font, where the card falls back
+   to symbol glyphs; some of those have color-emoji forms (U+25B6, U+23F1),
+   and Segoe UI Symbol draws them as one-color outlines that take `color`.
+   #CardMaximize paints its own arrows only without the icon font. */
 #CardStart, #CardStop, #CardRestart, #CardAssign, #CardAdopt, #CardJoinLane,
-#CardIntegrator, #CardReviewers, #CardScheduleSend,
-#CardRemoteControl {{ font-family: "Segoe UI Symbol"; }}
-/* the A-/A+ font steppers read better a hair smaller than the glyph icons
-   (later rules win on equal id specificity). The maximize/restore button
-   paints its own icon (terminal_card._MaximizeButton), so it takes only the
-   padding and hover plate from the rules above. */
-#CardFontDec, #CardFontInc {{ font-size: 14px; font-weight: 700; }}
+#CardIntegrator, #CardReviewers, #CardScheduleSend, #CardRemoteControl,
+#CardMaximize {{
+    font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol";
+}}
+/* the A-/A+ font steppers stay text (the icon font's own are an A with a
+   caret too small to read), a semibold that sits with the line icons
+   (later rules win on equal id specificity) */
+#CardFontDec, #CardFontInc {{ font-size: 14px; font-weight: 600; }}
 /* the close button is square (the card pins it to 24x24), so no side padding */
 #CardClose {{ padding: 0px; }}
-/* the tray icons are meant to look one size: 16px glyphs here, a 16px drawn
-   maximize icon, 14px bold A-/A+. (The close button keeps the 14px above.) */
+/* the tray icons are meant to look one size: 16px icons, 14px A-/A+.
+   (The close button keeps the 14px above.) */
 #CardStop, #CardRestart, #CardAdopt, #CardJoinLane, #CardIntegrator,
-#CardReviewers, #CardScheduleSend, #CardRemoteControl {{ font-size: 16px; }}
+#CardReviewers, #CardScheduleSend, #CardRemoteControl,
+#CardMaximize {{ font-size: 16px; }}
 /* the collapsed stand-in for the action tray: faint enough to read as
    chrome, visible enough to say "there is something here to hover" */
 #CardToolsHint {{ color: {p.CARDHEAD_SUB}; font-size: 18px; }}
