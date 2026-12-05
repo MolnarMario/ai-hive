@@ -227,7 +227,7 @@ class UpdatePanel(QDialog):
             "Runs before any agent launches, which is the only moment those "
             "files are not in use. Still worth having on a self-updating "
             "install: it makes sure a downloaded update has landed before "
-            "agents start, and the Gemini CLI has no auto-updater at all.")
+            "agents start.")
         self.gate_check.toggled.connect(self.autoUpdateToggled)
         root.addWidget(self.gate_check)
 

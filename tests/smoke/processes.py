@@ -1802,6 +1802,100 @@ def test_codex_launches_without_daemon():
         os.environ["PATH"] = saved_path
 
 
+def test_gemini_runs_only_on_agy():
+    """Gemini agents run on agy and nothing else. The npm `gemini` CLI
+    refuses personal logins and takes none of agy's flags, yet the provider
+    used to answer to it: with agy off the app's PATH (even installed at
+    its usual folder) and `gemini` on it, a card launched `gemini` and
+    failed, and the dialog called Gemini detected with only `gemini` there.
+    A saved agent holding a `gemini` path finds agy again at start."""
+    from types import SimpleNamespace
+    from app import providers
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+
+    prov = providers.get("gemini")
+    check("gemini provider: agy is its only program",
+          prov.exe_names == ("agy",) and prov.base_cmd == "agy",
+          prov.exe_names)
+    check("gemini provider: named for agy, with an install hint",
+          "agy" in prov.display and "Gemini CLI" not in prov.display
+          and "antigravity.google/cli/install.ps1" in prov.install_hint,
+          prov.display)
+
+    base = Path(tempfile.mkdtemp(prefix="ai-hive-agy-"))
+    npm = base / "npm"
+    npm.mkdir()
+    shim = npm / "gemini.cmd"
+    shim.write_text("@echo off\r\n", encoding="utf-8")
+    local = base / "local"
+    agy = local / "agy" / "bin" / "agy.exe"
+    saved = {k: os.environ.get(k) for k in ("PATH", "LOCALAPPDATA")}
+    try:
+        os.environ["PATH"] = str(npm)
+        os.environ["LOCALAPPDATA"] = str(local)
+        check("gemini: only npm `gemini` on PATH is not detected",
+              not providers.detected("gemini"))
+        check("gemini: and never resolves to it",
+              providers.resolve_program("gemini") == "agy",
+              providers.resolve_program("gemini"))
+        spec = build_spec(AgentKind.GEMINI, "G", cwd=SCRATCH_CWD)
+        check("gemini: a new agent's program is agy, not the gemini shim",
+              os.path.basename(spec.program).lower().startswith("agy"),
+              spec.program)
+
+        notes = []
+        fake = SimpleNamespace(
+            spec=SimpleNamespace(provider="gemini", custom_command="",
+                                 program=str(shim)),
+            notice=notes.append)
+        TerminalAgent._refresh_program(fake)
+        check("gemini start: a saved gemini path gives way to agy",
+              fake.spec.program == "agy", fake.spec.program)
+        check("gemini start: missing agy says so, with the install line",
+              len(notes) == 1 and "agy" in notes[0]
+              and providers.GEMINI_INSTALL_HINT in notes[0], notes)
+
+        agy.parent.mkdir(parents=True)
+        agy.write_bytes(b"")
+        check("gemini: agy at its install folder wins over `gemini` on a "
+              "stale PATH",
+              providers.detected("gemini")
+              and os.path.normcase(providers.resolve_program("gemini"))
+              == os.path.normcase(str(agy)),
+              providers.resolve_program("gemini"))
+        notes.clear()
+        fake.spec.program = str(shim)
+        TerminalAgent._refresh_program(fake)
+        check("gemini start: a saved gemini path finds the installed agy",
+              os.path.normcase(fake.spec.program)
+              == os.path.normcase(str(agy)) and not notes,
+              (fake.spec.program, notes))
+        fake.spec.custom_command = "gemini --yolo"
+        fake.spec.program = "gemini"
+        TerminalAgent._refresh_program(fake)
+        check("gemini start: a custom command keeps its own program",
+              fake.spec.program == "gemini" and not notes, fake.spec.program)
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(base, ignore_errors=True)
+
+    real_settings = providers.gemini_user_default_settings
+    providers.gemini_user_default_settings = lambda: {}
+    try:
+        fallback = providers.gemini_user_default_model()
+    finally:
+        providers.gemini_user_default_settings = real_settings
+    check("gemini: the Default card's label falls back to a model agy "
+          "still lists, not the retired Gemini 3.8 Flash",
+          fallback == "Gemini 4 Hydrogen (High)"
+          and fallback in dict(providers.GEMINI_MODELS).values(), fallback)
+
+
 def test_pty():
     """ConPTY backend through the real card + TerminalView widget."""
     from PySide6.QtCore import QEventLoop, QTimer
