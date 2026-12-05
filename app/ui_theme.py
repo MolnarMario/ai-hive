@@ -1057,10 +1057,11 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
     border-radius: 4px;
 }}
 #WsDelete {{ color: {p.TEXT}; font-size: 17px; font-weight: 900; }}
-/* the workspace header's trash: header_icons paints the icon centred, so
-   this only reserves its 14px box. The hover red reaches the icon through
+/* the workspace header's trash and terminal: header_icons paints the icon
+   centred (PathIconButton sizes the box to the icon and the labelled
+   buttons' height). The hover red reaches the icon through
    IconToolButton's hover_ink, not through `color`. */
-#WsTrash, #WsTerminal {{ padding: 3px 6px; min-width: 14px; min-height: 14px; }}
+#WsTrash, #WsTerminal {{ padding: 3px 5px; }}
 #GlobalFontBtn {{
     background: transparent; border: 1px solid {p.BORDER}; border-radius: 3px;
     padding: 2px 7px; color: {p.TEXT_DIM}; font-weight: 700;
@@ -1425,8 +1426,17 @@ QScrollArea {{ background: transparent; border: none; }}
     background: {p.BG_HOVER}; border: 1px solid {p.BORDER};
     border-radius: 3px; padding: 3px 8px; color: {p.TEXT};
 }}
-/* a narrow header drops Map's and Activity's labels (WorkspacePage
-   _fit_header): the icon is then centred, so no room is reserved for it */
+/* a header a little too narrow for the full row trims the side padding
+   first (WorkspacePage._fit_header sets `tight`); the icon then sits at
+   header_icons.ICON_PAD_TIGHT, so padding-left keeps its 6px gap */
+#RepoOpenButton[tight="true"], #HeaderOpenFolder[tight="true"],
+#HeaderChangeFolder[tight="true"], #HeaderReviewers[tight="true"],
+#HeaderNewAgent[tight="true"] {{ padding: 3px 4px; }}
+#RepoActivityMenuButton[tight="true"] {{ padding-left: 4px; padding-right: 4px; }}
+#GridButton[tight="true"], #MapToggle[tight="true"],
+#ActivityToggle[tight="true"] {{ padding: 3px 4px 3px 24px; }}
+/* narrower still drops Map's and Activity's labels: the icon is then
+   centred, so no room is reserved for it */
 #MapToggle[compact="true"], #ActivityToggle[compact="true"] {{
     padding: 3px 6px; min-width: 14px;
 }}
