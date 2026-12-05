@@ -4472,6 +4472,86 @@ def test_cancelled_reflow_still_ends_in_the_stream():
     agent.deleteLater()
 
 
+def test_reflow_without_a_reprint_keeps_the_scrollback():
+    """A reflow that never gets Claude's reprint keeps the scrollback.
+
+    Live-reported: a card could not scroll at all until the user resized the
+    window. The render dump showed a reflow after a 15 to 19 row change at
+    49 columns: REFLOW_BEGIN dropped the scrollback at conhost's repaint of
+    the card's own rows, the whole conversation never followed, and
+    REFLOW_END found nothing to scroll to. The wheel only scrolls the
+    scrollback, so only the next reflow (a resize) brought it back. The view
+    now keeps the old rows until END and puts them back when the reprint
+    brought less than a screenful and does not start where they did."""
+    from PySide6.QtWidgets import QApplication
+
+    from app.terminal_agent import REFLOW_BEGIN, REFLOW_END
+    from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+    conv = [f"row {i}" for i in range(1, 61)]
+
+    def all_rows(view):
+        scr = view.screen
+        lines = list(scr.history.top) + [scr.buffer[r]
+                                         for r in range(scr.lines)]
+        return ["".join(ln[c].data for c in range(scr.columns)).rstrip()
+                for ln in lines]
+
+    def each_row_once(view, rows=conv):
+        return [t for t in all_rows(view) if t.startswith("row ")] == rows
+
+    def fresh(rows_n):
+        view = TerminalView(rows=rows_n, cols=40)
+        view.feed("\r\n".join(conv) + "\r\n")
+        return view
+
+    # the card grows from 15 to 19 rows; conhost repaints only its rows
+    view = fresh(15)
+    check("no-reprint: (fixture) the conversation is in the scrollback",
+          len(view.screen.history.top) > 40 and each_row_once(view))
+    view.screen.resize(19, 40)
+    view.feed(REFLOW_BEGIN + _conhost_paint(conv[-18:], 19) + REFLOW_END)
+    check("no-reprint: the scrollback is back after a repaint of the "
+          "card's rows only", len(view.screen.history.top) > 40,
+          len(view.screen.history.top))
+    check("no-reprint: every row shows once, the ones the taller screen "
+          "shows again included", each_row_once(view), all_rows(view))
+    view.scroll_by(5)
+    check("no-reprint: and the wheel scrolls it", view.scroll_offset() == 5,
+          view.scroll_offset())
+
+    # same height: conhost repaints the very rows it had
+    view = fresh(15)
+    view.feed(REFLOW_BEGIN + _conhost_paint(conv[-14:], 15) + REFLOW_END)
+    check("no-reprint: a same-size repaint keeps the scrollback too",
+          each_row_once(view), all_rows(view))
+
+    # a real reprint of a conversation that now fits the taller screen
+    # starts at its top: the old rows are on screen and must not come back
+    short = conv[:20]
+    view = TerminalView(rows=10, cols=40)
+    view.feed("\r\n".join(short) + "\r\n")
+    view.screen.resize(30, 40)
+    view.feed(REFLOW_BEGIN + _conhost_paint(short, 2030) + REFLOW_END)
+    check("no-reprint: a real short reprint is not doubled by the old rows",
+          each_row_once(view, short), all_rows(view))
+
+    # at another width the old rows read differently, so they stay gone
+    view = fresh(15)
+    view.screen.resize(15, 60)
+    view.feed(REFLOW_BEGIN + _conhost_paint(conv[-14:], 15) + REFLOW_END)
+    check("no-reprint: old rows of another width are not put back",
+          not len(view.screen.history.top), len(view.screen.history.top))
+
+    # an ED 3 in the reprint is the child's own wipe
+    view = fresh(15)
+    view.feed(REFLOW_BEGIN + "\x1b[3J" + _conhost_paint(conv[-14:], 15)
+              + REFLOW_END)
+    check("no-reprint: an ED 3 in the reprint keeps its wipe",
+          not len(view.screen.history.top), len(view.screen.history.top))
+
+
 def test_reflow_keeps_scrollback_until_the_reprint_starts():
     """A tall Claude card keeps its scrollback through a reflow.
 
