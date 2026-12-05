@@ -8,6 +8,10 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.74.2
+
+- The install guide in the README now works on a brand-new Windows PC when an agent follows it: it handles the Microsoft Store Python stub and a stale PATH, warns about the large download, and includes a desktop shortcut with the AI Hive icon.
+
 ## 0.74.1
 
 - The Muse usage pill keeps showing the weekly number after Muse's short
