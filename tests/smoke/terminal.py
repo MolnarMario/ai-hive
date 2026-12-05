@@ -5525,6 +5525,11 @@ def test_header_tray_icons_share_the_options_icon_font():
         check("tray icons: no icon font, so no private-use code points",
               not any(unicodedata.category(c) == "Co"
                       for g in glyphs for c in g), glyphs)
+    accessible = [b.accessibleName() for b in icons]
+    check("tray icons: each has an accessible name (a screen reader can't "
+          "name a private-use code point)",
+          all(accessible) and "Reviewers" in accessible
+          and "Maximize" in accessible, accessible)
     check("tray icons: the font steppers stay A- / A+ text",
           (card.btn_font_dec.text(), card.btn_font_inc.text())
           == ("A−", "A+"))

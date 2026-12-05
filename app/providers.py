@@ -852,7 +852,10 @@ def gemini_user_default_model() -> str:
     model = sett.get("model")
     if isinstance(model, str) and model.strip():
         return model.strip()
-    return GEMINI_FALLBACK_DEFAULT
+    # the first model the signed-in plan lists, as agy orders it: a plan
+    # without Hydrogen shouldn't see it named on its own cards
+    live = [value for _, value in (_GEMINI_MODELS_CACHE or ()) if value]
+    return live[0] if live else GEMINI_FALLBACK_DEFAULT
 
 
 # the last list `agy models` gave: what the signed-in plan includes. None

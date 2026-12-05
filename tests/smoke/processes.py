@@ -1848,13 +1848,46 @@ def test_gemini_runs_only_on_agy():
         fake = SimpleNamespace(
             spec=SimpleNamespace(provider="gemini", custom_command="",
                                  program=str(shim)),
-            notice=notes.append)
+            _launch_notice=notes.append)
         TerminalAgent._refresh_program(fake)
         check("gemini start: a saved gemini path gives way to agy",
               fake.spec.program == "agy", fake.spec.program)
         check("gemini start: missing agy says so, with the install line",
               len(notes) == 1 and "agy" in notes[0]
               and providers.GEMINI_INSTALL_HINT in notes[0], notes)
+        notes.clear()
+        fake.spec.custom_command = "gemini --yolo"
+        fake.spec.program = str(shim)
+        TerminalAgent._refresh_program(fake)
+        check("gemini start: a custom command (which native flags ignore) "
+              "neither keeps a stale path nor hides missing agy",
+              fake.spec.program == "agy" and len(notes) == 1,
+              (fake.spec.program, notes))
+        fake.spec.custom_command = ""
+
+        # Restart resets the card's view when the new child is STARTING
+        # (screen_reset): the notice has to come after that, not be wiped
+        from app.pty_worker import HAS_CONPTY, WorkerState
+        if HAS_CONPTY:
+            agent = TerminalAgent(build_spec(
+                AgentKind.GEMINI, "No agy", cwd=SCRATCH_CWD, pty=True))
+            agent.spec.program = str(shim)
+            events = []
+            agent.screen_reset.connect(lambda: events.append("RESET"))
+            agent.output_segment.connect(
+                lambda _s, text: events.append(text))
+            # a stub: from IDLE, the worker's restart STARTS a real child
+            agent.worker.restart = lambda: agent.worker._set_state(
+                WorkerState.STARTING)
+            agent.restart()
+            hint = [i for i, e in enumerate(events)
+                    if providers.GEMINI_INSTALL_HINT in e]
+            check("gemini restart: the missing-agy notice follows the "
+                  "fresh screen's reset",
+                  "RESET" in events and len(hint) == 1
+                  and hint[0] > events.index("RESET"), events)
+            agent.worker._set_state(WorkerState.IDLE)
+            agent.dispose()
 
         agy.parent.mkdir(parents=True)
         agy.write_bytes(b"")
@@ -1871,11 +1904,6 @@ def test_gemini_runs_only_on_agy():
               os.path.normcase(fake.spec.program)
               == os.path.normcase(str(agy)) and not notes,
               (fake.spec.program, notes))
-        fake.spec.custom_command = "gemini --yolo"
-        fake.spec.program = "gemini"
-        TerminalAgent._refresh_program(fake)
-        check("gemini start: a custom command keeps its own program",
-              fake.spec.program == "gemini" and not notes, fake.spec.program)
     finally:
         for k, v in saved.items():
             if v is None:
@@ -1885,11 +1913,21 @@ def test_gemini_runs_only_on_agy():
         shutil.rmtree(base, ignore_errors=True)
 
     real_settings = providers.gemini_user_default_settings
+    real_cache = providers._GEMINI_MODELS_CACHE
     providers.gemini_user_default_settings = lambda: {}
     try:
+        providers._GEMINI_MODELS_CACHE = None
         fallback = providers.gemini_user_default_model()
+        # a plan whose `agy models` leaves Hydrogen out
+        providers._GEMINI_MODELS_CACHE = (
+            ("Default", ""), ("Gemini 4 Carbon (High)", "Gemini 4 Carbon (High)"))
+        planned = providers.gemini_user_default_model()
     finally:
         providers.gemini_user_default_settings = real_settings
+        providers._GEMINI_MODELS_CACHE = real_cache
+    check("gemini: with a live `agy models` list, the Default label is the "
+          "first model the plan lists",
+          planned == "Gemini 4 Carbon (High)", planned)
     check("gemini: the Default card's label falls back to a model agy "
           "still lists, not the retired Gemini 3.8 Flash",
           fallback == "Gemini 4 Hydrogen (High)"

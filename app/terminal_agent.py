@@ -678,6 +678,7 @@ class TerminalAgent(QObject):
         self._order_seq = 0
         self._pty_seed = ""    # restored screen, until a child draws over it
         self._fresh_screen = False    # a Restart's child has not started yet
+        self._launch_notices: list[str] = []   # held for it (_launch_notice)
         self._prompt_ready = False    # the TUI's input prompt is interactive
         self._ready_tail = ""         # rolling stripped tail (pre-ready only)
         # this start may still send dialog_before_prompt: armed by a FRESH
@@ -1521,10 +1522,10 @@ class TerminalAgent(QObject):
 
     def _refresh_program(self) -> None:
         """Find the CLI again before a launch, for the providers whose saved
-        path can be wrong. A custom command is the user's and stays."""
-        if self.spec.custom_command:
-            return
-        if self.spec.provider == "muse":
+        path can be wrong. Muse's custom command is the user's and stays.
+        Gemini's never picks its program: agy takes native flags, which
+        build_invocation builds without the custom command."""
+        if self.spec.provider == "muse" and not self.spec.custom_command:
             # the launcher swaps muse-bin-<version>.exe on an update and
             # deletes the old one, so the path baked at load can be gone
             self.spec.program = providers.resolve_muse()
@@ -1534,9 +1535,10 @@ class TerminalAgent(QObject):
             # takes none of agy's flags (providers.PROVIDERS["gemini"]).
             self.spec.program = providers.resolve_program("gemini")
             if not providers.detected("gemini"):
-                self.notice("[Gemini agents run on Google's Antigravity CLI "
-                            "(agy), which is not installed. "
-                            + providers.GEMINI_INSTALL_HINT + "]")
+                self._launch_notice(
+                    "[Gemini agents run on Google's Antigravity CLI (agy), "
+                    "which is not installed. "
+                    + providers.GEMINI_INSTALL_HINT + "]")
 
     def restart(self) -> None:
         if self._held():
@@ -1567,7 +1569,6 @@ class TerminalAgent(QObject):
             self.spec.session_id = str(uuid.uuid4())
         elif self.spec.provider in ("openai", "muse"):
             self.spec.session_id = ""  # the CLI chooses its own new id
-        self._refresh_program()   # as in start()
         self._session_started = time.time()
         self._note_conversation(launch=True)
         # a restart is a fresh conversation: the next reply worth stamping is
@@ -1581,6 +1582,9 @@ class TerminalAgent(QObject):
             self.begin_fresh_screen()
         else:
             self._emit(STREAM_SYSTEM, "--- restarted ---\n")
+        # as in start(), and after the fresh screen, so a notice it gives
+        # waits for the new child's view instead of being reset away
+        self._refresh_program()
         self.worker.restart()
 
     def begin_fresh_screen(self) -> None:
@@ -1593,6 +1597,21 @@ class TerminalAgent(QObject):
             return
         self._forget_pty_screen()
         self._fresh_screen = True
+        self._launch_notices = []
+
+    def _launch_notice(self, text: str) -> None:
+        """A notice about the launch under way. With a fresh screen pending,
+        the card resets its view when the child reaches STARTING
+        (screen_reset), which would wipe it, so it waits for that reset."""
+        if self._fresh_screen:
+            self._launch_notices.append(text)
+        else:
+            self.notice(text)
+
+    def _flush_launch_notices(self) -> None:
+        held, self._launch_notices = self._launch_notices, []
+        for text in held:
+            self.notice(text)
 
     def _forget_pty_screen(self) -> None:
         """A restart is a deliberately fresh conversation, so the raw stream,
@@ -4348,6 +4367,7 @@ class TerminalAgent(QObject):
                 # cursor was.
                 self._fresh_screen = False
                 self.screen_reset.emit()
+                self._flush_launch_notices()
             # this child's run window (Gemini live sync, run end)
             self._run_started_at = time.time()
             self._set_status(AgentStatus.STARTING)
@@ -4381,6 +4401,7 @@ class TerminalAgent(QObject):
         what it prints."""
         if self._fresh_screen and not self.worker.is_running():
             self._fresh_screen = False
+            self._flush_launch_notices()
 
     def _on_finished(self, code: int, crashed: bool) -> None:
         # A resume (--continue) launch that dies before the interactive prompt

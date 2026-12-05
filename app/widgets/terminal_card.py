@@ -1178,6 +1178,9 @@ class TerminalCard(QFrame):
             b.setText(text)
             b.setObjectName(obj_name)
             b.setToolTip(tip)
+            # the icon font's glyphs are private-use code points, which a
+            # screen reader can't name
+            b.setAccessibleName(tip.split("\n")[0])
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             return b
 
@@ -1242,6 +1245,7 @@ class TerminalCard(QFrame):
         self.btn_max = _MaximizeButton(self.header_tools)
         self.btn_max.setObjectName("CardMaximize")
         self.btn_max.setToolTip("Maximize (focus this agent)")
+        self.btn_max.setAccessibleName("Maximize")
         self.btn_max.setCursor(Qt.CursorShape.PointingHandCursor)
         for _b in (self.btn_stop, self.btn_restart, self.btn_adopt,
                    self.btn_join, self.btn_integrator, self.btn_reviewers, self.btn_sched, self.btn_remote,
@@ -3254,6 +3258,7 @@ class TerminalCard(QFrame):
         self.btn_max.set_restored(on)
         self.btn_max.setToolTip("Restore down" if on
                                 else "Maximize (focus this agent)")
+        self.btn_max.setAccessibleName("Restore down" if on else "Maximize")
 
     def _on_close_clicked(self) -> None:
         self.closeRequested.emit(self.agent.id)

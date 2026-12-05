@@ -47,7 +47,7 @@ or dev server.
 The user picks who reviews (`app/reviewers.py`): per workspace, one list
 for the implementers (every lane agent) and one for the integrator, from
 the Reviewers button beside the workspace's Lanes toggle; per card, from
-its ⚖ tray button or its lane chip's menu. The default everywhere is
+its Reviewers tray button or its lane chip's menu. The default everywhere is
 GPT-6.2-Sol at high effort. A list can hold Codex and Claude reviewers,
 each with its own model and effort, and every one of them reviews the
 same changes.

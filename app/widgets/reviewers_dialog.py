@@ -3,8 +3,8 @@ or one card's own work (app/reviewers.py).
 
 One dialog for both. The workspace's opens from its header's Reviewers
 button (and from the New Workspace dialog, before there is a workspace)
-with two sections, implementers and integrator. A card's opens from its ⚖
-tray button or its lane chip's menu with one section and a choice between
+with two sections, implementers and integrator. A card's opens from its
+Reviewers tray button or its lane chip's menu with one section and a choice between
 the workspace's list for its role and a list of its own. A row is one
 reviewer: the CLI, the model and the effort, under column labels. Rows can
 be added up to reviewers.MAX_REVIEWERS, and the last one has no remove
