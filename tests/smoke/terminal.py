@@ -5,7 +5,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check, skip
+from .harness import SCRATCH_CWD, SHOTS, check, skip
 
 
 def test_terminal_relative_link():
@@ -5463,6 +5463,72 @@ def test_header_tools_tray_has_no_dead_space():
     check("tray: closes when the pointer is above it",
           not tray.isVisible())
 
+    card.detach(); card.close()
+    a.deleteLater()
+
+
+def test_header_tray_icons_share_the_options_icon_font():
+    """The tray's action icons come from the Windows icon font the Options
+    panel's rows use, so the two read as one set. The old Segoe UI Symbol
+    glyphs (a flag, scales, two arrows) were thin and said little about Make
+    integrator, Reviewers or Remote control. Without the icon font the card
+    falls back to those glyphs: a private-use code point would draw a box."""
+    import unicodedata
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+    from app.terminal_agent import TerminalAgent
+    from app.process_worker import AgentKind, build_spec
+    from app.widgets import options_panel as op
+    from app.widgets.terminal_card import _TRAY_ICONS, TerminalCard
+    from main import setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+
+    def pump(ms):
+        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+
+    a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Icons", cwd=SCRATCH_CWD))
+    card = TerminalCard(a)
+    card.resize(900, 300); card.show(); pump(60)
+    ht = card.header_tools
+    for b in (card.btn_adopt, card.btn_join, card.btn_integrator,
+              card.btn_reviewers, card.btn_remote):
+        ht.withhold(b, False)
+    ht._set_open(True); pump(30)
+    icons = [card.btn_restart, card.btn_adopt, card.btn_join,
+             card.btn_integrator, card.btn_reviewers, card.btn_sched,
+             card.btn_remote, card.btn_max]
+    names = [b.objectName() for b in icons]
+    check("tray icons: every action icon has an entry",
+          all(n in _TRAY_ICONS for n in names), names)
+    glyphs = [b.text() for b in icons]
+    check("tray icons: no two actions share an icon",
+          len(set(glyphs)) == len(glyphs), glyphs)
+    if op.icon_family():
+        check("tray icons: each is one icon-font code point",
+              all(len(g) == 1 and unicodedata.category(g) == "Co"
+                  for g in glyphs), [hex(ord(g[0])) for g in glyphs if g])
+        fams = [tuple(b.font().families()) for b in icons]
+        check("tray icons: each draws in the icon font",
+              all(f and f[0] in op.ICON_FONTS for f in fams), fams)
+        card.btn_max.set_restored(True)
+        restored = card.btn_max.text()
+        card.btn_max.set_restored(False)
+        check("tray icons: maximize and restore are the font's two icons",
+              (card.btn_max.text(), restored)
+              == (_TRAY_ICONS["CardMaximize"][0],
+                  _TRAY_ICONS["CardRestore"][0]),
+              (card.btn_max.text(), restored))
+        ht.tray.grab().save(str(SHOTS / "card_tray_icons.png"))
+    else:
+        check("tray icons: no icon font, so no private-use code points",
+              not any(unicodedata.category(c) == "Co"
+                      for g in glyphs for c in g), glyphs)
+    check("tray icons: the font steppers stay A- / A+ text",
+          (card.btn_font_dec.text(), card.btn_font_inc.text())
+          == ("A−", "A+"))
+    ht._set_open(False)
     card.detach(); card.close()
     a.deleteLater()
 
