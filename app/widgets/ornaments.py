@@ -13,7 +13,8 @@ import time
 from functools import lru_cache
 
 from PySide6.QtCore import (QAbstractAnimation, QByteArray, QEasingCurve,
-                            QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer,
+                            QEvent, QObject, QPoint, QPointF, QRect, QRectF,
+                            Qt, QTimer,
                             QVariantAnimation, Signal)
 from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QGradient,
                            QImage, QLinearGradient, QPainter, QPainterPath,
@@ -793,7 +794,11 @@ class UsagePillBadge(QWidget):
     _C_RING = 20        # compact ring diameter (holds a 3-digit number)
     _C_PAD_R = 8        # compact right padding
     _C_GAP = 5          # compact ring -> text gap
-    _C_NUM_PX = 8       # the number inside the ring
+    _C_NUM_PX = 12      # the number inside the ring, at most (the
+                        # reading that matters most: see `_ring_number_font`)
+    _C_NUM_MIN_PX = 7   # floor for the shrink-to-fit
+    _C_NUM_AIR = 2.0    # px between the digits and the stroke, each side
+    _RING_PEN = 2.2     # ring track and sweep stroke width
     _C_DIM_TEXT_ALPHA = 120  # compact ring when stale, text while loading
 
     # At or above this the pill turns red whatever the provider: "wrap up",
@@ -1205,6 +1210,26 @@ class UsagePillBadge(QWidget):
         f.setPixelSize(self._TEXT_PX)
         return f
 
+    def _ring_number_font(self, text: str, ring_d: float) -> QFont:
+        """The compact ring's number font: bold, as big as `_C_NUM_PX` and
+        shrunk a pixel at a time until the digits fit inside the stroke.
+        The number is the reading people look at the bar for, so one and two
+        digits get the full size; only "100" steps down. Measured, not a
+        table, because the family follows the chrome. The room is the chord
+        at the digits' top and bottom edge, since a circle narrows away from
+        its middle, less `_C_NUM_AIR` either side so no digit touches it."""
+        f = self._text_font()
+        f.setBold(True)
+        r = (ring_d - self._RING_PEN) / 2.0    # the stroke's inner edge
+        for px in range(self._C_NUM_PX, self._C_NUM_MIN_PX - 1, -1):
+            f.setPixelSize(px)
+            box = QFontMetrics(f, self).tightBoundingRect(text)
+            half_h = min(box.height() / 2.0, r)
+            chord = 2.0 * math.sqrt(r * r - half_h * half_h)
+            if box.width() <= chord - 2 * self._C_NUM_AIR:
+                break
+        return f
+
     def changeEvent(self, event):
         """A font the pill did not choose can still change under it (QSS
         re-applied on a theme swap, the application font changing, a style
@@ -1330,7 +1355,7 @@ class UsagePillBadge(QWidget):
         track = QColor(ring_color)
         track.setAlpha(55)
         tp = QPen(track)
-        tp.setWidthF(2.2)
+        tp.setWidthF(self._RING_PEN)
         p.setPen(tp)
         p.drawArc(ring, 0, 360 * 16)
         span = 0
@@ -1350,19 +1375,22 @@ class UsagePillBadge(QWidget):
             span = int(self._ring_percent() / 100.0 * 360 * 16)
         if span:
             ap = QPen(ring_ink)
-            ap.setWidthF(2.2)
+            ap.setWidthF(self._RING_PEN)
             ap.setCapStyle(Qt.PenCapStyle.RoundCap)
             p.setPen(ap)
             p.drawArc(ring, 90 * 16, -span)   # clockwise from 12 o'clock
         if self._compact and self._c_num:
-            num = self._text_font()
-            num.setBold(True)
-            # "100" is the one number that needs a size down to sit inside
-            num.setPixelSize(self._C_NUM_PX - (1 if len(self._c_num) > 2 else 0))
+            num = self._ring_number_font(self._c_num, ring_d)
             p.setFont(num)
             # opaque even when stale: the arc fades, the reading must not
             p.setPen(QColor(ring_color))
-            p.drawText(ring, int(Qt.AlignmentFlag.AlignCenter), self._c_num)
+            # centred on the digits' own box, not the font's line box: at
+            # this size AlignCenter sat the digits a pixel high, off the
+            # ring's centre, because the line box counts descender room
+            box = QFontMetrics(num, self).tightBoundingRect(self._c_num)
+            p.drawText(QPointF(ring.center().x() - box.width() / 2.0 - box.left(),
+                               ring.center().y() - box.height() / 2.0 - box.top()),
+                       self._c_num)
         p.setFont(self._text_font())
         p.setPen(ink)
         text_x = pad_l + ring_d + gap
