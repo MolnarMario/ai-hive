@@ -138,6 +138,10 @@ class IconToolButton(QToolButton):
     def sizeHint(self):
         if self.text() or not self._text_height:
             return super().sizeHint()
+        # QToolButton.sizeHint polishes first: a never-shown workspace page
+        # measured its header without the stylesheet's padding, and then
+        # moved its cards' width once it was polished
+        self.ensurePolished()
         opt = QStyleOptionToolButton()
         self.initStyleOption(opt)
         opt.text = "X"
