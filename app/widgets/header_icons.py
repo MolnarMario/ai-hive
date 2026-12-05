@@ -34,6 +34,13 @@ from ..ui_theme import Palette
 
 ICON_SIZE = 14   # px, square
 ICON_GAP = 6     # px between the icon and the text
+# the textless folder, terminal and trash beside the workspace path: at 14px
+# they read small next to the 28px header buttons around them
+PATH_ICON_SIZE = 18
+# a labelled header button's left padding (ui_theme), full and tight: the
+# icon sits that far in plus the 1px border
+ICON_PAD = 8
+ICON_PAD_TIGHT = 4
 
 _SVG = ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' "
         "fill='none' stroke='{ink}' stroke-width='2' stroke-linecap='round' "
@@ -97,7 +104,9 @@ def _renderer(name: str, ink: str) -> QSvgRenderer:
 
 def _paint(widget, name: str, ink: str, left: float,
            size: int = ICON_SIZE) -> None:
-    box = QRectF(left, (widget.height() - size) / 2, size, size)
+    # a whole-pixel top: a half-pixel one (a 27px button, a 14px icon) blurs
+    # the strokes and sits the icon visibly off its neighbours' centre line
+    box = QRectF(left, (widget.height() - size) // 2, size, size)
     p = QPainter(widget)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     _renderer(name, ink).render(p, box)
@@ -109,12 +118,46 @@ class IconToolButton(QToolButton):
     has no text. The icon is blue while the button is checked, like the text,
     else the normal ink. `hover_ink` names the Palette colour the stylesheet's
     :hover rule gives the button (the trash turns RED): a painted icon can't
-    read a pseudo-state's colour."""
+    read a pseudo-state's colour. Beside text the icon sits in the room the
+    stylesheet's padding-left reserves, which the workspace header narrows
+    on a tight row (its `tight` property, `WorkspacePage._fit_header`).
+    `text_height`: without text the button stays one line of text tall,
+    like the labelled buttons in its row, so all of them share one centre
+    line. An empty QToolButton came out a pixel shorter than one with text
+    and put its icon half a pixel off."""
 
-    def __init__(self, icon_name: str, parent=None, hover_ink: str = ""):
+    ICON = ICON_SIZE
+
+    def __init__(self, icon_name: str, parent=None, hover_ink: str = "",
+                 text_height: bool = False):
         super().__init__(parent)
         self._icon_name = icon_name
         self._hover_ink = hover_ink
+        self._text_height = text_height
+
+    def sizeHint(self):
+        if self.text() or not self._text_height:
+            return super().sizeHint()
+        # QToolButton.sizeHint polishes first: a never-shown workspace page
+        # measured its header without the stylesheet's padding, and then
+        # moved its cards' width once it was polished
+        self.ensurePolished()
+        opt = QStyleOptionToolButton()
+        self.initStyleOption(opt)
+        opt.text = "X"
+        opt.toolButtonStyle = Qt.ToolButtonStyle.ToolButtonTextOnly
+        text_h = self.fontMetrics().size(Qt.TextFlag.TextShowMnemonic,
+                                         "X").height()
+        # the style's own margins leave the icon room: an icon-tall content
+        # box came out a pixel taller than the labelled buttons
+        return self.style().sizeFromContents(
+            QStyle.ContentsType.CT_ToolButton, opt,
+            QSize(self.ICON, text_h), self)
+
+    def minimumSizeHint(self):
+        if self.text() or not self._text_height:
+            return super().minimumSizeHint()
+        return self.sizeHint()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -126,9 +169,22 @@ class IconToolButton(QToolButton):
             ink = getattr(Palette, self._hover_ink)
         else:
             ink = Palette.TEXT
-        # 9px = the stylesheet's 8px horizontal padding plus the 1px border
-        left = 9 if self.text() else (self.width() - ICON_SIZE) / 2
-        _paint(self, self._icon_name, ink, left)
+        if self.text():
+            pad = ICON_PAD_TIGHT if self.property("tight") else ICON_PAD
+            left = 1 + pad      # the padding plus the 1px border
+        else:
+            left = (self.width() - self.ICON) // 2
+        _paint(self, self._icon_name, ink, left, self.ICON)
+
+
+class PathIconButton(IconToolButton):
+    """The textless terminal and trash beside the workspace path: a larger
+    icon, as tall as the labelled header buttons."""
+
+    ICON = PATH_ICON_SIZE
+
+    def __init__(self, icon_name: str, parent=None, hover_ink: str = ""):
+        super().__init__(icon_name, parent, hover_ink, text_height=True)
 
 
 class SidebarToggleButton(QToolButton):
@@ -463,11 +519,13 @@ class IconLabel(QLabel):
     """The Lanes label, and the textless folder icon before the path. Its
     `forced` property dims the text, so the icon dims with it."""
 
-    def __init__(self, icon_name: str, text: str, parent=None):
+    def __init__(self, icon_name: str, text: str, parent=None,
+                 icon_px: int = ICON_SIZE):
         super().__init__(text, parent)
         self._icon_name = icon_name
+        self._icon_px = icon_px
 
     def paintEvent(self, event):
         super().paintEvent(event)
         ink = Palette.TEXT_DIM if self.property("forced") else Palette.TEXT
-        _paint(self, self._icon_name, ink, 0)
+        _paint(self, self._icon_name, ink, 0, self._icon_px)

@@ -764,8 +764,11 @@ def test_workspace_header():
     from PySide6.QtWidgets import QApplication
     from app.widgets.workspace_page import PATH_MIN_W, WorkspacePage
     from app.workspace_manager import Workspace
+    from main import setup_application
 
     app = QApplication.instance() or QApplication([])
+    # the stylesheet: the tight padding step lives in it
+    setup_application(app)
     long_path = "C:/Users/someone/Documents/Really/Deeply/Nested/Project/ai-hive"
     ws = Workspace(id="w1", name="WS", project_path=long_path)
     page = WorkspacePage(ws)
@@ -865,23 +868,41 @@ def test_workspace_header():
     # instead of squeezing the sidebar off a laptop screen
     labels = [b.text() for b, _, _ in page._compact_labels]
     full_need = page._header_used() + PATH_MIN_W
-    page.resize(full_need - 40, 200)
+    tight_need = page._header_need(1)
+    widths = {b: b.sizeHint().width() for b in page._tight_buttons}
+    # a little too narrow: the buttons trim their side padding first and
+    # keep every label (a smaller screen still reads Map, Activity, ...)
+    page.resize(full_need - 10, 200)
+    app.processEvents()
+    check("workspace header: a slightly narrow header trims the buttons' "
+          "padding before dropping any label",
+          tight_need < full_need - 10 and page._header_level == 1
+          and not page._header_compact
+          and [b.text() for b, _, _ in page._compact_labels] == labels
+          and all(b.sizeHint().width() < widths[b]
+                  for b in page._tight_buttons)
+          and page._header_used() + PATH_MIN_W <= page.header.width(),
+          (page._header_level, tight_need, full_need,
+           [(b.objectName(), widths[b], b.sizeHint().width())
+            for b in page._tight_buttons]))
+    page.resize(tight_need - 10, 200)
     app.processEvents()
     check("workspace header: a narrow header drops the Map, Activity and "
           "New Agent labels",
-          page._header_compact
+          page._header_compact and page._header_level == 2
           and [b.text() for b, _, _ in page._compact_labels]
           == ["", "", "＋"]
-          and page.header.minimumWidth() <= full_need - page._compact_extra,
+          and page.header.minimumWidth() == page._header_need(2)
+          < tight_need,
           ([b.text() for b, _, _ in page._compact_labels],
-           page.header.minimumWidth(), full_need))
+           page.header.minimumWidth(), tight_need, full_need))
     check("workspace header: the compact row still fits its header",
           page._header_used() + PATH_MIN_W <= page.header.width(),
           (page._header_used(), page.header.width()))
     page.resize(full_need + 10, 200)
     app.processEvents()
     check("workspace header: the labels come back once they fit",
-          not page._header_compact
+          not page._header_compact and page._header_level == 0
           and [b.text() for b, _, _ in page._compact_labels] == labels,
           [b.text() for b, _, _ in page._compact_labels])
     page.deleteLater()
@@ -945,9 +966,38 @@ def test_workspace_header_trash_and_repo_seam():
           (path.font().pixelSize(), repo.font().pixelSize(),
            path.palette().windowText().color().name(),
            repo.palette().buttonText().color().name()))
-    check("header trash: no taller than the Open repo button beside it",
-          trash.height() <= page.repo_btn.height() + 1,
-          (trash.height(), page.repo_btn.height()))
+    # the folder, terminal and trash beside the path read in proportion to
+    # the labelled buttons: larger icons, the same height and centre line
+    from app.widgets.header_icons import ICON_SIZE, PATH_ICON_SIZE
+    term = page.terminal_btn
+    centre = page.repo_btn.geometry().center().y()
+    check("header path icons: the folder, terminal and trash draw larger "
+          "than the labelled buttons' icons",
+          PATH_ICON_SIZE > ICON_SIZE and trash.ICON == PATH_ICON_SIZE
+          and term.ICON == PATH_ICON_SIZE
+          and any(w._icon_px == PATH_ICON_SIZE for w in folder
+                  if w._icon_name == "folder"),
+          (PATH_ICON_SIZE, trash.ICON, term.ICON))
+    check("header path icons: terminal and trash are as tall as Open repo "
+          "and share its centre line",
+          trash.height() == term.height() == page.repo_btn.height()
+          and trash.geometry().center().y() == centre
+          and term.geometry().center().y() == centre,
+          (trash.geometry().getRect(), term.geometry().getRect(),
+           page.repo_btn.geometry().getRect()))
+
+    def ink_rows(widget):
+        img = widget.grab().toImage()
+        bg = img.pixelColor(1, img.height() // 2)
+        rows = [y for y in range(img.height())
+                if any(abs(img.pixelColor(x, y).lightness() - bg.lightness())
+                       > 60 for x in range(3, img.width() - 3))]
+        return rows[0], rows[-1], img.height()
+
+    top, bottom, h = ink_rows(trash)
+    check("header path icons: the trash icon is vertically centred in its "
+          "button",
+          abs(top - (h - 1 - bottom)) <= 1, (top, bottom, h))
 
     repo, drop = page.repo_btn, page.repo_activity_btn
     seam = drop.mapTo(page, drop.rect().topLeft())
