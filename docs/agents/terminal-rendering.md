@@ -36,10 +36,16 @@ is Claude's doing and not an emulation bug.
 | A redraw that pulls scrollback rows back on screen | The `/` or `@` menu scrolls the screen to make room, closing it strands the input box above blank rows, and the redraw that heals it shows the scrolled-off rows again while they are still in the scrollback. | `REPAINT_DONE`: once `request_repaint`'s redraw settles, the view takes out of the scrollback the rows that now start the screen (`_pull_back_redrawn`). A run that repeats once more on either side is real output and stays. A request that comes in while one is in flight runs after it. |
 | A replay at the wrong size | Rebuilding a card from the raw stream at its current width. Claude's erase counts rows at the old width. | The agent records every view size with its stream offset (`ScreenSize`), and a replay feeds each part at its size. |
 
-Two limits of Claude that the defenses lean on:
+Three limits of Claude that the defenses lean on:
 
 - A resize to more than 2048 rows gets no reprint at all, so a reflow never
   asks for more (`REFLOW_MAX_ROWS`).
+- Claude answers a resize later the longer the conversation: 1.2 s for a
+  width change on a 2 MB transcript (claude 2.1.337). An answer that came
+  in after the tall size passed for the reprint and the scrollback went
+  with it, so the tall size waits for the answer's frame to end
+  (`REFLOW_ANSWER_MS`). If the reprint still never comes, the view puts
+  the old scrollback back when its width allows (`_keep_unreprinted`).
 - The idle recap needs three real prompts in the conversation and three
   minutes blurred (focus out) after a turn ends. The delay comes from the
   `tengu_sedge_lantern_config` flag, 180 s by default in 2.1.316.
