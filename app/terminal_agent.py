@@ -1163,10 +1163,7 @@ class TerminalAgent(QObject):
                         "starting fresh]")
             self.spec.resume = False
             self.begin_fresh_screen()
-        if self.spec.provider == "muse" and not self.spec.custom_command:
-            # the launcher swaps muse-bin-<version>.exe on an update and
-            # deletes the old one, so the path baked at load can be gone
-            self.spec.program = providers.resolve_muse()
+        self._refresh_program()
         if (self.spec.account and accounts.find_account(
                 self.spec.provider, self.spec.account) is None):
             # forgotten in Accounts and integrations (or its file unreadable):
@@ -1522,6 +1519,25 @@ class TerminalAgent(QObject):
             self._asleep = asleep
             self.asleep_changed.emit(asleep)
 
+    def _refresh_program(self) -> None:
+        """Find the CLI again before a launch, for the providers whose saved
+        path can be wrong. A custom command is the user's and stays."""
+        if self.spec.custom_command:
+            return
+        if self.spec.provider == "muse":
+            # the launcher swaps muse-bin-<version>.exe on an update and
+            # deletes the old one, so the path baked at load can be gone
+            self.spec.program = providers.resolve_muse()
+        elif self.spec.provider == "gemini":
+            # Gemini is agy only. An agent saved while the provider also
+            # answered to the npm `gemini` CLI holds that path, and `gemini`
+            # takes none of agy's flags (providers.PROVIDERS["gemini"]).
+            self.spec.program = providers.resolve_program("gemini")
+            if not providers.detected("gemini"):
+                self.notice("[Gemini agents run on Google's Antigravity CLI "
+                            "(agy), which is not installed. "
+                            + providers.GEMINI_INSTALL_HINT + "]")
+
     def restart(self) -> None:
         if self._held():
             return
@@ -1551,8 +1567,7 @@ class TerminalAgent(QObject):
             self.spec.session_id = str(uuid.uuid4())
         elif self.spec.provider in ("openai", "muse"):
             self.spec.session_id = ""  # the CLI chooses its own new id
-        if self.spec.provider == "muse" and not self.spec.custom_command:
-            self.spec.program = providers.resolve_muse()   # as in start()
+        self._refresh_program()   # as in start()
         self._session_started = time.time()
         self._note_conversation(launch=True)
         # a restart is a fresh conversation: the next reply worth stamping is

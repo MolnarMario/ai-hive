@@ -363,7 +363,7 @@ KIND_GROUPS = [
     ("AI agents", [
         ("Claude Code", AgentKind.CLAUDE),
         ("OpenAI (Codex CLI)", AgentKind.OPENAI),
-        ("Gemini CLI", AgentKind.GEMINI),
+        ("Gemini (agy)", AgentKind.GEMINI),
         ("Grok CLI", AgentKind.GROK),
         ("Muse Code (Meta)", AgentKind.MUSE),
     ]),
@@ -2551,6 +2551,8 @@ class AddTerminalDialog(QDialog):
                     tmpl = prov.base_cmd + (" " + prov.model_flag if prov.model_flag else "")
                     self.command_edit.setPlaceholderText(tmpl + "  (edit to taste)")
             status = "✓ detected" if detected else "⚠ CLI not detected; install it or edit the command"
+            if not detected and prov.install_hint:
+                status += "\n" + prov.install_hint
             self.provider_note.setText(f"{prov.note}\n{status}")
 
         # AI agents are always interactive (ConPTY), so the box is hidden
@@ -2670,7 +2672,7 @@ class AddTerminalDialog(QDialog):
                              "moment.")
             if state == providers.GEMINI_UNAVAILABLE:
                 add_grey(f"{label} ({providers.GEMINI_UNAVAILABLE_NOTE})",
-                         f"{label} is in Gemini CLI's model list, but the "
+                         f"{label} is in agy's model list, but the "
                          "Google account agy is signed in with doesn't "
                          "include it (`agy models` leaves it out). Upgrade "
                          "the plan or sign in with another account to use "

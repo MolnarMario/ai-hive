@@ -63,6 +63,8 @@ class Provider:
     fallback_paths: tuple = ()  # known install paths (env vars expanded) —
     # the app may run with a PATH older than the CLI's install
     note: str = ""
+    # how to install the CLI, shown while it is not detected
+    install_hint: str = ""
 
 
 # providers whose CLI can resume its previous conversation with --continue
@@ -82,8 +84,8 @@ RESUME_PROVIDERS = ("claude", "gemini", "grok", "muse")
 #     lists, so the agent's name goes with it. Typed again it offers to
 #     disconnect, which is the button's off switch.
 #   agy 1.5.22: `/remote-control [on|off]`. Bare, it toggles, so "on" keeps
-#     a second click from turning it off unseen. Only agy: the standalone
-#     `gemini` CLI that resolve_program falls back to has no such command.
+#     a second click from turning it off unseen. Only agy: a custom command
+#     that runs the npm `gemini` CLI instead has no such command.
 # Codex 0.172 is left out: its `/rc` and `codex remote-control` manage the
 # shared app-server daemon, and AI Hive runs each Codex agent with
 # --no-daemon (process_worker), so no Codex card is reachable that way.
@@ -191,6 +193,10 @@ MUSE_EFFORTS = ("", "none", "minimal", "low", "medium", "high", "xhigh",
 # runs muse-bin-<version>.exe, the version named in .muse-version.
 MUSE_INSTALL_DIR = r"%LOCALAPPDATA%\Programs\muse"
 _MUSE_VERSION_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]*")
+# Where Google's installer puts agy, and how to install it.
+GEMINI_AGY_PATH = r"%LOCALAPPDATA%\agy\bin\agy.exe"
+GEMINI_INSTALL_HINT = ("Install Google's Antigravity CLI in PowerShell: "
+                       "irm https://antigravity.google/cli/install.ps1 | iex")
 
 # agy's launchable models as its /model picker shows them (agy 1.5.20).
 # Labels are also the --model values: agy takes the display name, and
@@ -312,13 +318,24 @@ PROVIDERS: dict[str, Provider] = {
         models=CODEX_MODELS,
         base_cmd="codex", model_flag="--model {model}",
         note="Requires the OpenAI Codex CLI (`codex`) on PATH."),
+    # Gemini runs ONLY through Google's Antigravity CLI (`agy`), never the
+    # npm Gemini CLI (`gemini`). Since 2026-06-18 `gemini` refuses personal
+    # Google logins (free, AI Pro, Ultra: "This client is no longer supported
+    # for Gemini Code Assist for individuals", measured with gemini 0.72.0 on
+    # 2026-12-05), and every Gemini launch flag here is agy's (--conversation,
+    # --add-dir, --effort, agy's model names), which `gemini` doesn't take.
+    # A `gemini` fallback here once launched it whenever agy wasn't on PATH,
+    # even with agy installed at its fallback path, so the card failed
+    # instead of saying agy was missing. The key stays "gemini": saved
+    # sessions hold it.
     "gemini": Provider(
-        key="gemini", display="Gemini CLI",
-        exe_names=("agy", "gemini"),
+        key="gemini", display="Gemini (agy)",
+        exe_names=("agy",),
         models=GEMINI_MODELS, efforts=(), native_flags=True,
         base_cmd="agy", model_flag="--model {model}",
-        fallback_paths=(r"%LOCALAPPDATA%\agy\bin\agy.exe",),
-        note="Google Gemini CLI (`agy`): Gemini 4 agent."),
+        fallback_paths=(GEMINI_AGY_PATH,),
+        note="Google Antigravity CLI (`agy`): Gemini 4 agent.",
+        install_hint=GEMINI_INSTALL_HINT),
     "grok": Provider(
         key="grok", display="Grok (xAI CLI)", exe_names=("grok",),
         # The dialog asks grok_available_models, which reads grok's own
@@ -822,13 +839,20 @@ def gemini_user_default_settings() -> dict:
                                    "antigravity-cli", "settings.json"))
 
 
+# The model a card on "Default" shows until agy's transcript names the real
+# one, when agy's settings name none. agy 1.5.25 lists Gemini 4 Hydrogen
+# first; Gemini 3.8 Flash, the old fallback, was gone from `agy models` on
+# the plan measured 2026-12-05.
+GEMINI_FALLBACK_DEFAULT = "Gemini 4 Hydrogen (High)"
+
+
 def gemini_user_default_model() -> str:
     """The default model configured in Gemini/agy settings.json, or fallback."""
     sett = gemini_user_default_settings()
     model = sett.get("model")
     if isinstance(model, str) and model.strip():
         return model.strip()
-    return "Gemini 3.8 Flash (High)"
+    return GEMINI_FALLBACK_DEFAULT
 
 
 # the last list `agy models` gave: what the signed-in plan includes. None
