@@ -252,10 +252,24 @@ python -m venv .venv
 .\"AI Hive.bat"
 ```
 
+The packages are a large download (PySide6 alone is about 250 MB), so step 3
+can take several minutes on a slow connection.
+
 After that, double-click **`AI Hive.bat`** in the folder to start it (it
 runs `pythonw`, so no console window). To keep it on the taskbar, right-click
 its taskbar icon while it runs and choose **Pin to taskbar**; the pin opens
 AI Hive, not Python.
+
+For a desktop icon, run this once in the AI Hive folder (PowerShell):
+
+```powershell
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\AI Hive.lnk")
+$s.TargetPath = "$PWD\AI Hive.bat"
+$s.WorkingDirectory = "$PWD"
+$s.IconLocation = "$PWD\app\assets\icons\app_icon.ico"
+$s.WindowStyle = 7   # minimized, so the batch window doesn't flash
+$s.Save()
+```
 
 Don't start `main.py` with the system Python (a plain double-click on the
 `.py` does that). The packages live in `.venv`, and AI Hive tells you so in
@@ -270,6 +284,9 @@ Install AI Hive (https://github.com/MolnarMario/ai-hive) on this Windows machine
 
 1. Check what is already installed and only install what is missing:
    - Python 3.13: `py -3.13 --version` or `python --version`.
+     On a fresh Windows, `python` is often a Microsoft Store stub that prints
+     "Python was not found; run without arguments to install from the Microsoft
+     Store". That means Python is missing: do not follow the Store prompt.
      If missing: `winget install Python.Python.3.13`.
    - Git 2.38 or newer: `git --version`. If missing or older: `winget install Git.Git`.
    - At least one agent CLI: `claude --version`, `codex --version`, `agy --version`, `grok --version`, `muse --version`.
@@ -278,16 +295,28 @@ Install AI Hive (https://github.com/MolnarMario/ai-hive) on this Windows machine
      Codex `npm install -g @openai/codex` (needs Node.js: `winget install OpenJS.NodeJS.LTS`),
      Gemini (Antigravity) `irm https://antigravity.google/cli/install.ps1 | iex`,
      Grok `irm https://x.ai/cli/install.ps1 | iex`.
-   After installing anything, tell me to open a new terminal if the command is still not found.
+   A shell that was already open does not see a fresh install on PATH, and you cannot
+   open a new terminal yourself. Refresh PATH in the current PowerShell session:
+   `$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')`
+   If a command is still not found, call it by its full path (Python 3.13 lands in
+   `%LOCALAPPDATA%\Programs\Python\Python313\python.exe`), and only then tell me to
+   open a new terminal.
 2. Ask me which folder AI Hive should live in (default: my user folder), then
-   `git clone https://github.com/MolnarMario/ai-hive` there. Do not download a zip:
-   AI Hive updates itself through git.
+   `git clone https://github.com/MolnarMario/ai-hive` there. If I point you at an
+   empty folder that is meant to hold AI Hive itself, clone into it with
+   `git clone https://github.com/MolnarMario/ai-hive .` instead of creating a nested
+   `ai-hive` folder. Do not download a zip: AI Hive updates itself through git.
 3. In the clone: `python -m venv .venv` (use `py -3.13 -m venv .venv` if `python`
    is another version), then `.venv\Scripts\python.exe -m pip install -r requirements.txt`.
+   This downloads about 250 MB of packages (PySide6) and can take over ten minutes
+   on a slow connection: run it in the background or with a long timeout, and wait
+   for it to finish instead of starting a second copy.
 4. Verify: `.venv\Scripts\python.exe -c "import PySide6, winpty, pyte, win32api; print('ok')"`
    must print ok.
 5. Do not run the test suite and do not edit any file in the clone.
-6. Tell me to start it by double-clicking "AI Hive.bat" in that folder, and that each
+6. Offer to create a desktop shortcut to "AI Hive.bat" with the icon
+   `app\assets\icons\app_icon.ico` (the snippet is in the README's Install section).
+   Tell me to start it by double-clicking "AI Hive.bat" in that folder, and that each
    agent CLI must be signed in once (run `claude`, `codex`, ... in a terminal) before
    AI Hive can use it. If I want the lane workflow, also tell me to install the GitHub
    CLI (`winget install GitHub.cli`, then `gh auth login`).
