@@ -28,6 +28,7 @@ from . import transcripts
 from .process_worker import AgentSpec
 from .pty_worker import HAS_CONPTY
 from .terminal_agent import AgentStatus, AssignmentState, TerminalAgent
+from .perf_sections import perf_section
 
 MAX_AGENTS_PER_WORKSPACE = 12
 # audit lines kept while no `audit` is wired yet (WorkspaceManager._audit)
@@ -960,6 +961,7 @@ class WorkspaceManager(QObject):
         if waiting:
             self.agentWaiting.emit(ws_id, agent_id)
 
+    @perf_section("bg_shell")
     def poll_bg_shell_activity(self) -> None:
         """Tick every agent's background-shell check (see
         TerminalAgent.poll_bg_shell) -- cheap, one Job Object query per
@@ -969,6 +971,7 @@ class WorkspaceManager(QObject):
         for agent in self.all_agents():
             agent.poll_bg_shell()
 
+    @perf_section("prompt_sync")
     def sync_prompt_events(self) -> None:
         """Apply new "needs the user" edges the Claude hooks appended since the
         last poll, driving each agent's authoritative waiting state. Read
@@ -1040,6 +1043,7 @@ class WorkspaceManager(QObject):
         if agent.last_active_at() // 60 != before:
             self.dirty.emit()
 
+    @perf_section("tool_scan")
     def _confirm_tool_prompts(self) -> None:
         """Light the "?" for a tool prompt only once its call is in the
         agent's transcript.
@@ -1134,6 +1138,7 @@ class WorkspaceManager(QObject):
                 if a is not agent and a.spec.provider == agent.spec.provider
                 and key in _mate_folders(a)]
 
+    @perf_section("ai_titles")
     def refresh_ai_titles(self) -> None:
         """Refresh conversation titles and live Claude/Gemini/Grok context
         usage.
@@ -1180,6 +1185,7 @@ class WorkspaceManager(QObject):
                     if a.is_running() and used and window:
                         a.set_token_usage(used, window)
 
+    @perf_section("model_sync")
     def refresh_model_effort(self) -> None:
         """Pull each running Claude/Gemini agent's CURRENT model, effort and permission
         mode from its transcript, so the card header follows a `/model`,
@@ -1268,6 +1274,7 @@ class WorkspaceManager(QObject):
         if changed:
             self.dirty.emit()
 
+    @perf_section("session_sync")
     def sync_live_sessions(self) -> list:
         """Reconcile each running Claude/Gemini agent's pinned session id with the
         conversation it is ACTUALLY on, so a conversation the user switched to
@@ -1701,6 +1708,7 @@ class WorkspaceManager(QObject):
                 "scheduled": a.scheduled_dicts(),
                 "auto_created": a.auto_created}
 
+    @perf_section("save_agents")
     def _agent_dict_safe(self, a) -> dict | None:
         """Serialize one agent, but NEVER let a single malformed agent abort the
         whole session save: one un-serializable agent must not take every other

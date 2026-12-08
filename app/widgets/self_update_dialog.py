@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QPushButton,
 
 from .. import self_update
 from ..self_update import Status
+from ..perf_sections import perf_section
 
 POLL_MS = 80
 
@@ -85,6 +86,7 @@ class SelfUpdateDialog(QDialog):
     auditRequested = Signal(str)
     restartRequested = Signal()
 
+    @perf_section("dialog")
     def __init__(self, check, runner=None, repo: str = self_update.REPO_DIR,
                  parent=None, can_restart=lambda: False):
         super().__init__(parent)

@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit,
 from .. import event_log as el
 from .. import ui_theme
 from ..ui_theme import Palette
+from ..perf_sections import perf_section
 
 HEADER, EVENT = 0, 1
 RecordRole = Qt.ItemDataRole.UserRole + 1
@@ -187,6 +188,7 @@ class EventModel(QAbstractListModel):
             parts.append("This workspace is no longer open.")
         return "\n\n".join(parts)
 
+    @perf_section("event_log")
     def rebuild(self) -> None:
         self.beginResetModel()
         self.rows = []
@@ -496,6 +498,7 @@ class EventLogWindow(QWidget):
 
     TICK_MS = 15000
 
+    @perf_section("event_log")
     def __init__(self, hub, parent=None, state: dict | None = None):
         super().__init__(parent, Qt.WindowType.Window)
         self.setObjectName("EventLogWindow")

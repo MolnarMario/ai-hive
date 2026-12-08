@@ -31,6 +31,7 @@ from .header_icons import LaneChip
 from .options_panel import icon_family
 from .ornaments import BootVeil, ElidingLabel, close_on_anchor_press
 from .terminal_view import is_answer_echo, is_reply_footer
+from ..perf_sections import perf_section
 
 _LINE_BREAKS = re.compile(r"[\r\n]")
 
@@ -856,6 +857,7 @@ class TerminalCard(QFrame):
     # Auto-ship...) | "close_merged" (its Close merged agents)
     laneActionRequested = Signal(str, str)
 
+    @perf_section("card")
     def __init__(self, agent: TerminalAgent, parent=None):
         super().__init__(parent)
         self.agent = agent

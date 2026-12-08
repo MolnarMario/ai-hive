@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (QDialog, QFrame, QHBoxLayout, QLabel,
 
 from .. import workspace_sync
 from ..workspace_sync import Outcome
+from ..perf_sections import perf_section
 
 TITLE = "Sync with GitHub"
 MAX_SCREEN_SHARE = 0.6      # the list scrolls past this much of the screen
@@ -188,6 +189,7 @@ class SyncResultsDialog(QDialog):
 
     connectRequested = Signal(object)       # [ws id, ...]
 
+    @perf_section("dialog")
     def __init__(self, results, parent=None):
         super().__init__(parent)
         self.setObjectName("SyncResults")

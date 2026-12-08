@@ -72,6 +72,8 @@ from typing import Callable, Iterable, Sequence
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
+from .perf_sections import perf_section
+
 POLL_MS = 90_000
 URGENT_POLL_MS = 30_000
 IDLE_POLL_MS = 360_000
@@ -314,6 +316,7 @@ class UsagePoller(QObject):
             self._schedule(self.interval_ms())
         self.poll()
 
+    @perf_section("usage")
     def deliver(self, reading) -> None:
         """Adopt a finished poll on the GUI thread. Public so the smoke suite
         can feed synthetic readings without a thread or a network."""

@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog,
                                QToolButton, QVBoxLayout, QWidget)
 
 from .. import reviewers
+from ..perf_sections import perf_section
 
 
 class _WheelToScroll(QObject):
@@ -246,6 +247,7 @@ class ReviewersDialog(QDialog):
     heading: the workspace's list, or one of its own. `self.inherit[key]`
     is the first choice's button; checked means the workspace's."""
 
+    @perf_section("dialog")
     def __init__(self, title: str, intro: str, sections: list,
                  codex_catalog=None, found=None, parent=None):
         super().__init__(parent)

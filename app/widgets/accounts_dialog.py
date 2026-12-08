@@ -62,6 +62,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog,
 from .. import accounts, providers
 from ..ui_theme import Palette
 from .self_update_dialog import Job
+from ..perf_sections import perf_section
 
 COLUMNS = ("Account", "Signed in as", "Plan", "Usage", "Agents", "New agents")
 # (key, text, tooltip) of the account fallback switches
@@ -196,6 +197,7 @@ class _Section:
 
 
 class AccountsDialog(QDialog):
+    @perf_section("dialog")
     def __init__(self, agents, switch, login, parent=None, registry=None,
                  status_reader=None, usage_reader=None, detected=None,
                  on_login=None, options=None, set_option=None,

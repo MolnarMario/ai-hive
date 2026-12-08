@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QLabel,
 
 from .. import cli_install
 from ..cli_install import UpdateState
+from ..perf_sections import perf_section
 
 POLL_MS = 80
 
@@ -162,6 +163,7 @@ class UpdatePanel(QDialog):
     # Claude spec at the new binary (§5 step 5)
     migrationApplied = Signal()
 
+    @perf_section("dialog")
     def __init__(self, situation, auto_update: bool = False, runner=None,
                  winget_exe: str = "", settings_file: str = "",
                  last_check: str = "", parent=None):

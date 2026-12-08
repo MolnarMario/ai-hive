@@ -34,6 +34,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QStandardPaths
 
+from .perf_sections import perf_section
+
 
 def normalize_session(data: dict, audit=None) -> dict:
     """`data` with the shape the startup readers assume, changed in place.
@@ -219,6 +221,7 @@ class SessionStore:
             return None
         return keep
 
+    @perf_section("save_write")
     def save(self, data: dict) -> bool:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)

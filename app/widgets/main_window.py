@@ -84,6 +84,7 @@ from .terminal_card import TerminalCard, _snippet
 from .terminal_view import (DEFAULT_WORD_STRENGTH, WORD_STRENGTHS,
                             TerminalView)
 from .workspace_page import WorkspacePage
+from ..perf_sections import perf_section
 
 SAVE_DEBOUNCE_MS = 800
 HEARTBEAT_SAVE_MS = 20000  # safety-net autosave: caps worst-case loss to ~20s
@@ -547,6 +548,7 @@ class PageStack(QStackedWidget):
         so a hidden card's size is about to change."""
         return self._hidden_layout_timer.isActive() or self._layout_owed
 
+    @perf_section("hidden_layout")
     def layout_hidden_pages(self) -> None:
         """Hand every off-screen page the current page's rect."""
         self._hidden_layout_timer.stop()
@@ -2233,6 +2235,7 @@ class AddTerminalDialog(QDialog):
     read fails.
     """
 
+    @perf_section("dialog")
     def __init__(self, default_name: str, parent=None,
                  cwd: str = "", busy_ids=(),
                  max_count: int = MAX_AGENTS_PER_WORKSPACE,
@@ -3132,6 +3135,7 @@ class ScheduleMessageDialog(QDialog):
     PRESETS = [("5m", 300), ("15m", 900), ("30m", 1800),
                ("1h", 3600), ("2h", 7200)]
 
+    @perf_section("dialog")
     def __init__(self, agent, parent=None, prefill: str = ""):
         super().__init__(parent)
         self.agent = agent
@@ -3569,6 +3573,7 @@ class NewWorkspaceDialog(QDialog):
     CREATE_TEXT = "Create workspace"
     CREATE_FOLDER_TEXT = "Create folder and workspace"
 
+    @perf_section("dialog")
     def __init__(self, start_dir: str, parent=None, lanes_forced: bool = False):
         super().__init__(parent)
         self.setWindowTitle("New Workspace")
@@ -3705,6 +3710,7 @@ class NewWorkspaceDialog(QDialog):
             self._lanes_timer.stop()
             self._refresh_folder_state()
 
+    @perf_section("folder_state")
     def _refresh_folder_state(self) -> None:
         self._refresh_lanes_check()
         missing = self.folder_is_missing()
@@ -3834,6 +3840,7 @@ class ConnectRepoDialog(QDialog):
     reach check and the git calls run after it closes
     (`repo_activity.connect_origin`)."""
 
+    @perf_section("dialog")
     def __init__(self, folder: str, url: str = "", parent=None):
         super().__init__(parent)
         self.setWindowTitle("Connect to GitHub repository")
@@ -4921,6 +4928,7 @@ class MainWindow(QMainWindow):
             self._plan_blocked = False
             self.planLimitCleared.emit()
 
+    @perf_section("usage_tick")
     def _tick_usage(self) -> None:
         """Re-render the countdowns from the clock alone, no network. Also
         where each poller follows the work (whether agents are busy changes
@@ -5313,6 +5321,7 @@ class MainWindow(QMainWindow):
                              detail="trivial background-task cut-off")
         agent.clear_limit_block()
 
+    @perf_section("limit_watch")
     def _check_limit_resets(self) -> None:
         """Network-free trigger: resume any cut-off agent whose OWN banner said
         the limit would be back by now.
@@ -6217,6 +6226,7 @@ class MainWindow(QMainWindow):
         elif not want and self._schedule_timer.isActive():
             self._schedule_timer.stop()
 
+    @perf_section("schedules")
     def _tick_schedules(self) -> None:
         """Repaint every countdown, and deliver anything that has come due.
 
@@ -6532,6 +6542,7 @@ class MainWindow(QMainWindow):
         note = f"{bg} agent(s) idle, waiting on a background command to finish"
         return (key, text, ornaments.TASKBAR_BG_SHELL, note)
 
+    @perf_section("taskbar")
     def _push_taskbar_badge(self) -> None:
         """Render the overlay and hand it to the shell, if it actually changed.
 
@@ -6772,6 +6783,7 @@ class MainWindow(QMainWindow):
     def _sleep_idle_s(self) -> float:
         return self._sleep_hours * 3600.0
 
+    @perf_section("sleep_tick")
     def _sleep_tick(self) -> None:
         """Put every agent idle for the chosen hours to sleep, in every
         workspace."""
@@ -7488,6 +7500,7 @@ class MainWindow(QMainWindow):
     # the chip's actions. Transient, except auto-ship's `sent` record
     # (_check_auto_ship), which goes through set_auto_ship and saves.
 
+    @perf_section("lane_views")
     def _on_lanes_changed(self, ws_id: str, views: dict) -> None:
         self.manager.set_lane_views(ws_id, views)
         page = self._pages.get(ws_id)
@@ -8195,6 +8208,7 @@ class MainWindow(QMainWindow):
         elif not armed:
             self._auto_ship_timer.stop()
 
+    @perf_section("auto_ship")
     def _auto_ship_tick(self) -> None:
         for ws in self.manager.workspaces:
             if auto_ship.is_on(ws.auto_ship):
@@ -10748,6 +10762,7 @@ class MainWindow(QMainWindow):
             if ws is not None:
                 self.activity_panel.refresh(ws, with_git=False)
 
+    @perf_section("activity")
     def _refresh_activity(self) -> None:
         if not self.activity_panel.is_open():
             return
@@ -11968,6 +11983,7 @@ class MainWindow(QMainWindow):
                     view.set_font_families(families)
                     view.set_letter_spacing(letter_px)
 
+    @perf_section("theme")
     def _change_theme(self, theme_id: str) -> None:
         """Swap the active skin live: repaint chrome, terminals, and ornaments,
         then persist. Safe to call with the current id (no-op-ish)."""
@@ -12209,6 +12225,7 @@ class MainWindow(QMainWindow):
         if agent.is_pty and agent.spec.provider and agent.is_running():
             self._launch_boots.append((agent, ws.id, time.monotonic()))
 
+    @perf_section("launch")
     def _drain_launch_queue(self) -> None:
         """One look at the launch queue. It starts the next queued agent
         unless an agent of the active workspace is still booting, or
@@ -12431,6 +12448,7 @@ class MainWindow(QMainWindow):
             return  # mid-load; the post-load state is saved once _ready flips
         self._save_session()
 
+    @perf_section("save_payload")
     def _session_payload(self) -> dict:
         data = self.manager.to_session_dict()
         if self._fullscreen.active:
@@ -12507,6 +12525,7 @@ class MainWindow(QMainWindow):
         }
         return data
 
+    @perf_section("save")
     def _save_session(self) -> None:
         # Build the payload inside the try: to_session_dict / geometry reads
         # run BEFORE store.save(), so an exception here would bypass save()'s
@@ -12522,6 +12541,7 @@ class MainWindow(QMainWindow):
             import json
             self._last_saved_json = json.dumps(payload, sort_keys=True)
 
+    @perf_section("heartbeat")
     def _heartbeat_save(self) -> None:
         """Safety-net autosave: persistence is otherwise edge-triggered on
         signals + graceful close, so a single missed/suppressed save (or a
@@ -12542,6 +12562,7 @@ class MainWindow(QMainWindow):
             if self.store.save(payload):
                 self._last_saved_json = current
 
+    @perf_section("session_sync")
     def _sync_live_sessions(self) -> None:
         """Reconcile pinned session ids with the transcripts agents are really
         writing, then persist any change (debounced). This is what makes the

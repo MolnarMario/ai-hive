@@ -13,12 +13,14 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFrame,
                                QLabel, QVBoxLayout)
 
 from .. import auto_ship
+from ..perf_sections import perf_section
 
 
 class AutoShipDialog(QDialog):
     """`lanes`: (uid, name, status) for every laned agent but the
     integrator, one per lane, in card order."""
 
+    @perf_section("dialog")
     def __init__(self, integrator: str, cfg: dict, lanes: list, parent=None):
         super().__init__(parent)
         self.setObjectName("AutoShipDialog")
