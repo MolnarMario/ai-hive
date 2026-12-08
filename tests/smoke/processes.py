@@ -2334,3 +2334,110 @@ def test_piped_worker_missing_cwd_fails():
     worker.deleteLater()
     app.processEvents()
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_terminal_cards():
+    """New Agent's Terminal and Terminal (Admin) come right after the AI
+    providers and open the user's own PowerShell, profile loaded, in a
+    pseudo-console. They are not AI kinds, so no lane, reviewer, rule or
+    resume reaches them. The admin card elevates through AI Hive's own
+    rights, gsudo or Windows sudo set to Inline, and with none of those it
+    never runs the bare shell: the dialog keeps OK off."""
+    from PySide6.QtWidgets import QApplication
+    from app import terminals
+    from app.process_worker import (AI_KINDS, PTY_ONLY_KINDS, AgentKind,
+                                     AgentSpec, build_spec, setup_template,
+                                     spec_from_template)
+    from app.widgets import main_window as mw
+    from .harness import resume_list_loaded
+
+    QApplication.instance() or QApplication([])
+    order = [kind for _g, entries in mw.KIND_GROUPS for _l, kind in entries]
+    last_ai = max(order.index(k) for k in AI_KINDS)
+    check("terminal: listed right after the AI providers, plain first",
+          order[last_ai + 1:last_ai + 3]
+          == [AgentKind.TERMINAL, AgentKind.TERMINAL_ADMIN], order)
+    for kind in (AgentKind.TERMINAL, AgentKind.TERMINAL_ADMIN):
+        check(f"terminal: {kind.value} is no AI kind, and always a pty",
+              kind not in AI_KINDS and kind in PTY_ONLY_KINDS
+              and kind not in mw.LANE_KINDS and kind not in mw.ADOPT_KINDS)
+
+    spec = build_spec(AgentKind.TERMINAL, "T", cwd=SCRATCH_CWD)
+    check("terminal: runs the user's PowerShell with its profile",
+          os.path.basename(spec.program).lower() in ("pwsh.exe", "pwsh",
+                                                     "powershell.exe")
+          and spec.args == ["-NoLogo"] and "-NoProfile" not in spec.args
+          and spec.pty and spec.role == "Terminal" and not spec.provider,
+          (spec.program, spec.args))
+    check("terminal: no agent flags reach it",
+          spec.effective_args() == ["-NoLogo"], spec.effective_args())
+    back = AgentSpec.from_dict(spec.to_dict())
+    check("terminal: survives a save and restore",
+          back.kind == AgentKind.TERMINAL and back.program == spec.program
+          and back.args == spec.args and back.pty)
+    again = spec_from_template(setup_template(spec), "T2", SCRATCH_CWD)
+    check("terminal: Ctrl+Shift+T repeats it",
+          again is not None and again.kind == AgentKind.TERMINAL)
+
+    real = (terminals.is_elevated, terminals.shutil.which,
+            terminals.windows_sudo, terminals.sudo_mode)
+    shell = terminals.shell_program()
+
+    def route(elevated=False, gsudo="", sudo="", mode=0):
+        terminals.is_elevated = lambda: elevated
+        terminals.shutil.which = (lambda name: gsudo if name == "gsudo"
+                                  else real[1](name))
+        terminals.windows_sudo = lambda: sudo
+        terminals.sudo_mode = lambda: mode
+
+    try:
+        route(elevated=True)
+        a = build_spec(AgentKind.TERMINAL_ADMIN, "A", cwd=SCRATCH_CWD)
+        check("terminal admin: elevated AI Hive runs the shell directly",
+              a.program == shell and a.args == ["-NoLogo"]
+              and a.role == "Terminal (Admin)", (a.program, a.args))
+        route(gsudo=r"C:\tools\gsudo.exe", sudo=r"C:\sudo.exe", mode=3)
+        a = build_spec(AgentKind.TERMINAL_ADMIN, "A", cwd=SCRATCH_CWD)
+        check("terminal admin: gsudo goes first",
+              a.program == r"C:\tools\gsudo.exe"
+              and a.args == [shell, "-NoLogo"], (a.program, a.args))
+        route(sudo=r"C:\sudo.exe", mode=3)
+        a = build_spec(AgentKind.TERMINAL_ADMIN, "A", cwd=SCRATCH_CWD)
+        check("terminal admin: Windows sudo when it runs Inline",
+              a.program == r"C:\sudo.exe" and a.args == [shell, "-NoLogo"],
+              (a.program, a.args))
+        for mode in (0, 1, 2):
+            route(sudo=r"C:\sudo.exe", mode=mode)
+            a = build_spec(AgentKind.TERMINAL_ADMIN, "A", cwd=SCRATCH_CWD)
+            check(f"terminal admin: sudo mode {mode} is no route, and it "
+                  "still never runs the bare shell",
+                  terminals.admin_route() == ([], "")
+                  and a.program == r"C:\sudo.exe", (a.program, a.args))
+
+        dlg = mw.AddTerminalDialog("Agent 1", cwd=SCRATCH_CWD)
+        resume_list_loaded(dlg)
+        dlg.kind_combo.setCurrentIndex(
+            dlg.kind_combo.findData(AgentKind.TERMINAL_ADMIN))
+        check("terminal dialog: no route says how, and OK is off",
+              not dlg._ok_btn.isEnabled() and not dlg.provider_note.isHidden()
+              and "gsudo" in dlg.provider_note.text())
+        route(sudo=r"C:\sudo.exe", mode=3)
+        dlg.kind_combo.setCurrentIndex(
+            dlg.kind_combo.findData(AgentKind.TERMINAL))
+        check("terminal dialog: a plain one has a note, no pty box, no lane",
+              dlg._ok_btn.isEnabled() and not dlg.provider_note.isHidden()
+              and dlg._form.isRowVisible(dlg.pty_check) is False
+              and dlg.model_combo.isHidden() and not dlg.wants_lane())
+        dlg.kind_combo.setCurrentIndex(
+            dlg.kind_combo.findData(AgentKind.TERMINAL_ADMIN))
+        made = dlg.result_spec(SCRATCH_CWD)
+        check("terminal dialog: with a route OK makes the admin card",
+              dlg._ok_btn.isEnabled() and made.kind == AgentKind.TERMINAL_ADMIN
+              and made.program == r"C:\sudo.exe" and made.pty)
+        dlg.close()
+    finally:
+        (terminals.is_elevated, terminals.shutil.which,
+         terminals.windows_sudo, terminals.sudo_mode) = real
+    for text in (terminals.TERMINAL_NOTE, terminals.ADMIN_NOTE,
+                 terminals.ADMIN_SETUP_HINT):
+        check("terminal: no em dash in its notes", "\u2014" not in text)

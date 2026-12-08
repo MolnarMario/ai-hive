@@ -45,11 +45,13 @@ from .. import limit_banner
 from ..limit_banner import LIMIT_PROVIDERS, SEVEN_DAY_WINDOWS
 from .. import scheduled_send
 from .. import session_hook
+from .. import terminals
 from .. import tooltips
 from .. import transcripts
 from .. import ui_theme
 from .. import usage_poll
-from ..process_worker import (AI_KINDS, PTY_ONLY_KINDS, AgentKind, build_spec,
+from ..process_worker import (AI_KINDS, PTY_ONLY_KINDS, TERMINAL_KINDS,
+                              AgentKind, build_spec,
                               enable_ctrl_c_for_children, setup_template,
                               spec_from_template)
 from ..pty_worker import HAS_CONPTY, agent_environment
@@ -366,6 +368,11 @@ KIND_GROUPS = [
         ("Gemini (agy)", AgentKind.GEMINI),
         ("Grok CLI", AgentKind.GROK),
         ("Muse Code (Meta)", AgentKind.MUSE),
+    ]),
+    # the user's own shell as a card (app/terminals.py), right under the AIs
+    ("Terminals", [
+        ("Terminal", AgentKind.TERMINAL),
+        ("Terminal (Admin)", AgentKind.TERMINAL_ADMIN),
     ]),
     ("Shells", [
         ("PowerShell", AgentKind.POWERSHELL),
@@ -2512,7 +2519,14 @@ class AddTerminalDialog(QDialog):
             w.setVisible(needs_program)
 
         # AI provider fields
-        self.provider_note.setVisible(is_ai)
+        self.provider_note.setVisible(is_ai or kind in TERMINAL_KINDS)
+        if kind == AgentKind.TERMINAL:
+            self.provider_note.setText(terminals.TERMINAL_NOTE)
+        elif kind == AgentKind.TERMINAL_ADMIN:
+            _, how = terminals.admin_route()
+            self.provider_note.setText(
+                terminals.ADMIN_NOTE + "\n"
+                + (f"✓ {how}" if how else f"⚠ {terminals.ADMIN_SETUP_HINT}"))
         self._cmd_label.setVisible(False)
         self.command_edit.setVisible(False)
         for w in (self._ai_widgets + self._mode_widgets + self._resume_widgets
@@ -3035,6 +3049,10 @@ class AddTerminalDialog(QDialog):
         ok = True
         if self._needs_program():
             ok = bool(self.program_edit.text().strip())
+        elif self._kind() == AgentKind.TERMINAL_ADMIN:
+            # with no way to elevate inside a console it would only open
+            # sudo's error, or a terminal that is not admin
+            ok = bool(terminals.admin_route()[1])
         elif self._is_ai() and not self.command_edit.isHidden():
             # undetected AI needs a runnable command; detected native (Claude) is fine
             prov = providers.get(AI_KINDS[self._kind()])
