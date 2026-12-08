@@ -147,14 +147,14 @@ class LinkProbe:
             self._queued = set(keep)
 
     def pending(self) -> bool:
-        """Is an answer still to come? A stat stuck past SLOW_S doesn't
-        count: its path is answered as dead when it returns."""
-        now = time.monotonic()
+        """Is an answer still to come? A stat stuck past SLOW_S counts too:
+        when it returns, its path is answered as dead, which un-underlines
+        a path that was a link, so the view has to keep polling for it."""
         with self._cv:
             if self._queue:
-                self._spawn(now)   # a stuck pool gets a fresh worker
+                self._spawn(time.monotonic())   # a stuck pool gets a fresh one
                 return True
-            return any(now - t <= SLOW_S for t in self._busy.values())
+            return bool(self._busy)
 
     def take_changed(self) -> bool:
         """True once after an answer changed what underlines."""

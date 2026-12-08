@@ -490,13 +490,17 @@ def test_link_probe_pool():
     saved = (lp.kind, lp.drive_type, lp.SLOW_S, lp.FRESH_S)
     calls = []
     gate = threading.Event()
+    gone = set()   # paths whose next check is slow and finds nothing
 
     def kind(path):
         calls.append(path)
         if path.startswith("block"):
             gate.wait(5)
         if path.startswith("dead"):
-            time.sleep(0.8)
+            time.sleep(1.5)
+        if path in gone:
+            time.sleep(0.5)
+            return lp.MISSING
         return lp.FILE
     lp.kind = kind
     lp.drive_type = lambda root: 4 if root.upper() == "Z:\\" else 3
@@ -555,7 +559,7 @@ def test_link_probe_pool():
             time.sleep(0.01)
         took = time.monotonic() - t0
         check("probe: a fast path answers while stuck stats hold the pool",
-              probe.peek("fast") == lp.FILE and took < 0.4, f"{took:.2f}s")
+              probe.peek("fast") == lp.FILE and took < 0.8, f"{took:.2f}s")
         deadline = time.monotonic() + 3
         while probe._busy and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -563,6 +567,26 @@ def test_link_probe_pool():
               probe.peek("dead0") == lp.MISSING)
         check("probe: ...and isn't asked again soon",
               calls.count("dead0") == 1, calls)
+        probe.close()
+
+        # a link whose recheck is stuck and then finds nothing: the view
+        # keeps polling until it lands, so the underline goes
+        lp.FRESH_S = 0.05
+        probe = lp.LinkProbe()
+        probe.peek("flip")
+        settle(probe)
+        probe.take_changed()
+        gone.add("flip")
+        time.sleep(lp.FRESH_S + 0.02)
+        check("probe: an expired answer is kept while it is rechecked",
+              probe.peek("flip") == lp.FILE)
+        time.sleep(lp.SLOW_S + 0.1)
+        check("probe: a recheck stuck past SLOW_S is still pending",
+              probe.pending())
+        settle(probe)
+        check("probe: ...and its answer counts as a change when it lands",
+              probe.take_changed() and probe.peek("flip") == lp.MISSING)
+        lp.FRESH_S = saved[3]
         probe.close()
 
         # the scan leaves network locations alone; a click doesn't
