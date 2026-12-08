@@ -231,6 +231,7 @@ from .. import grapheme_cells, ime_anchor, input_caret, soft_wrap, ui_theme
 from ..terminal_agent import (FOCUS_REPORTS, REFLOW_BEGIN, REFLOW_END,
                               REPAINT_DONE, _CLAUDE_READY_HINTS,
                               _NUM_OPTION_RE)
+from ..perf_sections import add as _perf_add
 from ..ui_theme import ANSI_16, Palette
 from ..word_starts import word_spans
 
@@ -837,7 +838,9 @@ _CELL_SHAPES = frozenset(_BLOCK_RECTS) | frozenset(_BLOCK_SHADES) \
 # The longest feed and paint since the stall probe last looked
 # (app/perf_audit.py reads and resets them every tick). feed and paintEvent
 # are the hottest code in the app, so each pays one perf_counter pair and a
-# compare here, and stores a reference only on a new longest.
+# compare here, and stores a reference only on a new longest. Their total
+# goes to the probe's named sections too (app/perf_sections.py), which costs
+# one global read while no probe is armed.
 _perf_feed_s = 0.0
 _perf_feed_len = 0
 _perf_feed_view = None
@@ -1172,6 +1175,7 @@ class TerminalView(QWidget):
         if self._emptying is not None:
             self._empty_timer.start()
         t0 = time.perf_counter() - t0
+        _perf_add("feed", t0)
         if t0 > _perf_feed_s:
             _perf_feed_s, _perf_feed_len, _perf_feed_view = t0, len(data), self
 
@@ -5442,5 +5446,6 @@ class TerminalView(QWidget):
                     Qt.InputMethodQuery.ImCursorRectangle)
             self._anchor_ime(rect)
         t0 = time.perf_counter() - t0
+        _perf_add("paint", t0)
         if t0 > _perf_paint_s:
             _perf_paint_s, _perf_paint_view = t0, self

@@ -26,9 +26,11 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog,
                                QPushButton, QVBoxLayout)
 
 from .. import account_fallback
+from ..perf_sections import perf_section
 
 
 class AccountSwitchDialog(QDialog):
+    @perf_section("dialog")
     def __init__(self, agent_name: str, provider: str, provider_name: str,
                  from_label: str, reset_text: str, current_model: str,
                  candidates: list, switch, switch_back_default: bool = False,

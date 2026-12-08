@@ -552,7 +552,8 @@ tests/
   smoke_test.py         test runner
   smoke/<area>.py       tests, one module per area
 docs/agents/            integrator checklist, terminal rendering, issue tracker
-tools/                  render capture and replay for terminal bugs
+tools/                  render capture and replay for terminal bugs,
+                        perf_summary.py for the PERF lines in session.log
 ```
 
 ## License

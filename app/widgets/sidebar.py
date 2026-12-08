@@ -64,6 +64,7 @@ from .header_icons import (AddWorkspaceButton, CloudSyncButton,
 from .ornaments import (AgentCountBadge, ElidingLabel, FadingLabel,
                         OrnamentDivider, WorkspaceSpinner,
                         close_on_anchor_press, working_pulse)
+from ..perf_sections import perf_section
 
 SIDEBAR_WIDTH = 230
 ROW_HEIGHT = 44
@@ -1599,6 +1600,7 @@ class Sidebar(QFrame):
             if owed:
                 self.rebuild()
 
+    @perf_section("sidebar")
     def rebuild(self) -> None:
         """Recreate every tree item + row widget from `self._nodes`. Cheap (a
         handful of rows) and the single path that reflects model changes."""
