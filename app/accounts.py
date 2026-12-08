@@ -192,6 +192,26 @@ def has_login(account: Account) -> bool:
     return bool(path) and os.path.isfile(path)
 
 
+def login_known(account: Account):
+    """`has_login`, or None when the files can't tell: a Codex whose
+    config.toml keeps its login in the OS keyring
+    (`cli_auth_credentials_store` "keyring" or "auto") writes no auth.json.
+    Files only, so a menu can ask; `cli_signed_in` asks the CLI itself."""
+    if has_login(account):
+        return True
+    if account.provider == "openai":
+        import tomllib
+        try:
+            with open(os.path.join(home_of(account), "config.toml"),
+                      "rb") as fh:
+                store = tomllib.load(fh).get("cli_auth_credentials_store")
+        except (OSError, ValueError):
+            store = None
+        if store in ("keyring", "auto"):
+            return None
+    return False
+
+
 # -------------------------------------------------------------- registry ---
 
 # path -> (mtime_ns, size, Registry): launches ask on every start

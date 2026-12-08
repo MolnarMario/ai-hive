@@ -686,6 +686,8 @@ class TopBar(QFrame):
     autoContinueToggled = Signal(bool)     # resume cut-off agents at the reset
     startupRecoveryToggled = Signal(bool)  # recover cut-off agents on startup
     usageRefreshRequested = Signal()       # user clicked the readout
+    # user right-clicked a readout: (its tracker key, global QPoint)
+    usageAccountMenuRequested = Signal(str, object)
     eventLogClicked = Signal()             # open the event log window
     fullscreenToggled = Signal()           # the Options switch twin of F11
     appUpdateClicked = Signal()            # check for / show an AI Hive update
@@ -1055,6 +1057,8 @@ class TopBar(QFrame):
         for key, pill in self._usage_pills.items():
             pill.setVisible(False)
             pill.refreshRequested.connect(self.usageRefreshRequested)
+            pill.accountMenuRequested.connect(
+                lambda pos, k=key: self.usageAccountMenuRequested.emit(k, pos))
             pill.closeRequested.connect(
                 lambda k=key: self.usageTrackerToggled.emit(k, False))
 
@@ -4226,6 +4230,11 @@ class MainWindow(QMainWindow):
         self._grok_usage = None       # last Grok reading with a number in it
         self._muse_usage = None       # last Muse reading with a number in it
         self._usage_pollers: dict[str, usage_poll.UsagePoller] = {}
+        # the pill menu's usage of each extra login (_open_pill_account_menu):
+        # (provider, account id) -> (monotonic time, text), and the ones
+        # being read now
+        self._pill_usage: dict = {}
+        self._pill_usage_reading: set = set()
         sources = usage_sources()
         covered = [k for src in sources for k in src.tracker_keys]
         if sorted(covered) != sorted(USAGE_TRACKER_KEYS):
@@ -4598,6 +4607,8 @@ class MainWindow(QMainWindow):
         self.planLimitCleared.connect(self._resume_blocked_agents)
         self.manager.agentLimitBlocked.connect(self._on_agent_limit_blocked)
         self.top_bar.usageRefreshRequested.connect(self._on_usage_refresh)
+        self.top_bar.usageAccountMenuRequested.connect(
+            self._open_pill_account_menu)
         self.sidebar.addRequested.connect(self._on_add_workspace_clicked)
         self.sidebar.syncRequested.connect(self.sync_all_workspaces)
         self.sidebar.workspaceSelected.connect(self._on_sidebar_workspace_selected)
@@ -9923,6 +9934,105 @@ class MainWindow(QMainWindow):
         dlg.finished.connect(lambda _r: self._apply_review_fallback())
         self._accounts_dialog = dlg
         dlg.show()
+
+    # ------------------------------------------ usage pill account menu ---
+
+    # how long the pill menu reuses an extra login's usage reading: the
+    # usage endpoints rate-limit (accounts.USAGE_ERRORS "http 429")
+    PILL_USAGE_TTL_S = 60
+
+    @staticmethod
+    def _pill_source(tracker_key: str):
+        """The usage source a pill's tracker key belongs to, or None."""
+        return next((s for s in usage_sources()
+                     if tracker_key in s.tracker_keys), None)
+
+    def _open_pill_account_menu(self, tracker_key: str, pos) -> None:
+        """Right-click on a usage pill: the login new agents of its provider
+        start on (widgets/pill_account_menu.py). The main login's usage is
+        the pill's own reading; the others' are read off the GUI thread and
+        reused for PILL_USAGE_TTL_S."""
+        from .pill_account_menu import PillAccountMenu
+        source = self._pill_source(tracker_key)
+        if source is None:
+            return
+        key = source.agent_providers[0]
+        registry = accounts.load()
+        rows = registry.accounts(key)
+        signed = {a.id: True if a.is_main else accounts.login_known(a)
+                  for a in rows}
+        poller = self._usage_pollers.get(source.name)
+        reading = poller.reading() if poller is not None else None
+        usages = {"": accounts.usage_text(reading) if reading is not None
+                  else ""}
+        now = time.monotonic()
+        stale = []
+        for acc in rows:
+            if acc.is_main:
+                continue
+            if signed[acc.id] is not True:
+                usages[acc.id] = ""     # nothing to read: no login file
+                continue
+            hit = self._pill_usage.get((key, acc.id))
+            if hit is not None:
+                usages[acc.id] = hit[1]
+            if ((hit is None or now - hit[0] > self.PILL_USAGE_TTL_S)
+                    and (key, acc.id) not in self._pill_usage_reading):
+                stale.append(acc)
+        menu = PillAccountMenu(
+            key, registry, usages, signed,
+            pick=lambda acc_id, k=key: self._pick_pill_account(k, acc_id),
+            manage=self.open_accounts, parent=self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._pill_menu = menu
+        if stale:
+            self._read_pill_usages(key, stale)
+        menu.popup(pos)
+
+    def _read_pill_usages(self, key: str, targets: list) -> None:
+        from .self_update_dialog import Job
+        self._pill_usage_reading.update((key, a.id) for a in targets)
+
+        def work():
+            return {a.id: accounts.usage_text(accounts.fetch_usage(a))
+                    for a in targets}
+        job = Job(work, self, name="ai-hive-pill-usage")
+        job.finished.connect(
+            lambda r, k=key, t=targets: self._on_pill_usages(k, t, r))
+        job.start()
+
+    def _on_pill_usages(self, key: str, targets: list, result) -> None:
+        for a in targets:
+            self._pill_usage_reading.discard((key, a.id))
+        if not isinstance(result, dict):
+            return                      # the read raised: nothing to show
+        now = time.monotonic()
+        menu = getattr(self, "_pill_menu", None)
+        for acc_id, text in result.items():
+            text = text or "usage unreadable"
+            self._pill_usage[(key, acc_id)] = (now, text)
+            if menu is not None and menu.key == key:
+                try:
+                    menu.set_usage(acc_id, text)
+                except RuntimeError:    # closed: WA_DeleteOnClose freed it
+                    menu = None
+
+    def _pick_pill_account(self, key: str, account_id: str) -> None:
+        """The pill menu's pick: where New Agent's Account picker starts.
+        A fresh registry, never the cached one, and an open Accounts and
+        integrations re-reads it, or its next save would write its old
+        default back."""
+        registry = accounts.Registry.load()
+        if not registry.set_active(key, account_id):
+            QMessageBox.warning(self, "Not changed",
+                                f"AI Hive could not write {registry.path}.")
+            return
+        dlg = getattr(self, "_accounts_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.reload_registry()
+            except RuntimeError:        # closed: WA_DeleteOnClose freed it
+                pass
 
     def _account_agents(self, provider: str) -> list:
         """(ws_id, agent, workspace name) for every agent of `provider`."""

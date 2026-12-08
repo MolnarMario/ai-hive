@@ -13,7 +13,9 @@ read off the GUI thread. The user can:
   asks the CLI itself first). Signing in over a login revokes it on the
   provider's side (Codex), and a running agent on it would fail its next
   refresh. A main login is signed in from its own CLI.
-* Use for new agents: where New Agent's Account picker starts.
+* Use for new agents: where New Agent's Account picker starts. A usage
+  pill's right-click sets the same thing (widgets/pill_account_menu.py),
+  and `reload_registry` picks that up while the dialog is open.
 * Move agents here: picked agents of that provider stop and start again on
   this account, resuming their own conversations
   (MainWindow._switch_agent_account). A working agent can't be picked.
@@ -534,6 +536,13 @@ class AccountsDialog(QDialog):
         if not rows or rows[0].row() >= len(sec.rows):
             return None
         return sec.rows[rows[0].row()]
+
+    def reload_registry(self) -> None:
+        """accounts.json changed outside the dialog (a usage pill's
+        right-click picked the default for new agents): read it again, or
+        the dialog's next save would write its old copy back."""
+        self.registry = accounts.Registry.load(self.registry.path)
+        self._fill_tables()
 
     def select(self, key: str, account_id: str) -> None:
         sec = self.sections[key]

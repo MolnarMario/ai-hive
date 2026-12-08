@@ -140,7 +140,9 @@ switching projects never pauses anything.
   and usage. Add a second Claude, Codex, Grok or Muse login (each lives in
   its own folder, so nothing is logged out), pick it in New Agent, or move
   running agents onto it when a limit runs low; each keeps its own
-  conversation. Gemini's agy keeps one Google login per Windows user.
+  conversation. Right-click a usage pill to pick which login new agents of
+  that AI start on, with each login's usage beside it; running agents stay
+  where they are. Gemini's agy keeps one Google login per Windows user.
 - **Switch accounts when one runs out.** When a Claude or Codex agent's
   login runs out of usage and another login of that AI still has room, AI
   Hive moves the agent there by itself and asks it to carry on, and the

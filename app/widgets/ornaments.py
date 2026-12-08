@@ -766,12 +766,17 @@ class UsagePillBadge(QWidget):
     readings and poll health in (`set_usage`, `note_poll_failed`,
     `set_stale_after`), and `is_stale` decides the grey from those; a click on
     the body emits `refreshRequested`, a click on the X emits `closeRequested`,
-    and `TopBar._sync_usage_pills` is the ONE place `setVisible` is called (see
-    the two-axis rule there).
+    a right-click emits `accountMenuRequested` (the login new agents use,
+    widgets/pill_account_menu.py) instead of falling through to the top bar's
+    own menu, and `TopBar._sync_usage_pills` is the ONE place `setVisible` is
+    called (see the two-axis rule there).
     """
 
     refreshRequested = Signal()
     closeRequested = Signal()
+    accountMenuRequested = Signal(object)   # global QPoint
+    # the last tooltip line, after the subclass's own "Click to refresh"
+    MENU_HINT = "Right-click for accounts"
 
     _RING = 15          # ring diameter
     _PAD = 8            # horizontal padding inside the pill
@@ -1129,6 +1134,8 @@ class UsagePillBadge(QWidget):
 
     def _set_text(self, text: str) -> None:
         tip = self._build_tooltip()
+        if tip:
+            tip = f"{tip}\n{self.MENU_HINT}"
         if text == self._text and self._sized_for == text:
             self.setToolTip(tip)   # age keeps moving even when the line doesn't
             return
@@ -1296,6 +1303,11 @@ class UsagePillBadge(QWidget):
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event):
+        # accepted, so the top bar's own right-click menu stays closed
+        self.accountMenuRequested.emit(event.globalPos())
+        event.accept()
 
     def _color(self) -> QColor:
         ink = ui_theme.usage_pill_ink(self._PROVIDER) if self._PROVIDER else None
