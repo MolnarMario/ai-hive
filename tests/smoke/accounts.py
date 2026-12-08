@@ -1911,3 +1911,156 @@ def test_review_retries_on_another_account():
         if saved[3] is not None:
             os.environ["CODEX_HOME"] = saved[3]
         _clear_registry()
+
+
+def test_usage_pill_account_menu():
+    """Right-click on a usage pill: a menu of the provider's logins that
+    sets where New Agent's Account picker starts, with each login's usage
+    filled in off the GUI thread. Running agents keep their own login, an
+    open Accounts and integrations re-reads the file, and Gemini has no
+    picker. The pill's own menu replaces the top bar's on a right-click."""
+    import time
+    from types import SimpleNamespace
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QContextMenuEvent
+    from PySide6.QtWidgets import QApplication
+    from app import accounts
+    from app.session_store import SessionStore
+    from app.process_worker import AgentKind, build_spec
+    from app.widgets.pill_account_menu import PillAccountMenu, row_text
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    _clear_registry()
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-pill-menu-"))
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
+    real_fetch = accounts.fetch_usage
+    try:
+        reg = accounts.Registry.load()
+        work = reg.add("openai", "Work & Co")
+        spare = reg.add("openai", "Spare")
+        Path(work.home, "auth.json").write_text("{}")   # signed in
+        reads = []
+
+        def fetch(acc):
+            reads.append(acc.id)
+            return SimpleNamespace(limits=[SimpleNamespace(
+                short="5h", percent=23.0)])
+        accounts.fetch_usage = fetch
+
+        # the pill hands its right-click on instead of the bar's menu
+        pill = win.top_bar.codex_badge
+        got = []
+        win.top_bar.usageAccountMenuRequested.connect(
+            lambda k, p: got.append(k))
+        ev = QContextMenuEvent(QContextMenuEvent.Reason.Mouse,
+                               QPoint(3, 3), QPoint(30, 30))
+        win.top_bar.usageAccountMenuRequested.disconnect(
+            win._open_pill_account_menu)
+        try:
+            pill.contextMenuEvent(ev)
+        finally:
+            win.top_bar.usageAccountMenuRequested.connect(
+                win._open_pill_account_menu)
+        check("pill menu: a right-click asks for its provider's menu",
+              got == ["codex_five_hour"] and ev.isAccepted(), got)
+        pill._set_text("x")
+        check("pill menu: the tooltip says where the menu is",
+              pill.toolTip().endswith(pill.MENU_HINT), pill.toolTip())
+
+        ws = win.manager.create_workspace("Pill", SCRATCH_CWD)
+        agent = win.manager.add_terminal(
+            ws.id, build_spec(AgentKind.OPENAI, "C", cwd=SCRATCH_CWD),
+            autostart=False)
+
+        win._open_pill_account_menu("codex_secondary", QPoint(0, 0))
+        menu = win._pill_menu
+        check("pill menu: both Codex pills open the Codex logins",
+              menu.key == "openai"
+              and list(menu.rows) == ["", work.id, spare.id], list(menu.rows))
+        check("pill menu: the default for new agents is ticked",
+              menu.rows[""].isChecked()
+              and not menu.rows[work.id].isChecked())
+        check("pill menu: a login with no login file says so",
+              menu.rows[spare.id].text().endswith("not signed in"),
+              menu.rows[spare.id].text())
+        deadline = time.monotonic() + 10
+        while (win._pill_usage_reading
+               and time.monotonic() < deadline):
+            app.processEvents()
+            time.sleep(0.01)
+        app.processEvents()
+        check("pill menu: a signed-in login's usage fills in, the main "
+              "login and an unsigned one are never read",
+              reads == [work.id]
+              and menu.rows[work.id].text() == "Work && Co\t5h 23%",
+              (reads, menu.rows[work.id].text()))
+        menu.close()
+        app.processEvents()
+
+        win._open_pill_account_menu("codex_five_hour", QPoint(0, 0))
+        menu = win._pill_menu
+        check("pill menu: a fresh reading is reused, not read again",
+              reads == [work.id]
+              and menu.rows[work.id].text().endswith("5h 23%"), reads)
+
+        reloads = []
+        win._accounts_dialog = SimpleNamespace(
+            reload_registry=lambda: reloads.append(1))
+        menu.rows[work.id].trigger()
+        check("pill menu: picking a login makes it the default for new "
+              "agents, and an open Accounts dialog re-reads the file",
+              accounts.load().active("openai") == work.id and reloads == [1])
+        check("pill menu: an agent that exists stays on its own login",
+              agent.spec.account == "" and not agent.is_running())
+        menu.close()
+        app.processEvents()
+
+        win._accounts_dialog = None
+        win._open_pill_account_menu("gemini_five_hour", QPoint(0, 0))
+        menu = win._pill_menu
+        texts = [a.text() for a in menu.actions()]
+        check("pill menu: Gemini has no picker, only the one-login note "
+              "and the way to Accounts and integrations",
+              not menu.rows and any("one login" in t for t in texts)
+              and texts[-1] == "Accounts and integrations...", texts)
+        menu.close()
+        app.processEvents()
+
+        check("pill menu: a label's '&' is shown, not made a shortcut",
+              row_text(work, "", True) == "Work && Co")
+    finally:
+        accounts.fetch_usage = real_fetch
+        _clear_registry()
+        win.close()
+
+
+def test_accounts_dialog_reloads_the_registry():
+    """A default picked outside Accounts and integrations (a usage pill's
+    right-click) must not be undone by the dialog's next save of its own
+    old copy."""
+    from PySide6.QtWidgets import QApplication
+    from app import accounts
+    from app.widgets.accounts_dialog import AccountsDialog
+
+    app = QApplication.instance() or QApplication([])
+    _clear_registry()
+    try:
+        reg = accounts.Registry.load()
+        work = reg.add("claude", "Work")
+        dlg = AccountsDialog(
+            lambda p: [], lambda *a: "", lambda acc: "", registry=reg,
+            status_reader=lambda acc: accounts.Status(acc.is_main),
+            usage_reader=lambda acc: None, detected=lambda k: True)
+        dlg._message = lambda *a, **k: None
+        outside = accounts.Registry.load()
+        outside.set_active("claude", work.id)
+        dlg.reload_registry()
+        dlg.registry.rename("claude", work.id, "Work 2")
+        check("dialog: a save after a reload keeps the outside default",
+              accounts.Registry.load().active("claude") == work.id)
+        dlg.close()
+        app.processEvents()
+    finally:
+        _clear_registry()
