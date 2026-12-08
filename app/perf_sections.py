@@ -11,7 +11,9 @@ section is a stretch of GUI-thread work with a name:
     def _on_polled(self, item): ...
 
 `add(name, seconds)` charges a stretch measured elsewhere (feed and paint
-time themselves, the gc callback times a collection). The probe takes the
+time themselves, the gc callback times a collection). A stretch that other
+charges may have run inside (a gc during a feed) passes what `charged()`
+grew by meanwhile as `inside`, and only the rest is its own. The probe takes the
 totals once per tick (`take`), so a stall line can say where the gap went:
 `top=save_write:140,gc:60`.
 
@@ -60,6 +62,7 @@ _starts: list = []
 _outer: list = []           # the parent's _inner when this one opened
 _inner = 0.0                # charged inside the innermost open section
 _since = 0.0                # the last take: nothing charges time before it
+_charged = 0.0              # every second charged so far, for add(inside=)
 _gc_t0 = 0.0
 _patched: dict = {}         # Popen attribute -> the original
 
@@ -85,7 +88,7 @@ class perf_section:
         return self
 
     def __exit__(self, *exc) -> bool:
-        global _inner
+        global _inner, _charged
         # an empty stack: arm ran inside this block, which pushed nothing
         if not _starts or not _gui or _ident() != _gui:
             return False
@@ -97,6 +100,7 @@ class perf_section:
         own = elapsed - _inner
         if own > 0:
             _acc[name] = _acc.get(name, 0.0) + own
+            _charged += own
         _inner = outer + elapsed
         return False
 
@@ -108,20 +112,30 @@ class perf_section:
         return timed
 
 
-def add(name: str, seconds: float) -> None:
+def charged() -> float:
+    """A running total of every charge on the GUI thread. Read it before a
+    stretch timed by hand and pass how much it grew to add(inside=)."""
+    return _charged
+
+
+def add(name: str, seconds: float, inside: float = 0.0) -> None:
     """Charge `seconds` measured by the caller to `name`, as a section that
-    just ended would."""
-    global _inner
+    just ended would, less `inside`: what other charges (a gc, a section)
+    already took of that stretch, so no time is counted twice."""
+    global _inner, _charged
     if _gui and _ident() == _gui:
-        _acc[name] = _acc.get(name, 0.0) + seconds
-        _inner += seconds
+        own = seconds - inside
+        if own > 0:
+            _acc[name] = _acc.get(name, 0.0) + own
+            _inner += own
+            _charged += own
 
 
 def take() -> dict:
     """{name: seconds} since the last take, with the open sections charged
     up to now, and start again. The probe calls this on every tick. Cheap
     when nothing ran: two truth tests and a clock read."""
-    global _acc, _inner, _since
+    global _acc, _inner, _since, _charged
     now = _clock()
     if _starts:
         child = _inner
@@ -131,6 +145,7 @@ def take() -> dict:
             own = elapsed - child
             if own > 0:
                 _acc[_names[i]] = _acc.get(_names[i], 0.0) + own
+                _charged += own
             child = _outer[i] + elapsed
             _outer[i] = 0.0
     _inner = 0.0

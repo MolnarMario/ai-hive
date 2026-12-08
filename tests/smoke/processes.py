@@ -2409,10 +2409,15 @@ def test_terminal_cards():
         for mode in (0, 1, 2):
             route(sudo=r"C:\sudo.exe", mode=mode)
             a = build_spec(AgentKind.TERMINAL_ADMIN, "A", cwd=SCRATCH_CWD)
-            check(f"terminal admin: sudo mode {mode} is no route, and it "
-                  "still never runs the bare shell",
+            # sudo's new-window mode would open an elevated shell outside
+            # the card, its input-disabled one a shell nobody can type in
+            check(f"terminal admin: sudo mode {mode} is no route: it runs "
+                  "neither sudo nor a usable shell, only says why",
                   terminals.admin_route() == ([], "")
-                  and a.program == r"C:\sudo.exe", (a.program, a.args))
+                  and a.program == "powershell.exe"
+                  and a.args[:3] == ["-NoLogo", "-NoProfile", "-Command"]
+                  and "cannot start" in a.args[3]
+                  and "gsudo" in a.args[3], (a.program, a.args))
 
         dlg = mw.AddTerminalDialog("Agent 1", cwd=SCRATCH_CWD)
         resume_list_loaded(dlg)
@@ -2435,9 +2440,31 @@ def test_terminal_cards():
               dlg._ok_btn.isEnabled() and made.kind == AgentKind.TERMINAL_ADMIN
               and made.program == r"C:\sudo.exe" and made.pty)
         dlg.close()
+        # restored running, an admin card stays stopped: starting it would
+        # ask for UAC on every launch, even from a hidden workspace
+        from app.workspace_manager import SESSION_VERSION, WorkspaceManager
+        route(gsudo=r"C:\tools\gsudo.exe")
+        saved = {"version": SESSION_VERSION, "active": "w1", "workspaces": [{
+            "id": "w1", "name": "T", "project_path": SCRATCH_CWD,
+            "terminals": [
+                {"kind": kind, "name": name, "role": "", "cwd": SCRATCH_CWD,
+                 "user_program": "", "user_args": [], "pty": True,
+                 "running": True}
+                for kind, name in (("terminal", "Plain"),
+                                   ("terminal_admin", "Admin"))]}]}
+        back = WorkspaceManager()
+        back.load_session_dict(saved)
+        got = {a.spec.name: a for a in back.workspaces[0].agents}
+        check("terminal admin: not started again on restore",
+              got["Plain"].autostart_on_restore
+              and not got["Admin"].autostart_on_restore,
+              {n: a.autostart_on_restore for n, a in got.items()})
+        check("terminal admin: ...and its card says how to start it",
+              "Press a key" in "".join(t for _s, t in got["Admin"].log),
+              list(got["Admin"].log)[-3:])
     finally:
         (terminals.is_elevated, terminals.shutil.which,
          terminals.windows_sudo, terminals.sudo_mode) = real
     for text in (terminals.TERMINAL_NOTE, terminals.ADMIN_NOTE,
-                 terminals.ADMIN_SETUP_HINT):
+                 terminals.ADMIN_SETUP_HINT, terminals.NO_ROUTE_MESSAGE):
         check("terminal: no em dash in its notes", "\u2014" not in text)

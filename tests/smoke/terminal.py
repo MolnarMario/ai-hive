@@ -594,9 +594,16 @@ def test_link_probe_pool():
     calls = []
     gate = threading.Event()
     gone = set()   # paths whose next check is slow and finds nothing
+    absent = set()   # paths that don't exist (yet)
+    looked = threading.Event()
 
     def kind(path):
         calls.append(path)
+        if path.startswith("lock"):
+            looked.set()
+            time.sleep(0.05)   # the test takes the probe's lock meanwhile
+        if path in absent:
+            return lp.MISSING
         if path.startswith("block"):
             gate.wait(5)
         if path.startswith("dead"):
@@ -708,6 +715,28 @@ def test_link_probe_pool():
               and "Z:\\notes\\c.md" in calls, calls)
         check("probe: a click still checks a UNC path",
               probe.wait("\\\\server\\share\\a.md") == lp.FILE)
+
+        # a file the scan found missing may appear before the click
+        absent.add("later.py")
+        probe.peek("later.py")
+        settle(probe)
+        check("probe: (a path not there yet is MISSING)",
+              probe.peek("later.py") == lp.MISSING)
+        absent.discard("later.py")
+        check("probe: a click checks a cached MISSING again",
+              probe.wait("later.py") == lp.FILE)
+
+        # a quick stat whose worker then waits on a busy GUI thread for
+        # the lock is not a dead location
+        lp.SLOW_S = 0.2
+        probe.peek("lock-local.py")
+        looked.wait(2)
+        with probe._cv:
+            time.sleep(lp.SLOW_S + 0.2)
+        settle(probe)
+        check("probe: waiting for the lock doesn't make a path dead",
+              probe.peek("lock-local.py") == lp.FILE)
+        lp.SLOW_S = saved[2]
 
         # a click gives up when the answer doesn't come in time
         t0 = time.monotonic()

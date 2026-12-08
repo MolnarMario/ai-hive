@@ -10055,6 +10055,11 @@ class MainWindow(QMainWindow):
         integrations re-reads it, or its next save would write its old
         default back."""
         registry = accounts.Registry.load()
+        if registry.find(key, account_id) is None:
+            # forgotten in Accounts and integrations while the menu was open
+            QMessageBox.warning(self, "Not changed",
+                                "That login was removed from AI Hive.")
+            return
         if not registry.set_active(key, account_id):
             QMessageBox.warning(self, "Not changed",
                                 f"AI Hive could not write {registry.path}.")

@@ -25,7 +25,7 @@ from . import session_hook
 from . import session_sync
 from . import terminal_agent
 from . import transcripts
-from .process_worker import AgentSpec
+from .process_worker import AgentKind, AgentSpec
 from .pty_worker import HAS_CONPTY
 from .terminal_agent import AgentStatus, AssignmentState, TerminalAgent
 from .perf_sections import perf_section
@@ -1975,6 +1975,15 @@ class WorkspaceManager(QObject):
                 # sit on the card for good: every agent restores IDLE
                 agent.assignment = AssignmentState.IDLE
                 agent.autostart_on_restore = bool(td.get("running", False))
+                if (agent.autostart_on_restore
+                        and spec.kind == AgentKind.TERMINAL_ADMIN):
+                    # a UAC prompt on every launch, even from a hidden
+                    # workspace: it waits for the user's key (terminals.py)
+                    agent.autostart_on_restore = False
+                    agent.notice("Terminal (Admin) stays stopped when AI "
+                                 "Hive starts, so Windows doesn't ask for "
+                                 "administrator rights unprompted. Press a "
+                                 "key here to start it.")
                 if hold == "folder":
                     # a line-mode card has no banner, and the autostart's
                     # start, inside the recheck interval, adds no line: the

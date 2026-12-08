@@ -1838,6 +1838,18 @@ def test_perf_sections():
         check("perf sections: a take starts again from nothing",
               ps.take() == {})
 
+        # a gc inside a feed: the feed times itself whole, the gc callback
+        # charged its part already, so feed gets only the rest
+        with perf_section("outer"):
+            c0 = ps.charged()
+            ps.add("gc", 0.080)
+            ps.add("feed", 0.120, ps.charged() - c0)
+            t[0] += 0.130
+        got = ps.take()
+        check("perf sections: a gc inside a feed is never counted twice",
+              {k: round(v, 6) for k, v in got.items()}
+              == {"gc": 0.08, "feed": 0.04, "outer": 0.01}, got)
+
         with perf_section("modal"):
             t[0] += 0.100
             first = ps.take()       # a tick inside a nested event loop

@@ -21,8 +21,15 @@ picked once per launch by `admin_route`:
    don't count. The mode is read from the registry, never by running sudo.
 
 With none of these the dialog says how to get one and keeps OK off. A card
-restored on a machine that lost its route still launches sudo.exe, whose
-own message says it is disabled: it never quietly runs unelevated.
+restored on a machine that lost its route never launches sudo.exe: in its
+"new window" mode that opens an elevated shell outside the card, and in
+"input disabled" one nobody can type into. It runs Windows PowerShell with
+just a message saying why it can't start and how to fix that, then exits,
+so it never quietly gives the user an unelevated prompt either.
+
+An admin card is not started again on restore: it would ask for UAC on
+every AI Hive launch, even from a workspace the user isn't looking at
+(`workspace_manager`). It comes back stopped, and a key in it starts it.
 
 Qt-free, like providers.py.
 """
@@ -119,13 +126,21 @@ def admin_route() -> tuple[list, str]:
     return [], ""
 
 
+NO_ROUTE_MESSAGE = ("Terminal (Admin) cannot start. It n"
+                    + ADMIN_SETUP_HINT[1:] + " Then restart this card.")
+
+
 def admin_invocation() -> tuple[str, list, bool]:
-    """(program, args, routed) for the admin card. Not routed, it still
-    names sudo, never the bare shell: a card the user made to be admin
-    must not quietly run without the rights."""
+    """(program, args, routed) for the admin card. Not routed, it is a
+    PowerShell that prints NO_ROUTE_MESSAGE and exits, never the bare shell
+    (a card the user made to be admin must not quietly run without the
+    rights) and never sudo.exe in a mode that isn't Inline."""
     shell = [shell_program()] + shell_args()
     prefix, how = admin_route()
     if how:
         argv = prefix + shell
         return argv[0], argv[1:], True
-    return windows_sudo() or "sudo.exe", shell, False
+    say = NO_ROUTE_MESSAGE.replace("'", "''")
+    return ("powershell.exe",
+            ["-NoLogo", "-NoProfile", "-Command", f"Write-Host '{say}'"],
+            False)

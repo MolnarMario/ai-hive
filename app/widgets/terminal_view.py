@@ -238,6 +238,7 @@ from ..terminal_agent import (FOCUS_REPORTS, REFLOW_BEGIN, REFLOW_END,
                               REPAINT_DONE, _CLAUDE_READY_HINTS,
                               _NUM_OPTION_RE)
 from ..perf_sections import add as _perf_add
+from ..perf_sections import charged as _perf_charged
 from ..ui_theme import ANSI_16, Palette
 from ..word_starts import word_spans
 
@@ -1136,6 +1137,7 @@ class TerminalView(QWidget):
     def feed(self, data: str) -> None:
         global _perf_feed_s, _perf_feed_len, _perf_feed_view
         t0 = time.perf_counter()
+        perf_c0 = _perf_charged()   # a gc inside is gc's, not ours
         # pyte mis-parses CSI sequences with a <, >, or = private-parameter
         # marker (e.g. modifyOtherKeys "ESC[>4;2m" / Kitty keyboard "ESC[>1u")
         # as ordinary SGR — "ESC[>4;2m" becomes SGR-4 = underline and turns it
@@ -1191,7 +1193,7 @@ class TerminalView(QWidget):
         if self._emptying is not None:
             self._empty_timer.start()
         t0 = time.perf_counter() - t0
-        _perf_add("feed", t0)
+        _perf_add("feed", t0, _perf_charged() - perf_c0)
         if t0 > _perf_feed_s:
             _perf_feed_s, _perf_feed_len, _perf_feed_view = t0, len(data), self
 
@@ -3691,9 +3693,13 @@ class TerminalView(QWidget):
         if group:
             text = self._group_text(group, hist, off)
             if text is not None:
+                t0 = time.monotonic()
                 link = self._classify_link(text)
                 if link:
                     return link
+                # a click waits CLICK_WAIT_S in all, not once per lookup
+                if time.monotonic() - t0 >= link_probe.CLICK_WAIT_S:
+                    return None
         if not rng:
             return None
         token = "".join(line[c].data for c in range(rng[0], rng[1] + 1))
@@ -5184,6 +5190,7 @@ class TerminalView(QWidget):
     def paintEvent(self, event) -> None:
         global _perf_paint_s, _perf_paint_view
         t0 = time.perf_counter()
+        perf_c0 = _perf_charged()   # a gc inside is gc's, not ours
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         painter.fillRect(self.rect(), QColor(Palette.BG_CONSOLE))
@@ -5495,6 +5502,6 @@ class TerminalView(QWidget):
                     Qt.InputMethodQuery.ImCursorRectangle)
             self._anchor_ime(rect)
         t0 = time.perf_counter() - t0
-        _perf_add("paint", t0)
+        _perf_add("paint", t0, _perf_charged() - perf_c0)
         if t0 > _perf_paint_s:
             _perf_paint_s, _perf_paint_view = t0, self

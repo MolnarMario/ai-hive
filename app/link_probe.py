@@ -27,8 +27,9 @@ reads answers from here and never waits for one:
   reports as remote or unmounted (GetDriveTypeW, asked on the worker).
 - wait(path) is for a click (Ctrl+click, the right-click menu). It may
   block the GUI thread, because the user asked, but for CLICK_WAIT_S at
-  most, and it does stat remote paths. None means no answer in time, and
-  the click does nothing.
+  most, and it does stat remote paths. It trusts a cached FILE or DIR but
+  checks a cached MISSING again, since the file may have appeared since.
+  None means no answer in time, and the click does nothing.
 
 Qt-free, so it can't touch a deleted widget: the view polls take_changed()
 from a timer of its own. close() lets every worker end as soon as its
@@ -116,7 +117,10 @@ class LinkProbe:
         with self._cv:
             hit = self._cache.get(path)
             if hit is not None and hit[2] and hit[1] > now:
-                return hit[0]
+                if hit[0] != MISSING:
+                    return hit[0]
+                # the file may have appeared since: a click checks again
+                del self._cache[path]
             if self._closed:
                 return None
             self._clicks.add(path)
@@ -225,10 +229,13 @@ class LinkProbe:
                 except Exception:
                     got, final, ttl = MISSING, False, FRESH_S
                 finally:
+                    # the stat's own time: a GUI stall or a sleep while
+                    # this thread waits for the lock is not a dead path
+                    done = time.monotonic()
                     cv.acquire()
                 now = time.monotonic()
                 del self._busy[path]
-                slow = now - start > SLOW_S
+                slow = done - start > SLOW_S
                 if slow and not click:
                     got, final, ttl = MISSING, False, DEAD_S
                 self._store(path, got, final, ttl, now)
