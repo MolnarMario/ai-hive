@@ -3,9 +3,11 @@
 Status: needs-triage
 
 Investigated 2026-12-05 to 2026-12-08 by Agent 7 in lane
-`hive/agent-7-f47f8a`. This file records what was found, what was changed,
-how sure each finding is, and what is still open. Nothing in it has been
-reviewed or shipped (see "State of the lane").
+`hive/agent-7-f47f8a`. This file records what was found, the fixes it
+suggests, how sure each finding is, and what is still open. **No code
+change shipped with it**: the two fixes below were prototyped in the lane,
+then reverted at the user's request, so only this file reached `main`.
+Their code is still in git history (see "Suggested fixes").
 
 ## Symptom
 
@@ -52,7 +54,8 @@ scrollback was **283 rows before, 0 after**. It stayed 0 until the next
 reflow (a later resize) rebuilt 282 rows. Every other reflow in the saved
 dumps erased 2015 to 2043 rows and rebuilt the scrollback.
 
-Fix (commit `02c35ce`, `TerminalView._keep_unreprinted`): REFLOW_BEGIN keeps
+Suggested fix (prototyped in commit `02c35ce`, then reverted;
+`TerminalView._keep_unreprinted`): REFLOW_BEGIN keeps
 the dropped rows until END. At END, if the reprint brought less than a
 screenful into the scrollback and does not contain the old scrollback's
 first rows, the old rows go back (minus the run a taller screen shows
@@ -92,7 +95,8 @@ A short conversation (no lag) always worked, which matches "only on the
 laptop". The Finding 1 dump is plausibly the same race (an earlier size's
 answer arriving after the tall size went out).
 
-Fix (commit `95dbbfb`, `TerminalAgent._size_answered` / `_note_answer`,
+Suggested fix (prototyped in commit `95dbbfb`, then reverted;
+`TerminalAgent._size_answered` / `_note_answer`,
 `REFLOW_ANSWER_MS = 4000`): every `_resize_child` marks the resize
 unanswered; the answer counts as drawn once a frame that homes the cursor
 has ended (`ESC[?25h` after the last home, tracked across reads, since an
@@ -162,21 +166,27 @@ Suspects: a pull-back (`REFLOW_END`'s `n = lines-1-bottom`,
 conhost's. Needs a stream captured right after it happens (AI Hive writes
 `screens/*.vt` on close).
 
-## State of the lane (`hive/agent-7-f47f8a`)
+## Suggested fixes (not shipped)
 
-| commit | what | tests |
+Both were written, tested and reviewed in the lane, then reverted before
+shipping: the user did not want unproven reflow changes in `main` yet. To
+pick one up, `git show <commit>` or `git cherry-pick <commit>` and run the
+tests it adds.
+
+| commit | what | tests it adds |
 |---|---|---|
 | `02c35ce` | Finding 1 safety net (`terminal_view.py`) | `test_reflow_without_a_reprint_keeps_the_scrollback` |
-| `95dbbfb` | Finding 2 fix (`terminal_agent.py`), doc note in `docs/agents/terminal-rendering.md` | `test_reflow_waits_for_the_resize_answer`; eight existing reflow fixtures now mark the resize answered (`agent._resize_answered = True`) |
+| `95dbbfb` | Finding 2 fix (`terminal_agent.py`), doc note in `docs/agents/terminal-rendering.md` | `test_reflow_waits_for_the_resize_answer`; eight existing reflow fixtures mark the resize answered (`agent._resize_answered = True`) |
 
-- Quick suite: 6217 passed, 0 failed (2026-12-05). Terminal module: 953.
-- **Not reviewed.** `aihive-review --base origin/main` fails: Codex
-  refuses `gpt-6.2-sol` ("not supported when using Codex with a ChatGPT
-  account"). No `Task done` line has been written; the lane is not
-  flagged for shipping. Pick a reviewer that runs on this laptop first.
-- Up to date with origin/main as of 2026-12-08 (main has no new commits).
+- With both applied (2026-12-05): quick suite 6217 passed, 0 failed;
+  terminal module 953.
+- Reviewed 2026-12-08 by Codex GPT-6-Luna (high), with both applied: "I
+  found no definite, actionable regressions in the diff."
+- Live verification was on the user's laptop only, claude 2.1.337/2.1.339.
+- `95dbbfb` is the one that addresses the sidebar case; `02c35ce` alone
+  does not (it never restores across a width change).
 
-Risks a reviewer should look at:
+Risks to check before applying them:
 
 - `_keep_unreprinted` decides "real reprint or not" from the old
   scrollback's first three non-blank rows. If Claude re-renders those rows
@@ -187,7 +197,6 @@ Risks a reviewer should look at:
 - Every `_resize_child` resets the answer flag, including
   `request_repaint`'s one-row wiggle and `_end_reflow`'s give-back, so a
   reflow owed after those also waits for their answers (intended).
-- Live verification was on this laptop only, claude 2.1.337/2.1.339.
 
 ## Reproducing (method; the scratch scripts are not kept)
 
