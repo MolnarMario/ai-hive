@@ -1940,7 +1940,11 @@ def test_usage_pill_account_menu():
         reg = accounts.Registry.load()
         work = reg.add("openai", "Work & Co")
         spare = reg.add("openai", "Spare")
+        vault = reg.add("openai", "Vault")
         Path(work.home, "auth.json").write_text("{}")   # signed in
+        # a Codex that keeps its login in the OS keyring writes no auth.json
+        Path(vault.home, "config.toml").write_text(
+            'cli_auth_credentials_store = "keyring"\n')
         reads = []
 
         def fetch(acc):
@@ -1978,13 +1982,17 @@ def test_usage_pill_account_menu():
         menu = win._pill_menu
         check("pill menu: both Codex pills open the Codex logins",
               menu.key == "openai"
-              and list(menu.rows) == ["", work.id, spare.id], list(menu.rows))
+              and list(menu.rows) == ["", work.id, spare.id, vault.id],
+              list(menu.rows))
         check("pill menu: the default for new agents is ticked",
               menu.rows[""].isChecked()
               and not menu.rows[work.id].isChecked())
         check("pill menu: a login with no login file says so",
               menu.rows[spare.id].text().endswith("not signed in"),
               menu.rows[spare.id].text())
+        check("pill menu: a keyring login is not called signed out",
+              menu.rows[vault.id].text() == "Vault",
+              menu.rows[vault.id].text())
         deadline = time.monotonic() + 10
         while (win._pill_usage_reading
                and time.monotonic() < deadline):

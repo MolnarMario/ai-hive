@@ -18,8 +18,10 @@ endpoint again), the others' read off the GUI thread by MainWindow
 open.
 
 A login with no login file still shows, marked "not signed in", and can be
-picked: Accounts and integrations allows it too, and Codex can keep a login
-in the OS keyring, where the file check can't see it.
+picked: Accounts and integrations allows it too. A Codex login kept in the
+OS keyring has no file to find (`accounts.login_known` None), so its row
+says nothing rather than "not signed in", and its usage isn't read (the
+reader reads the file too).
 
 Gemini (agy) keeps one login per Windows user, so its menu only says so.
 
@@ -46,18 +48,19 @@ def provider_name(key: str) -> str:
     return prov.display if prov is not None else key
 
 
-def row_text(account, usage: str, signed_in: bool) -> str:
+def row_text(account, usage: str, signed_in) -> str:
     """'Work    5h 23%, 7d 40%': the label, then what is known about it.
     The tab puts the note in the menu's right-hand column, and a '&' in a
     label is doubled so Qt shows it instead of making a shortcut of it."""
     label = account.label.replace("&", "&&")
-    note = (usage or "") if signed_in else NOT_SIGNED_IN
+    note = NOT_SIGNED_IN if signed_in is False else (usage or "")
     return f"{label}\t{note}" if note else label
 
 
 class PillAccountMenu(QMenu):
     """The menu for provider `key`. `usages` maps account id -> usage text
-    (missing = still reading); `signed_in` maps account id -> bool."""
+    (missing = still reading); `signed_in` maps account id -> True,
+    False, or None when the files can't tell (`accounts.login_known`)."""
 
     def __init__(self, key: str, registry, usages: dict, signed_in: dict,
                  pick, manage, parent=None):

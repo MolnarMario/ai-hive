@@ -9959,7 +9959,8 @@ class MainWindow(QMainWindow):
         key = source.agent_providers[0]
         registry = accounts.load()
         rows = registry.accounts(key)
-        signed = {a.id: a.is_main or accounts.has_login(a) for a in rows}
+        signed = {a.id: True if a.is_main else accounts.login_known(a)
+                  for a in rows}
         poller = self._usage_pollers.get(source.name)
         reading = poller.reading() if poller is not None else None
         usages = {"": accounts.usage_text(reading) if reading is not None
@@ -9967,7 +9968,10 @@ class MainWindow(QMainWindow):
         now = time.monotonic()
         stale = []
         for acc in rows:
-            if acc.is_main or not signed[acc.id]:
+            if acc.is_main:
+                continue
+            if signed[acc.id] is not True:
+                usages[acc.id] = ""     # nothing to read: no login file
                 continue
             hit = self._pill_usage.get((key, acc.id))
             if hit is not None:
