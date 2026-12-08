@@ -71,6 +71,10 @@ switching projects never pauses anything.
 - **Real terminals in a grid.** Each card runs Claude Code, Codex, Gemini,
   Grok, Muse, PowerShell, cmd, a Python script or any command you give it, in a
   real ConPTY console. Interactive TUIs, Ctrl+C, colors and mouse all work.
+- **Plain terminals.** New Agent's Terminal and Terminal (Admin) open your own
+  PowerShell, profile and all, as a card in the workspace, with none of the
+  AI agent rules. The admin one elevates through gsudo or Windows sudo set to
+  Inline (or directly when AI Hive itself runs as administrator).
 - **A status light per project.** The sidebar badge pulses amber while an
   agent works, stays green when they are idle, turns red on a crash and grey
   when nothing runs. The taskbar icon counts how many agents are working.

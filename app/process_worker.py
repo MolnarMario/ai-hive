@@ -30,7 +30,7 @@ from enum import Enum
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
 
-from . import providers
+from . import providers, terminals
 from . import account_fallback, reviewers
 from .lanes import clean_lane
 
@@ -67,6 +67,9 @@ class AgentKind(str, Enum):
     GROK = "grok"
     MUSE = "muse"
     CUSTOM = "custom"
+    # the user's own shell, plain or elevated (app/terminals.py)
+    TERMINAL = "terminal"
+    TERMINAL_ADMIN = "terminal_admin"
 
 
 # AI-agent kinds map 1:1 onto a provider key in app/providers.py.
@@ -76,7 +79,12 @@ AI_KINDS = {AgentKind.CLAUDE: "claude", AgentKind.OPENAI: "openai",
 
 # Kinds that only make sense inside a real pseudo-console (interactive TUIs).
 PTY_ONLY_KINDS = {AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI,
-                  AgentKind.GROK, AgentKind.MUSE}
+                  AgentKind.GROK, AgentKind.MUSE,
+                  AgentKind.TERMINAL, AgentKind.TERMINAL_ADMIN}
+
+# Plain terminal cards: interactive, but not AI agents, so nothing keyed on
+# AI_KINDS (lanes, reviewers, rules, resume) applies to them.
+TERMINAL_KINDS = (AgentKind.TERMINAL, AgentKind.TERMINAL_ADMIN)
 
 
 @dataclass
@@ -461,6 +469,19 @@ def build_spec(kind: AgentKind, name: str, role: str = "", cwd: str = "",
         spec.program = prog
         spec.args = prov_args
         spec.role = role or (prov.display if prov else spec.provider)
+        return spec
+    if kind in TERMINAL_KINDS:
+        # rebuilt on every load, so a restored card follows the machine
+        # (PowerShell 7 installed since, a sudo setting changed)
+        if kind == AgentKind.TERMINAL:
+            spec.program = terminals.shell_program()
+            spec.args = terminals.shell_args()
+        else:
+            spec.program, spec.args, _ = terminals.admin_invocation()
+        spec.encoding_out = "utf-8"
+        spec.role = role or (terminals.TERMINAL_ROLE
+                             if kind == AgentKind.TERMINAL
+                             else terminals.ADMIN_ROLE)
         return spec
     if kind in (AgentKind.POWERSHELL, AgentKind.PWSH):
         exe = "powershell.exe" if kind == AgentKind.POWERSHELL else (
