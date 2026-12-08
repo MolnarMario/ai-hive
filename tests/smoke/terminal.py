@@ -434,6 +434,25 @@ def test_terminal_link_wrapped_onto_next_row():
     check("wrapped link: hovering one row lights up both",
           tv._hover_link == ((0, 2, 39), (1, 2, 2 + len(url) - 38 - 1)),
           tv._hover_link)
+    tv.deleteLater()
+
+    # deep in a long tool result, further up than the scan reads: its
+    # rows keep their breaks, so a URL cut at the edge stays two rows
+    from app import soft_wrap
+    tv = TerminalView(rows=6, cols=40, claude_repaints=True)
+    tv.resize(480, 200)
+    tv.feed("  " + soft_wrap.RESULT_MARK + "  output\r\n")
+    tv.feed("     line\r\n" * (TerminalView._ABOVE_ROWS + 20))
+    tv.feed("     " + url[:35] + "\r\n     " + url[35:60] + "\r\n")
+    tv.grab()
+    check("wrapped link: rows deep in a tool result keep their breaks",
+          tv._link_at(3, 8) == ("url", url[:35]), tv._link_at(3, 8))
+    tv.deleteLater()
+
+    tv = TerminalView(rows=6, cols=40, claude_repaints=True)
+    tv.resize(480, 200)
+    tv.feed("\u25cf " + url[:38] + "\r\n  " + url[38:] + " ok\r\n")
+    tv.grab()
     # output rewrites the first row before the next paint
     tv.feed("\x1b[1;1H\u25cf https://other.example/x\x1b[K")
     check("wrapped link: a stale wrapped span never opens the old URL",

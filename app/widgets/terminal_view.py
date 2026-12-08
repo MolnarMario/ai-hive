@@ -3780,11 +3780,20 @@ class TerminalView(QWidget):
         rows = [[lines[r][c].data for c in range(cols)] for r in range(n)]
         seps = [None] * max(0, n - 1)
         if n > 1 and self._unwraps():
-            seps = soft_wrap.joins(
-                rows, cols,
-                itertools.islice(self._rows_above(0, hist, off),
-                                 self._ABOVE_ROWS),
-                codex=self._codex_wraps)
+            def above():
+                # The scan runs on every paint that changed the rows, so
+                # it reads only so far up. A walk cut off there answers
+                # as a tool result's first row would: still in a result,
+                # every break stays, as before the scan joined rows.
+                walk = self._rows_above(0, hist, off)
+                yield from itertools.islice(walk, self._ABOVE_ROWS)
+                if next(walk, None) is not None:
+                    mark = ("└" if self._codex_wraps
+                            else soft_wrap.RESULT_MARK)
+                    yield [" ", " ", mark] + [" "] * max(0, cols - 3)
+
+            seps = soft_wrap.joins(rows, cols, above(),
+                                   codex=self._codex_wraps)
             keep = {}
 
             def kept(r):
