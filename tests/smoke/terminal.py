@@ -8,6 +8,25 @@ from pathlib import Path
 from .harness import SCRATCH_CWD, SHOTS, check, skip
 
 
+def _settle_links(tv, timeout=5.0):
+    """Paint until the link probe has answered every path the scan asked
+    about, polling it the way the view's timer does (app/link_probe.py):
+    a path underlines only once a worker thread has answered it."""
+    probe = tv._link_probe
+    deadline = time.monotonic() + timeout
+    tv.grab()
+    while time.monotonic() < deadline:
+        # pending first: an answer landing after it is seen next round
+        busy = probe.pending()
+        changed = probe.take_changed()
+        if changed:
+            tv._link_sig = None   # what the view's tick does
+        tv.grab()
+        if not busy and not changed:
+            return
+        time.sleep(0.005)
+
+
 def test_terminal_relative_link():
     """Ctrl+click a path in a conversation opens it: absolute paths work, and a
     RELATIVE path resolves against the agent cwd set via set_base_dir (the
@@ -306,7 +325,7 @@ def test_terminal_link_path_with_spaces():
     tv.feed(line0 + "\r\n")
     tv.feed("also docs/My Notes.md here\r\n")
     tv.feed(f"no {os.path.join(base, 'My Docs', 'Nope file.md')} here\r\n")
-    tv.grab()
+    _settle_links(tv)
 
     start = line0.index(absf)
     want = ("file", os.path.abspath(absf))
@@ -335,7 +354,7 @@ def test_terminal_link_path_with_spaces():
     open(notes, "w").close()
     tv.feed(f"\x1b[2J\x1b[Hsee {notes} now\r\n")
     tv.feed("go https://example.com/x\xa0next\r\n")
-    tv.grab()
+    _settle_links(tv)
     check("spaced path: a folder runs on into the longer file name",
           tv._link_at(0, len("see ") + len(notes) - 2)
           == ("file", os.path.abspath(notes)))
@@ -352,24 +371,228 @@ def test_terminal_link_path_with_spaces():
     # row has nothing to run on into, so the scan probes no folders for it
     open(os.path.join(base, "docs", "plain.md"), "w").close()
     tv.feed("\x1b[2J\x1b[Hdocs/plain.md\r\ndocs/\r\n")
+    _settle_links(tv)
     calls = []
-    real_isdir = os.path.isdir
+    real_peek = tv._link_probe.peek
 
-    def counting_isdir(p):
+    def counting_peek(p):
         calls.append(p)
-        return real_isdir(p)
-    os.path.isdir = counting_isdir
+        return real_peek(p)
+    tv._link_probe.peek = counting_peek
     try:
         links = [tv._row_links(tv.screen.buffer[r]) for r in (0, 1)]
     finally:
-        os.path.isdir = real_isdir
+        tv._link_probe.peek = real_peek
     check("spaced path: a path ending its row is still a link",
           all(len(l) == 1 for l in links), links)
+    # each token asks about itself only, never about its folder
+    asked = [os.path.abspath(os.path.join(base, "docs", "plain.md")),
+             os.path.abspath(os.path.join(base, "docs"))]
     check("spaced path: a path ending its row probes no folders",
-          calls == [], calls)
+          calls == asked, calls)
     import shutil
     shutil.rmtree(base, ignore_errors=True)
     tv.deleteLater()
+
+
+def test_terminal_link_scan_never_blocks_paint():
+    """The link scan runs inside paintEvent, and a stat on a sleeping
+    network drive once hung the window for 22 s (_classify_link on the GUI
+    thread). Paint must not touch the filesystem: with every stat of the
+    test folder taking 5 s on the GUI thread, paint still returns well
+    under a PERF stall, and the links underline once the workers answer
+    (app/link_probe.py). A click still opens one, waiting on the workers."""
+    import os
+    import tempfile
+    import threading
+    from PySide6.QtWidgets import QApplication
+    from app import perf_audit
+    from app.widgets.terminal_view import TerminalView
+    QApplication.instance() or QApplication([])
+
+    base = tempfile.mkdtemp(prefix="aihive_slow_")
+    os.makedirs(os.path.join(base, "app"), exist_ok=True)
+    os.makedirs(os.path.join(base, "My Docs"), exist_ok=True)
+    rel = os.path.join(base, "app", "x.py")
+    open(rel, "w").close()
+    spaced = os.path.join(base, "My Docs", "Big Plan.md")
+    open(spaced, "w").close()
+
+    tv = TerminalView(rows=6, cols=150)
+    tv.resize(1300, 220)
+    tv.set_base_dir(base)
+    tv.grab()   # fonts and first-paint setup, outside the timing
+
+    main = threading.main_thread()
+    on_gui = []
+    real = (os.stat, os.path.exists, os.path.isdir)
+
+    def slow(fn):
+        def stub(path, *a, **k):
+            if base in os.fspath(path):
+                if threading.current_thread() is main:
+                    on_gui.append(path)
+                    time.sleep(5)
+                else:
+                    time.sleep(0.05)   # a slowish disk, on a worker
+            return fn(path, *a, **k)
+        return stub
+    os.stat, os.path.exists, os.path.isdir = (slow(f) for f in real)
+    try:
+        tv.feed(f"Edited app/x.py and {spaced} now\r\n")
+        t0 = time.perf_counter()
+        tv.grab()
+        paint_ms = (time.perf_counter() - t0) * 1000
+        first = list(tv._link_spans)
+        check("link probe: paint with a 5 s stat stays under a PERF stall",
+              paint_ms < perf_audit.STALL_MS, f"{paint_ms:.0f} ms")
+        check("link probe: paint stats nothing on the GUI thread",
+              on_gui == [], on_gui)
+        check("link probe: an unanswered path isn't underlined yet",
+              first == [], first)
+        _settle_links(tv)
+        check("link probe: paint still stats nothing once answers land",
+              on_gui == [], on_gui)
+        hist, off = tv._view_state()
+        tokens = ["".join(tv._visible_line(r, hist, off)[i].data
+                          for i in range(c0, c1 + 1))
+                  for (r, c0, c1) in tv._link_spans]
+        check("link probe: both links underline after the workers answer",
+              tokens == ["app/x.py", spaced], tokens)
+        check("link probe: a click on the spaced path opens the file",
+              tv._link_at(0, len("Edited app/x.py and ") + len(spaced) - 4)
+              == ("file", os.path.abspath(spaced)))
+    finally:
+        os.stat, os.path.exists, os.path.isdir = real
+    probe = tv._link_probe
+    tv.deleteLater()
+    from PySide6.QtCore import QCoreApplication, QEvent
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+    check("link probe: a deleted view closes its probe", probe._closed)
+    deadline = time.monotonic() + 2
+    while probe._threads and time.monotonic() < deadline:
+        time.sleep(0.01)
+    check("link probe: its worker threads end", probe._threads == 0,
+          probe._threads)
+    import shutil
+    shutil.rmtree(base, ignore_errors=True)
+
+
+def test_link_probe_pool():
+    """LinkProbe on its own: a path is checked once however often it is
+    asked; a new screen drops what the last one queued; stats stuck on a
+    dead location don't hold up the rest and are remembered as not a link;
+    UNC paths and remote drives are never touched by the scan but a click
+    still checks them; a click gives up after its timeout."""
+    import threading
+    from app import link_probe as lp
+
+    saved = (lp.kind, lp.drive_type, lp.SLOW_S, lp.FRESH_S)
+    calls = []
+    gate = threading.Event()
+
+    def kind(path):
+        calls.append(path)
+        if path.startswith("block"):
+            gate.wait(5)
+        if path.startswith("dead"):
+            time.sleep(0.8)
+        return lp.FILE
+    lp.kind = kind
+    lp.drive_type = lambda root: 4 if root.upper() == "Z:\\" else 3
+
+    def settle(probe, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while probe.pending() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    try:
+        # asked twice, checked once
+        probe = lp.LinkProbe()
+        check("probe: an unknown path is None at first",
+              probe.peek("one") is None)
+        probe.peek("one")
+        settle(probe)
+        check("probe: the answer arrives and counts as a change",
+              probe.peek("one") == lp.FILE and probe.take_changed())
+        check("probe: a path asked twice is checked once",
+              calls.count("one") == 1, calls)
+        check("probe: a fresh answer is not checked again",
+              probe.peek("one") == lp.FILE and calls.count("one") == 1)
+
+        probe.close()
+        # a new screen drops what the old one queued and nobody started
+        calls.clear()
+        lp.SLOW_S = 10   # no blocked stat counts as stuck here
+        probe = lp.LinkProbe()
+        for i in range(lp.BASE_THREADS):
+            probe.peek(f"block{i}")
+        deadline = time.monotonic() + 2
+        while len(probe._busy) < lp.BASE_THREADS \
+                and time.monotonic() < deadline:
+            time.sleep(0.01)
+        probe.peek("stale-a")
+        probe.peek("stale-b")
+        probe.begin_scan()
+        probe.peek("newest")
+        gate.set()
+        settle(probe)
+        check("probe: a new screen drops the old screen's queued paths",
+              "stale-a" not in calls and "stale-b" not in calls
+              and "newest" in calls, calls)
+        probe.close()
+
+        # stuck stats don't block the rest, and are dead for a minute
+        calls.clear()
+        lp.SLOW_S = 0.2
+        probe = lp.LinkProbe()
+        for i in range(lp.BASE_THREADS):
+            probe.peek(f"dead{i}")
+        time.sleep(lp.SLOW_S + 0.1)
+        t0 = time.monotonic()
+        probe.peek("fast")
+        while probe.peek("fast") is None and time.monotonic() - t0 < 2:
+            time.sleep(0.01)
+        took = time.monotonic() - t0
+        check("probe: a fast path answers while stuck stats hold the pool",
+              probe.peek("fast") == lp.FILE and took < 0.4, f"{took:.2f}s")
+        deadline = time.monotonic() + 3
+        while probe._busy and time.monotonic() < deadline:
+            time.sleep(0.01)
+        check("probe: a stat slower than SLOW_S is not a link",
+              probe.peek("dead0") == lp.MISSING)
+        check("probe: ...and isn't asked again soon",
+              calls.count("dead0") == 1, calls)
+        probe.close()
+
+        # the scan leaves network locations alone; a click doesn't
+        calls.clear()
+        probe = lp.LinkProbe()
+        for path in ("\\\\server\\share\\a.md", "//server/share/b.md",
+                     "Z:\\notes\\c.md", "C:\\local\\d.md"):
+            probe.peek(path)
+        settle(probe)
+        check("probe: the scan stats no UNC path or remote drive",
+              calls == ["C:\\local\\d.md"], calls)
+        check("probe: a skipped path isn't underlined",
+              probe.peek("Z:\\notes\\c.md") == lp.MISSING)
+        check("probe: a click still checks a remote drive",
+              probe.wait("Z:\\notes\\c.md") == lp.FILE
+              and "Z:\\notes\\c.md" in calls, calls)
+        check("probe: a click still checks a UNC path",
+              probe.wait("\\\\server\\share\\a.md") == lp.FILE)
+
+        # a click gives up when the answer doesn't come in time
+        t0 = time.monotonic()
+        got = probe.wait("dead-click", timeout=0.3)
+        took = time.monotonic() - t0
+        check("probe: a click gives up after its timeout",
+              got is None and took < 0.6, (got, f"{took:.2f}s"))
+        probe.close()
+        settle(probe)
+    finally:
+        gate.set()
+        lp.kind, lp.drive_type, lp.SLOW_S, lp.FRESH_S = saved
 
 
 def test_terminal_link_underline():
@@ -391,7 +614,7 @@ def test_terminal_link_underline():
     tv.resize(820, 220)
     tv.set_base_dir(base)
     tv.feed("See https://example.com and app/widgets/sidebar.py here\r\n")
-    tv.grab()   # force a paint -> content-guarded rescan
+    _settle_links(tv)   # paint -> content-guarded rescan, then the answers
 
     hist, off = tv._view_state()
     tokens = ["".join(tv._visible_line(r, hist, off)[i].data

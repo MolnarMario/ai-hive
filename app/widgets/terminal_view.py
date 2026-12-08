@@ -136,9 +136,14 @@ explorer /select, i.e. the folder opens with the file highlighted.
 EVERY such link on the visible screen is underlined (a soft accent line) so
 URLs/paths stand out in the body text without hovering; hovering one
 emphasizes it (solid line) and switches to a hand cursor so it reads as the one you'd open. The full-screen scan
-(_rescan_links) can stat the filesystem, so it runs only when the visible
-content changes (guarded by a per-row-text signature in paintEvent), never per
-repaint; hover then reads the cached spans (_span_at) with no filesystem work.
+(_rescan_links) runs only when the visible content changes (guarded by a
+per-row-text signature in paintEvent), never per repaint, and it never touches
+the filesystem itself: whether a path names a file or a folder comes from
+app/link_probe.py, whose worker threads answer it, so a stat on a sleeping
+network drive can't freeze paint (it once hung the window for 22 s). A path
+underlines once its answer arrives; the answer triggers one rescan. A click
+asks the same workers and waits at most a couple of seconds. Hover reads the
+cached spans (_span_at) with no filesystem work at all.
 A selection can also be built from the KEYBOARD, like a desktop text area:
 Shift+Arrow/Home/End grows a local copy selection (Ctrl adds word granularity),
 sending NOTHING to the child -- it's a visual overlay that feeds copy/cut, so it
@@ -224,7 +229,8 @@ from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication,
                            QWheelEvent)
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
-from .. import grapheme_cells, ime_anchor, input_caret, soft_wrap, ui_theme
+from .. import (grapheme_cells, ime_anchor, input_caret, link_probe,
+               soft_wrap, ui_theme)
 from ..terminal_agent import (FOCUS_REPORTS, REFLOW_BEGIN, REFLOW_END,
                               REPAINT_DONE, _CLAUDE_READY_HINTS,
                               _NUM_OPTION_RE)
@@ -408,6 +414,8 @@ VIEW_NOTIFY_MS = 50   # coalescing window for viewChanged
 DRAG_SCROLL_MS = 50
 DRAG_SCROLL_MAX_LINES = 10
 DRAG_SCROLL_RAMP_PX = 60
+# how often a view polls its link probe for answers while any are out
+LINK_POLL_MS = 50
 # how far above the caret to look for the submitted input when the caret
 # itself is parked on a blank row (see TerminalView._submitted_input)
 _INPUT_SCAN_ROWS = 6
@@ -971,6 +979,10 @@ class TerminalView(QWidget):
         # because classifying a token can stat the filesystem.
         self._link_spans: list[tuple[int, int, int]] = []  # (row, c0, c1)
         self._link_sig = None
+        # the scan's filesystem answers, from worker threads (link_probe);
+        # the timer polls for them while any are outstanding
+        self._link_probe = link_probe.LinkProbe()
+        self.destroyed.connect(self._link_probe.close)
         # Bionic reading (_word_start_rows): each visible row's bold mask
         # keyed by its cells, the input rows keyed by what they read, and
         # the bold pass's laid-out text for the font it was laid out in
@@ -1024,6 +1036,10 @@ class TerminalView(QWidget):
         self._drag_timer = QTimer(self)
         self._drag_timer.setInterval(DRAG_SCROLL_MS)
         self._drag_timer.timeout.connect(self._drag_scroll_tick)
+
+        self._link_timer = QTimer(self)
+        self._link_timer.setInterval(LINK_POLL_MS)
+        self._link_timer.timeout.connect(self._link_probe_tick)
 
         # debounce that coalesces a typing burst into ONE undo snapshot (see
         # _snapshot_input / _kick_snapshot)
@@ -3695,7 +3711,9 @@ class TerminalView(QWidget):
 
     def _rescan_links(self, lines) -> None:
         """Recompute every clickable span on the visible screen. Called only
-        when the content signature changed (see paintEvent), never per repaint."""
+        when the content signature changed (see paintEvent), never per repaint.
+        Paths whose answer is still out don't underline yet."""
+        self._link_probe.begin_scan()   # the last screen's requests are moot
         spans: list[tuple[int, int, int]] = []
         for row in range(min(self.screen.lines, len(lines))):
             spans.extend((row, c0, c1)
@@ -3713,9 +3731,8 @@ class TerminalView(QWidget):
         start of a path with spaces in it (Windows' own folders and users' file
         names have them), so it is extended word by word and the LONGEST run
         that names a file or folder wins. The folder check keeps a plain
-        'and/or' from costing extra stats."""
-        import os
-
+        'and/or' from costing extra stats. Every filesystem answer is the
+        probe's cached one (_fs_kind): this runs inside paintEvent."""
         cols = self.screen.columns
         words: list[tuple[int, int]] = []
         col = 0
@@ -3739,16 +3756,18 @@ class TerminalView(QWidget):
             if not self._maybe_link(token):
                 i += 1
                 continue
-            link = self._classify_link(token)
+            link = self._classify_link(token, wait=False)
             last = i
             # the last word on a row has nothing to run on into: no stats
             if (i + 1 < len(words)
                     and (not link
-                         or (link[0] == "file" and os.path.isdir(link[1])))
+                         or (link[0] == "file"
+                             and self._fs_kind(link[1]) == link_probe.DIR))
                     and self._path_may_continue(token)):
                 stop = min(len(words), i + 1 + self._SPACED_PATH_WORDS)
                 for j in range(i + 1, stop):
-                    got = self._classify_link(text(c0, words[j][1]))
+                    got = self._classify_link(text(c0, words[j][1]),
+                                              wait=False)
                     if got and got[0] == "file":
                         link, last = got, j
                 c1 = words[last][1]
@@ -3770,7 +3789,8 @@ class TerminalView(QWidget):
 
     def _path_may_continue(self, token: str) -> bool:
         """Could this path-ish token be the first word of a path with spaces?
-        Only when it has a separator and the folder it names exists."""
+        Only when it has a separator and the folder it names exists, as far
+        as the probe knows yet (the scan's caller, no waiting)."""
         import os
 
         t = token.strip().lstrip("'\"()[]{}<>,;`")
@@ -3786,17 +3806,23 @@ class TerminalView(QWidget):
                 return False
             parent = os.path.join(self._base_dir, parent)
         try:
-            return os.path.isdir(parent)
+            parent = os.path.abspath(parent)   # the probe's cache key
         except (OSError, ValueError):
             return False
+        return self._fs_kind(parent) == link_probe.DIR
 
-    def _classify_link(self, token: str):
+    def _classify_link(self, token: str, wait: bool = True):
         """Classify a token as an openable URL or an existing local file.
         Trims wrapping quotes/brackets and a trailing :line[:col] ref (Claude
         prints file:line). Absolute paths are checked directly; a RELATIVE path
         is resolved against `self._base_dir` (the agent's cwd) when one is set --
         that is the common case, since Claude prints repo-relative paths like
-        'app/widgets/sidebar.py'. Returns ('url'|'file', value) or None."""
+        'app/widgets/sidebar.py'. Returns ('url'|'file', value) or None.
+
+        Whether a path exists comes from the link probe's workers. A click
+        (the default) waits for the answer, CLICK_WAIT_S at most; the scan
+        passes wait=False and takes what is cached, so a path not answered
+        yet is not a link this time."""
         import os
 
         t = token.strip().lstrip("'\"()[]{}<>,;")
@@ -3812,17 +3838,40 @@ class TerminalView(QWidget):
             return ("url", "http://" + t)
         path = re.sub(r":\d+(:\d+)?$", "", t)  # drop a file:line[:col] suffix
         path = os.path.expanduser(path)
-        try:
-            if os.path.isabs(path):
-                if os.path.exists(path):
-                    return ("file", os.path.abspath(path))
-            elif self._base_dir:              # resolve relative to the agent cwd
-                cand = os.path.join(self._base_dir, path)
-                if os.path.exists(cand):
-                    return ("file", os.path.abspath(cand))
-        except OSError:
+        if os.path.isabs(path):
+            cand = path
+        elif self._base_dir:              # resolve relative to the agent cwd
+            cand = os.path.join(self._base_dir, path)
+        else:
             return None
+        try:
+            cand = os.path.abspath(cand)
+        except (OSError, ValueError):
+            return None
+        if self._fs_kind(cand, wait) in (link_probe.FILE, link_probe.DIR):
+            return ("file", cand)
         return None
+
+    def _fs_kind(self, path: str, wait: bool = False):
+        """link_probe's MISSING/FILE/DIR for an absolute path, or None while
+        unknown. Without `wait` it never blocks (paint's scan calls it) and
+        an unknown path starts the poll that picks up the worker's answer."""
+        if wait:
+            return self._link_probe.wait(path)
+        got = self._link_probe.peek(path)
+        if not self._link_timer.isActive():
+            self._link_timer.start()
+        return got
+
+    def _link_probe_tick(self) -> None:
+        """Poll the link probe: an answer that changed what underlines
+        rescans the screen once; the poll ends when nothing is pending."""
+        busy = self._link_probe.pending()
+        if self._link_probe.take_changed():
+            self._link_sig = None
+            self.update()
+        if not busy:
+            self._link_timer.stop()
 
     def set_base_dir(self, path: str) -> None:
         """Set the directory relative paths in the output resolve against (the
