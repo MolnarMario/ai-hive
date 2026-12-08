@@ -1548,6 +1548,7 @@ def test_perf_stall_probe():
         failing._timer.stop()
         now[0] += 1.0
         failing._tick()
+        failing.stop()
         check("perf: a failed write is swallowed", True)
     finally:
         perf_audit.StallProbe._reset_max()   # drop the closed view
@@ -1794,6 +1795,326 @@ def test_perf_hang_stack():
             except RuntimeError:        # its window took it along
                 pass
         faulthandler.cancel_dump_traceback_later()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+def test_perf_sections():
+    """PERF stall top= (app/perf_sections.py): 110 of 129 stalls on the
+    user's machine named neither feed nor paint. A named section charges its
+    own time (exclusive of the sections inside it) to the tick it ran in,
+    and the stall line names the two biggest over TOP_MS."""
+    import gc
+    import threading
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from app import perf_audit
+    from app import perf_sections as ps
+    from app.perf_sections import perf_section
+
+    QApplication.instance() or QApplication([])
+    real_clock = ps._clock
+    real_init = subprocess.Popen.__init__
+    t = [1000.0]
+    try:
+        # exclusive time on a hand-driven clock
+        ps._clock = lambda: t[0]
+        with perf_section("off"):
+            t[0] += 1.0
+        check("perf sections: nothing counts while disarmed",
+              ps.take() == {} and not ps.armed())
+        ps.arm()
+        with perf_section("outer"):
+            t[0] += 0.010
+            with perf_section("inner"):
+                t[0] += 0.030
+            ps.add("feed", 0.004)
+            t[0] += 0.005
+        got = ps.take()
+        check("perf sections: nested time goes to the inner section only",
+              {k: round(v, 6) for k, v in got.items()}
+              == {"outer": 0.011, "inner": 0.03, "feed": 0.004}, got)
+        check("perf sections: a take starts again from nothing",
+              ps.take() == {})
+
+        # a gc inside a feed: the feed times itself whole, the gc callback
+        # charged its part already, so feed gets only the rest
+        with perf_section("outer"):
+            c0 = ps.charged()
+            ps.add("gc", 0.080)
+            ps.add("feed", 0.120, ps.charged() - c0)
+            t[0] += 0.130
+        got = ps.take()
+        check("perf sections: a gc inside a feed is never counted twice",
+              {k: round(v, 6) for k, v in got.items()}
+              == {"gc": 0.08, "feed": 0.04, "outer": 0.01}, got)
+
+        with perf_section("modal"):
+            t[0] += 0.100
+            first = ps.take()       # a tick inside a nested event loop
+            t[0] += 0.040
+            with perf_section("inside"):
+                t[0] += 0.020
+        second = ps.take()
+        check("perf sections: an open section is charged up to each tick",
+              round(first.get("modal", 0), 6) == 0.1, first)
+        check("perf sections: ...and never again for time before it",
+              {k: round(v, 6) for k, v in second.items()}
+              == {"modal": 0.04, "inside": 0.02}, second)
+
+        @perf_section("deco")
+        def work(a, b=2):
+            t[0] += 0.050
+            return a + b
+        check("perf sections: the decorator passes arguments and result",
+              work(1, b=5) == 6 and work.__name__ == "work")
+        check("perf sections: ...and times the call",
+              round(ps.take().get("deco", 0), 6) == 0.05)
+
+        def elsewhere():
+            with perf_section("thread"):
+                t[0] += 1.0
+            ps.add("thread_add", 1.0)
+        th = threading.Thread(target=elsewhere)
+        th.start()
+        th.join()
+        check("perf sections: another thread's sections are not counted",
+              ps.take() == {})
+        try:
+            with perf_section("raises"):
+                t[0] += 0.030
+                raise KeyError("x")
+        except KeyError:
+            pass
+        check("perf sections: a section that raises is still charged",
+              round(ps.take().get("raises", 0), 6) == 0.03)
+        check("perf sections: top() keeps the two biggest over the floor",
+              ps.top({"a": 0.05, "b": 0.019, "c": 0.2, "d": 0.03}, 0.02)
+              == [("c", 0.2), ("a", 0.05)])
+
+        # the hooks, on the real clock
+        ps._clock = real_clock
+        ps.take()
+        gc.collect()
+        check("perf sections: a gc collection is named gc",
+              ps.take().get("gc", 0) > 0)
+        check("perf sections: arming wraps Popen",
+              subprocess.Popen.__init__ is not real_init)
+        subprocess.run([sys.executable, "-c", "pass"], capture_output=True,
+                       timeout=60)
+        check("perf sections: a subprocess on the GUI thread is named",
+              ps.take().get("subprocess", 0) > 0.001)
+
+        owner = object()
+        ps.arm(owner=owner)
+        ps.disarm(owner=object())
+        check("perf sections: only the probe that armed it disarms it",
+              ps.armed())
+        ps.disarm(owner=owner)
+        check("perf sections: disarming puts Popen back",
+              not ps.armed() and subprocess.Popen.__init__ is real_init
+              and real_init.__name__ == "__init__")
+        with perf_section("after"):
+            pass
+        check("perf sections: nothing counts after disarm", ps.take() == {})
+
+        # end to end: a real probe, a real timer, a slow section
+        def pump(ms):
+            loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+        lines = []
+        probe = perf_audit.StallProbe(SimpleNamespace(audit=lines.append),
+                                      lambda v: "")
+
+        def slow_save():
+            with perf_section("fake_save"):
+                time.sleep(0.3)
+        probe.start()
+        try:
+            pump(150)
+            QTimer.singleShot(0, slow_save)
+            pump(450)
+        finally:
+            probe.stop()
+        stalls = [ln for ln in lines if ln.startswith("PERF stall gap=")]
+        named = [ln for ln in stalls if " top=fake_save:" in ln]
+        check("perf sections: a 300 ms section is named on the stall line",
+              len(named) == 1, lines)
+        import re
+        fields = dict(re.findall(r"(\w+)=(\S+)", named[0])) if named else {}
+        top_ms = int(fields.get("top", "x:0").split(",")[0].split(":")[1])
+        check("perf sections: ...with its time",
+              290 <= top_ms <= int(fields.get("gap", 0)), fields)
+        check("perf sections: the line keeps the old fields in order",
+              re.match(r"PERF stall gap=\d+ paint=\d+ grid=\S+ top=\S+ "
+                       r"at=\S+ feed=\d+ feed_chars=\d+ agent=", named[0]
+                       if named else ""), named)
+        check("perf sampler: at= names where the GUI thread was",
+              "tests/smoke/window.py:" in fields.get("at", "")
+              and fields.get("at", "").endswith(":slow_save"), fields)
+        check("perf sections: stopping the probe disarms them",
+              not ps.armed() and subprocess.Popen.__init__ is real_init)
+    finally:
+        ps._clock = real_clock
+        ps.disarm()
+
+
+def test_perf_section_overhead():
+    """The probe stays cheap: a tick with nothing stalled, the sampler's
+    idle look and a hundred sections in one tick cost under 1 percent of
+    the 50 ms tick (a busy tick has a few feeds, paints and collections)."""
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QApplication
+
+    from app import perf_audit
+    from app import perf_sections as ps
+    from app.perf_sections import perf_section
+
+    QApplication.instance() or QApplication([])
+    now = [500.0]
+    probe = perf_audit.StallProbe(SimpleNamespace(audit=lambda _l: None),
+                                  lambda v: "", clock=lambda: now[0])
+    probe.start()
+    probe._timer.stop()
+    probe._stop_sampler()        # driven by hand below
+
+    def per_call(fn, n):
+        best = float("inf")
+        for _ in range(5):
+            t0 = time.perf_counter()
+            for _ in range(n):
+                fn()
+            best = min(best, (time.perf_counter() - t0) / n)
+        return best
+
+    def tick():
+        now[0] += perf_audit.TICK_MS / 1000
+        probe._tick()
+
+    def section():
+        with perf_section("x"):
+            pass
+    try:
+        tick_s = per_call(tick, 2000)
+        section_s = per_call(section, 5000)
+        add_s = per_call(lambda: ps.add("feed", 0.0), 5000)
+        sample_s = per_call(probe._sample, 5000)
+    finally:
+        probe.stop()
+    per_tick = tick_s + 100 * max(section_s, add_s) + 2 * sample_s
+    budget = perf_audit.TICK_MS / 1000 / 100
+    check("perf overhead: tick + sampler + 100 sections < 1% of a tick",
+          per_tick < budget,
+          f"tick={tick_s * 1e6:.1f}us section={section_s * 1e6:.2f}us "
+          f"add={add_s * 1e6:.2f}us sample={sample_s * 1e6:.2f}us "
+          f"total={per_tick * 1e6:.0f}us budget={budget * 1e6:.0f}us")
+    ps.take()
+    t0 = time.perf_counter()
+    for _ in range(5000):
+        section()
+    off_s = (time.perf_counter() - t0) / 5000
+    check("perf overhead: a disarmed section costs under 2 us",
+          off_s < 2e-6, f"{off_s * 1e6:.2f}us")
+
+
+def test_perf_where_of():
+    """at= (perf_audit.where_of): one field, no spaces, the innermost frame
+    and our own innermost after a "<" when they differ."""
+    import copy
+
+    from app import perf_audit
+
+    root = str(ROOT)
+    got, line = perf_audit.where_of(sys._getframe(), root), sys._getframe().f_lineno
+    check("perf where: our own innermost frame alone",
+          got == f"tests/smoke/window.py:{line}:test_perf_where_of", got)
+    seen = []
+
+    class Probe:
+        def __deepcopy__(self, memo):
+            # the frame of copy.deepcopy, pure-Python stdlib, as innermost
+            seen.append(perf_audit.where_of(sys._getframe(1), root))
+            return self
+    copy.deepcopy(Probe())
+    check("perf where: a library frame, then our caller after <",
+          len(seen) == 1 and seen[0].startswith("copy.py:")
+          and seen[0].endswith(":test_perf_where_of")
+          and "<tests/smoke/window.py:" in seen[0], seen)
+    check("perf where: no spaces in the field",
+          all(" " not in w for w in seen + [got]))
+    check("perf where: no frame", perf_audit.where_of(None, root) == "?")
+
+
+def test_perf_summary_tool():
+    """tools/perf_summary.py: counts and time per cause from a session.log,
+    how many stalls stay unnamed, and it never writes the log."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "perf_summary", ROOT / "tools" / "perf_summary.py")
+    summary = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(summary)
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-perfsum-"))
+    log = tmp / "session.log"
+    text = (
+        "2026-12-05 10:00:00 pid=1 SAVE ws=1 terminals=[2]\n"
+        # an old line: feed names it
+        "2026-12-05 10:00:01 pid=1 PERF stall gap=300 paint=10 grid=80x24"
+        " feed=180 feed_chars=64 agent=Agent 3\n"
+        # an old line with neither: unnamed
+        "2026-12-05 10:00:02 pid=1 PERF stall gap=200 paint=0 grid=-"
+        " feed=0 feed_chars=0 agent=-\n"
+        "2026-12-08 10:00:00 pid=2 PERF stall gap=400 paint=0 grid=-"
+        " top=save_write:300,gc:60 at=encoder.py:257:iterencode<app/"
+        "session_store.py:230:save feed=0 feed_chars=0 agent=-\n"
+        "2026-12-08 10:00:01 pid=2 PERF stall gap=250 paint=0 grid=-"
+        " top=gc:120 at=- feed=0 feed_chars=0 agent=-\n"
+        "2026-12-08 10:00:02 pid=2 PERF stall gap=260 paint=0 grid=-"
+        " top=- at=main.py:812:main feed=0 feed_chars=0 agent=-\n"
+        "2026-12-08 10:00:03 pid=2 PERF stall suppressed=7 worst_gap=900\n"
+        "2026-12-08 10:00:04 pid=2 PERF hang gap=4210 stack=threading.py:1"
+        " _wait < .. < app/lanes.py:140 _subprocess_git < .. < main.py:1"
+        " main\n"
+        "2026-12-08 10:00:05 pid=2 PERF stall gap=999 top=par")  # half-written
+    log.write_text(text, encoding="utf-8")
+    before = log.stat().st_mtime_ns
+    try:
+        stalls, hangs = summary.read_lines([str(log)])
+        check("perf summary: reads stalls and hangs, skips a partial line",
+              len(stalls) == 6 and len(hangs) == 1, (stalls, hangs))
+        out = summary.summarize(stalls, hangs)
+        check("perf summary: counts stalls and the suppressed ones",
+              out.startswith("5 stalls from 2026-12-05 10:00:01 to "
+                             "2026-12-08 10:00:02, 1410 ms in all, 7 more "
+                             "suppressed"), out)
+        check("perf summary: named and unnamed",
+              "named: 3 (60%), unnamed: 2 (1 of them placed by the sampler"
+              in out, out)
+        lines = out.splitlines()
+        row = {ln.split()[0]: ln.split()[1:] for ln in lines
+               if ln.startswith("  ") and len(ln.split()) >= 3}
+        check("perf summary: time per cause",
+              row.get("save_write", [])[:2] == ["1", "300"]
+              and row.get("feed", [])[:2] == ["1", "180"], row)
+        check("perf summary: gc counted in every stall it topped or joined",
+              any(ln.split()[:3] == ["gc", "2", "180"] for ln in lines), out)
+        check("perf summary: where the unnamed stall was",
+              "      1  main.py:812:main" in lines, out)
+        check("perf summary: hangs by our innermost frame",
+              any("app/lanes.py:140 _subprocess_git" in ln for ln in lines),
+              out)
+        recent = summary.summarize(*summary.read_lines(
+            [str(log)], since="2026-12-08"))
+        check("perf summary: --since drops older lines",
+              recent.startswith("3 stalls from 2026-12-08"), recent)
+        check("perf summary: the log is only read",
+              log.stat().st_mtime_ns == before
+              and log.read_text(encoding="utf-8") == text)
+        check("perf summary: a missing file is an error, not a crash",
+              summary.main([str(tmp / "nope.log")]) == 2)
+    finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 

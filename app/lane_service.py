@@ -54,6 +54,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 
 from . import lanes
 from . import session_hook
+from .perf_sections import perf_section
 
 POLL_MS = 15000
 FETCH_MS = 5 * 60 * 1000
@@ -307,6 +308,7 @@ class LaneService(QObject):
         except RuntimeError:
             pass                        # the service is gone (app quit)
 
+    @perf_section("lane_poll")
     def _on_polled(self, item) -> None:
         key, result = item
         self._inflight.discard(key)

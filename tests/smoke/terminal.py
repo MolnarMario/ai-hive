@@ -8,6 +8,25 @@ from pathlib import Path
 from .harness import SCRATCH_CWD, SHOTS, check, skip
 
 
+def _settle_links(tv, timeout=5.0):
+    """Paint until the link probe has answered every path the scan asked
+    about, polling it the way the view's timer does (app/link_probe.py):
+    a path underlines only once a worker thread has answered it."""
+    probe = tv._link_probe
+    deadline = time.monotonic() + timeout
+    tv.grab()
+    while time.monotonic() < deadline:
+        # pending first: an answer landing after it is seen next round
+        busy = probe.pending()
+        changed = probe.take_changed()
+        if changed:
+            tv._link_sig = None   # what the view's tick does
+        tv.grab()
+        if not busy and not changed:
+            return
+        time.sleep(0.005)
+
+
 def test_terminal_relative_link():
     """Ctrl+click a path in a conversation opens it: absolute paths work, and a
     RELATIVE path resolves against the agent cwd set via set_base_dir (the
@@ -306,7 +325,7 @@ def test_terminal_link_path_with_spaces():
     tv.feed(line0 + "\r\n")
     tv.feed("also docs/My Notes.md here\r\n")
     tv.feed(f"no {os.path.join(base, 'My Docs', 'Nope file.md')} here\r\n")
-    tv.grab()
+    _settle_links(tv)
 
     start = line0.index(absf)
     want = ("file", os.path.abspath(absf))
@@ -335,7 +354,7 @@ def test_terminal_link_path_with_spaces():
     open(notes, "w").close()
     tv.feed(f"\x1b[2J\x1b[Hsee {notes} now\r\n")
     tv.feed("go https://example.com/x\xa0next\r\n")
-    tv.grab()
+    _settle_links(tv)
     check("spaced path: a folder runs on into the longer file name",
           tv._link_at(0, len("see ") + len(notes) - 2)
           == ("file", os.path.abspath(notes)))
@@ -352,24 +371,384 @@ def test_terminal_link_path_with_spaces():
     # row has nothing to run on into, so the scan probes no folders for it
     open(os.path.join(base, "docs", "plain.md"), "w").close()
     tv.feed("\x1b[2J\x1b[Hdocs/plain.md\r\ndocs/\r\n")
+    _settle_links(tv)
     calls = []
-    real_isdir = os.path.isdir
+    real_peek = tv._link_probe.peek
 
-    def counting_isdir(p):
+    def counting_peek(p):
         calls.append(p)
-        return real_isdir(p)
-    os.path.isdir = counting_isdir
+        return real_peek(p)
+    tv._link_probe.peek = counting_peek
     try:
         links = [tv._row_links(tv.screen.buffer[r]) for r in (0, 1)]
     finally:
-        os.path.isdir = real_isdir
+        tv._link_probe.peek = real_peek
     check("spaced path: a path ending its row is still a link",
           all(len(l) == 1 for l in links), links)
+    # each token asks about itself only, never about its folder
+    asked = [os.path.abspath(os.path.join(base, "docs", "plain.md")),
+             os.path.abspath(os.path.join(base, "docs"))]
     check("spaced path: a path ending its row probes no folders",
-          calls == [], calls)
+          calls == asked, calls)
     import shutil
     shutil.rmtree(base, ignore_errors=True)
     tv.deleteLater()
+
+
+def test_terminal_link_wrapped_onto_next_row():
+    """A path or URL the child wrapped onto the next row in a narrow card
+    is still one link: Ctrl+click on either row opens the whole of it,
+    both rows underline, and hovering one lights up both. Claude wraps a
+    spaced path at its space and hard-splits a word longer than a row; a
+    shell card gets the terminal's own wrap at the last column."""
+    import os
+    import shutil
+    import tempfile
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_view import TerminalView
+    QApplication.instance() or QApplication([])
+
+    base = tempfile.mkdtemp(prefix="aihive_wrap_")
+    folder = os.path.join(base, "AI Projects", "AI Hive.lanes", "agent-3",
+                          ".scratch", "windows-performance")
+    os.makedirs(folder)
+    head = os.path.join(base, "AI Projects", "AI")
+    tail = os.path.join("Hive.lanes", "agent-3", ".scratch",
+                        "windows-performance") + os.sep
+    row0 = "  Location: " + head
+    cols = max(len(row0) + 2, len(tail) + 3)
+    tv = TerminalView(rows=6, cols=cols, claude_repaints=True)
+    tv.resize(cols * 12, 200)
+    tv.feed("\u25cf I wrote a spec.\r\n\r\n" + row0 + "\r\n  " + tail + "\r\n")
+    _settle_links(tv)   # a path underlines once the probe answers
+    want = ("file", os.path.abspath(folder + os.sep))
+    check("wrapped link: the setup wraps the path at its space",
+          len(row0) + 1 + len(tail) > cols - 2, (len(row0), len(tail), cols))
+    check("wrapped link: the first row opens the whole path",
+          tv._link_at(2, len(row0) - 3) == want, tv._link_at(2, len(row0) - 3))
+    check("wrapped link: the second row opens the whole path",
+          tv._link_at(3, 5) == want, tv._link_at(3, 5))
+    rows = sorted(r for (r, _c0, _c1) in tv._link_spans)
+    check("wrapped link: both rows underline", rows == [2, 3], tv._link_spans)
+    span = tv._span_at(3, 5)
+    check("wrapped link: the second row's span starts at its indent",
+          span == (2, 2 + len(tail) - 1), span)
+    tv.deleteLater()
+
+    # a URL longer than a row: Claude splits it mid-word at the edge
+    url = "https://example.com/" + "a" * 30 + "/" + "b" * 20
+    tv = TerminalView(rows=6, cols=40, claude_repaints=True)
+    tv.resize(480, 200)
+    tv.feed("\u25cf " + url[:38] + "\r\n  " + url[38:] + " ok\r\n")
+    tv.grab()
+    check("wrapped link: a split URL opens whole from its first row",
+          tv._link_at(0, 10) == ("url", url), tv._link_at(0, 10))
+    check("wrapped link: a split URL opens whole from its second row",
+          tv._link_at(1, 4) == ("url", url), tv._link_at(1, 4))
+    check("wrapped link: the word after the URL is not part of it",
+          tv._link_at(1, 2 + len(url) - 38 + 1) is None)
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from app.widgets.terminal_view import CELL_PAD_X, CELL_PAD_Y
+    p = QPointF(CELL_PAD_X + 4.5 * tv._cell_w, CELL_PAD_Y + 1.5 * tv._cell_h)
+    tv.mouseMoveEvent(QMouseEvent(
+        QEvent.Type.MouseMove, p, Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    check("wrapped link: hovering one row lights up both",
+          tv._hover_link == ((0, 2, 39), (1, 2, 2 + len(url) - 38 - 1)),
+          tv._hover_link)
+    tv.deleteLater()
+
+    # deep in a long tool result, further up than the scan reads: its
+    # rows keep their breaks, so a URL cut at the edge stays two rows
+    from app import soft_wrap
+    tv = TerminalView(rows=6, cols=40, claude_repaints=True)
+    tv.resize(480, 200)
+    tv.feed("  " + soft_wrap.RESULT_MARK + "  output\r\n")
+    tv.feed("     line\r\n" * (TerminalView._ABOVE_ROWS + 20))
+    tv.feed("     " + url[:35] + "\r\n     " + url[35:60] + "\r\n")
+    tv.grab()
+    check("wrapped link: rows deep in a tool result keep their breaks",
+          tv._link_at(3, 8) == ("url", url[:35]), tv._link_at(3, 8))
+    tv.deleteLater()
+
+    tv = TerminalView(rows=6, cols=40, claude_repaints=True)
+    tv.resize(480, 200)
+    tv.feed("\u25cf " + url[:38] + "\r\n  " + url[38:] + " ok\r\n")
+    tv.grab()
+    # output rewrites the first row before the next paint
+    tv.feed("\x1b[1;1H\u25cf https://other.example/x\x1b[K")
+    check("wrapped link: a stale wrapped span never opens the old URL",
+          tv._link_at(1, 4) != ("url", url), tv._link_at(1, 4))
+    tv.deleteLater()
+
+    # a shell card: the terminal wraps a long path at the last column
+    f = os.path.join(folder, "notes.md")
+    open(f, "w").close()
+    cols = len(f) - 7
+    sh = TerminalView(rows=6, cols=cols)
+    sh.resize(cols * 12, 200)
+    sh.feed(f + "\r\n")
+    _settle_links(sh)
+    check("wrapped link: a shell's own wrap joins the path",
+          sh._link_at(1, 2) == ("file", os.path.abspath(f)), sh._link_at(1, 2))
+    check("wrapped link: and from its first row too",
+          sh._link_at(0, 2) == ("file", os.path.abspath(f)), sh._link_at(0, 2))
+    sh.deleteLater()
+    shutil.rmtree(base, ignore_errors=True)
+
+
+def test_terminal_link_scan_never_blocks_paint():
+    """The link scan runs inside paintEvent, and a stat on a sleeping
+    network drive once hung the window for 22 s (_classify_link on the GUI
+    thread). Paint must not touch the filesystem: with every stat of the
+    test folder taking 5 s on the GUI thread, paint still returns well
+    under a PERF stall, and the links underline once the workers answer
+    (app/link_probe.py). A click still opens one, waiting on the workers."""
+    import os
+    import tempfile
+    import threading
+    from PySide6.QtWidgets import QApplication
+    from app import perf_audit
+    from app.widgets.terminal_view import TerminalView
+    QApplication.instance() or QApplication([])
+
+    base = tempfile.mkdtemp(prefix="aihive_slow_")
+    os.makedirs(os.path.join(base, "app"), exist_ok=True)
+    os.makedirs(os.path.join(base, "My Docs"), exist_ok=True)
+    rel = os.path.join(base, "app", "x.py")
+    open(rel, "w").close()
+    spaced = os.path.join(base, "My Docs", "Big Plan.md")
+    open(spaced, "w").close()
+
+    tv = TerminalView(rows=6, cols=150)
+    tv.resize(1300, 220)
+    tv.set_base_dir(base)
+    tv.grab()   # fonts and first-paint setup, outside the timing
+
+    main = threading.main_thread()
+    on_gui = []
+    real = (os.stat, os.path.exists, os.path.isdir)
+
+    def slow(fn):
+        def stub(path, *a, **k):
+            if base in os.fspath(path):
+                if threading.current_thread() is main:
+                    on_gui.append(path)
+                    time.sleep(5)
+                else:
+                    time.sleep(0.05)   # a slowish disk, on a worker
+            return fn(path, *a, **k)
+        return stub
+    os.stat, os.path.exists, os.path.isdir = (slow(f) for f in real)
+    try:
+        tv.feed(f"Edited app/x.py and {spaced} now\r\n")
+        t0 = time.perf_counter()
+        tv.grab()
+        paint_ms = (time.perf_counter() - t0) * 1000
+        first = list(tv._link_spans)
+        check("link probe: paint with a 5 s stat stays under a PERF stall",
+              paint_ms < perf_audit.STALL_MS, f"{paint_ms:.0f} ms")
+        check("link probe: paint stats nothing on the GUI thread",
+              on_gui == [], on_gui)
+        check("link probe: an unanswered path isn't underlined yet",
+              first == [], first)
+        _settle_links(tv)
+        check("link probe: paint still stats nothing once answers land",
+              on_gui == [], on_gui)
+        hist, off = tv._view_state()
+        tokens = ["".join(tv._visible_line(r, hist, off)[i].data
+                          for i in range(c0, c1 + 1))
+                  for (r, c0, c1) in tv._link_spans]
+        check("link probe: both links underline after the workers answer",
+              tokens == ["app/x.py", spaced], tokens)
+        check("link probe: a click on the spaced path opens the file",
+              tv._link_at(0, len("Edited app/x.py and ") + len(spaced) - 4)
+              == ("file", os.path.abspath(spaced)))
+    finally:
+        os.stat, os.path.exists, os.path.isdir = real
+    probe = tv._link_probe
+    tv.deleteLater()
+    from PySide6.QtCore import QCoreApplication, QEvent
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+    check("link probe: a deleted view closes its probe", probe._closed)
+    deadline = time.monotonic() + 2
+    while probe._threads and time.monotonic() < deadline:
+        time.sleep(0.01)
+    check("link probe: its worker threads end", probe._threads == 0,
+          probe._threads)
+    import shutil
+    shutil.rmtree(base, ignore_errors=True)
+
+
+def test_link_probe_pool():
+    """LinkProbe on its own: a path is checked once however often it is
+    asked; a new screen drops what the last one queued; stats stuck on a
+    dead location don't hold up the rest and are remembered as not a link;
+    UNC paths and remote drives are never touched by the scan but a click
+    still checks them; a click gives up after its timeout."""
+    import threading
+    from app import link_probe as lp
+
+    saved = (lp.kind, lp.drive_type, lp.SLOW_S, lp.FRESH_S)
+    calls = []
+    gate = threading.Event()
+    gone = set()   # paths whose next check is slow and finds nothing
+    absent = set()   # paths that don't exist (yet)
+    looked = threading.Event()
+
+    def kind(path):
+        calls.append(path)
+        if path.startswith("lock"):
+            looked.set()
+            time.sleep(0.05)   # the test takes the probe's lock meanwhile
+        if path in absent:
+            return lp.MISSING
+        if path.startswith("block"):
+            gate.wait(5)
+        if path.startswith("dead"):
+            time.sleep(1.5)
+        if path in gone:
+            time.sleep(0.5)
+            return lp.MISSING
+        return lp.FILE
+    lp.kind = kind
+    lp.drive_type = lambda root: 4 if root.upper() == "Z:\\" else 3
+
+    def settle(probe, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while probe.pending() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    try:
+        # asked twice, checked once
+        probe = lp.LinkProbe()
+        check("probe: an unknown path is None at first",
+              probe.peek("one") is None)
+        probe.peek("one")
+        settle(probe)
+        check("probe: the answer arrives and counts as a change",
+              probe.peek("one") == lp.FILE and probe.take_changed())
+        check("probe: a path asked twice is checked once",
+              calls.count("one") == 1, calls)
+        check("probe: a fresh answer is not checked again",
+              probe.peek("one") == lp.FILE and calls.count("one") == 1)
+
+        probe.close()
+        # a new screen drops what the old one queued and nobody started
+        calls.clear()
+        lp.SLOW_S = 10   # no blocked stat counts as stuck here
+        probe = lp.LinkProbe()
+        for i in range(lp.BASE_THREADS):
+            probe.peek(f"block{i}")
+        deadline = time.monotonic() + 2
+        while len(probe._busy) < lp.BASE_THREADS \
+                and time.monotonic() < deadline:
+            time.sleep(0.01)
+        probe.peek("stale-a")
+        probe.peek("stale-b")
+        probe.begin_scan()
+        probe.peek("newest")
+        gate.set()
+        settle(probe)
+        check("probe: a new screen drops the old screen's queued paths",
+              "stale-a" not in calls and "stale-b" not in calls
+              and "newest" in calls, calls)
+        probe.close()
+
+        # stuck stats don't block the rest, and are dead for a minute
+        calls.clear()
+        lp.SLOW_S = 0.2
+        probe = lp.LinkProbe()
+        for i in range(lp.BASE_THREADS):
+            probe.peek(f"dead{i}")
+        time.sleep(lp.SLOW_S + 0.1)
+        t0 = time.monotonic()
+        probe.peek("fast")
+        while probe.peek("fast") is None and time.monotonic() - t0 < 2:
+            time.sleep(0.01)
+        took = time.monotonic() - t0
+        check("probe: a fast path answers while stuck stats hold the pool",
+              probe.peek("fast") == lp.FILE and took < 0.8, f"{took:.2f}s")
+        deadline = time.monotonic() + 3
+        while probe._busy and time.monotonic() < deadline:
+            time.sleep(0.01)
+        check("probe: a stat slower than SLOW_S is not a link",
+              probe.peek("dead0") == lp.MISSING)
+        check("probe: ...and isn't asked again soon",
+              calls.count("dead0") == 1, calls)
+        probe.close()
+
+        # a link whose recheck is stuck and then finds nothing: the view
+        # keeps polling until it lands, so the underline goes
+        lp.FRESH_S = 0.05
+        probe = lp.LinkProbe()
+        probe.peek("flip")
+        settle(probe)
+        probe.take_changed()
+        gone.add("flip")
+        time.sleep(lp.FRESH_S + 0.02)
+        check("probe: an expired answer is kept while it is rechecked",
+              probe.peek("flip") == lp.FILE)
+        time.sleep(lp.SLOW_S + 0.1)
+        check("probe: a recheck stuck past SLOW_S is still pending",
+              probe.pending())
+        settle(probe)
+        check("probe: ...and its answer counts as a change when it lands",
+              probe.take_changed() and probe.peek("flip") == lp.MISSING)
+        lp.FRESH_S = saved[3]
+        probe.close()
+
+        # the scan leaves network locations alone; a click doesn't
+        calls.clear()
+        probe = lp.LinkProbe()
+        for path in ("\\\\server\\share\\a.md", "//server/share/b.md",
+                     "Z:\\notes\\c.md", "C:\\local\\d.md"):
+            probe.peek(path)
+        settle(probe)
+        check("probe: the scan stats no UNC path or remote drive",
+              calls == ["C:\\local\\d.md"], calls)
+        check("probe: a skipped path isn't underlined",
+              probe.peek("Z:\\notes\\c.md") == lp.MISSING)
+        check("probe: a click still checks a remote drive",
+              probe.wait("Z:\\notes\\c.md") == lp.FILE
+              and "Z:\\notes\\c.md" in calls, calls)
+        check("probe: a click still checks a UNC path",
+              probe.wait("\\\\server\\share\\a.md") == lp.FILE)
+
+        # a file the scan found missing may appear before the click
+        absent.add("later.py")
+        probe.peek("later.py")
+        settle(probe)
+        check("probe: (a path not there yet is MISSING)",
+              probe.peek("later.py") == lp.MISSING)
+        absent.discard("later.py")
+        check("probe: a click checks a cached MISSING again",
+              probe.wait("later.py") == lp.FILE)
+
+        # a quick stat whose worker then waits on a busy GUI thread for
+        # the lock is not a dead location
+        lp.SLOW_S = 0.2
+        probe.peek("lock-local.py")
+        looked.wait(2)
+        with probe._cv:
+            time.sleep(lp.SLOW_S + 0.2)
+        settle(probe)
+        check("probe: waiting for the lock doesn't make a path dead",
+              probe.peek("lock-local.py") == lp.FILE)
+        lp.SLOW_S = saved[2]
+
+        # a click gives up when the answer doesn't come in time
+        t0 = time.monotonic()
+        got = probe.wait("dead-click", timeout=0.3)
+        took = time.monotonic() - t0
+        check("probe: a click gives up after its timeout",
+              got is None and took < 0.6, (got, f"{took:.2f}s"))
+        probe.close()
+        settle(probe)
+    finally:
+        gate.set()
+        lp.kind, lp.drive_type, lp.SLOW_S, lp.FRESH_S = saved
 
 
 def test_terminal_link_underline():
@@ -391,7 +770,7 @@ def test_terminal_link_underline():
     tv.resize(820, 220)
     tv.set_base_dir(base)
     tv.feed("See https://example.com and app/widgets/sidebar.py here\r\n")
-    tv.grab()   # force a paint -> content-guarded rescan
+    _settle_links(tv)   # paint -> content-guarded rescan, then the answers
 
     hist, off = tv._view_state()
     tokens = ["".join(tv._visible_line(r, hist, off)[i].data
@@ -980,7 +1359,7 @@ def test_terminal_mouse_words_links():
 
     move(v2, 0, 8)  # over the URL
     check("mouse: hovering a link sets the hover span",
-          v2._hover_link == (0, 4, 27), v2._hover_link)
+          v2._hover_link == ((0, 4, 27),), v2._hover_link)
     check("mouse: hovering a link shows the hand cursor",
           v2.cursor().shape() == Qt.CursorShape.PointingHandCursor)
     move(v2, 0, 30)  # over plain text

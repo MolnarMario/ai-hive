@@ -136,9 +136,17 @@ explorer /select, i.e. the folder opens with the file highlighted.
 EVERY such link on the visible screen is underlined (a soft accent line) so
 URLs/paths stand out in the body text without hovering; hovering one
 emphasizes it (solid line) and switches to a hand cursor so it reads as the one you'd open. The full-screen scan
-(_rescan_links) can stat the filesystem, so it runs only when the visible
-content changes (guarded by a per-row-text signature in paintEvent), never per
-repaint; hover then reads the cached spans (_span_at) with no filesystem work.
+(_rescan_links) runs only when the visible content changes (guarded by a
+per-row-text signature in paintEvent), never per repaint, and it never touches
+the filesystem itself: whether a path names a file or a folder comes from
+app/link_probe.py, whose worker threads answer it, so a stat on a sleeping
+network drive can't freeze paint (it once hung the window for 22 s). A path
+underlines once its answer arrives; the answer triggers one rescan. A click
+asks the same workers and waits at most a couple of seconds. Hover reads the
+cached spans (_span_at) with no filesystem work at all.
+The scan reads lines, not rows: a path or URL the child wrapped onto the
+next row in a narrow card joins back the way a copy joins it (soft_wrap),
+so every row of it underlines, lights up on hover and opens the whole link.
 A selection can also be built from the KEYBOARD, like a desktop text area:
 Shift+Arrow/Home/End grows a local copy selection (Ctrl adds word granularity),
 sending NOTHING to the child -- it's a visual overlay that feeds copy/cut, so it
@@ -224,10 +232,13 @@ from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication,
                            QWheelEvent)
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
-from .. import grapheme_cells, ime_anchor, input_caret, soft_wrap, ui_theme
+from .. import (grapheme_cells, ime_anchor, input_caret, link_probe,
+               soft_wrap, ui_theme)
 from ..terminal_agent import (FOCUS_REPORTS, REFLOW_BEGIN, REFLOW_END,
                               REPAINT_DONE, _CLAUDE_READY_HINTS,
                               _NUM_OPTION_RE)
+from ..perf_sections import add as _perf_add
+from ..perf_sections import charged as _perf_charged
 from ..ui_theme import ANSI_16, Palette
 from ..word_starts import word_spans
 
@@ -408,6 +419,8 @@ VIEW_NOTIFY_MS = 50   # coalescing window for viewChanged
 DRAG_SCROLL_MS = 50
 DRAG_SCROLL_MAX_LINES = 10
 DRAG_SCROLL_RAMP_PX = 60
+# how often a view polls its link probe for answers while any are out
+LINK_POLL_MS = 50
 # how far above the caret to look for the submitted input when the caret
 # itself is parked on a blank row (see TerminalView._submitted_input)
 _INPUT_SCAN_ROWS = 6
@@ -834,7 +847,9 @@ _CELL_SHAPES = frozenset(_BLOCK_RECTS) | frozenset(_BLOCK_SHADES) \
 # The longest feed and paint since the stall probe last looked
 # (app/perf_audit.py reads and resets them every tick). feed and paintEvent
 # are the hottest code in the app, so each pays one perf_counter pair and a
-# compare here, and stores a reference only on a new longest.
+# compare here, and stores a reference only on a new longest. Their total
+# goes to the probe's named sections too (app/perf_sections.py), which costs
+# one global read while no probe is armed.
 _perf_feed_s = 0.0
 _perf_feed_len = 0
 _perf_feed_view = None
@@ -963,14 +978,21 @@ class TerminalView(QWidget):
         # probe, set by the card to agent.is_waiting() (see set_waiting_probe).
         # Defaults to "never waiting" so the view works standalone/in tests.
         self._waiting_probe = lambda: False
-        self._hover_link = None  # (row, c0, c1) of a link under the pointer
+        # ((row, c0, c1), ...) of the link under the pointer, a span per row
+        self._hover_link = None
         self._hover_cell = None  # last hovered (row, col), to skip re-scans
         # every clickable URL/path on the visible screen, so they read as links
         # (underlined) even before you hover. Rescanned only when the visible
         # content changes (a cheap signature guards it) — never per repaint,
         # because classifying a token can stat the filesystem.
         self._link_spans: list[tuple[int, int, int]] = []  # (row, c0, c1)
+        self._link_owner: list[int] = []   # span -> its link in _link_groups
+        self._link_groups: list = []
         self._link_sig = None
+        # the scan's filesystem answers, from worker threads (link_probe);
+        # the timer polls for them while any are outstanding
+        self._link_probe = link_probe.LinkProbe()
+        self.destroyed.connect(self._link_probe.close)
         # Bionic reading (_word_start_rows): each visible row's bold mask
         # keyed by its cells, the input rows keyed by what they read, and
         # the bold pass's laid-out text for the font it was laid out in
@@ -1024,6 +1046,10 @@ class TerminalView(QWidget):
         self._drag_timer = QTimer(self)
         self._drag_timer.setInterval(DRAG_SCROLL_MS)
         self._drag_timer.timeout.connect(self._drag_scroll_tick)
+
+        self._link_timer = QTimer(self)
+        self._link_timer.setInterval(LINK_POLL_MS)
+        self._link_timer.timeout.connect(self._link_probe_tick)
 
         # debounce that coalesces a typing burst into ONE undo snapshot (see
         # _snapshot_input / _kick_snapshot)
@@ -1111,6 +1137,7 @@ class TerminalView(QWidget):
     def feed(self, data: str) -> None:
         global _perf_feed_s, _perf_feed_len, _perf_feed_view
         t0 = time.perf_counter()
+        perf_c0 = _perf_charged()   # a gc inside is gc's, not ours
         # pyte mis-parses CSI sequences with a <, >, or = private-parameter
         # marker (e.g. modifyOtherKeys "ESC[>4;2m" / Kitty keyboard "ESC[>1u")
         # as ordinary SGR — "ESC[>4;2m" becomes SGR-4 = underline and turns it
@@ -1166,6 +1193,7 @@ class TerminalView(QWidget):
         if self._emptying is not None:
             self._empty_timer.start()
         t0 = time.perf_counter() - t0
+        _perf_add("feed", t0, _perf_charged() - perf_c0)
         if t0 > _perf_feed_s:
             _perf_feed_s, _perf_feed_len, _perf_feed_view = t0, len(data), self
 
@@ -3119,8 +3147,9 @@ class TerminalView(QWidget):
         cell = self._cell_at(event.position())
         if cell != self._hover_cell:
             self._hover_cell = cell
-            rng = self._span_at(*cell)
-            hover = (cell[0], rng[0], rng[1]) if rng else None
+            # every row of a link the child wrapped lights up together
+            group = self._link_group(self._span_index(*cell))
+            hover = group[0] if group else None
             if hover != self._hover_link:
                 self._hover_link = hover
                 self.setCursor(Qt.CursorShape.PointingHandCursor if hover
@@ -3654,16 +3683,23 @@ class TerminalView(QWidget):
         click stats only that one target. Otherwise the double-click word run
         is the token. The span is trusted only while the word under the
         pointer still fits inside it: output that rewrote the row before the
-        next paint must not open a slice of the new text."""
+        next paint must not open a slice of the new text. A link the child
+        wrapped onto more rows is one span per row (_rescan_links), and a
+        click on any of them opens the whole of it."""
         hist, off = self._view_state()
         line = self._visible_line(row, hist, off)
         rng = self._word_at(row, col)
-        span = self._span_at(row, col)
-        if span and (rng is None or span[0] <= rng[0] and rng[1] <= span[1]):
-            link = self._classify_link(
-                "".join(line[c].data for c in range(span[0], span[1] + 1)))
-            if link:
-                return link
+        group = self._link_group(self._span_index(row, col))
+        if group:
+            text = self._group_text(group, hist, off)
+            if text is not None:
+                t0 = time.monotonic()
+                link = self._classify_link(text)
+                if link:
+                    return link
+                # a click waits CLICK_WAIT_S in all, not once per lookup
+                if time.monotonic() - t0 >= link_probe.CLICK_WAIT_S:
+                    return None
         if not rng:
             return None
         token = "".join(line[c].data for c in range(rng[0], rng[1] + 1))
@@ -3688,48 +3724,197 @@ class TerminalView(QWidget):
         """(c0, c1) of the clickable span covering (row, col), from the cached
         scan — so hover does no filesystem work and always agrees with the
         underlines that are already painted."""
-        for (r, c0, c1) in self._link_spans:
+        i = self._span_index(row, col)
+        return None if i is None else self._link_spans[i][1:]
+
+    def _span_index(self, row: int, col: int):
+        """Index into _link_spans of the span covering (row, col), or None."""
+        for i, (r, c0, c1) in enumerate(self._link_spans):
             if r == row and c0 <= col <= c1:
-                return (c0, c1)
+                return i
         return None
 
-    def _rescan_links(self, lines) -> None:
+    def _link_group(self, i):
+        """(pieces, raw, joins, text) of the link that span `i` is part of,
+        as _rescan_links recorded it, or None."""
+        if i is None or i >= len(self._link_owner):
+            return None
+        return self._link_groups[self._link_owner[i]]
+
+    def _group_text(self, group, hist, off):
+        """The text of a link's raw word run read off the rows as they are
+        now, or None once output changed it since the scan: a stale span
+        must never open a slice of the new text. The run must still read
+        the same and still be a whole word run on its first and last rows."""
+        _pieces, raw, joins, text = group
+        cols = self.screen.columns
+        parts = []
+        for r, c0, c1 in raw:
+            line = self._visible_line(r, hist, off)
+            parts.append("".join(line[c].data for c in range(c0, c1 + 1)))
+        now = parts[0] + "".join(j + p for j, p in zip(joins, parts[1:]))
+        r, c0, _ = raw[0]
+        if c0 > 0 and self._visible_line(r, hist, off)[c0 - 1].data \
+                not in _WORD_GAPS:
+            return None
+        r, _, c1 = raw[-1]
+        if c1 + 1 < cols and self._visible_line(r, hist, off)[c1 + 1].data \
+                not in _WORD_GAPS:
+            return None
+        return now if now == text else None
+
+    # rows over the view soft_wrap may read to place the top row
+    _ABOVE_ROWS = 500
+
+    def _rescan_links(self, lines, hist=None, off: int = 0) -> None:
         """Recompute every clickable span on the visible screen. Called only
-        when the content signature changed (see paintEvent), never per repaint."""
+        when the content signature changed (see paintEvent), never per repaint.
+        Paths whose answer is still out don't underline yet.
+
+        The scan reads whole lines, not rows: rows the child wrapped join
+        back the way a copy joins them (soft_wrap, _wrapped_lines), so a
+        path or URL that runs onto the next row in a narrow card is one
+        link whose every row underlines and opens it. Each row of it is a
+        span of its own; _link_owner maps a span to its link in
+        _link_groups."""
+        self._link_probe.begin_scan()   # the last screen's requests are moot
         spans: list[tuple[int, int, int]] = []
-        for row in range(min(self.screen.lines, len(lines))):
-            spans.extend((row, c0, c1)
-                         for (c0, c1, _link) in self._row_links(lines[row]))
+        owner: list[int] = []
+        groups: list = []
+        for flat in self._wrapped_lines(lines, hist, off):
+            for lo, hi, rlo, rhi, _link in self._cells_links(flat):
+                pieces, _ = self._flat_pieces(flat, lo, hi)
+                raw, joins = self._flat_pieces(flat, rlo, rhi)
+                text = "".join(d for (_r, _c, d) in flat[rlo:rhi + 1])
+                for p in pieces:
+                    spans.append(p)
+                    owner.append(len(groups))
+                groups.append((tuple(pieces), tuple(raw), tuple(joins), text))
         self._link_spans = spans
+        self._link_owner = owner
+        self._link_groups = groups
+
+    def _wrapped_lines(self, lines, hist=None, off: int = 0) -> list:
+        """The visible rows as lines, each a list of (row, col, char) cells.
+        Rows join where a copy would join them (soft_wrap.joins), dropping
+        the continuation's indent and the trailing blanks before the break;
+        a break that wrapped at a space becomes one (None, -1, " ") cell. A
+        card soft_wrap does not read (a shell) joins only a full row that
+        runs on from column 0 of the next, the terminal's own wrap."""
+        import itertools
+
+        cols = self.screen.columns
+        n = min(self.screen.lines, len(lines))
+        rows = [[lines[r][c].data for c in range(cols)] for r in range(n)]
+        seps = [None] * max(0, n - 1)
+        if n > 1 and self._unwraps():
+            def above():
+                # The scan runs on every paint that changed the rows, so
+                # it reads only so far up. A walk cut off there answers
+                # as a tool result's first row would: still in a result,
+                # every break stays, as before the scan joined rows.
+                walk = self._rows_above(0, hist, off)
+                yield from itertools.islice(walk, self._ABOVE_ROWS)
+                if next(walk, None) is not None:
+                    mark = ("└" if self._codex_wraps
+                            else soft_wrap.RESULT_MARK)
+                    yield [" ", " ", mark] + [" "] * max(0, cols - 3)
+
+            seps = soft_wrap.joins(rows, cols, above(),
+                                   codex=self._codex_wraps)
+            keep = {}
+
+            def kept(r):
+                # only rows next to a join are asked: it reads every cell
+                if r not in keep:
+                    keep[r] = self._keeps_break(
+                        lines[r], [lines[r][c] for c in range(cols)])
+                return keep[r]
+
+            seps = [None if s is None or kept(r) or kept(r + 1) else s
+                    for r, s in enumerate(seps)]
+        elif n > 1:
+            seps = ["" if rows[r][-1].strip() and rows[r + 1][0].strip()
+                    else None for r in range(n - 1)]
+
+        def ink(cells):
+            return [c for c, d in enumerate(cells) if d.strip()]
+
+        out = []
+        r = 0
+        while r < n:
+            first = r
+            while r < n - 1 and seps[r] is not None:
+                r += 1
+            flat = []
+            for k in range(first, r + 1):
+                cells = rows[k]
+                inked = ink(cells) if first < r else None
+                lo = inked[0] if k > first and inked else 0
+                hi = inked[-1] + 1 if k < r and inked else cols
+                flat.extend((k, c, cells[c]) for c in range(lo, hi))
+                if k < r and seps[k] == " ":
+                    flat.append((None, -1, " "))
+            out.append(flat)
+            r += 1
+        return out
+
+    @staticmethod
+    def _flat_pieces(flat, lo: int, hi: int):
+        """([(row, c0, c1)], joins) of the cells flat[lo..hi]: one piece per
+        row, and between two pieces " " where the line wrapped at a space,
+        else ""."""
+        pieces, joins = [], []
+        gap = False
+        for r, c, _d in flat[lo:hi + 1]:
+            if r is None:
+                gap = True
+                continue
+            if pieces and pieces[-1][0] == r:
+                pieces[-1] = (r, pieces[-1][1], c)
+            else:
+                if pieces:
+                    joins.append(" " if gap else "")
+                pieces.append((r, c, c))
+            gap = False
+        return pieces, joins
 
     # How many more words a path may run on for (C:\Docs\AI Hive vs oIDE.md)
     _SPACED_PATH_WORDS = 8
 
     def _row_links(self, line) -> list:
-        """[(c0, c1, link)] for every clickable span on one painted row.
-        Tokenizes on the double-click word gaps, pre-filters, then classifies,
-        recording the raw token span so it can be underlined. A path-ish token
+        """[(c0, c1, link)] for every clickable span on one painted row,
+        read as a line of its own (_cells_links)."""
+        flat = [(0, c, line[c].data) for c in range(self.screen.columns)]
+        return [(flat[lo][1], flat[hi][1], link)
+                for lo, hi, _rlo, _rhi, link in self._cells_links(flat)]
+
+    def _cells_links(self, flat) -> list:
+        """[(lo, hi, raw_lo, raw_hi, link)] for every clickable span in one
+        line of (row, col, char) cells (_wrapped_lines), as indexes into
+        `flat`: lo..hi is what underlines, raw_lo..raw_hi the whole word
+        run it came from. Tokenizes on the double-click word gaps,
+        pre-filters, then classifies. A path-ish token
         that names nothing or a folder, but whose own folder exists, may be the
         start of a path with spaces in it (Windows' own folders and users' file
         names have them), so it is extended word by word and the LONGEST run
         that names a file or folder wins. The folder check keeps a plain
-        'and/or' from costing extra stats."""
-        import os
-
-        cols = self.screen.columns
+        'and/or' from costing extra stats. Every filesystem answer is the
+        probe's cached one (_fs_kind): this runs inside paintEvent."""
+        cols = len(flat)
         words: list[tuple[int, int]] = []
         col = 0
         while col < cols:
-            if line[col].data in _WORD_GAPS:
+            if flat[col][2] in _WORD_GAPS:
                 col += 1
                 continue
             c0 = col
-            while col < cols and line[col].data not in _WORD_GAPS:
+            while col < cols and flat[col][2] not in _WORD_GAPS:
                 col += 1
             words.append((c0, col - 1))
 
         def text(c0, c1):
-            return "".join(line[i].data for i in range(c0, c1 + 1))
+            return "".join(flat[i][2] for i in range(c0, c1 + 1))
 
         out = []
         i = 0
@@ -3739,20 +3924,23 @@ class TerminalView(QWidget):
             if not self._maybe_link(token):
                 i += 1
                 continue
-            link = self._classify_link(token)
+            link = self._classify_link(token, wait=False)
             last = i
-            # the last word on a row has nothing to run on into: no stats
+            # the last word of a line has nothing to run on into: no stats
             if (i + 1 < len(words)
                     and (not link
-                         or (link[0] == "file" and os.path.isdir(link[1])))
+                         or (link[0] == "file"
+                             and self._fs_kind(link[1]) == link_probe.DIR))
                     and self._path_may_continue(token)):
                 stop = min(len(words), i + 1 + self._SPACED_PATH_WORDS)
                 for j in range(i + 1, stop):
-                    got = self._classify_link(text(c0, words[j][1]))
+                    got = self._classify_link(text(c0, words[j][1]),
+                                              wait=False)
                     if got and got[0] == "file":
                         link, last = got, j
                 c1 = words[last][1]
             if link:
+                raw = (c0, c1)
                 if link[0] == "url":
                     # underline only what opens, not wrapping brackets
                     # or the sentence's period
@@ -3764,13 +3952,14 @@ class TerminalView(QWidget):
                     # cell holds one character)
                     if k >= 0 and len(token) == c1 - c0 + 1:
                         c0, c1 = c0 + k, c0 + k + len(core) - 1
-                out.append((c0, c1, link))
+                out.append((c0, c1, raw[0], raw[1], link))
             i = last + 1
         return out
 
     def _path_may_continue(self, token: str) -> bool:
         """Could this path-ish token be the first word of a path with spaces?
-        Only when it has a separator and the folder it names exists."""
+        Only when it has a separator and the folder it names exists, as far
+        as the probe knows yet (the scan's caller, no waiting)."""
         import os
 
         t = token.strip().lstrip("'\"()[]{}<>,;`")
@@ -3786,17 +3975,23 @@ class TerminalView(QWidget):
                 return False
             parent = os.path.join(self._base_dir, parent)
         try:
-            return os.path.isdir(parent)
+            parent = os.path.abspath(parent)   # the probe's cache key
         except (OSError, ValueError):
             return False
+        return self._fs_kind(parent) == link_probe.DIR
 
-    def _classify_link(self, token: str):
+    def _classify_link(self, token: str, wait: bool = True):
         """Classify a token as an openable URL or an existing local file.
         Trims wrapping quotes/brackets and a trailing :line[:col] ref (Claude
         prints file:line). Absolute paths are checked directly; a RELATIVE path
         is resolved against `self._base_dir` (the agent's cwd) when one is set --
         that is the common case, since Claude prints repo-relative paths like
-        'app/widgets/sidebar.py'. Returns ('url'|'file', value) or None."""
+        'app/widgets/sidebar.py'. Returns ('url'|'file', value) or None.
+
+        Whether a path exists comes from the link probe's workers. A click
+        (the default) waits for the answer, CLICK_WAIT_S at most; the scan
+        passes wait=False and takes what is cached, so a path not answered
+        yet is not a link this time."""
         import os
 
         t = token.strip().lstrip("'\"()[]{}<>,;")
@@ -3812,17 +4007,40 @@ class TerminalView(QWidget):
             return ("url", "http://" + t)
         path = re.sub(r":\d+(:\d+)?$", "", t)  # drop a file:line[:col] suffix
         path = os.path.expanduser(path)
-        try:
-            if os.path.isabs(path):
-                if os.path.exists(path):
-                    return ("file", os.path.abspath(path))
-            elif self._base_dir:              # resolve relative to the agent cwd
-                cand = os.path.join(self._base_dir, path)
-                if os.path.exists(cand):
-                    return ("file", os.path.abspath(cand))
-        except OSError:
+        if os.path.isabs(path):
+            cand = path
+        elif self._base_dir:              # resolve relative to the agent cwd
+            cand = os.path.join(self._base_dir, path)
+        else:
             return None
+        try:
+            cand = os.path.abspath(cand)
+        except (OSError, ValueError):
+            return None
+        if self._fs_kind(cand, wait) in (link_probe.FILE, link_probe.DIR):
+            return ("file", cand)
         return None
+
+    def _fs_kind(self, path: str, wait: bool = False):
+        """link_probe's MISSING/FILE/DIR for an absolute path, or None while
+        unknown. Without `wait` it never blocks (paint's scan calls it) and
+        an unknown path starts the poll that picks up the worker's answer."""
+        if wait:
+            return self._link_probe.wait(path)
+        got = self._link_probe.peek(path)
+        if not self._link_timer.isActive():
+            self._link_timer.start()
+        return got
+
+    def _link_probe_tick(self) -> None:
+        """Poll the link probe: an answer that changed what underlines
+        rescans the screen once; the poll ends when nothing is pending."""
+        busy = self._link_probe.pending()
+        if self._link_probe.take_changed():
+            self._link_sig = None
+            self.update()
+        if not busy:
+            self._link_timer.stop()
 
     def set_base_dir(self, path: str) -> None:
         """Set the directory relative paths in the output resolve against (the
@@ -3870,8 +4088,7 @@ class TerminalView(QWidget):
         rng = self._selection_range()
         if rng is None:
             return ""
-        unwrap = (unwrap and (self._claude_repaints or self._codex_wraps)
-                  and not self.screen.mode & _ALT_SCREEN_MODES)
+        unwrap = unwrap and self._unwraps()
         (r0, c0), (r1, c1) = rng
         # copy what is painted, plus any rows a scroll carried off screen
         hist = (self._history_list() if r0 < 0 or self._scroll_offset
@@ -3892,37 +4109,13 @@ class TerminalView(QWidget):
             if not unwrap:
                 continue
             rows.append(cells)
-            # a history row from before the card narrowed: pyte trims the
-            # live rows on a resize but not history, and a row cut at the
-            # new edge would look full and join
-            wide = any(k >= cols and ch.data.strip() for k, ch in row.items())
-            # Codex paints submitted prompts on a background and highlighted
-            # code with a foreground color. Reply prose has default-colored
-            # text, with color on individual spans such as links and code.
-            styled = self._codex_wraps and not any(
-                ch.data.strip() and ch.fg == ch.bg == "default"
-                for ch in chars[2:])
-            keep_breaks.append(wide or styled)
+            keep_breaks.append(self._keeps_break(row, chars))
         if not unwrap:
             return "\n".join(texts)
 
-        def above():
-            # whole rows over the selection, nearest first, for soft_wrap
-            # to see whether it starts inside a tool result. A live
-            # selection walks history from its end instead of copying it.
-            if hist:
-                lines = (self._line_at_row(r, hist, off)
-                         for r in range(r0 - 1, off - len(hist) - 1, -1))
-            else:
-                lines = (self.screen.buffer[r] for r in range(r0 - 1, -1, -1))
-            for row in lines:
-                yield [row[c].data for c in range(cols)]
-            if not hist:
-                for row in reversed(self.screen.history.top):
-                    yield [row[c].data for c in range(cols)]
-
         out = texts[:1]
-        seps = soft_wrap.joins(rows, cols, above(), codex=self._codex_wraps)
+        seps = soft_wrap.joins(rows, cols, self._rows_above(r0, hist, off),
+                               codex=self._codex_wraps)
         for i, (sep, text) in enumerate(zip(seps, texts[1:])):
             if sep is None or keep_breaks[i] or keep_breaks[i + 1]:
                 out.append(text)
@@ -3931,6 +4124,45 @@ class TerminalView(QWidget):
                 # row's text or ends before the continuation's first word.
                 out[-1] += (sep if out[-1] else "") + text.lstrip()
         return "\n".join(out)
+
+    def _unwraps(self) -> bool:
+        """Do rows join back into lines where the child wrapped them
+        (app/soft_wrap.py)? Only on the main screen of a Claude or Codex
+        card, whose layout the rules read."""
+        return bool((self._claude_repaints or self._codex_wraps)
+                    and not self.screen.mode & _ALT_SCREEN_MODES)
+
+    def _keeps_break(self, row, chars) -> bool:
+        """Must the break after (and before) this row stay, whatever
+        soft_wrap makes of the layout? `chars` is the row's cells."""
+        cols = self.screen.columns
+        # a history row from before the card narrowed: pyte trims the
+        # live rows on a resize but not history, and a row cut at the
+        # new edge would look full and join
+        wide = any(k >= cols and ch.data.strip() for k, ch in row.items())
+        # Codex paints submitted prompts on a background and highlighted
+        # code with a foreground color. Reply prose has default-colored
+        # text, with color on individual spans such as links and code.
+        styled = self._codex_wraps and not any(
+            ch.data.strip() and ch.fg == ch.bg == "default"
+            for ch in chars[2:])
+        return wide or styled
+
+    def _rows_above(self, r0: int, hist, off: int):
+        """Whole rows over visual row `r0`, nearest first, as soft_wrap
+        reads them to see whether `r0` sits in a tool result. A live view
+        walks history from its end instead of copying it."""
+        cols = self.screen.columns
+        if hist:
+            lines = (self._line_at_row(r, hist, off)
+                     for r in range(r0 - 1, off - len(hist) - 1, -1))
+        else:
+            lines = (self.screen.buffer[r] for r in range(r0 - 1, -1, -1))
+        for row in lines:
+            yield [row[c].data for c in range(cols)]
+        if not hist:
+            for row in reversed(self.screen.history.top):
+                yield [row[c].data for c in range(cols)]
 
     def _box_text_starts(self, r0: int, off: int) -> dict:
         """{visual row: first column of typed text} for each row of the
@@ -4958,6 +5190,7 @@ class TerminalView(QWidget):
     def paintEvent(self, event) -> None:
         global _perf_paint_s, _perf_paint_view
         t0 = time.perf_counter()
+        perf_c0 = _perf_charged()   # a gc inside is gc's, not ours
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         painter.fillRect(self.rect(), QColor(Palette.BG_CONSOLE))
@@ -4977,7 +5210,7 @@ class TerminalView(QWidget):
                      for ln in lines))
         if sig != self._link_sig:
             self._link_sig = sig
-            self._rescan_links(lines)
+            self._rescan_links(lines, hist, off)
         # Bionic reading, after the link scan it leaves alone
         starts = self._word_start_rows(lines, hist, off)
 
@@ -5201,8 +5434,7 @@ class TerminalView(QWidget):
                                  int((lc1 - lc0 + 1) * cw), 3, soft)
         # hover: emphasize the link under the pointer (paired with the hand
         # cursor from mouseMoveEvent) so it reads as the one you'd open
-        if self._hover_link is not None:
-            hr, hc0, hc1 = self._hover_link
+        for hr, hc0, hc1 in self._hover_link or ():
             lx = CELL_PAD_X + hc0 * cw
             ly = CELL_PAD_Y + hr * ch
             painter.fillRect(int(lx), int(ly + ch - 4),
@@ -5270,5 +5502,6 @@ class TerminalView(QWidget):
                     Qt.InputMethodQuery.ImCursorRectangle)
             self._anchor_ime(rect)
         t0 = time.perf_counter() - t0
+        _perf_add("paint", t0, _perf_charged() - perf_c0)
         if t0 > _perf_paint_s:
             _perf_paint_s, _perf_paint_view = t0, self

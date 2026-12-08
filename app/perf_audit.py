@@ -16,8 +16,9 @@ when the GUI thread waits for them: the transcript backup, started in
 `window` and joined at the top of `autostart`, and the limit scan's reads,
 which `recovery` only hands off.
 
-    PERF stall gap=312 paint=24 grid=255x66 feed=290 feed_chars=104857
-        agent=Agent 3
+    PERF stall gap=312 paint=24 grid=255x66 top=feed:290,gc:40
+        at=screens.py:1022:draw<app/widgets/terminal_view.py:1180:_feed_screen
+        feed=290 feed_chars=104857 agent=Agent 3
     PERF stall suppressed=37 worst_gap=812
 
 `StallProbe` runs a 50 ms timer that measures its own lateness. `gap` is
@@ -26,8 +27,21 @@ the idle stretch before the block began, which is shorter than one tick,
 so a gap over STALL_MS means at least STALL_MS - TICK_MS of busy time. The
 line names the longest `TerminalView.feed` and `TerminalView.paintEvent`
 inside the gap, which terminal_view records in module globals. `feed_chars` counts the
-decoded text, which is the byte count for ASCII. A gap with no feed and no
-paint was something else: a dialog's build, a save, or the machine sleeping.
+decoded text, which is the byte count for ASCII.
+
+Feed and paint alone left 110 of the user's 129 stalls unnamed, so two
+more fields say what else ran. `top` is the TOP_N biggest named sections
+of the gap over TOP_MS each, in ms (app/perf_sections.py: saves, lane
+results, transcript scans, the usage and session-sync timers, dialog and
+sidebar builds, gc, any subprocess on the GUI thread, and feed and paint
+as totals), "-" for none. `at` is where a sampler thread saw the GUI thread
+while the tick was over SAMPLE_LATE_MS late (`where_of`: the innermost
+frame, then our own innermost after "<"), the place seen most often in the
+gap, "-" when it never looked. `main.py:<n>:main` there means inside Qt
+under app.exec. Both come before `feed` so the agent's name stays last,
+and the older fields keep their names and order. tools/perf_summary.py
+sums the lines up by cause.
+
 At most STALL_LIMIT lines go out per STALL_WINDOW_S; the rest are counted
 and one `suppressed` line reports them when the window ends or the probe
 stops.
@@ -76,6 +90,8 @@ import time
 
 from PySide6.QtCore import QObject, QTimer
 
+from . import perf_sections as _ps
+from .perf_sections import perf_section  # noqa: F401 - the public name
 from .widgets import terminal_view as _tv
 
 STARTUP_PHASES = ("update", "imports", "setup", "cli_gate", "window",
@@ -85,6 +101,11 @@ TICK_MS = 50
 STALL_MS = 150
 STALL_LIMIT = 5         # stall lines per window, the rest are counted
 STALL_WINDOW_S = 60.0
+TOP_MS = 20             # a section under this is not named on a stall line
+TOP_N = 2
+
+SAMPLE_MS = 25          # how often the sampler looks at a late tick
+SAMPLE_LATE_MS = 75     # a tick this late: the GUI thread is inside a block
 
 HANG_S = 3.0            # faulthandler dumps after this long without a re-arm
 HANG_REARM_S = 1.0
@@ -156,6 +177,29 @@ def gui_stack(dump: str, ident: int, root: str = _ROOT) -> str:
         if parts[-1] != "..":
             parts.append("..")
     return " < ".join(parts)
+
+
+def where_of(frame, root: str = _ROOT) -> str:
+    """One frame stack as one field, no spaces: the innermost frame, and
+    the innermost of our own (app/, main.py) after a "<" when that is a
+    different one. "file:line:func"; our own files by their path under
+    `root`, the rest by base name. perf_sections' own wrapper is skipped:
+    it is never the cause."""
+    first = own = ""
+    while frame is not None:
+        code = frame.f_code
+        path = _own_path(code.co_filename, root)
+        if path != "app/perf_sections.py":
+            spot = (f"{path or os.path.basename(code.co_filename)}"
+                    f":{frame.f_lineno}:{code.co_name}")
+            if not first:
+                first = spot
+            if path:
+                own = spot
+                break
+        frame = frame.f_back
+    where = first if own in ("", first) else f"{first}<{own}"
+    return where.replace(" ", "_") or "?"
 
 
 def process_age_s() -> float | None:
@@ -245,6 +289,11 @@ class StallProbe(QObject):
         self._gui_ident = 0
         self._hangs = 0
         self._hangs_suppressed = 0
+        self._sampler = None        # the sampler thread while running
+        self._sampler_stop = threading.Event()
+        self._sample_lock = threading.Lock()
+        self._sample_key = None     # the `_last` the samples belong to
+        self._samples: dict[str, int] = {}
         self._timer = QTimer(self)
         self._timer.setObjectName("perfStallTimer")
         self._timer.setInterval(TICK_MS)
@@ -253,11 +302,16 @@ class StallProbe(QObject):
     def start(self) -> None:
         self._reset_max()
         self._last = self._clock()
+        self._gui_ident = threading.get_ident()
+        _ps.arm(self._gui_ident, owner=self)
         self._open_dump()
+        self._start_sampler()
         self._timer.start()
 
     def stop(self) -> None:
         self._timer.stop()
+        self._stop_sampler()
+        _ps.disarm(owner=self)
         if self._suppressed:
             self._flush_suppressed()
         self._close_dump()
@@ -267,18 +321,22 @@ class StallProbe(QObject):
 
     def _tick(self) -> None:
         # 20 times a second for the life of the process: a clock read, a
-        # compare and four stores, unless something stalled. Once a second
-        # also a re-arm (about 0.3 ms) when the hang dump is on.
+        # compare, a few stores and the sections' take, unless something
+        # stalled. Once a second also a re-arm (about 0.3 ms) when the hang
+        # dump is on. test_perf_section_overhead keeps it all under 1 % of
+        # a tick.
         now = self._clock()
-        gap = now - self._last
+        prev = self._last
+        gap = now - prev
         self._last = now
+        sections = _ps.take()
         stalled = gap > STALL_MS / 1000
         if self._dump is not None and (
                 stalled or now - self._armed_at >= self._rearm_s):
             # first: re-arming waits for a dump still being written
             self._arm(now, gap)
         if stalled:
-            self._on_stall(gap, now)
+            self._on_stall(gap, now, sections, prev)
             if self._dump is not None:
                 self._fold_hang(gap)
         elif (self._suppressed
@@ -368,7 +426,8 @@ class StallProbe(QObject):
         _tv._perf_paint_s = 0.0
         _tv._perf_paint_view = None
 
-    def _on_stall(self, gap: float, now: float) -> None:
+    def _on_stall(self, gap: float, now: float, sections: dict | None = None,
+                  prev: float | None = None) -> None:
         if now - self._window_start >= STALL_WINDOW_S:
             if self._suppressed:
                 self._flush_suppressed()
@@ -379,9 +438,10 @@ class StallProbe(QObject):
             self._worst_suppressed = max(self._worst_suppressed, gap)
             return
         self._written += 1
-        self._audit(self._stall_line(gap))
+        self._audit(self._stall_line(gap, sections or {}, prev))
 
-    def _stall_line(self, gap: float) -> str:
+    def _stall_line(self, gap: float, sections: dict | None = None,
+                    prev: float | None = None) -> str:
         line = f"PERF stall gap={_ms(gap)}"
         view = _tv._perf_paint_view
         if view is not None:
@@ -389,6 +449,10 @@ class StallProbe(QObject):
             line += f" paint={_ms(_tv._perf_paint_s)} grid={grid}"
         else:
             line += " paint=0 grid=-"
+        # added after grid, before feed: the agent's name stays last
+        top = _ps.top(sections or {}, TOP_MS / 1000, TOP_N)
+        line += " top=" + (",".join(f"{k}:{_ms(v)}" for k, v in top) or "-")
+        line += " at=" + (self._take_samples(prev) or "-")
         view = _tv._perf_feed_view
         if view is not None:
             # last: an agent's name can hold spaces
@@ -398,6 +462,64 @@ class StallProbe(QObject):
         else:
             line += " feed=0 feed_chars=0 agent=-"
         return line
+
+    # ---- the sampler -----------------------------------------------------
+
+    def _start_sampler(self) -> None:
+        if self._sampler is not None:
+            return
+        self._sampler_stop = stop = threading.Event()
+        self._sampler = threading.Thread(
+            target=self._sample_loop, args=(stop,), daemon=True,
+            name="aihive-perf-sampler")
+        self._sampler.start()
+
+    def _stop_sampler(self) -> None:
+        if self._sampler is None:
+            return
+        self._sampler_stop.set()
+        self._sampler.join(1.0)
+        self._sampler = None
+        with self._sample_lock:
+            self._sample_key, self._samples = None, {}
+
+    def _sample_loop(self, stop: threading.Event) -> None:
+        while not stop.wait(SAMPLE_MS / 1000):
+            try:
+                self._sample()
+            except Exception:  # noqa: BLE001 - forensics, never fatal
+                pass
+
+    def _sample(self) -> None:
+        """One look from the sampler thread: when the tick is late, where
+        the GUI thread is. A section only names code someone wrapped; this
+        names whatever runs. It needs the GIL, so a block in C code that
+        holds it is seen only after; the tick that ends the stall would
+        have moved `_last` by then, and that sample is dropped."""
+        last = self._last
+        if self._clock() - last < SAMPLE_LATE_MS / 1000:
+            return
+        frame = sys._current_frames().get(self._gui_ident)
+        if frame is None:
+            return
+        where = where_of(frame)
+        del frame
+        with self._sample_lock:
+            if self._last != last:
+                return
+            if self._sample_key != last:
+                self._sample_key, self._samples = last, {}
+            self._samples[where] = self._samples.get(where, 0) + 1
+
+    def _take_samples(self, prev: float | None) -> str:
+        """The place the sampler saw most often in the gap that began at
+        `prev`, or ""."""
+        with self._sample_lock:
+            samples = self._samples if self._sample_key == prev else {}
+            self._sample_key, self._samples = None, {}
+        if not samples:
+            return ""
+        return max(samples.items(), key=lambda kv: kv[1])[0]
 
     def _flush_suppressed(self) -> None:
         self._audit(f"PERF stall suppressed={self._suppressed} "

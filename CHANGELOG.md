@@ -8,6 +8,23 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.76.0
+
+- New Agent can open a plain terminal: Terminal opens your own PowerShell,
+  profile and all, as a card in the workspace, and Terminal (Admin) opens
+  an elevated one through gsudo or Windows sudo.
+- Right-click a usage pill to pick which login new agents of that AI start
+  on, with each login's usage beside it. Running agents stay where they
+  are.
+- A file path or link that wraps onto the next row in a narrow card stays
+  clickable: both rows underline, and a Ctrl+click on either row opens the
+  whole link.
+- A path on a sleeping network drive no longer freezes the window while
+  AI Hive checks whether it is a link. The check runs in the background
+  and the path underlines once the answer arrives.
+- Slow moments in session.log now name what the app was busy with, and
+  tools/perf_summary.py sums them up, so freezes are easier to track down.
+
 ## 0.75.0
 
 - Gemini agents run only on Google's Antigravity CLI (agy). An agent no

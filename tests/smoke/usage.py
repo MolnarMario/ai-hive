@@ -2015,19 +2015,27 @@ def test_grok_usage_reads_plan_allowance():
 
     app = QApplication.instance() or QApplication([])
     now = time.time()
+    from datetime import datetime as _dtz, timezone as _tz
+
+    def _iso(t):
+        return _dtz.fromtimestamp(t, _tz.utc).isoformat(
+            timespec="milliseconds")
+    # the week runs around today: a fixed date went past and the pill
+    # then said "resets now"
+    week_start, week_end = _iso(now - 86400), _iso(now + 6 * 86400)
     weekly = {
         "config": {
             "currentPeriod": {
                 "type": "USAGE_PERIOD_TYPE_WEEKLY",
-                "start": "2026-11-30T12:42:04.366+00:00",
-                "end": "2026-12-07T12:42:04.366+00:00",
+                "start": week_start,
+                "end": week_end,
             },
             "creditUsagePercent": 8.0,
             "productUsage": [{"product": "GrokBuild", "usagePercent": 8.0},
                              {"product": "PRODUCT_UNSPECIFIED",
                               "usagePercent": 1}],
             "prepaidBalance": {"val": 0},
-            "billingPeriodEnd": "2026-12-07T12:42:04.366+00:00",
+            "billingPeriodEnd": week_end,
         }
     }
     omitted = {

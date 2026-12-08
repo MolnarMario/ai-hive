@@ -27,6 +27,7 @@ import os
 from dataclasses import dataclass, field
 
 from . import transcripts
+from .perf_sections import perf_section
 
 # tool_use names, matched case-exactly. Both "Agent" and "Task" are accepted for
 # the sub-agent tool because the CLI has used both spellings across versions.
@@ -146,6 +147,7 @@ def parse_transcript(path: str) -> AgentActivity:
     return act
 
 
+@perf_section("file_activity")
 def activity_for_agent(agent) -> AgentActivity | None:
     """Attribute files for a TerminalAgent. Returns None for agents with no
     parseable transcript (non-Claude providers, or a Claude agent with no pinned
