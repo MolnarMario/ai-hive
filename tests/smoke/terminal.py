@@ -372,6 +372,90 @@ def test_terminal_link_path_with_spaces():
     tv.deleteLater()
 
 
+def test_terminal_link_wrapped_onto_next_row():
+    """A path or URL the child wrapped onto the next row in a narrow card
+    is still one link: Ctrl+click on either row opens the whole of it,
+    both rows underline, and hovering one lights up both. Claude wraps a
+    spaced path at its space and hard-splits a word longer than a row; a
+    shell card gets the terminal's own wrap at the last column."""
+    import os
+    import shutil
+    import tempfile
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_view import TerminalView
+    QApplication.instance() or QApplication([])
+
+    base = tempfile.mkdtemp(prefix="aihive_wrap_")
+    folder = os.path.join(base, "AI Projects", "AI Hive.lanes", "agent-3",
+                          ".scratch", "windows-performance")
+    os.makedirs(folder)
+    head = os.path.join(base, "AI Projects", "AI")
+    tail = os.path.join("Hive.lanes", "agent-3", ".scratch",
+                        "windows-performance") + os.sep
+    row0 = "  Location: " + head
+    cols = max(len(row0) + 2, len(tail) + 3)
+    tv = TerminalView(rows=6, cols=cols, claude_repaints=True)
+    tv.resize(cols * 12, 200)
+    tv.feed("\u25cf I wrote a spec.\r\n\r\n" + row0 + "\r\n  " + tail + "\r\n")
+    tv.grab()
+    want = ("file", os.path.abspath(folder + os.sep))
+    check("wrapped link: the setup wraps the path at its space",
+          len(row0) + 1 + len(tail) > cols - 2, (len(row0), len(tail), cols))
+    check("wrapped link: the first row opens the whole path",
+          tv._link_at(2, len(row0) - 3) == want, tv._link_at(2, len(row0) - 3))
+    check("wrapped link: the second row opens the whole path",
+          tv._link_at(3, 5) == want, tv._link_at(3, 5))
+    rows = sorted(r for (r, _c0, _c1) in tv._link_spans)
+    check("wrapped link: both rows underline", rows == [2, 3], tv._link_spans)
+    span = tv._span_at(3, 5)
+    check("wrapped link: the second row's span starts at its indent",
+          span == (2, 2 + len(tail) - 1), span)
+    tv.deleteLater()
+
+    # a URL longer than a row: Claude splits it mid-word at the edge
+    url = "https://example.com/" + "a" * 30 + "/" + "b" * 20
+    tv = TerminalView(rows=6, cols=40, claude_repaints=True)
+    tv.resize(480, 200)
+    tv.feed("\u25cf " + url[:38] + "\r\n  " + url[38:] + " ok\r\n")
+    tv.grab()
+    check("wrapped link: a split URL opens whole from its first row",
+          tv._link_at(0, 10) == ("url", url), tv._link_at(0, 10))
+    check("wrapped link: a split URL opens whole from its second row",
+          tv._link_at(1, 4) == ("url", url), tv._link_at(1, 4))
+    check("wrapped link: the word after the URL is not part of it",
+          tv._link_at(1, 2 + len(url) - 38 + 1) is None)
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from app.widgets.terminal_view import CELL_PAD_X, CELL_PAD_Y
+    p = QPointF(CELL_PAD_X + 4.5 * tv._cell_w, CELL_PAD_Y + 1.5 * tv._cell_h)
+    tv.mouseMoveEvent(QMouseEvent(
+        QEvent.Type.MouseMove, p, Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier))
+    check("wrapped link: hovering one row lights up both",
+          tv._hover_link == ((0, 2, 39), (1, 2, 2 + len(url) - 38 - 1)),
+          tv._hover_link)
+    # output rewrites the first row before the next paint
+    tv.feed("\x1b[1;1H\u25cf https://other.example/x\x1b[K")
+    check("wrapped link: a stale wrapped span never opens the old URL",
+          tv._link_at(1, 4) != ("url", url), tv._link_at(1, 4))
+    tv.deleteLater()
+
+    # a shell card: the terminal wraps a long path at the last column
+    f = os.path.join(folder, "notes.md")
+    open(f, "w").close()
+    cols = len(f) - 7
+    sh = TerminalView(rows=6, cols=cols)
+    sh.resize(cols * 12, 200)
+    sh.feed(f + "\r\n")
+    sh.grab()
+    check("wrapped link: a shell's own wrap joins the path",
+          sh._link_at(1, 2) == ("file", os.path.abspath(f)), sh._link_at(1, 2))
+    check("wrapped link: and from its first row too",
+          sh._link_at(0, 2) == ("file", os.path.abspath(f)), sh._link_at(0, 2))
+    sh.deleteLater()
+    shutil.rmtree(base, ignore_errors=True)
+
+
 def test_terminal_link_underline():
     """Every clickable URL/path on the visible screen is scanned + underlined
     (not just the hovered one), so links stand out in the body text; the scan
@@ -980,7 +1064,7 @@ def test_terminal_mouse_words_links():
 
     move(v2, 0, 8)  # over the URL
     check("mouse: hovering a link sets the hover span",
-          v2._hover_link == (0, 4, 27), v2._hover_link)
+          v2._hover_link == ((0, 4, 27),), v2._hover_link)
     check("mouse: hovering a link shows the hand cursor",
           v2.cursor().shape() == Qt.CursorShape.PointingHandCursor)
     move(v2, 0, 30)  # over plain text
