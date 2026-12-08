@@ -149,14 +149,6 @@ REFLOW_QUIET_MS = 350
 # ...and a child that never goes quiet, or never answers, gets its own rows
 # back after this long anyway. ms.
 REFLOW_MAX_MS = 5000
-# A reflow starts only once the child has answered the resize before it: a
-# frame that homes the cursor, drawn to its end. Claude takes longer
-# to answer the longer the conversation (measured on claude 2.1.337: 1.2 s
-# for a width change on a 2 MB transcript, past REFLOW_DELAY_MS), and an
-# answer that came in after the tall size passed for its reprint: the
-# scrollback went at it, and the real reprint came too late or not at all.
-# A child that never answers gets its reflow after this long anyway. ms.
-REFLOW_ANSWER_MS = 4000
 # Written into the agent's own pty stream around a reflow, never by a child,
 # so the live view and every replay of the stream act at the same byte. The
 # view drops the old scrollback at BEGIN and lines its screen up with
@@ -933,11 +925,6 @@ class TerminalAgent(QObject):
         self._reflow_due = False
         self._reflow_step = ""
         self._reflow_hold = ""
-        # whether the child has drawn its answer to the last resize: False
-        # until a frame homes the cursor, True once that frame has ended
-        # (_size_answered, _note_answer)
-        self._resize_answered = True
-        self._answer_open = False
         self._alt_screen = False      # the stream is on the alternate screen
         # stream offset of the newest REFLOW_BEGIN: a mark before it was
         # reprinted, so a card finds it again by text (_recover_marks)
@@ -1774,30 +1761,7 @@ class TerminalAgent(QObject):
                 and not self._busy and not self.turn_pending()
                 and not self._pending_submits
                 and not self._fresh_screen and not self.has_pristine_seed()
-                and self._view_size is not None and self._size_answered())
-
-    def _size_answered(self) -> bool:
-        """Has the child drawn its answer to the last resize? Until then the
-        tall size waits (see REFLOW_ANSWER_MS): a late answer would pass for
-        the reprint (`_reprint_start`)."""
-        return (self._resize_answered
-                or time.time() - self._last_resize_ts
-                >= REFLOW_ANSWER_MS / 1000)
-
-    def _note_answer(self, text: str) -> None:
-        """Follow the child's answer to a resize through a read: conhost
-        repaints from the home position, and the answer is drawn once the
-        frame holding the last home ends (it shows the cursor again). A
-        frame cut between reads ends in a later one. An answer has two
-        homes, its erase pass and its rows, so seeing a home is not enough:
-        a read cut between them would leave the second for the tall size."""
-        at = text.rfind(_REPAINT_HOME)
-        if at >= 0:
-            self._resize_answered = _FRAME_END in text[at:]
-            self._answer_open = not self._resize_answered
-        elif self._answer_open and _FRAME_END in text:
-            self._resize_answered = True
-            self._answer_open = False
+                and self._view_size is not None)
 
     def _begin_reflow(self) -> None:
         """Give the child REFLOW_EXTRA_ROWS more rows, up to REFLOW_MAX_ROWS,
@@ -1895,8 +1859,6 @@ class TerminalAgent(QObject):
         failed setwinsize draws nothing. True when it took one."""
         if self.worker.resize(rows, cols):
             self._last_resize_ts = time.time()
-            self._resize_answered = False
-            self._answer_open = False
             return True
         return False
 
@@ -4234,7 +4196,6 @@ class TerminalAgent(QObject):
             # would paint under the new child, and scraped they could read
             # as its prompt or latch a plan limit it never hit.
             return
-        self._note_answer(text)
         if self._reflow_step == "tall":
             text = self._reflow_hold + text
             self._reflow_hold = ""

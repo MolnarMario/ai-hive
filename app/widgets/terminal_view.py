@@ -623,18 +623,11 @@ class _FastHistoryScreen(pyte.HistoryScreen):
         # ED 3 clears history.top in place and `pushed` carries on, so this
         # count is how TerminalView._scan_for_copies sees a wipe mid-chunk
         self.history_resets += 1
-        self.history_cols = self.columns
 
     def resize(self, lines=None, columns=None) -> None:
         # a jump from before a resize describes another layout
-        old = self.columns
         super().resize(lines, columns)
         self.top_jumps = []
-        # the column count every scrollback row was drawn at, None once
-        # they differ (TerminalView._keep_unreprinted)
-        if self.columns != old:
-            self.history_cols = (None if len(self.history.top)
-                                 else self.columns)
 
     def prev_page(self) -> None:
         raise NotImplementedError(
@@ -1013,10 +1006,6 @@ class TerminalView(QWidget):
         # between REFLOW_BEGIN and REFLOW_END: the tall reprint is fresh
         # history, not a repaint over it (see _drop_repaint_copies)
         self._reflowing = False
-        # the scrollback REFLOW_BEGIN dropped and the column count it was
-        # read at, kept until REFLOW_END in case the reprint never comes
-        # (see _keep_unreprinted)
-        self._reflow_kept = None
         # the stream is inside a ConPTY frame (ESC[?25l seen, no ESC[?25h
         # yet), and _scan_for_copies' place in it: the push count it has
         # read up to (None: start over), the newest rows' text and the
@@ -1242,26 +1231,14 @@ class TerminalView(QWidget):
         sits on, so it can sit lower than conhost's rows. Measured: one row
         lower, and conhost's repaint scrolled once more. Pulling the missing
         rows back out of history puts this screen on conhost's rows, so the
-        repaint lands on the same content and no row reaches history twice.
-
-        The dropped scrollback is kept until END, because the reprint does
-        not always come (see _keep_unreprinted)."""
+        repaint lands on the same content and no row reaches history twice."""
         if marker == REFLOW_BEGIN:
-            top = self.screen.history.top
-            kept = list(top)
-            # the view resized well before this, so the screen's width is
-            # not the one those rows were drawn at
-            cols = getattr(self.screen, "history_cols", None)
             self.screen._reset_history()
             self._forget_view_history()
-            # an ED 3 in the reprint counts past this: a real wipe
-            self._reflow_kept = ((kept, cols, self.screen.history_resets)
-                                 if kept and cols else None)
             self._reflowing = True
             self.reflowStarted.emit()
             return
         self._reflowing = False
-        kept, self._reflow_kept = self._reflow_kept, None
         scr = self.screen
         scr.top_jumps = []
         top = scr.history.top
@@ -1297,75 +1274,7 @@ class TerminalView(QWidget):
             # the frame's screen and push count moved under it, so it no
             # longer describes this screen (see _drop_repeated_push)
             self._frame_ref = None
-        if kept is not None:
-            self._keep_unreprinted(*kept)
         self.reflowEnded.emit()
-
-    def _keep_unreprinted(self, rows: list, cols: int, resets: int) -> int:
-        """At REFLOW_END, once the screen is lined up: put back the
-        scrollback REFLOW_BEGIN dropped when the reprint never came.
-        Returns how many rows came back.
-
-        BEGIN goes in at the first frame that homes the cursor once the
-        child has the tall size (TerminalAgent._reprint_start), and that is
-        not always Claude's reprint. Measured in a user's render dump
-        (claude 2.1.337, a 49-column card going from 15 to 19 rows): conhost
-        erased and repainted only the card's 19 rows, the whole conversation
-        never followed, and END found an empty scrollback. The wheel scrolls
-        only the scrollback, so the card could not scroll at all until the
-        user resized the window and the next reflow worked.
-
-        A reprint that brought less than a screenful into the scrollback and
-        does not hold the old scrollback's first rows was the bottom of the
-        conversation only, so the old rows go back above it, minus the run
-        ending them that the reprint shows again. A real reprint of a short
-        conversation starts at its top, which is those first rows, and keeps
-        what it has. Only at the column count the rows were kept at: at
-        another width the same conversation reads differently and the old
-        rows would show it twice. Never past an ED 3 in the reprint
-        (`resets`): that wipe was the child's own."""
-        scr = self.screen
-        top = scr.history.top
-        if (not rows or cols != scr.columns or len(top) >= scr.lines
-                or scr.history_resets != resets):
-            return 0
-        blank = scr.default_char
-        new = list(top) + [scr.buffer.get(y, {}) for y in range(scr.lines)]
-        new_text = [_row_text(r, cols, blank) for r in new]
-        old_text = [_row_text(r, cols, blank) for r in rows]
-        first = next((i for i, t in enumerate(old_text) if t), None)
-        if first is None:
-            return 0        # nothing but blank rows to keep
-        head = old_text[first:first + 3]
-        if any(new_text[i:i + len(head)] == head
-               for i in range(len(new_text) - len(head) + 1)):
-            return 0        # the reprint starts where the old rows did
-        n = len(rows)
-        overlap = 0
-        for h in range(min(n, len(new)), 0, -1):
-            if (old_text[n - h:] == new_text[:h]
-                    and all(_row_cells(rows[n - h + i], cols, blank)
-                            == _row_cells(new[i], cols, blank)
-                            for i in range(h))):
-                overlap = h
-                break
-        back = rows[:n - overlap]
-        if top.maxlen is not None:
-            back = back[max(0, len(back) + len(top) - top.maxlen):]
-        if not back:
-            return 0
-        reprinted = list(top)
-        top.clear()             # `pushed` carries on (see _reset_history)
-        for row in back:
-            top.append(row)     # a push: line ids stay monotonic
-        for row in reprinted:
-            collections.deque.append(top, row)   # already counted
-        scr.top_jumps = []
-        self._vs_cache = None
-        self._vs_sig = None
-        self._find_cache = {}
-        self._frame_ref = None
-        return len(back)
 
     def _pull_back_redrawn(self) -> int:
         """At REPAINT_DONE: take out of the scrollback the rows Claude's
@@ -2076,9 +1985,6 @@ class TerminalView(QWidget):
         self._notify_view(immediate=True)
 
     def _on_history_wiped(self) -> None:
-        # a real wipe (ED 3, a reset, a new stream) inside a reflow takes the
-        # rows REFLOW_BEGIN kept with it
-        self._reflow_kept = None
         self._forget_view_history()
         self.historyCleared.emit()
 

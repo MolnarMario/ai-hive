@@ -3584,7 +3584,6 @@ def test_reflow_reprints_scrollback_at_new_size():
 
     # a submit while the child has the extra rows gives the card's back first
     size(card, rows_n, 60)
-    agent._resize_answered = True   # the child drew its answer
     agent._reflow_tick()
     agent._on_pty_output("pty", _conhost_paint(_reflow_render(60),
                                                rows_n + REFLOW_EXTRA_ROWS))
@@ -3597,7 +3596,6 @@ def test_reflow_reprints_scrollback_at_new_size():
     size(card, rows_n, 70)
     agent._awaiting_reply = False
     before = screen_rows(card.terminal)
-    agent._resize_answered = True   # the child drew its answer
     agent._reflow_tick()
     agent._end_reflow()
     check("reflow: no reprint, no wipe",
@@ -3616,7 +3614,6 @@ def test_reflow_reprints_scrollback_at_new_size():
     quoted = _reflow_render(50)
     quoted.insert(-5, "> " + mark.text + ", again")
     size(card, rows_n, 50)
-    agent._resize_answered = True   # the child drew its answer
     agent._reflow_tick()
     agent._on_pty_output("pty", _conhost_paint(quoted,
                                                rows_n + REFLOW_EXTRA_ROWS))
@@ -3634,7 +3631,6 @@ def test_reflow_reprints_scrollback_at_new_size():
     # first: the whole-conversation reprint could hold the task's words and
     # release its Enter before Claude drew it
     size(card, rows_n, 65)
-    agent._resize_answered = True   # the child drew its answer
     agent._reflow_tick()
     agent._on_pty_output("pty", _conhost_paint(_reflow_render(65),
                                                rows_n + REFLOW_EXTRA_ROWS))
@@ -4476,194 +4472,6 @@ def test_cancelled_reflow_still_ends_in_the_stream():
     agent.deleteLater()
 
 
-def test_reflow_without_a_reprint_keeps_the_scrollback():
-    """A reflow that never gets Claude's reprint keeps the scrollback.
-
-    Live-reported: a card could not scroll at all until the user resized the
-    window. The render dump showed a reflow after a 15 to 19 row change at
-    49 columns: REFLOW_BEGIN dropped the scrollback at conhost's repaint of
-    the card's own rows, the whole conversation never followed, and
-    REFLOW_END found nothing to scroll to. The wheel only scrolls the
-    scrollback, so only the next reflow (a resize) brought it back. The view
-    now keeps the old rows until END and puts them back when the reprint
-    brought less than a screenful and does not start where they did."""
-    from PySide6.QtWidgets import QApplication
-
-    from app.terminal_agent import REFLOW_BEGIN, REFLOW_END
-    from app.widgets.terminal_view import TerminalView
-
-    QApplication.instance() or QApplication([])
-    conv = [f"row {i}" for i in range(1, 61)]
-
-    def all_rows(view):
-        scr = view.screen
-        lines = list(scr.history.top) + [scr.buffer[r]
-                                         for r in range(scr.lines)]
-        return ["".join(ln[c].data for c in range(scr.columns)).rstrip()
-                for ln in lines]
-
-    def each_row_once(view, rows=conv):
-        return [t for t in all_rows(view) if t.startswith("row ")] == rows
-
-    def fresh(rows_n):
-        view = TerminalView(rows=rows_n, cols=40)
-        view.feed("\r\n".join(conv) + "\r\n")
-        return view
-
-    # the card grows from 15 to 19 rows; conhost repaints only its rows
-    view = fresh(15)
-    check("no-reprint: (fixture) the conversation is in the scrollback",
-          len(view.screen.history.top) > 40 and each_row_once(view))
-    view.screen.resize(19, 40)
-    view.feed(REFLOW_BEGIN + _conhost_paint(conv[-18:], 19) + REFLOW_END)
-    check("no-reprint: the scrollback is back after a repaint of the "
-          "card's rows only", len(view.screen.history.top) > 40,
-          len(view.screen.history.top))
-    check("no-reprint: every row shows once, the ones the taller screen "
-          "shows again included", each_row_once(view), all_rows(view))
-    view.scroll_by(5)
-    check("no-reprint: and the wheel scrolls it", view.scroll_offset() == 5,
-          view.scroll_offset())
-
-    # same height: conhost repaints the very rows it had
-    view = fresh(15)
-    view.feed(REFLOW_BEGIN + _conhost_paint(conv[-14:], 15) + REFLOW_END)
-    check("no-reprint: a same-size repaint keeps the scrollback too",
-          each_row_once(view), all_rows(view))
-
-    # a real reprint of a conversation that now fits the taller screen
-    # starts at its top: the old rows are on screen and must not come back
-    short = conv[:20]
-    view = TerminalView(rows=10, cols=40)
-    view.feed("\r\n".join(short) + "\r\n")
-    view.screen.resize(30, 40)
-    view.feed(REFLOW_BEGIN + _conhost_paint(short, 2030) + REFLOW_END)
-    check("no-reprint: a real short reprint is not doubled by the old rows",
-          each_row_once(view, short), all_rows(view))
-
-    # at another width the old rows read differently, so they stay gone
-    view = fresh(15)
-    view.screen.resize(15, 60)
-    view.feed(REFLOW_BEGIN + _conhost_paint(conv[-14:], 15) + REFLOW_END)
-    check("no-reprint: old rows of another width are not put back",
-          not len(view.screen.history.top), len(view.screen.history.top))
-
-    # an ED 3 in the reprint is the child's own wipe
-    view = fresh(15)
-    view.feed(REFLOW_BEGIN + "\x1b[3J" + _conhost_paint(conv[-14:], 15)
-              + REFLOW_END)
-    check("no-reprint: an ED 3 in the reprint keeps its wipe",
-          not len(view.screen.history.top), len(view.screen.history.top))
-
-
-def test_reflow_waits_for_the_resize_answer():
-    """The tall size waits until Claude has drawn its answer to the resize.
-
-    Live-reported: closing the sidebar left a card with nothing to scroll
-    to. Captured on claude 2.1.337 resuming a 2 MB conversation: the answer
-    to a width change came 1.2 s after it, past REFLOW_DELAY_MS, so the tall
-    size went out first and that late answer passed for the reprint. The
-    scrollback went at it, and on a slower machine the real reprint missed
-    REFLOW_QUIET_MS and never arrived. A dump from the same user showed the
-    same race after a height change."""
-    from PySide6.QtWidgets import QApplication
-
-    from app.process_worker import AgentKind, build_spec
-    from app.terminal_agent import (REFLOW_ANSWER_MS, REFLOW_BEGIN,
-                                    REFLOW_EXTRA_ROWS, AgentStatus,
-                                    TerminalAgent)
-    from app.widgets.terminal_card import TerminalCard
-
-    QApplication.instance() or QApplication([])
-    rows_n = 10
-
-    class Worker:
-        def __init__(self):
-            self.rows, self.cols, self.sizes = rows_n, 40, []
-            self.exit_info = None
-
-        def is_running(self):
-            return True
-
-        def resize(self, rows, cols):
-            if (rows, cols) == (self.rows, self.cols):
-                return False
-            self.rows, self.cols = rows, cols
-            self.sizes.append((rows, cols))
-            return True
-
-        def write(self, data):
-            return True
-
-        def flush(self):
-            pass
-
-        def dispose(self):
-            pass
-
-    def size(card, rows, cols):        # what TerminalView._apply_resize does
-        card.terminal.screen.resize(rows, cols)
-        card.terminal.sizeChanged.emit(rows, cols)
-
-    agent = TerminalAgent(build_spec(AgentKind.CLAUDE, "Answer wait",
-                                     cwd=SCRATCH_CWD, pty=True))
-    card = TerminalCard(agent)
-    card._proj_cols = card.terminal.screen.columns
-    agent.worker = worker = Worker()
-    size(card, rows_n, 40)
-    agent._set_status(AgentStatus.RUNNING)
-    agent._prompt_ready = True
-    agent._on_pty_output("pty", "\r\n".join(_reflow_render(40)))
-    agent._busy = False
-    hist = len(card.terminal.screen.history.top)
-
-    size(card, rows_n, 80)             # the sidebar closes
-    wide = _reflow_render(80)
-    agent._on_pty_output("pty", "\x1b[6n")     # Claude's first bytes
-    agent._reflow_tick()
-    check("answer-wait: no tall size before Claude answers the resize",
-          worker.sizes == [(rows_n, 80)] and agent._reflow_due
-          and agent._reflow_timer.isActive(), worker.sizes)
-
-    # the answer comes late, cut between its erase pass and its rows
-    answer = _conhost_paint(wide[-rows_n:], rows_n)
-    cut = answer.index("\x1b[H", answer.index("\x1b[H") + 1)
-    agent._on_pty_output("pty", answer[:cut])
-    agent._reflow_tick()
-    check("answer-wait: half an answer still waits",
-          worker.sizes == [(rows_n, 80)], worker.sizes)
-    agent._on_pty_output("pty", answer[cut:])
-    check("answer-wait: the answer is not taken for a reprint",
-          REFLOW_BEGIN not in agent.pty_replay()
-          and len(card.terminal.screen.history.top) >= hist,
-          len(card.terminal.screen.history.top))
-    agent._reflow_tick()
-    tall = rows_n + REFLOW_EXTRA_ROWS
-    check("answer-wait: once it is drawn, the child gets the extra rows",
-          worker.sizes[-1] == (tall, 80) and agent._reflow_step == "tall",
-          worker.sizes)
-    agent._on_pty_output("pty", _conhost_paint(wide, tall))
-    agent._end_reflow()
-    agent._on_pty_output("pty", _conhost_paint(wide[-rows_n:], rows_n))
-    rows = card.terminal.screen
-    got = ["".join(ln[c].data for c in range(rows.columns)).rstrip()
-           for ln in list(rows.history.top)
-           + [rows.buffer[r] for r in range(rows.lines)]]
-    check("answer-wait: the reprint rebuilt the scrollback at the new width",
-          got == [t.rstrip() for t in wide] + [""], (len(got), len(wide)))
-
-    # a child that never answers gets its reflow after REFLOW_ANSWER_MS
-    size(card, rows_n, 70)
-    agent._reflow_tick()
-    check("answer-wait: (fixture) no answer, still waiting",
-          worker.sizes[-1] == (rows_n, 70), worker.sizes)
-    agent._last_resize_ts -= REFLOW_ANSWER_MS / 1000
-    agent._reflow_tick()
-    check("answer-wait: ...until the wait runs out",
-          worker.sizes[-1] == (tall, 70), worker.sizes)
-    agent._end_reflow()
-
-
 def test_reflow_keeps_scrollback_until_the_reprint_starts():
     """A tall Claude card keeps its scrollback through a reflow.
 
@@ -4781,7 +4589,6 @@ def test_reflow_keeps_scrollback_until_the_reprint_starts():
     # a read that cuts the home sequence in two still starts the reprint
     size(card, rows_n, 70)
     agent._busy = False
-    agent._resize_answered = True   # the child drew its answer
     agent._reflow_tick()
     at = paint.index("\x1b[H") + 2
     agent._on_pty_output("pty", paint[:at])
@@ -4810,7 +4617,6 @@ def test_reflow_keeps_scrollback_until_the_reprint_starts():
     # a child that ignores the resize and redraws a hint keeps everything
     size(card, rows_n, 75)
     agent._busy = False
-    agent._resize_answered = True   # the child drew its answer
     agent._reflow_tick()
     before = screen_rows(view)
     agent._on_pty_output("pty", hint)
@@ -4823,7 +4629,6 @@ def test_reflow_keeps_scrollback_until_the_reprint_starts():
     # an escape cut short with no home after it is not lost
     size(card, rows_n, 72)
     agent._busy = False
-    agent._resize_answered = True   # the child drew its answer
     agent._reflow_tick()
     agent._on_pty_output("pty", "\x1b[?25l\x1b[")
     agent._end_reflow()
@@ -4843,7 +4648,6 @@ def test_reflow_keeps_scrollback_until_the_reprint_starts():
     # a child that stops mid-reflow still finishes the escape it cut
     size(card, rows_n, 74)
     agent._busy = False
-    agent._resize_answered = True   # the child drew its answer
     agent._reflow_tick()
     agent._on_pty_output("pty", "\x1b[?25l\x1b[")
     agent._set_status(AgentStatus.STOPPING)
