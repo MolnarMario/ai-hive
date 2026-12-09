@@ -4319,7 +4319,8 @@ class MainWindow(QMainWindow):
                 active=lambda provs=source.agent_providers:
                     usage_poll.provider_active(self.manager.all_agents(), provs),
                 used=lambda provs=source.agent_providers:
-                    usage_poll.provider_used(self.manager.all_agents(), provs),
+                    usage_poll.provider_used(self.manager.all_agents(), provs,
+                                             self.manager.review_providers()),
                 wanted=lambda keys=source.tracker_keys:
                     any(self._usage_trackers.get(k)
                         and self._tracker_has_control(k) for k in keys),

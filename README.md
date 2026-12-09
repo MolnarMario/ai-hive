@@ -138,7 +138,8 @@ switching projects never pauses anything.
 - **Usage pills** in the top bar for Claude's 5-hour and 7-day windows,
   Gemini, Codex, Grok and Muse, with the reset time. They turn red at 85%.
   Every pill is read at launch, with no agent needed. An AI with no agent
-  in any workspace is checked again every 30 minutes, to catch use
+  in any workspace, and no lane reviewer on it, is checked again every
+  30 minutes, to catch use
   elsewhere (a terminal, the browser).
   Options > Compact usage pills shrinks each one to its percent, window
   and countdown, for a small screen.

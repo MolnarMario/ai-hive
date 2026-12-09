@@ -12,8 +12,9 @@ em dashes: this text is shown in the app.
 
 - A Grok week you have not used yet shows 0% with its reset time,
   instead of an unread pill.
-- The usage of an AI you have no agent of, in any workspace, is checked
-  every 30 minutes instead of every 6. Its pill is still read at launch.
+- The usage of an AI you have no agent of, in any workspace, and no lane
+  reviewer on, is checked every 30 minutes instead of every 6. Its pill is
+  still read at launch, and retried every 6 minutes until it reads.
 
 ## 0.76.1
 

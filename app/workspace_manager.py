@@ -400,6 +400,18 @@ class WorkspaceManager(QObject):
                 and ws.integrator_uid == agent.spec.uid else "lane")
         return reviewers.resolve(agent.spec.reviewers, ws.reviewers.get(role))
 
+    def review_providers(self) -> set:
+        """The providers some laned agent's `aihive-review` runs on: its
+        reviewers spend that provider's usage with no agent of it open
+        (usage_poll.provider_used)."""
+        out = set()
+        for ws in self._workspaces:
+            for agent in ws.agents:
+                if agent.spec.lane:
+                    out.update(r["provider"]
+                               for r in self.effective_reviewers(ws, agent))
+        return out
+
     def set_workspace_reviewers(self, ws_id: str, role: str, value) -> bool:
         """Set a workspace's reviewers for `role`; None or the default
         clears it. Every laned agent's reviewers file follows at once, so

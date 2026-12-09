@@ -12,9 +12,11 @@ is no other way to put a polled number on the bar.
 THE CADENCE (the user's rules, identical for every provider):
 
 * `UNUSED_POLL_MS` (30 min) while no workspace has an agent of that provider
-  at all. Nothing in AI Hive can move the number then, only use elsewhere (a
+  at all and no laned agent's `aihive-review` runs one of its reviewers.
+  Nothing in AI Hive can move the number then, only use elsewhere (a
   terminal, the browser, image generation, another machine), so the check is
-  the least that keeps the pill honest. The first poll still runs at launch.
+  the least that keeps the pill honest. The first poll still runs at launch,
+  and until one poll has read a number, failures retry at the idle rate.
 * `IDLE_POLL_MS` (6 min) while no agent of that provider has worked in the
   last `ACTIVE_GRACE_S`. AI Hive's own agents are then not moving the number,
   but the browser, the official apps or another machine still can, so it
@@ -288,7 +290,10 @@ class UsagePoller(QObject):
 
     def cadence_ms(self) -> int:
         """The cadence the situation asks for right now, no backoff."""
-        used = True if self._used is None else bool(self._used())
+        # nothing read yet this run: a pill must not sit on "can't read"
+        # for half an hour after a slow start
+        used = (self._used is None or self._reading is None
+                or bool(self._used()))
         return cadence_ms(limits_of(self._reading), self._active(), used)
 
     def interval_ms(self) -> int:
@@ -555,9 +560,14 @@ class UsagePoller(QObject):
             pill.set_stale_after(s)
 
 
-def provider_used(agents: Iterable, providers: Sequence[str]) -> bool:
+def provider_used(agents: Iterable, providers: Sequence[str],
+                  reviewing: Iterable[str] = ()) -> bool:
     """True if any workspace has an agent of these providers, running or
-    not. False drops the poll to `UNUSED_POLL_MS`."""
+    not, or `reviewing` (the providers some laned agent's reviewers run on,
+    `WorkspaceManager.review_providers`) holds one. False drops the poll to
+    `UNUSED_POLL_MS`."""
+    if any(p in providers for p in reviewing):
+        return True
     return any(agent.spec.provider in providers for agent in agents)
 
 

@@ -1023,6 +1023,9 @@ def test_usage_poll_policy():
           up.provider_used([A("grok")], ("grok",))
           and not up.provider_used([A("claude"), A("muse")], ("grok",))
           and not up.provider_used([], ("grok",)))
+    check("usage-poll: a provider some lane's reviewers run on is use too",
+          up.provider_used([A("claude")], ("openai",), {"openai"})
+          and not up.provider_used([A("claude")], ("openai",), {"claude"}))
 
     # --- a poller on a fake clock, driven without threads or network ---
     clock = [time.time()]
@@ -1121,6 +1124,9 @@ def test_usage_poll_policy():
 
     def lgap():
         return round(lone.next_poll_at() - clock[0])
+    check("usage-poll: with nothing read yet, an unused provider still "
+          "retries at the idle rate",
+          lone.cadence_ms() == up.IDLE_POLL_MS, lone.cadence_ms())
     lone.deliver(good())
     check("usage-poll: a provider no workspace uses polls every 30 min",
           lgap() == up.UNUSED_POLL_MS // 1000
@@ -1255,10 +1261,35 @@ def test_usage_poll_policy():
         check(f"usage-poll: the {key} pill is fed by a shared poller",
               poller is not None and key in pills
               and isinstance(win.top_bar._usage_pills[key], UsagePillBadge))
+    check("usage-poll: with no agents anywhere and nothing read yet, every "
+          "provider polls at the idle rate",
+          {p.cadence_ms() for p in win._usage_pollers.values()}
+          == {up.IDLE_POLL_MS})
+    for p in win._usage_pollers.values():
+        p._reading = object()       # read once: only `used` decides now
     check("usage-poll: with no agents anywhere, every provider polls at the "
-          "unused rate",
+          "unused rate once read",
           {p.cadence_ms() for p in win._usage_pollers.values()}
           == {up.UNUSED_POLL_MS})
+    rws = win.manager.create_workspace("usage-review", str(tmp))
+    from app.process_worker import AgentKind as _AK, build_spec as _bs
+    laned = win.manager.add_terminal(
+        rws.id, _bs(_AK.CMD, "Laned", cwd=str(tmp)), autostart=False)
+    laned.spec.provider = "claude"
+    check("usage-poll: a laneless agent's reviewers run nothing",
+          win.manager.review_providers() == set(),
+          win.manager.review_providers())
+    laned.spec.lane = {"branch": "hive/x"}
+    check("usage-poll: a laned agent's default GPT reviewer keeps the GPT "
+          "pills off the unused rate",
+          win.manager.review_providers() == {"openai"}
+          and win._usage_pollers["codex"].cadence_ms() == up.IDLE_POLL_MS
+          and win._usage_pollers["grok"].cadence_ms() == up.UNUSED_POLL_MS,
+          win.manager.review_providers())
+    laned.spec.lane = {}            # never a real lane to retire
+    win.manager.remove_workspace(rws.id)
+    for p in win._usage_pollers.values():
+        p._reading = None
     check("usage-poll: GPT pills follow OpenAI agents, Gemini follow Gemini, "
           "Grok follows Grok",
           win.usage_poller("codex").source.agent_providers == ("openai",)
@@ -2172,6 +2203,23 @@ def test_grok_usage_reads_plan_allowance():
     check("grok usage: no percent and no running unified period stays unread",
           all(gk.parse_billing(c, monthly_empty, now=now).error == "no-limits"
               for c in (not_unified, no_period, future)))
+    check("grok usage: a failed monthly request never turns into an "
+          "unused week",
+          gk.parse_billing(fresh, {}, now=now,
+                           monthly_failed=True).error == "no-limits")
+    dates_in_billing = _copy.deepcopy(fresh)
+    del dates_in_billing["config"]["currentPeriod"]["start"]
+    del dates_in_billing["config"]["currentPeriod"]["end"]
+    fallback = gk.parse_billing(dates_in_billing, monthly_empty, now=now)
+    check("grok usage: an unused week takes its dates from the billing "
+          "period when the period has none",
+          fallback.ok and fallback.limit.percent == 0.0
+          and fallback.limit.resets_at == gk._timestamp(week_end), fallback)
+    skewed = _copy.deepcopy(fresh)
+    skewed["config"]["currentPeriod"]["start"] = _iso(now + 120)
+    check("grok usage: a week that started 2 min ahead of a slow local "
+          "clock still reads as 0%",
+          gk.parse_billing(skewed, monthly_empty, now=now).ok)
     check("grok usage: a monthly allowance still beats an unused week",
           gk.parse_billing(fresh, monthly_real, now=now).limit.kind
           == "monthly")

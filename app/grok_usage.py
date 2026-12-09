@@ -14,9 +14,11 @@ The server leaves it out until the first use in a period (measured: a
 SuperGrok Lite week read 32% while used, and the next week, before any use,
 came back with its period and no percent at all). So an omitted percent on
 a unified-billing account whose stated period is running now reads as 0%
-of that period (``_unused_period``). Anywhere else it stays unread: no
-period, a period that has ended, or an account the credits figure doesn't
-cover, where painting 0% would be a guess. A monthly ``used`` only becomes a
+of that period (``_unused_period``), with a few minutes' grace on its
+start for a local clock behind xAI's. Anywhere else it stays unread: no
+period, a period that has ended, an account the credits figure doesn't
+cover, or a monthly reply that failed and might have held a real number,
+where painting 0% would be a guess. A monthly ``used`` only becomes a
 percent when ``monthlyLimit`` is above zero. A limit of zero is "this plan
 has no monthly allowance", not "nothing was used". Pay-as-you-go is a second
 window, and only when its cap is above zero.
@@ -291,9 +293,15 @@ def _allowance(config: dict) -> GrokLimit | None:
                      window_seconds=seconds)
 
 
+# how far a local clock may run behind xAI's and still count a period that
+# just started as running (_unused_period)
+CLOCK_SKEW_S = 300.0
+
+
 def _unused_period(config: dict, now: float) -> GrokLimit | None:
     """0% of the current period when the credits reply states a running
-    period and leaves the percent out (WHAT COUNTS AS A NUMBER)."""
+    period and leaves the percent out (WHAT COUNTS AS A NUMBER). The dates
+    fall back to the billing period, as in `_allowance`."""
     if not config or config.get("isUnifiedBillingUser") is not True:
         return None
     if _percent(config.get("creditUsagePercent")) is not None:
@@ -302,8 +310,12 @@ def _unused_period(config: dict, now: float) -> GrokLimit | None:
     if not isinstance(period, dict):
         return None
     kind = _period_kind(period)
-    start, end = _timestamp(period.get("start")), _timestamp(period.get("end"))
-    if not kind or start is None or end is None or not start <= now < end:
+    start = (_timestamp(period.get("start"))
+             or _timestamp(config.get("billingPeriodStart")))
+    end = (_timestamp(period.get("end"))
+           or _timestamp(config.get("billingPeriodEnd")))
+    if (not kind or start is None or end is None
+            or not start - CLOCK_SKEW_S <= now < end):
         return None
     return GrokLimit(percent=0.0, resets_at=end, kind=kind,
                      window_seconds=end - start if end > start else None)
@@ -338,11 +350,14 @@ def _products(config: dict) -> tuple[tuple[str, float], ...]:
 
 
 def parse_billing(credits, monthly=None, plan: str = "",
-                  now: float | None = None) -> GrokUsage:
+                  now: float | None = None,
+                  monthly_failed: bool = False) -> GrokUsage:
     """The plan window, and a second window when the account reports one.
 
     ``credits`` is the ``?format=credits`` body. ``monthly`` is the plain
-    ``/billing`` body. Either may be missing.
+    ``/billing`` body. Either may be missing. ``monthly_failed`` says the
+    monthly request failed: its allowance is then unknown, not absent, so
+    an unused week can't stand in for it.
     """
     now = time.time() if now is None else now
     credits_cfg = _config(credits)
@@ -350,7 +365,8 @@ def parse_billing(credits, monthly=None, plan: str = "",
     primary = _allowance(credits_cfg)
     other = _allowance(monthly_cfg)
     if primary is None:
-        primary = other or _unused_period(credits_cfg, now)
+        primary = other or (None if monthly_failed
+                            else _unused_period(credits_cfg, now))
         other = None
     elif other is not None and other.kind == primary.kind:
         other = None
@@ -543,7 +559,7 @@ def fetch(timeout: float = 6.0, renew: bool = False) -> GrokUsage:
         return GrokUsage(fetched_at=now, error=credits_err or monthly_err)
     settings, _settings_err = _get(SETTINGS_URL, token, user_id, email, timeout)
     reading = parse_billing(credits or {}, monthly or {}, _plan_name(settings),
-                            now)
+                            now, monthly_failed=monthly is None)
     if not reading.ok and (credits_err or monthly_err):
         return GrokUsage(fetched_at=now, plan=reading.plan,
                          error=credits_err or monthly_err)
@@ -589,7 +605,7 @@ def fetch_account(home: str, timeout: float = 6.0) -> GrokUsage:
         return GrokUsage(fetched_at=now, error=credits_err or monthly_err)
     settings, _settings_err = _get(SETTINGS_URL, token, user_id, email, timeout)
     reading = parse_billing(credits or {}, monthly or {}, _plan_name(settings),
-                            now)
+                            now, monthly_failed=monthly is None)
     if not reading.ok and (credits_err or monthly_err):
         return GrokUsage(fetched_at=now, plan=reading.plan,
                          error=credits_err or monthly_err)
