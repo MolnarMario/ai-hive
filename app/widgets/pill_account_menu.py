@@ -8,11 +8,13 @@ restarts: every agent records its own account (`AgentSpec.account`), and
 already exist stays in Accounts and integrations (Move agents here,
 `MainWindow._switch_agent_account`).
 
-THE PILL KEEPS READING THE MAIN LOGIN. Its reading is more than a readout:
-Claude's drives plan-limit auto-continue, and Claude's and Codex's set the
-review-limit clock (`MainWindow._review_spent_until`), all of which assume
-the main login. So the menu shows each login's own usage instead: the main
-login's from the pill's poller (opening the menu never asks the usage
+THE PILL FOLLOWS THE PICK. A pick moves the pill to that login
+(`MainWindow._follow_picked_logins`, usage_poll WHICH LOGIN), and the
+reviewers of that provider and the model pickers with it, so the pill never
+shows one plan while a review runs on another. What acts on the pill's
+reading (Claude's plan-limit auto-continue, the review-limit clock) asks
+whose it is (`UsagePoller.login`). The menu shows each login's own usage:
+the pill's login's from its poller (opening the menu never asks the usage
 endpoint again), the others' read off the GUI thread by MainWindow
 (`accounts.fetch_usage`) and filled in with `set_usage` while the menu is
 open.
