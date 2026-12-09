@@ -8,6 +8,13 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.76.2
+
+- A Grok week you have not used yet shows 0% with its reset time,
+  instead of an unread pill.
+- The usage of an AI you have no agent of, in any workspace, is checked
+  every 30 minutes instead of every 6. Its pill is still read at launch.
+
 ## 0.76.1
 
 - Picking another login on a usage pill now moves everything that reads
