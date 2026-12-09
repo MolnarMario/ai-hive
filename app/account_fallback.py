@@ -287,16 +287,41 @@ def reviewer_accounts(registry=None, environ=None) -> dict:
         found = logins(provider, registry)
         if len(found) < 2:
             continue
-        var = accounts.HOME_VAR[provider]
-        rows = []
-        for acc in found:
-            if acc.is_main:
-                own = (environ.get(var) or "").strip()
-                rows.append({"id": "", "label": acc.label,
-                             "env": {var: own} if own else {},
-                             "unset": [] if own else [var]})
-            else:
-                rows.append({"id": acc.id, "label": acc.label,
-                             "env": accounts.account_env(acc), "unset": []})
-        out[provider] = rows
+        out[provider] = [_login_row(acc, environ) for acc in found]
+    return out
+
+
+def _login_row(acc, environ) -> dict:
+    """One login as the reviewers file carries it: the folder variable to
+    set, or to remove for the main login (the CLI's own folder: AI Hive's
+    own value of the variable, or none)."""
+    var = accounts.HOME_VAR[acc.provider]
+    if acc.is_main:
+        own = (environ.get(var) or "").strip()
+        return {"id": "", "label": acc.label,
+                "env": {var: own} if own else {},
+                "unset": [] if own else [var]}
+    return {"id": acc.id, "label": acc.label,
+            "env": accounts.account_env(acc), "unset": []}
+
+
+def reviewer_logins(registry=None, environ=None) -> dict:
+    """{provider: row} of the login each reviewer provider runs on: the
+    one new agents of that provider start on (`accounts.active_account`,
+    the pill's), whatever login the reviewing agent itself is on. Only for
+    a provider with an extra login, and not for a picked login that has
+    never signed in: there the reviewer keeps the agent's own login, as
+    before AI Hive had accounts."""
+    import os
+    environ = os.environ if environ is None else environ
+    reg = registry or accounts.load()
+    out = {}
+    for provider in ("openai", "claude"):
+        if len(reg.accounts(provider)) < 2:
+            continue
+        acc = (reg.find(provider, reg.active(provider))
+               or accounts.main_account(provider))
+        if accounts.login_known(acc) is False:
+            continue
+        out[provider] = _login_row(acc, environ)
     return out

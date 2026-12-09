@@ -2072,3 +2072,198 @@ def test_accounts_dialog_reloads_the_registry():
         app.processEvents()
     finally:
         _clear_registry()
+
+
+def test_picked_login_moves_pill_reviewers_and_models():
+    """Picking another Codex login on the pill moves the pill's reading to
+    it, Codex reviewers run on it whatever login the reviewing agent is on,
+    and the Reviewers dialog and New Agent list that login's own models,
+    not the main login's (a user picked a bigger plan and still saw the
+    old plan's usage and only its models)."""
+    import time
+    from PySide6.QtWidgets import QApplication
+    from app import account_fallback, accounts, reviewers
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets.main_window import AddTerminalDialog
+    from main import create_main_window, setup_application
+    from .harness import resume_list_loaded
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    _clear_registry()
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-picked-login-"))
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
+    real_fetch = accounts.fetch_usage
+    saved = (reviewers._run_one, reviewers._program,
+             os.environ.get(reviewers.REVIEWERS_ENV),
+             os.environ.pop("CODEX_HOME", None))
+    try:
+        reg = accounts.Registry.load()
+        plus = reg.add("openai", "Plus")
+        Path(plus.home, "auth.json").write_text("{}")
+        _codex_catalog(plus.home, "gpt-6.2-sol", "gpt-6-luna")
+
+        from app.codex_usage import CodexLimit, CodexUsage
+
+        def reading(pct):
+            return CodexUsage(limit=CodexLimit(pct, None, 5 * 3600),
+                              fetched_at=time.time())
+        poller = win.usage_poller("codex")
+        polls = []
+        poller.poll = lambda: polls.append(1)
+        poller.deliver(reading(10.0))
+        check("picked login: the pill reads the main login by default",
+              poller.login() == "" and poller.reading() is not None)
+
+        ws = win.manager.create_workspace("Picked", SCRATCH_CWD)
+        agent = win.manager.add_terminal(
+            ws.id, build_spec(AgentKind.CLAUDE, "C", cwd=SCRATCH_CWD),
+            autostart=False)
+        win._pick_pill_account("openai", plus.id)
+        check("picked login: the pick moves the pill and drops the old "
+              "login's number",
+              poller.login() == plus.id and poller.reading() is None
+              and win._usage_login("openai") == plus.id)
+        poller._arrived((reading(10.0), ""))
+        check("picked login: a fetch for the old login is thrown away and "
+              "the new one read",
+              poller.reading() is None and polls, polls)
+        poller.deliver(reading(0.0))
+        check("picked login: the new login's reading lands on the pill",
+              poller.reading() is not None and poller.login() == plus.id)
+
+        check("picked login: reviewers run on the picked login",
+              win.manager.review_logins.get("openai", {}).get("id")
+              == plus.id
+              and win.manager.review_logins["openai"]["env"]
+              == {"CODEX_HOME": plus.home}, win.manager.review_logins)
+        check("picked login: its spent reading holds a review of an agent "
+              "on another login",
+              win._review_spent_for(agent, {"openai": 6.0})
+              == {"openai": 6.0})
+        poller._login = ""
+        check("picked login: a reading of another login does not",
+              win._review_spent_for(agent, {"openai": 6.0}) == {})
+        poller._login = plus.id
+
+        path = str(tmp / "reviewers" / "u1.json")
+        reviewers.write_file(path, [{"provider": "openai",
+                                     "model": "gpt-6.2-sol",
+                                     "effort": "high"}],
+                             logins=win.manager.review_logins)
+        runs = []
+
+        def fake_run(r, base, program, out, procs, env=None):
+            runs.append((env or {}).get("CODEX_HOME", ""))
+            out["code"], out["text"] = 0, "NO FINDINGS"
+        reviewers._run_one = fake_run
+        reviewers._program = lambda provider, programs: "fake-" + provider
+        os.environ[reviewers.REVIEWERS_ENV] = path
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = reviewers.main(["--base", "origin/main"])
+        check("picked login: the runner applies the picked login",
+              code == 0 and runs == [plus.home], runs)
+        check("picked login: a file login can only set the folder variable",
+              reviewers.clean_logins({"openai": {
+                  "label": "x", "env": {"PATH": "C:/evil"}, "unset": []},
+                  "gemini": win.manager.review_logins["openai"]}) == {})
+
+        catalog, _found = win._reviewer_dialog_inputs()
+        check("picked login: the Reviewers dialog lists the picked login's "
+              "models",
+              [v for _l, v in catalog] == ["", "gpt-6.2-sol", "gpt-6-luna"],
+              catalog)
+
+        dlg = AddTerminalDialog("Agent 1", cwd=SCRATCH_CWD)
+        resume_list_loaded(dlg)
+        codex = dlg.kind_combo.findData(AgentKind.OPENAI)
+        if codex >= 0:
+            dlg.kind_combo.setCurrentIndex(codex)
+            dlg._on_kind_changed(codex)
+            values = [dlg.model_combo.itemData(i)
+                      for i in range(dlg.model_combo.count())]
+            check("picked login: New Agent lists the picked login's models",
+                  dlg.account_combo.currentData() == plus.id
+                  and values == ["", "gpt-6.2-sol", "gpt-6-luna"], values)
+            dlg.account_combo.setCurrentIndex(0)
+            dlg._follow_account_pick()
+            values = [dlg.model_combo.itemData(i)
+                      for i in range(dlg.model_combo.count())]
+            check("picked login: picking Main lists Main's models",
+                  values != ["", "gpt-6.2-sol", "gpt-6-luna"], values)
+        dlg.close()
+
+        # a reading of the new pick that went out before the pill
+        # followed it is the new login's, never filed as the old one's
+        poller._login = ""
+        poller._arrived((reading(20.0), plus.id))
+        check("picked login: a reading of the new pick that beat the "
+              "follow lands as the new login's",
+              poller.login() == plus.id and poller.reading() is not None
+              and poller.reading().limit.percent == 20.0,
+              poller.login())
+
+        # a pill stopped because its login had no sign-in polls again
+        # when Accounts and integrations changes or closes
+        poller.wanted = lambda: True
+        poller._started = True   # main.py started polling (start())
+        poller.stop()
+        polls.clear()
+        win._on_accounts_changed()
+        check("picked login: a pill stopped for a missing sign-in polls "
+              "again after Accounts and integrations",
+              poller.is_running() and polls, polls)
+        del poller.wanted
+
+        # the picked login's plan lacks the reviewer's model: the first
+        # run takes its strongest, not a run doomed to fail
+        reviewers.write_file(path, [{"provider": "openai",
+                                     "model": "gpt-6.2-max",
+                                     "effort": "high"}],
+                             logins=win.manager.review_logins)
+        models = []
+
+        def fake_model_run(r, base, program, out, procs, env=None):
+            models.append(r["model"])
+            out["code"], out["text"] = 0, "NO FINDINGS"
+        reviewers._run_one = fake_model_run
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            code = reviewers.main(["--base", "origin/main"])
+        check("picked login: a model the picked plan lacks runs as its "
+              "strongest, and says so",
+              code == 0 and models == ["gpt-6.2-sol"]
+              and "doesn't offer" in said.getvalue(), models)
+
+        # a picked login never signed in: reviewers stay on the main one,
+        # so the Reviewers dialog lists the main one's models
+        pro = accounts.Registry.load().add("openai", "Pro")
+        _codex_catalog(pro.home, "gpt-pro-only")
+        accounts.Registry.load().set_active("openai", pro.id)
+        catalog, _found = win._reviewer_dialog_inputs()
+        check("picked login: a never signed-in pick doesn't list its models "
+              "for reviewers that won't run on it",
+              "gpt-pro-only" not in [v for _l, v in catalog or []]
+              and account_fallback.reviewer_logins().get(
+                  "openai", {}).get("id") != pro.id, catalog)
+        accounts.Registry.load().set_active("openai", plus.id)
+
+        win._pick_pill_account("openai", "")
+        check("picked login: picking Main moves the pill back",
+              poller.login() == ""
+              and account_fallback.reviewer_logins().get(
+                  "openai", {}).get("id", "") == "")
+    finally:
+        accounts.fetch_usage = real_fetch
+        reviewers._run_one, reviewers._program = saved[0], saved[1]
+        if saved[2] is None:
+            os.environ.pop(reviewers.REVIEWERS_ENV, None)
+        else:
+            os.environ[reviewers.REVIEWERS_ENV] = saved[2]
+        if saved[3] is not None:
+            os.environ["CODEX_HOME"] = saved[3]
+        _clear_registry()
+        win.close()

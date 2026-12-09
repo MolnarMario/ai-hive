@@ -321,38 +321,62 @@ def clean_accounts(value) -> dict:
         var = ACCOUNT_VARS.get(provider)
         if var is None or not isinstance(rows, list):
             continue
-        kept = []
-        for row in rows[:8]:
-            if not isinstance(row, dict):
-                continue
-            env, unset = row.get("env") or {}, row.get("unset") or []
-            name = row.get("label")
-            if (not isinstance(env, dict) or not isinstance(unset, list)
-                    or not isinstance(name, str)
-                    or not all(isinstance(u, str) for u in unset)):
-                continue
-            if set(env) - {var} or set(unset) - {var} or (
-                    bool(env) == bool(unset)):
-                continue
-            home = env.get(var, "")
-            if env and (not isinstance(home, str) or not os.path.isabs(home)):
-                continue
-            kept.append({"id": str(row.get("id") or "")[:80],
-                         "label": name[:60] or "account",
-                         "env": dict(env), "unset": list(unset)})
+        kept = [r for r in (_clean_row(row, var) for row in rows[:8]) if r]
         if len(kept) > 1:
+            out[provider] = kept
+    return out
+
+
+def _clean_row(row, var: str) -> dict:
+    """One login row, checked (`clean_accounts`), or {}."""
+    if not isinstance(row, dict):
+        return {}
+    env, unset = row.get("env") or {}, row.get("unset") or []
+    name = row.get("label")
+    if (not isinstance(env, dict) or not isinstance(unset, list)
+            or not isinstance(name, str)
+            or not all(isinstance(u, str) for u in unset)):
+        return {}
+    if set(env) - {var} or set(unset) - {var} or (bool(env) == bool(unset)):
+        return {}
+    home = env.get(var, "")
+    if env and (not isinstance(home, str) or not os.path.isabs(home)):
+        return {}
+    return {"id": str(row.get("id") or "")[:80],
+            "label": name[:60] or "account",
+            "env": dict(env), "unset": list(unset)}
+
+
+# The login each reviewer provider runs on: the one new agents of that
+# provider start on (account_fallback.reviewer_logins), so a review runs on
+# the plan the usage pill shows, not on whichever login the reviewing agent
+# happens to be on. Missing (one login only, or an older file), a reviewer
+# keeps the runner's own environment.
+def clean_logins(value) -> dict:
+    """The `logins` of a reviewers file, checked: {provider: row}."""
+    out = {}
+    if not isinstance(value, dict):
+        return out
+    for provider, row in value.items():
+        var = ACCOUNT_VARS.get(provider)
+        if var is None:
+            continue
+        kept = _clean_row(row, var)
+        if kept:
             out[provider] = kept
     return out
 
 
 def write_file(path: str, reviewers, role: str = "lane",
                programs: dict | None = None,
-               accounts: dict | None = None) -> bool:
+               accounts: dict | None = None,
+               logins: dict | None = None) -> bool:
     """Write an agent's reviewers for the runner, with the CLI paths AI
     Hive resolves now (a CLI installed after the agent started is found
-    at its next review) and, when the user turned on Retry reviews on
-    another account, the logins to retry on. Rewritten only when it
-    changed. False when it could not be written."""
+    at its next review), the login each reviewer runs on (`clean_logins`)
+    and, when the user turned on Retry reviews on another account, the
+    logins to retry on. Rewritten only when it changed. False when it
+    could not be written."""
     if not path:
         return False
     rs = resolve(reviewers)
@@ -362,6 +386,9 @@ def write_file(path: str, reviewers, role: str = "lane",
     fallback = clean_accounts(accounts or {})
     if fallback:
         data["accounts"] = fallback
+    picked = clean_logins(logins or {})
+    if picked:
+        data["logins"] = picked
     text = json.dumps(data, indent=1)
     try:
         try:
@@ -399,7 +426,8 @@ def read_file(path: str) -> tuple:
     rs = clean(data.get("reviewers"))
     programs = data.get("programs")
     labels = {"programs": programs if isinstance(programs, dict) else {},
-              "accounts": clean_accounts(data.get("accounts"))}
+              "accounts": clean_accounts(data.get("accounts")),
+              "logins": clean_logins(data.get("logins"))}
     for item in data.get("reviewers") or []:
         if isinstance(item, dict) and isinstance(item.get("label"), str):
             key = (item.get("provider"), item.get("model"), item.get("effort"))
@@ -762,12 +790,24 @@ def _norm(path: str) -> str:
     return os.path.normcase(os.path.abspath(path)) if path else ""
 
 
-def _is_current(row: dict, var: str) -> bool:
-    """Whether `row` is the login this runner's reviewers already use."""
-    own = os.environ.get(var, "").strip()
+def _is_current(row: dict, var: str, env: dict | None = None) -> bool:
+    """Whether `row` is the login the reviewer already ran on: `env`, the
+    environment it ran with (`_login_env`), else this runner's own."""
+    own = next((v for k, v in (env if env is not None
+                               else os.environ).items()
+                if k.upper() == var), "").strip()
     if row["unset"]:
         return not own
     return bool(own) and _norm(row["env"][var]) == _norm(own)
+
+
+def _login_env(r: dict, logins: dict):
+    """The environment reviewer `r` runs with: its provider's picked login
+    (`clean_logins`), or None for the runner's own."""
+    row = logins.get(r["provider"])
+    if not row:
+        return None
+    return _account_env(row, ACCOUNT_VARS[r["provider"]])
 
 
 def _account_env(row: dict, var: str) -> dict:
@@ -813,7 +853,8 @@ def _fallback_reviewer(r: dict, row: dict) -> dict:
 
 
 def _retry_on_accounts(r: dict, base: str, program: str, out: dict,
-                       procs: list, rows: list) -> None:
+                       procs: list, rows: list,
+                       ran_env: dict | None = None) -> None:
     """After `r` ran out of usage: run it on each other login in turn until
     one finishes. A login that fails (out of usage too, or not signed in)
     is noted and the next is tried. With none finishing, `out` keeps the
@@ -824,7 +865,7 @@ def _retry_on_accounts(r: dict, base: str, program: str, out: dict,
     for row in rows:
         if _STOPPED.is_set():
             return
-        if _is_current(row, var):
+        if _is_current(row, var, ran_env):
             continue
         r2 = _fallback_reviewer(r, row)
         got = {"code": None, "text": ""}
@@ -886,6 +927,7 @@ def main(args=None) -> int:
     # the file's paths are the newest; the launch's fill any gap
     programs = {**_env_programs(), **labels.pop("programs", {})}
     fallback = labels.pop("accounts", {})
+    picked = labels.pop("logins", {})
     # this run answers whatever an earlier one left: no nudge while it runs
     limit_path = limit_state_path(path)
     chain = _limit_chain(limit_path) + 1
@@ -918,8 +960,22 @@ def main(args=None) -> int:
             out["text"] = (f"The {EXE_NAMES[r['provider']]} command was not "
                            f"found.")
         else:
+            env = _login_env(r, picked)
+            run = r
+            if env is not None:
+                # the picked login's plan may not offer this model
+                run = _fallback_reviewer(r, picked[r["provider"]])
+                if run["model"] != r["model"]:
+                    out["note"] = (
+                        f"[{REVIEW_COMMAND}: the account "
+                        f"{picked[r['provider']]['label']} doesn't offer "
+                        f"{model_label(r['provider'], r['model'])}, so this "
+                        f"ran with {model_label(run['provider'], run['model'])}"
+                        f" ({run['effort']}), the strongest model it offers]")
             t = threading.Thread(target=_run_one,
-                                 args=(r, base, program, out, procs),
+                                 args=(run, base, program, out, procs),
+                                 kwargs={"env": env} if env is not None
+                                 else {},
                                  daemon=True)
             t.start()
             threads.append(t)
@@ -939,7 +995,7 @@ def main(args=None) -> int:
                 t = threading.Thread(
                     target=_retry_on_accounts,
                     args=(r, base, _program(r["provider"], programs), out,
-                          procs, rows), daemon=True)
+                          procs, rows, _login_env(r, picked)), daemon=True)
                 t.start()
                 retries.append(t)
         _wait(retries)
@@ -954,6 +1010,8 @@ def main(args=None) -> int:
     for i, (r, out) in enumerate(results, 1):
         print(f"\n===== Reviewer {i} of {len(rs)}: {name(r)} "
               f"(exit {out['code']}) =====", flush=True)
+        if out.get("note"):
+            print(out["note"], flush=True)
         print(out["text"].rstrip(), flush=True)
         if out["code"] != 0:
             failed.append(name(r))

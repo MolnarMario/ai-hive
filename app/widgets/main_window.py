@@ -588,14 +588,30 @@ def usage_sources() -> tuple:
     with no poll behind it.
 
     The fetches are looked up at call time, so a test that swaps a module's
-    `fetch` sees its stub used."""
+    `fetch` sees its stub used.
+
+    A switchable provider's pill reads the login new agents start on
+    (usage_poll WHICH LOGIN): `fetch` is its main login's, `fetch_on` any
+    other's (`accounts.fetch_usage`, the reader the pill menu uses)."""
     from .. import gemini_usage, muse_usage
+
+    def picked(provider):
+        return lambda: accounts.active_account(provider).id
+
+    def fetch_on(provider):
+        def fetch(acc_id):
+            acc = accounts.find_account(provider, acc_id)
+            # forgotten since the poll began: no reading, the next poll
+            # follows the main login
+            return accounts.fetch_usage(acc) if acc is not None else None
+        return fetch
     return (
         usage_poll.UsageSource(
             name="claude", fetch=lambda: claude_usage.fetch(),
             agent_providers=("claude",),
             tracker_keys=("claude_five_hour", "claude_weekly"),
-            always=True),
+            always=True,
+            login=picked("claude"), fetch_on=fetch_on("claude")),
         usage_poll.UsageSource(
             name="gemini", fetch=lambda: gemini_usage.fetch(),
             agent_providers=("gemini",),
@@ -603,15 +619,18 @@ def usage_sources() -> tuple:
         usage_poll.UsageSource(
             name="codex", fetch=lambda: codex_usage.fetch(),
             agent_providers=("openai",),
-            tracker_keys=CODEX_TRACKER_KEYS),
+            tracker_keys=CODEX_TRACKER_KEYS,
+            login=picked("openai"), fetch_on=fetch_on("openai")),
         usage_poll.UsageSource(
             name="grok", fetch=lambda: grok_usage.fetch(renew=True),
             agent_providers=("grok",),
-            tracker_keys=GROK_TRACKER_KEYS),
+            tracker_keys=GROK_TRACKER_KEYS,
+            login=picked("grok"), fetch_on=fetch_on("grok")),
         usage_poll.UsageSource(
             name="muse", fetch=lambda: muse_usage.fetch(),
             agent_providers=("muse",),
-            tracker_keys=MUSE_TRACKER_KEYS),
+            tracker_keys=MUSE_TRACKER_KEYS,
+            login=picked("muse"), fetch_on=fetch_on("muse")),
     )
 
 
@@ -2411,6 +2430,9 @@ class AddTerminalDialog(QDialog):
         self._account_label = QLabel("Account", self)
         form.addRow(self._account_label, self.account_combo)
         self._account_widgets = (self._account_label, self.account_combo)
+        # Codex and Grok list what the picked login's plan offers
+        self.account_combo.activated.connect(
+            lambda _i: self._follow_account_pick())
         if self.lane_check is not None:
             lane_row = QHBoxLayout()
             lane_row.addWidget(self.lane_check)
@@ -2609,15 +2631,35 @@ class AddTerminalDialog(QDialog):
                     self.account_combo.count() - 1)
         return True
 
+    def _picked_account(self, key: str):
+        """The login the Account picker names, or the main one when it
+        shows no choice."""
+        acc_id = (self.account_combo.currentData()
+                  if self.account_combo.count() else "") or ""
+        return accounts.find_account(key, acc_id) or accounts.main_account(key)
+
+    def _follow_account_pick(self) -> None:
+        """Another login picked: list its catalog, keeping the model when
+        that login offers it too."""
+        kind = self._kind()
+        key = AI_KINDS.get(kind)
+        if key not in account_fallback.PER_LOGIN_CATALOG:
+            return
+        was = self.model_combo.currentData()
+        self._populate_models(providers.get(key))
+        i = self.model_combo.findData(was)
+        if i >= 0:
+            self.model_combo.setCurrentIndex(i)
+
     def _populate_models(self, prov) -> None:
         self.model_combo.clear()
         if prov and prov.key == "gemini":
             self._populate_gemini_models()
             return
-        if prov and prov.key == "openai":
-            models = providers.codex_available_models(transcripts.codex_home())
-        elif prov and prov.key == "grok":
-            models = providers.grok_available_models(transcripts.grok_home())
+        if prov and prov.key in account_fallback.PER_LOGIN_CATALOG:
+            # the picked login's own catalog: its plan decides what it lists
+            models = account_fallback.model_catalog(
+                prov.key, self._picked_account(prov.key))
         else:
             models = prov.models if prov else ()
         for label, value in models:
@@ -4260,6 +4302,9 @@ class MainWindow(QMainWindow):
         # being read now
         self._pill_usage: dict = {}
         self._pill_usage_reading: set = set()
+        # the login each switchable provider's new agents start on, as last
+        # applied to the pills and the reviewers (_follow_picked_logins)
+        self._picked_logins = self._picked_login_ids()
         sources = usage_sources()
         covered = [k for src in sources for k in src.tracker_keys]
         if sorted(covered) != sorted(USAGE_TRACKER_KEYS):
@@ -4964,8 +5009,42 @@ class MainWindow(QMainWindow):
         constantly, so a cheap 20 s sweep retunes rather than every
         activity_changed) and notices the machine waking from sleep."""
         self.top_bar.tick_usage()
+        self._follow_picked_logins()
         for poller in self._usage_pollers.values():
             poller.tick()
+
+    @staticmethod
+    def _picked_login_ids() -> tuple:
+        return tuple(accounts.active_account(p).id
+                     for p in accounts.SWITCHABLE)
+
+    def _follow_picked_logins(self, recheck: bool = False) -> None:
+        """Move each pill and the reviewers to the login new agents start on
+        (usage_poll WHICH LOGIN): on the pill menu's pick at once, and on
+        the usage tick for a pick made in Accounts and integrations. The
+        old login's reading goes with it, so nothing acts on it as the
+        new one's. `recheck` (Accounts and integrations changed or closed,
+        where the user signs in) also polls again a pill its login's
+        missing sign-in stopped."""
+        picked = self._picked_login_ids()
+        if picked != self._picked_logins:
+            self._picked_logins = picked
+            self._apply_review_fallback()
+        moved = False
+        for name, poller in self._usage_pollers.items():
+            if not (poller.follow_login()
+                    or (recheck and poller.retry_absent())):
+                continue
+            moved = True
+            if name == "claude":
+                self._usage = None
+                # the old login may have had none (_on_claude_usage_absent);
+                # a new one without any says so again on its first poll
+                self.top_bar.set_recovery_available(True)
+            elif hasattr(self, f"_{name}_usage"):
+                setattr(self, f"_{name}_usage", None)
+        if moved:
+            self.top_bar.sync_usage_pills()
 
     def _on_usage_tracker_toggled(self, key: str, on: bool) -> None:
         """The X on a pill, or an entry in the + menu. One handler for both, so
@@ -5272,9 +5351,10 @@ class MainWindow(QMainWindow):
         # when the screen doesn't, so borrow it. CLAUDE's account, and therefore
         # only for a Claude agent: filling a Gemini latch with the time the
         # Claude plan reopens would nudge it at an unrelated moment.
-        # The reading is the MAIN login's (app/accounts.py): an agent on
-        # another Claude account keeps to what its own screen said.
-        if (agent.spec.provider == "claude" and not agent.spec.account
+        # The reading is the pill's login's (usage_poll WHICH LOGIN): an
+        # agent on another Claude account keeps to what its own screen said.
+        if (agent.spec.provider == "claude"
+                and (agent.spec.account or "") == self._usage_login("claude")
                 and agent.limit_resets_at() is None):
             usage = self.plan_usage()
             if usage is not None:
@@ -5378,12 +5458,14 @@ class MainWindow(QMainWindow):
         # Late-fill a due time for anything still lacking one (the account
         # reading may only have arrived after the cut-off was latched).
         usage = self.plan_usage()
+        read_on = self._usage_login("claude")
         if usage is not None and usage.resets_at:
             for a in self.manager.all_agents():
                 # Claude's window, so only Claude's agents — see the
                 # cross-provider rule in `_resume_blocked_agents`. A Gemini
                 # latch always carries its own countdown anyway.
-                if (a.spec.provider == "claude" and not a.spec.account
+                if (a.spec.provider == "claude"
+                        and (a.spec.account or "") == read_on
                         and a.is_limit_blocked()
                         and a.limit_resets_at() is None):
                     a.set_limit_reset(usage.resets_at)
@@ -5391,10 +5473,11 @@ class MainWindow(QMainWindow):
         account_clear = usage is not None and usage.blocked is None
 
         def due(a):
-            # The reading is Claude's MAIN login (app/accounts.py). An agent
-            # on another account goes by its own clock, and with none, the
-            # longest a window can last.
-            own = a.spec.provider == "claude" and bool(a.spec.account)
+            # The reading is the Claude pill's login's (usage_poll WHICH
+            # LOGIN). An agent on another account goes by its own clock, and
+            # with none, the longest a window can last.
+            own = (a.spec.provider == "claude"
+                   and (a.spec.account or "") != read_on)
             # A 7-DAY window (weekly, and the Opus/Sonnet/Fable ones) is not
             # readable off a BARE clock: "resets 8pm" can be days away, and
             # `parse_reset_clock` can only ever resolve that to the next 8pm.
@@ -5446,14 +5529,33 @@ class MainWindow(QMainWindow):
                 out["openai"] = max(spent)
         return out
 
-    @staticmethod
-    def _review_spent_for(agent, spent: dict) -> dict:
+    def _review_spent_for(self, agent, spent: dict) -> dict:
         """`spent` without the readings that are not this agent's reviewers'
-        own: a reviewer of the agent's provider inherits the agent's
-        account (app/accounts.py), and the readings are the main logins'."""
-        if not agent.spec.account:
-            return spent
-        return {k: v for k, v in spent.items() if k != agent.spec.provider}
+        own login's. With an extra login, a reviewer runs on the one its
+        provider's pill reads (reviewers.clean_logins); with none, it
+        inherits the agent's, so an agent on another account is not
+        judged by the pill's reading."""
+        picked = self.manager.review_logins
+        out = {}
+        for provider, at in spent.items():
+            pill = self._usage_login(provider)
+            if provider in picked:
+                ran_on = picked[provider].get("id", "")
+            elif agent.spec.provider == provider:
+                ran_on = agent.spec.account or ""
+            else:
+                ran_on = ""
+            if pill == ran_on:
+                out[provider] = at
+        return out
+
+    def _usage_login(self, provider: str) -> str:
+        """The login ("" = main) whose reading the pill of agent provider
+        `provider` holds (usage_poll WHICH LOGIN)."""
+        for poller in self._usage_pollers.values():
+            if provider in poller.source.agent_providers:
+                return poller.login()
+        return ""
 
     def _check_review_limits(self, now: float) -> None:
         """Run a review again once the reviewer's usage limit has reset
@@ -5915,12 +6017,14 @@ class MainWindow(QMainWindow):
         if self._closing or not self._ready:
             return
         now = time.time()
+        read_on = self._usage_login("claude")
         blocked = [a for a in self.manager.all_agents()
                    if a.spec.provider in LIMIT_PROVIDERS and a.is_pty
-                   # the account-wide reading is Claude's MAIN login:
+                   # the account-wide reading is the Claude pill's login's:
                    # an agent on another account resumes on its own clock
-                   and (due is not None or (a.spec.provider == "claude"
-                                            and not a.spec.account))
+                   and (due is not None or (
+                       a.spec.provider == "claude"
+                       and (a.spec.account or "") == read_on))
                    and a.is_running() and not a.is_busy()
                    and a.is_limit_blocked()
                    and (self._startup_recovery if a.limit_from_startup()
@@ -8554,7 +8658,12 @@ class MainWindow(QMainWindow):
         """(live Codex model catalog, {provider: CLI found}) for the
         dialog's rows."""
         try:
-            catalog = providers.codex_available_models(transcripts.codex_home())
+            # the login Codex reviewers run on (reviewers.clean_logins):
+            # a picked one never signed in leaves them on the main one
+            acc = accounts.active_account("openai")
+            if accounts.login_known(acc) is False:
+                acc = accounts.main_account("openai")
+            catalog = account_fallback.model_catalog("openai", acc)
         except Exception:
             catalog = None
         found = {}
@@ -9959,13 +10068,21 @@ class MainWindow(QMainWindow):
                              on_login=self._audit_account_login,
                              options=self.account_options,
                              set_option=self.set_account_option,
-                             on_change=self._apply_review_fallback)
+                             on_change=self._on_accounts_changed)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        # an account added or forgotten there changes where a review can be
-        # retried
-        dlg.finished.connect(lambda _r: self._apply_review_fallback())
+        dlg.finished.connect(lambda _r: self._on_accounts_changed())
         self._accounts_dialog = dlg
         dlg.show()
+
+    def _on_accounts_changed(self) -> None:
+        """Accounts and integrations changed something, or closed. An
+        account added or forgotten changes where a review can be retried;
+        its "Use for new agents" moves the pills and the reviewers
+        together, so no limit check pairs one login's reading with the
+        other's review; and a login signed in there wakes a pill that had
+        none to read."""
+        self._apply_review_fallback()
+        self._follow_picked_logins(recheck=True)
 
     # ------------------------------------------ usage pill account menu ---
 
@@ -9981,7 +10098,7 @@ class MainWindow(QMainWindow):
 
     def _open_pill_account_menu(self, tracker_key: str, pos) -> None:
         """Right-click on a usage pill: the login new agents of its provider
-        start on (widgets/pill_account_menu.py). The main login's usage is
+        start on (widgets/pill_account_menu.py). The pill's login's usage is
         the pill's own reading; the others' are read off the GUI thread and
         reused for PILL_USAGE_TTL_S."""
         from .pill_account_menu import PillAccountMenu
@@ -9995,12 +10112,13 @@ class MainWindow(QMainWindow):
                   for a in rows}
         poller = self._usage_pollers.get(source.name)
         reading = poller.reading() if poller is not None else None
-        usages = {"": accounts.usage_text(reading) if reading is not None
-                  else ""}
+        on_pill = poller.login() if poller is not None else ""
+        usages = {on_pill: accounts.usage_text(reading)
+                  if reading is not None else ""}
         now = time.monotonic()
         stale = []
         for acc in rows:
-            if acc.is_main:
+            if acc.id == on_pill:
                 continue
             if signed[acc.id] is not True:
                 usages[acc.id] = ""     # nothing to read: no login file
@@ -10070,6 +10188,8 @@ class MainWindow(QMainWindow):
                 dlg.reload_registry()
             except RuntimeError:        # closed: WA_DeleteOnClose freed it
                 pass
+        # the pill and the reviewers move with the pick, now
+        self._follow_picked_logins()
 
     def _account_agents(self, provider: str) -> list:
         """(ws_id, agent, workspace name) for every agent of `provider`."""
@@ -10777,8 +10897,10 @@ class MainWindow(QMainWindow):
         self._schedule_save()
 
     def _apply_review_fallback(self) -> None:
-        """Write the logins a reviewer may be retried on into every laned
-        agent's reviewers file, or take them out (app/reviewers.py)."""
+        """Write the login each reviewer runs on (the pill's) and the logins
+        a reviewer may be retried on into every laned agent's reviewers
+        file, or take the retry ones out (app/reviewers.py)."""
+        self.manager.review_logins = account_fallback.reviewer_logins()
         self.manager.review_accounts = (
             account_fallback.reviewer_accounts()
             if self._review_account_fallback else {})
