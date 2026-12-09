@@ -961,8 +961,19 @@ def main(args=None) -> int:
                            f"found.")
         else:
             env = _login_env(r, picked)
+            run = r
+            if env is not None:
+                # the picked login's plan may not offer this model
+                run = _fallback_reviewer(r, picked[r["provider"]])
+                if run["model"] != r["model"]:
+                    out["note"] = (
+                        f"[{REVIEW_COMMAND}: the account "
+                        f"{picked[r['provider']]['label']} doesn't offer "
+                        f"{model_label(r['provider'], r['model'])}, so this "
+                        f"ran with {model_label(run['provider'], run['model'])}"
+                        f" ({run['effort']}), the strongest model it offers]")
             t = threading.Thread(target=_run_one,
-                                 args=(r, base, program, out, procs),
+                                 args=(run, base, program, out, procs),
                                  kwargs={"env": env} if env is not None
                                  else {},
                                  daemon=True)
@@ -999,6 +1010,8 @@ def main(args=None) -> int:
     for i, (r, out) in enumerate(results, 1):
         print(f"\n===== Reviewer {i} of {len(rs)}: {name(r)} "
               f"(exit {out['code']}) =====", flush=True)
+        if out.get("note"):
+            print(out["note"], flush=True)
         print(out["text"].rstrip(), flush=True)
         if out["code"] != 0:
             failed.append(name(r))

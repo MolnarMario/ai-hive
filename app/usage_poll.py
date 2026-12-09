@@ -352,19 +352,36 @@ class UsagePoller(QObject):
     def _arrived(self, pair) -> None:
         """A worker's (reading, login). A reading of a login the user has
         since moved off is dropped and the new one read: its number would
-        sit on the pill under the wrong plan."""
+        sit on the pill under the wrong plan. A reading of the new pick
+        that went out before follow_login saw the pick moves the pills
+        first, so it is never filed as the old login's."""
         reading, login = pair
-        if login != self._current_login():
+        if login != self._login and login == self._current_login():
+            self.follow_login(poll=False)
+        if login != self._login:
             self._inflight = False
             self.follow_login()
             self.poll()
             return
         self.deliver(reading)
 
-    def follow_login(self) -> bool:
+    def retry_absent(self) -> bool:
+        """Poll again a poller its login's missing sign-in stopped
+        (ABSENT_ERRORS), for when the user may have signed in since.
+        True when it started."""
+        if not self._started or self._running or not self.wanted():
+            return False
+        for pill in self._pills():
+            pill.mark_loading()
+        self.start()
+        return True
+
+    def follow_login(self, poll: bool = True) -> bool:
         """Move the pills to the login the source names now (WHICH LOGIN):
         the old login's number, failures and backoff go, the pills say
-        "checking..." and a poll goes out. True when the login changed."""
+        "checking..." and a poll goes out (not with `poll` False: the
+        caller holds the new login's reading). True when the login
+        changed."""
         login = self._current_login()
         if login == self._login:
             return False
@@ -377,9 +394,11 @@ class UsagePoller(QObject):
             pill.mark_loading()
         if self._running:
             self._schedule(self.interval_ms())
-            self.poll()
+            if poll:
+                self.poll()
         elif self._started:
-            # stopped because the old login had none (ABSENT_ERRORS)
+            # stopped because the old login had none (ABSENT_ERRORS); with
+            # a fetch still out, start's poll waits for its delivery
             self.start()
         return True
 

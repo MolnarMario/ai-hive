@@ -2196,6 +2196,61 @@ def test_picked_login_moves_pill_reviewers_and_models():
                   values != ["", "gpt-6.2-sol", "gpt-6-luna"], values)
         dlg.close()
 
+        # a reading of the new pick that went out before the pill
+        # followed it is the new login's, never filed as the old one's
+        poller._login = ""
+        poller._arrived((reading(20.0), plus.id))
+        check("picked login: a reading of the new pick that beat the "
+              "follow lands as the new login's",
+              poller.login() == plus.id and poller.reading() is not None
+              and poller.reading().limit.percent == 20.0,
+              poller.login())
+
+        # a pill stopped because its login had no sign-in polls again
+        # when Accounts and integrations changes or closes
+        poller.wanted = lambda: True
+        poller._started = True   # main.py started polling (start())
+        poller.stop()
+        polls.clear()
+        win._on_accounts_changed()
+        check("picked login: a pill stopped for a missing sign-in polls "
+              "again after Accounts and integrations",
+              poller.is_running() and polls, polls)
+        del poller.wanted
+
+        # the picked login's plan lacks the reviewer's model: the first
+        # run takes its strongest, not a run doomed to fail
+        reviewers.write_file(path, [{"provider": "openai",
+                                     "model": "gpt-6.2-max",
+                                     "effort": "high"}],
+                             logins=win.manager.review_logins)
+        models = []
+
+        def fake_model_run(r, base, program, out, procs, env=None):
+            models.append(r["model"])
+            out["code"], out["text"] = 0, "NO FINDINGS"
+        reviewers._run_one = fake_model_run
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            code = reviewers.main(["--base", "origin/main"])
+        check("picked login: a model the picked plan lacks runs as its "
+              "strongest, and says so",
+              code == 0 and models == ["gpt-6.2-sol"]
+              and "doesn't offer" in said.getvalue(), models)
+
+        # a picked login never signed in: reviewers stay on the main one,
+        # so the Reviewers dialog lists the main one's models
+        pro = accounts.Registry.load().add("openai", "Pro")
+        _codex_catalog(pro.home, "gpt-pro-only")
+        accounts.Registry.load().set_active("openai", pro.id)
+        catalog, _found = win._reviewer_dialog_inputs()
+        check("picked login: a never signed-in pick doesn't list its models "
+              "for reviewers that won't run on it",
+              "gpt-pro-only" not in [v for _l, v in catalog or []]
+              and account_fallback.reviewer_logins().get(
+                  "openai", {}).get("id") != pro.id, catalog)
+        accounts.Registry.load().set_active("openai", plus.id)
+
         win._pick_pill_account("openai", "")
         check("picked login: picking Main moves the pill back",
               poller.login() == ""

@@ -5018,19 +5018,22 @@ class MainWindow(QMainWindow):
         return tuple(accounts.active_account(p).id
                      for p in accounts.SWITCHABLE)
 
-    def _follow_picked_logins(self) -> None:
+    def _follow_picked_logins(self, recheck: bool = False) -> None:
         """Move each pill and the reviewers to the login new agents start on
         (usage_poll WHICH LOGIN): on the pill menu's pick at once, and on
         the usage tick for a pick made in Accounts and integrations. The
         old login's reading goes with it, so nothing acts on it as the
-        new one's."""
+        new one's. `recheck` (Accounts and integrations changed or closed,
+        where the user signs in) also polls again a pill its login's
+        missing sign-in stopped."""
         picked = self._picked_login_ids()
         if picked != self._picked_logins:
             self._picked_logins = picked
             self._apply_review_fallback()
         moved = False
         for name, poller in self._usage_pollers.items():
-            if not poller.follow_login():
+            if not (poller.follow_login()
+                    or (recheck and poller.retry_absent())):
                 continue
             moved = True
             if name == "claude":
@@ -8655,9 +8658,12 @@ class MainWindow(QMainWindow):
         """(live Codex model catalog, {provider: CLI found}) for the
         dialog's rows."""
         try:
-            # the login Codex reviewers run on (reviewers.clean_logins)
-            catalog = account_fallback.model_catalog(
-                "openai", accounts.active_account("openai"))
+            # the login Codex reviewers run on (reviewers.clean_logins):
+            # a picked one never signed in leaves them on the main one
+            acc = accounts.active_account("openai")
+            if accounts.login_known(acc) is False:
+                acc = accounts.main_account("openai")
+            catalog = account_fallback.model_catalog("openai", acc)
         except Exception:
             catalog = None
         found = {}
@@ -10062,15 +10068,21 @@ class MainWindow(QMainWindow):
                              on_login=self._audit_account_login,
                              options=self.account_options,
                              set_option=self.set_account_option,
-                             on_change=self._apply_review_fallback)
+                             on_change=self._on_accounts_changed)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        # an account added or forgotten there changes where a review can be
-        # retried
-        dlg.finished.connect(lambda _r: self._apply_review_fallback())
-        # its "Use for new agents" moves the pills and the reviewers too
-        dlg.finished.connect(lambda _r: self._follow_picked_logins())
+        dlg.finished.connect(lambda _r: self._on_accounts_changed())
         self._accounts_dialog = dlg
         dlg.show()
+
+    def _on_accounts_changed(self) -> None:
+        """Accounts and integrations changed something, or closed. An
+        account added or forgotten changes where a review can be retried;
+        its "Use for new agents" moves the pills and the reviewers
+        together, so no limit check pairs one login's reading with the
+        other's review; and a login signed in there wakes a pill that had
+        none to read."""
+        self._apply_review_fallback()
+        self._follow_picked_logins(recheck=True)
 
     # ------------------------------------------ usage pill account menu ---
 
