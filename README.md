@@ -148,8 +148,9 @@ switching projects never pauses anything.
   its own folder, so nothing is logged out), pick it in New Agent, or move
   running agents onto it when a limit runs low; each keeps its own
   conversation. Right-click a usage pill to pick which login new agents of
-  that AI start on, with each login's usage beside it; running agents stay
-  where they are. Gemini's agy keeps one Google login per Windows user.
+  that AI start on, with each login's usage beside it; the pill then shows
+  that login's usage, reviews run on it and the model lists show what its
+  plan offers. Running agents stay where they are. Gemini's agy keeps one Google login per Windows user.
 - **Switch accounts when one runs out.** When a Claude or Codex agent's
   login runs out of usage and another login of that AI still has room, AI
   Hive moves the agent there by itself and asks it to carry on, and the
@@ -521,7 +522,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6333 checks drive the real app headlessly with real child processes, in up
+6350 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

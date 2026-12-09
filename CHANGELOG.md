@@ -8,6 +8,13 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.76.1
+
+- Picking another login on a usage pill now moves everything that reads
+  it: the pill shows that login's usage, reviews by that AI (Claude or
+  Codex) run on it, and the model lists in New Agent and Reviewers show
+  what its plan offers.
+
 ## 0.76.0
 
 - New Agent can open a plain terminal: Terminal opens your own PowerShell,
