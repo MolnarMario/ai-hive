@@ -57,6 +57,15 @@ request (`LOCAL_ERRORS`), so the poller re-reads the file every
 used to go straight to the can't-read pill and then wait a full cadence, up to
 6 minutes, before it looked again.
 
+WHICH LOGIN. A pill reads the login new agents of its provider start on
+(`accounts.active_account`), the one its right-click menu picks. A source
+names it with `login` and reads a non-main one with `fetch_on`. A pick moves
+the pill at once (`follow_login`, which MainWindow calls on the pick and on
+every tick, so a pick made in Accounts and integrations lands too): the old
+login's number is dropped, never shown under the new one, and a fetch still
+out for the old login is thrown away when it lands. `login()` says whose
+number `reading()` is, for the features that act on it.
+
 The fetch runs on a daemon thread and hands its reading back through a queued
 signal. Nothing here touches the network on construction: `start()` is opt-in,
 called from `MainWindow.start_usage_polling`, which main.py alone calls (the
@@ -168,6 +177,9 @@ class UsageSource:
     pill keys it feeds, in `TopBar._usage_pills`. `always` polls even with
     every pill closed, which only Claude needs: the plan-limit edges and
     auto-continue hang off its reading, not off the pill.
+
+    `login` names the login the pill reads now ("" = the main one, the
+    default) and `fetch_on(login)` reads any other: see WHICH LOGIN.
     """
 
     name: str
@@ -175,6 +187,8 @@ class UsageSource:
     agent_providers: tuple[str, ...]
     tracker_keys: tuple[str, ...]
     always: bool = False
+    login: Callable[[], str] | None = None
+    fetch_on: Callable[[str], object] | None = None
 
 
 @dataclass
@@ -220,6 +234,9 @@ class UsagePoller(QObject):
         self._running = False
         self._inflight = False
         self._reading = None             # last reading with a number in it
+        # the login `_reading` and the pills belong to (WHICH LOGIN)
+        self._login = self._current_login()
+        self._started = False            # start() ran: polling is wanted
         self._last_attempt = 0.0         # wall time the last poll came back
         self._backoff = 0
         self._fail = _FailState()
@@ -234,7 +251,7 @@ class UsagePoller(QObject):
         self._reset_timer = QTimer(self)
         self._reset_timer.setSingleShot(True)
         self._reset_timer.timeout.connect(self.poll)
-        self._ready.connect(self.deliver, Qt.ConnectionType.QueuedConnection)
+        self._ready.connect(self._arrived, Qt.ConnectionType.QueuedConnection)
 
     # -- state -------------------------------------------------------------
     def is_running(self) -> bool:
@@ -242,6 +259,18 @@ class UsagePoller(QObject):
 
     def reading(self):
         return self._reading
+
+    def login(self) -> str:
+        """The login `reading()` and the pills belong to ("" = main)."""
+        return self._login
+
+    def _current_login(self) -> str:
+        if self.source.login is None:
+            return ""
+        try:
+            return str(self.source.login() or "")
+        except Exception:
+            return self._login if hasattr(self, "_login") else ""
 
     def backoff(self) -> int:
         return self._backoff
@@ -270,6 +299,7 @@ class UsagePoller(QObject):
         """Begin polling (and poll now), if anything wants this reading."""
         if self._running or not self.wanted():
             return
+        self._started = True
         self._running = True
         self._last_tick = self._clock()
         self.poll()
@@ -290,7 +320,10 @@ class UsagePoller(QObject):
         if self._inflight or not self.wanted():
             return
         self._inflight = True
+        login = self._current_login()
         fetch = self.source.fetch
+        if login and self.source.fetch_on is not None:
+            fetch = lambda f=self.source.fetch_on: f(login)  # noqa: E731
         ready = self._ready
 
         def worker():
@@ -299,7 +332,7 @@ class UsagePoller(QObject):
             except Exception:
                 reading = None
             try:
-                ready.emit(reading)
+                ready.emit((reading, login))
             except RuntimeError:
                 pass        # the window closed while this fetch was out
 
@@ -316,10 +349,45 @@ class UsagePoller(QObject):
             self._schedule(self.interval_ms())
         self.poll()
 
+    def _arrived(self, pair) -> None:
+        """A worker's (reading, login). A reading of a login the user has
+        since moved off is dropped and the new one read: its number would
+        sit on the pill under the wrong plan."""
+        reading, login = pair
+        if login != self._current_login():
+            self._inflight = False
+            self.follow_login()
+            self.poll()
+            return
+        self.deliver(reading)
+
+    def follow_login(self) -> bool:
+        """Move the pills to the login the source names now (WHICH LOGIN):
+        the old login's number, failures and backoff go, the pills say
+        "checking..." and a poll goes out. True when the login changed."""
+        login = self._current_login()
+        if login == self._login:
+            return False
+        self._login = login
+        self._reading = None
+        self._fail = _FailState()
+        self._backoff = 0
+        self._reset_timer.stop()
+        for pill in self._pills():
+            pill.mark_loading()
+        if self._running:
+            self._schedule(self.interval_ms())
+            self.poll()
+        elif self._started:
+            # stopped because the old login had none (ABSENT_ERRORS)
+            self.start()
+        return True
+
     @perf_section("usage")
     def deliver(self, reading) -> None:
         """Adopt a finished poll on the GUI thread. Public so the smoke suite
-        can feed synthetic readings without a thread or a network."""
+        can feed synthetic readings without a thread or a network. The
+        reading is taken as the current login's."""
         self._inflight = False
         now = self._clock()
         self._last_attempt = now

@@ -189,6 +189,9 @@ class WorkspaceManager(QObject):
         # (account_fallback.reviewer_accounts), {} while the user's Retry
         # reviews on another account is off. Set by MainWindow.
         self.review_accounts: dict = {}
+        # {provider: login} each reviewer runs on, the one new agents start
+        # on (account_fallback.reviewer_logins). Set by MainWindow.
+        self.review_logins: dict = {}
         # sidebar layout: ordered top-level nodes (workspaces + categories with
         # workspace children). Empty => all-uncategorized in _workspaces order.
         self._sidebar_nodes: list[dict] = []
@@ -528,7 +531,8 @@ class WorkspaceManager(QObject):
                 else "lane")
         if not reviewers.write_file(path, rl, role,
                                     self._review_programs(),
-                                    accounts=self.review_accounts):
+                                    accounts=self.review_accounts,
+                                    logins=self.review_logins):
             self._audit(f"REVIEWERS-FAIL agent={agent.spec.name!r}: "
                         f"{path} could not be written")
         return rl

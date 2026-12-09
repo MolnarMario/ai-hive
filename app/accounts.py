@@ -384,6 +384,18 @@ def find_account(provider: str, account_id: str) -> Account | None:
     return load().find(provider, account_id)
 
 
+def active_account(provider: str) -> Account:
+    """The login new agents of `provider` start on, which is also the one
+    its usage pill reads, its catalog the pickers list, and its reviewers
+    run on: one pick for all four, so the pill never shows one plan while
+    the reviewers run on another. The main login when nothing else is
+    picked or the pick was forgotten. Reads the cached registry (`load`)."""
+    if provider not in SWITCHABLE:
+        return main_account(provider)
+    reg = load()
+    return reg.find(provider, reg.active(provider)) or main_account(provider)
+
+
 def account_env(account: Account) -> dict:
     """The variables that put a CLI on `account`: its folder variable, and
     the explicit login-file variables a CLI reads before that folder, so an
@@ -817,7 +829,7 @@ USAGE_ERRORS = {
     "expired": "login idle; it renews when an agent uses it",
     "no-limits": "no limits reported",
     # the provider's rate limit on the usage endpoint itself: the top bar's
-    # pills read the main logins on their own timer
+    # pills read the picked logins on their own timer
     "http 429": "asked too often; Refresh in a minute",
 }
 
