@@ -10,8 +10,13 @@ an agent.
 
 WHAT COUNTS AS A NUMBER. ``creditUsagePercent`` is the plan's allowance for
 the current period (weekly on SuperGrok, monthly on some plans), 0 to 100.
-An omitted percent is not zero: some accounts return a period and no
-percent, and painting 0% there is a lie. A monthly ``used`` only becomes a
+The server leaves it out until the first use in a period (measured: a
+SuperGrok Lite week read 32% while used, and the next week, before any use,
+came back with its period and no percent at all). So an omitted percent on
+a unified-billing account whose stated period is running now reads as 0%
+of that period (``_unused_period``). Anywhere else it stays unread: no
+period, a period that has ended, or an account the credits figure doesn't
+cover, where painting 0% would be a guess. A monthly ``used`` only becomes a
 percent when ``monthlyLimit`` is above zero. A limit of zero is "this plan
 has no monthly allowance", not "nothing was used". Pay-as-you-go is a second
 window, and only when its cap is above zero.
@@ -286,6 +291,24 @@ def _allowance(config: dict) -> GrokLimit | None:
                      window_seconds=seconds)
 
 
+def _unused_period(config: dict, now: float) -> GrokLimit | None:
+    """0% of the current period when the credits reply states a running
+    period and leaves the percent out (WHAT COUNTS AS A NUMBER)."""
+    if not config or config.get("isUnifiedBillingUser") is not True:
+        return None
+    if _percent(config.get("creditUsagePercent")) is not None:
+        return None
+    period = config.get("currentPeriod")
+    if not isinstance(period, dict):
+        return None
+    kind = _period_kind(period)
+    start, end = _timestamp(period.get("start")), _timestamp(period.get("end"))
+    if not kind or start is None or end is None or not start <= now < end:
+        return None
+    return GrokLimit(percent=0.0, resets_at=end, kind=kind,
+                     window_seconds=end - start if end > start else None)
+
+
 def _ondemand(config: dict) -> GrokLimit | None:
     """Pay-as-you-go, only when the account has a cap above zero."""
     cap = _cents(config.get("onDemandCap"))
@@ -327,7 +350,7 @@ def parse_billing(credits, monthly=None, plan: str = "",
     primary = _allowance(credits_cfg)
     other = _allowance(monthly_cfg)
     if primary is None:
-        primary = other
+        primary = other or _unused_period(credits_cfg, now)
         other = None
     elif other is not None and other.kind == primary.kind:
         other = None
