@@ -253,12 +253,13 @@ _FaintChar = collections.namedtuple("_FaintChar", Char._fields + ("faint",))
 # (cursor attrs, SGR parameters, DECSCNM) -> the cursor attrs SGR leaves
 # (_FastHistoryScreen.select_graphic_rendition). Emptied when full. Only
 # lists of up to _SGR_CACHE_PARAMS parameters are kept, so the cache stays
-# a few MB at most: the longest real one, bold italic underline with a
-# truecolor fg and bg, is 13, and a child spraying distinct long lists
-# would otherwise pin thousands of them after its card closed.
+# a few MB at most. A reset, bold italic underline and truecolor fg, bg and
+# underline colour (0;1;3;4;38;2;r;g;b;48;2;r;g;b;58;2;r;g;b) is 19, and a
+# child spraying distinct long lists would otherwise pin thousands of them
+# after its card closed.
 _SGR_CACHE: dict = {}
 _SGR_CACHE_MAX = 4096
-_SGR_CACHE_PARAMS = 16
+_SGR_CACHE_PARAMS = 24
 
 _NAMED = {
     "black": ANSI_16[0], "red": ANSI_16[1], "green": ANSI_16[2],

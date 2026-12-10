@@ -5192,9 +5192,10 @@ def test_sgr_cache_skips_long_parameter_lists():
             self._sgr(attrs, kwargs)
 
     long_params = ";".join(["1", "3", "4"] + ["38;2;10;20;30"] * 8)
+    real = "0;1;3;4;38;2;1;2;3;48;2;4;5;6;58;2;7;8;9"
     data = (f"\x1b[{long_params}mlong\x1b[0m "
             f"\x1b[2;{long_params};2mfaint long\x1b[m "
-            "\x1b[1;32mshort\x1b[m")
+            f"\x1b[1;32mshort\x1b[m \x1b[{real}mreal\x1b[m")
     tv._SGR_CACHE.clear()
     fast = tv._new_history_screen(60, 4)
     ref = Reference(60, 4, history=tv.HISTORY_LINES, ratio=0.25)
@@ -5205,6 +5206,10 @@ def test_sgr_cache_skips_long_parameter_lists():
           longest <= tv._SGR_CACHE_PARAMS, longest)
     check("sgr cache: a short parameter list is still cached",
           any(key[1] == (1, 32) for key in tv._SGR_CACHE),
+          [key[1] for key in tv._SGR_CACHE])
+    check("sgr cache: a reset with bold italic underline and three "
+          "truecolors (19 parameters) is still cached",
+          any(len(key[1]) == 19 for key in tv._SGR_CACHE),
           [key[1] for key in tv._SGR_CACHE])
     rows = lambda s: [sorted(s.buffer[y].items()) for y in range(s.lines)]
     check("sgr cache: a long list styles the text the same as pyte's SGR",
