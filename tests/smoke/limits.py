@@ -251,6 +251,7 @@ def _auto_continue_on_limit_reset_body():
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from app.terminal_agent import TerminalAgent
+    from app.widgets import main_window as mw
     from app.widgets.main_window import AUTO_CONTINUE_TEXT
     from main import create_main_window
 
@@ -263,6 +264,26 @@ def _auto_continue_on_limit_reset_body():
 
     def pump(ms):
         loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+
+    def pump_until(pred, ceiling_ms):
+        """Pump until pred() holds, for at most ceiling_ms. The ceiling is
+        the fixed wait this replaced, so a slow machine fails no sooner."""
+        deadline = _time.monotonic() + ceiling_ms / 1000
+        while not pred() and _time.monotonic() < deadline:
+            pump(10)
+        return pred()
+
+    def drain(ceiling_ms=AUTO_CONTINUE_SETTLE_MS):
+        """Wait out the resume pass a trigger just started. The pass picks
+        its agents synchronously and claims each in `_resume_pending` before
+        its stagger, and every way out of `_auto_continue_agent` (typed,
+        dropped, refuted) releases the claim, so an empty set is the end of
+        the pass: an agent it left out was never scheduled at all. A fixed
+        900 ms used to stand in for this, 18 times over. The Esc beat after
+        it is insurance: a write some future path makes without a claim
+        would still land inside it."""
+        pump_until(lambda: not win._resume_pending, ceiling_ms)
+        pump(mw.AUTO_CONTINUE_ESC_MS + 50)
 
     BANNER = ("You've hit your session limit \xb7 resets 4:40am "
               "(Europe/Bucharest)\n")
@@ -556,7 +577,7 @@ def _auto_continue_on_limit_reset_body():
 
     from app.widgets.main_window import AUTO_CONTINUE_STAGGER_MS as _STAGGER
     win._resume_blocked_agents()
-    pump(AUTO_CONTINUE_SETTLE_MS + 3 * _STAGGER)
+    drain(AUTO_CONTINUE_SETTLE_MS + 3 * _STAGGER)
     sent = lambda ag: "".join(writes.get(id(ag.worker), []))
     check("auto-continue: the cut-off agent parked on the old menu got Esc "
           "then Continue",
@@ -597,13 +618,20 @@ def _auto_continue_on_limit_reset_body():
           [t for _s, t in enter_fails.log])
     ws.agents.remove(enter_fails)
 
-    # the toggle actually gates it
+    # the toggle actually gates it. A fresh cut-off, which nothing but the
+    # toggle holds back: cut_off was nudged above, so its retry wait alone
+    # kept it quiet here, and this check passed with the gate removed.
     writes.clear()
+    gated = mk("Gated")
+    settle(gated, BANNER)
+    ws.agents.append(gated)
     win._on_auto_continue(False)
     win._resume_blocked_agents()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: nothing is typed while the toggle is off",
-          sent(cut_off) == "")
+          sent(cut_off) == "" and sent(gated) == ""
+          and gated.is_limit_blocked(), repr(sent(gated)[:40]))
+    ws.agents.remove(gated)
     payload_ui = win._session_payload()["ui"]
     check("auto-continue: preference persisted under ui.auto_continue",
           payload_ui["auto_continue"] is False)
@@ -619,7 +647,7 @@ def _auto_continue_on_limit_reset_body():
                          short=cu._SHORT["five_hour"], percent=12.0,
                          resets_at=now + 4700),),
         fetched_at=now, plan="pro"))
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: the planLimitCleared edge resumes cut-off agents",
           "Continue" in sent(cut_off))
     # The latch is NOT dropped on the nudge itself: a resume can land while the
@@ -652,7 +680,7 @@ def _auto_continue_on_limit_reset_body():
     ws.agents.append(late)
     late._limit_resets_at = now + 3600          # not due yet
     win._check_limit_resets()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: an agent whose reset is still in the future waits",
           sent(late) == "" and late.is_limit_blocked())
     # a reset read OFF THE SCREEN gets slack before it is acted on: the banner
@@ -661,12 +689,12 @@ def _auto_continue_on_limit_reset_body():
     from app.widgets.main_window import LIMIT_RESET_GRACE_S
     late._limit_resets_at = now - 30             # just past, inside the grace
     win._check_limit_resets()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: a reset that has only just passed waits out the grace",
           sent(late) == "" and late.is_limit_blocked())
     late._limit_resets_at = now - LIMIT_RESET_GRACE_S - 60   # grace elapsed
     win._check_limit_resets()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: the watchdog resumes it with NO usage reading at all",
           AUTO_CONTINUE_TEXT in sent(late))
 
@@ -684,14 +712,14 @@ def _auto_continue_on_limit_reset_body():
                          resets_at=now + 3600),),
         fetched_at=now, plan="pro")
     win._check_limit_resets()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: a due agent is held while the account reading "
           "after its reset is still spent",
           sent(acct) == "" and acct.is_limit_blocked()
           and acct.limit_attempts() == 0)
     win._usage = saved_usage                     # taken at `now`, headroom
     win._check_limit_resets()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: ...and resumed once the account has headroom",
           AUTO_CONTINUE_TEXT in sent(acct))
 
@@ -707,7 +735,7 @@ def _auto_continue_on_limit_reset_body():
     weekly._limit_resets_at = now - 2 * LIMIT_RESET_GRACE_S   # clock says go
     saved_usage, win._usage = win._usage, None                # ...API silent
     win._check_limit_resets()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: a weekly cut-off is NOT resumed on its bare clock",
           sent(weekly) == "" and weekly.is_limit_blocked())
     win._usage = cu.Usage(                                   # account is clear
@@ -716,7 +744,7 @@ def _auto_continue_on_limit_reset_body():
                          resets_at=now + 90000),),
         fetched_at=now, plan="max")
     win._check_limit_resets()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: ...but IS once the account reading says it cleared",
           AUTO_CONTINUE_TEXT in sent(weekly))
     win._usage = saved_usage
@@ -731,7 +759,7 @@ def _auto_continue_on_limit_reset_body():
     check("auto-continue: a banner with no time still latches the cut-off",
           timeless.is_limit_blocked() and timeless.limit_resets_at() is None)
     win._check_limit_resets()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: an unknown reset time is NOT treated as due now",
           sent(timeless) == "" and timeless.is_limit_blocked())
 
@@ -744,7 +772,7 @@ def _auto_continue_on_limit_reset_body():
     saved_usage, win._usage = win._usage, None   # not even the account
     win._check_limit_resets()
     win._usage = saved_usage
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: a clockless cut-off is resumed once no window could "
           "still be open", "Continue" in sent(timeless))
 
@@ -852,7 +880,7 @@ def _auto_continue_on_limit_reset_body():
     settle(phantom, BANNER)
     ws.agents.append(phantom)
     win._resume_blocked_agents()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: a latch the transcript refutes is dropped, never "
           "nudged", sent(phantom) == "" and not phantom.is_limit_blocked())
     check("auto-continue: the dismissal is recorded as an outcome",
@@ -868,7 +896,7 @@ def _auto_continue_on_limit_reset_body():
     settle(unknown, BANNER)
     ws.agents.append(unknown)
     win._resume_blocked_agents()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: an unreadable transcript does not veto the latch",
           AUTO_CONTINUE_TEXT in sent(unknown))
 
@@ -914,7 +942,7 @@ def _auto_continue_on_limit_reset_body():
           "live (the screen alone can't tell it apart from a real one)",
           bg.is_limit_blocked())
     win._on_agent_limit_blocked(ws.id, bg.id)
-    pump(LIMIT_PHANTOM_CHECK_MS + 500)
+    pump_until(lambda: not bg.is_limit_blocked(), LIMIT_PHANTOM_CHECK_MS + 500)
     check("auto-continue: ...but the early phantom check clears it once the "
           "transcript shows the interrupted turn wasn't real work",
           not bg.is_limit_blocked())
@@ -1003,7 +1031,7 @@ def _auto_continue_on_limit_reset_body():
     writes.clear()
     own = own_agent("OwnResume", now - 30)
     win._resume_blocked_agents()           # the account's cleared edge
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: an agent whose own Claude Code is armed is not typed "
           "into when the account clears", sent(own) == ""
           and own.is_limit_blocked() and own.limit_attempts() == 0)
@@ -1015,7 +1043,7 @@ def _auto_continue_on_limit_reset_body():
             "content": "Usage limit reset \xb7 continuing automatically"}))
             + "\n")
     win._check_limit_resets()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: ...and once Claude continued it, the latch is filed "
           "as its own resume", not own.is_limit_blocked() and sent(own) == ""
           and any(r.get("event") == limit_ledger.RESUMED
@@ -1025,7 +1053,7 @@ def _auto_continue_on_limit_reset_body():
     writes.clear()
     late_own = own_agent("OwnLate", now - CLAUDE_OWN_CONTINUE_S - 120)
     win._resume_blocked_agents()
-    pump(AUTO_CONTINUE_SETTLE_MS)
+    drain()
     check("auto-continue: an armed agent Claude did not continue in time is "
           "resumed by AI Hive", AUTO_CONTINUE_TEXT in sent(late_own))
 

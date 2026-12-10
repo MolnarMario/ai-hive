@@ -167,7 +167,7 @@ This file holds only the rules that protect user data or fail silently.
                                                            # parallel-only failure
 ```
 
-The runner uses up to 6 worker processes, each with its own sandbox. A test
+The runner uses up to 8 worker processes, each with its own sandbox. A test
 must not depend on another test having run first in the same process.
 
 Every bug fix gets a regression check in `tests/smoke/<area>.py`. Any
