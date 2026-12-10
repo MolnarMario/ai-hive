@@ -4089,6 +4089,7 @@ class MainWindow(QMainWindow):
         self._map_window: AgentFileMapWindow | None = None  # lazy, reused
         self._event_log_window: EventLogWindow | None = None  # lazy, reused
         self._diff_windows: dict = {}   # agent uid -> DiffWindow (View changes)
+        self._diff_reads = 0            # View changes read counter
         self._event_log_state: dict = {}  # its filters/size (persisted)
         self.event_hub: EventHub | None = None
         self._focused_card: TerminalCard | None = None
@@ -7857,14 +7858,19 @@ class MainWindow(QMainWindow):
         win.show()
         win.raise_()
         win.activateWindow()
+        # only the newest read fills the window: one from before a close
+        # and reopen would show an older diff as the current one
+        self._diff_reads += 1
+        win.read_token = token = self._diff_reads
         self.lane_ops.submit(
             lane["repo"], lanes.lane_diff, lane, label="diff",
-            callback=lambda res, err: self._on_lane_diff(uid, res, err))
+            callback=lambda res, err: self._on_lane_diff(
+                uid, token, res, err))
 
-    def _on_lane_diff(self, uid: str, result, error) -> None:
+    def _on_lane_diff(self, uid: str, token: int, result, error) -> None:
         win = self._diff_windows.get(uid)
-        if win is None:
-            return                      # closed while git was reading
+        if win is None or getattr(win, "read_token", None) != token:
+            return                      # closed, or a newer read is coming
         if error is not None:
             win.set_error(str(error))
         else:

@@ -69,16 +69,24 @@ def _counts(f) -> str:
     return f"+{f.added} -{f.removed}"
 
 
+def _qt_len(text: str) -> int:
+    """`text`'s length the way QTextDocument counts positions: UTF-16 code
+    units, so an emoji counts two."""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def _anchors(text: str, offset: int) -> list:
-    """Where each file's "diff --git" line starts, in order."""
-    out, pos = [], 0
-    while True:
-        at = text.find("diff --git ", pos)
-        if at < 0:
-            return out
+    """Where each file's "diff --git" line starts, in order, as document
+    positions (`offset` is the document position of `text`'s start)."""
+    out, done, qpos = [], 0, offset
+    at = text.find("diff --git ")
+    while at >= 0:
+        qpos += _qt_len(text[done:at])
+        done = at
         if at == 0 or text[at - 1] == "\n":
-            out.append(offset + at)
-        pos = at + 1
+            out.append(qpos)
+        at = text.find("diff --git ", at + 1)
+    return out
 
 
 class DiffWindow(QWidget):
@@ -143,11 +151,15 @@ class DiffWindow(QWidget):
     def set_diff(self, diff) -> None:
         """Show a `lanes.LaneDiff`."""
         base = diff.base_ref or "the base branch"
-        if diff.empty:
+        parts, rows, text = [], [], ""
+        if diff.base_missing:
+            parts.append(f"The base branch ({diff.base or 'unknown'}) "
+                         f"could not be found, so the lane's commits are "
+                         f"not shown")
+        elif diff.empty:
             self._show(f"Nothing changed yet: no commits over {base} and "
                        f"no uncommitted files.", [], "")
             return
-        parts, rows, text = [], [], ""
         if diff.committed:
             add, rem = _totals(diff.committed)
             parts.append(f"{_files(len(diff.committed))} committed since "
@@ -162,9 +174,9 @@ class DiffWindow(QWidget):
             parts.append(f"{_files(len(diff.uncommitted))} changed but not "
                          f"committed (+{add} -{rem})")
             if text:
-                text += "\n\n"
+                text += "\n"
             text += SECTION_MARK + "Not committed yet\n"
-            heads = _anchors(diff.uncommitted_text, len(text))
+            heads = _anchors(diff.uncommitted_text, _qt_len(text))
             rows.append(("head", "Not committed yet", None))
             rows += [("file", f, heads[i] if i < len(heads) else None)
                      for i, f in enumerate(diff.uncommitted)]

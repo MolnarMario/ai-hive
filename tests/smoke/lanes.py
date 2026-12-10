@@ -9158,6 +9158,13 @@ def test_lane_diff_reads_what_the_lane_adds():
               d.untracked == ["loose.txt"], d.untracked)
         check("lane-diff: base_ref is the review's base",
               d.base_ref == "origin/main", d.base_ref)
+        check("lane-diff: the patch keeps its final newline",
+              d.committed_text.endswith("\n")
+              and d.uncommitted_text.endswith("\n"))
+        gone = lanes.lane_diff(dict(lane, base="no-such-branch"))
+        check("lane-diff: a base that is gone says so, never empty",
+              gone.base_missing and not gone.committed
+              and [f.path for f in gone.uncommitted] == ["a.txt"])
         cap = lanes.DIFF_MAX_CHARS
         lanes.DIFF_MAX_CHARS = d.committed_text.index("\ndiff --git ") + 5
         try:
@@ -9191,7 +9198,11 @@ def test_view_changes_from_lane_chip():
     win._save_timer.stop()
     ws = win.manager.create_workspace("Repo", str(work))
     lane = _lane_for(work, "Viewer", "f1e100" + "0" * 26)
-    _commit(lane["root"], "a.txt", "a\n" + "x\n" * 300, "long change")
+    # an emoji before the second file's header: Qt counts it as two
+    Path(lane["root"], "a.txt").write_text(
+        "a\n" + "\U0001F7E2 x\n" * 300, encoding="utf-8")
+    _git(lane["root"], "add", "-A")
+    _git(lane["root"], "commit", "-q", "-m", "long change")
     _commit(lane["root"], "z.txt", "zed\n", "second file")
     with _stub_starts():
         spec = build_spec(AgentKind.CLAUDE, "Viewer", cwd=lane["root"],
@@ -9224,9 +9235,15 @@ def test_view_changes_from_lane_chip():
         check("view-changes: a file click scrolls to its diff",
               block.text().startswith("diff --git a/z.txt")
               and dw.view.verticalScrollBar().value() > 0)
+        check("view-changes: Copy diff copies a patch git can apply",
+              dw._text.endswith("\n") and dw.copy_btn.isEnabled())
         act.trigger()
         check("view-changes: a second click reuses the window",
               win._diff_windows.get(agent.spec.uid) is dw)
+        stale = dw.read_token - 1
+        win._on_lane_diff(agent.spec.uid, stale, None, RuntimeError("old"))
+        check("view-changes: an older read never fills the window",
+              "Reading" in dw.summary.text(), dw.summary.text())
         win.lane_ops.drain(60)
         dw.close()
         app.processEvents()

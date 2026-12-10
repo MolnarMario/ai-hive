@@ -1392,6 +1392,7 @@ class DiffFile:
 
 @dataclass
 class LaneDiff:
+    base: str = ""                  # the lane's base branch, by name
     base_ref: str = ""
     head: str = ""
     committed: list = field(default_factory=list)       # [DiffFile]
@@ -1400,6 +1401,7 @@ class LaneDiff:
     uncommitted_text: str = ""
     untracked: list = field(default_factory=list)       # [path]
     truncated: bool = False
+    base_missing: bool = False      # no ref for the base: commits not read
 
     @property
     def empty(self) -> bool:
@@ -1436,7 +1438,7 @@ def _cap_diff(text: str, room: int) -> tuple:
     mark = "\ndiff --git "
     # a marker that STARTS at or before `room`: rfind wants it whole
     cut = text.rfind(mark, 0, max(room, 0) + len(mark))
-    return (text[:cut] if cut > 0 else ""), True
+    return (text[:cut + 1] if cut > 0 else ""), True
 
 
 def lane_diff(lane: dict) -> LaneDiff:
@@ -1453,12 +1455,18 @@ def lane_diff(lane: dict) -> LaneDiff:
     r = git(["rev-parse", "HEAD"], root)
     if not r.ok:
         raise LaneError("git", f"could not read the lane's HEAD: {r.err}")
-    out = LaneDiff(base_ref=base_ref, head=r.out)
+    out = LaneDiff(base=base, base_ref=base_ref, head=r.out,
+                   base_missing=not base_ref)
+    # one patch header per file, whatever diff.submodule says: the window
+    # pairs the numstat rows with the "diff --git" lines in order
     opts = ["--no-optional-locks", "-c", "core.quotePath=false", "diff",
-            "--no-color", "--no-ext-diff", "--find-renames"]
+            "--no-color", "--no-ext-diff", "--find-renames",
+            "--submodule=short"]
     room = DIFF_MAX_CHARS
     for rng, files_attr, text_attr in (
-            ([f"{base_ref}...HEAD"] if base_ref else None,
+            # the HEAD read above, not "HEAD": a commit landing between the
+            # two calls would pair this head with the next one's files
+            ([f"{base_ref}...{out.head}"] if base_ref else None,
              "committed", "committed_text"),
             (["HEAD"], "uncommitted", "uncommitted_text")):
         if rng is None:
@@ -1472,7 +1480,9 @@ def lane_diff(lane: dict) -> LaneDiff:
         r = git(opts + [*rng], root, DIFF_TIMEOUT)
         if not r.ok:
             raise LaneError("git", f"could not read the lane's diff: {r.err}")
-        text, cut = _cap_diff(r.out, room)
+        # the runner strips the patch's final newline: a copied patch
+        # without it is one `git apply` rejects
+        text, cut = _cap_diff(r.out + "\n", room)
         room -= len(text)
         out.truncated = out.truncated or cut
         setattr(out, text_attr, text)
