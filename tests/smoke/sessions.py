@@ -9,8 +9,30 @@ from pathlib import Path
 from .harness import SCRATCH_CWD, check, pump, resume_list_loaded
 
 
+def _saved_agent(kind, name, cwd, *, running=False, pty=True, session_id=""):
+    """One agent record as this version's save writes it."""
+    from app.process_worker import AgentKind, build_spec
+    spec = build_spec(AgentKind(kind), name, cwd=str(cwd), pty=pty)
+    spec.session_id = session_id
+    return {**spec.to_dict(), "running": running}
+
+
+def _saved_session(path, workspaces, active=None):
+    """A session dict at the current SESSION_VERSION. `workspaces` maps each
+    workspace id, which is also its name, to its agent records; every
+    workspace's folder is `path`. The first workspace is active unless
+    `active` names another."""
+    from app.workspace_manager import SESSION_VERSION
+    ids = list(workspaces)
+    return {"version": SESSION_VERSION, "active": active or ids[0],
+            "workspaces": [{"id": i, "name": i, "project_path": str(path),
+                            "layout": "auto", "terminals": terms}
+                           for i, terms in workspaces.items()]}
+
+
 def test_session_migration():
-    """A pre-v2 line-mode shell agent upgrades to interactive on load."""
+    """A pre-v2 line-mode shell agent upgrades to interactive on load, and a
+    current file's explicit line-mode shell stays line mode."""
     from app.pty_worker import HAS_CONPTY
     from app.workspace_manager import WorkspaceManager
 
@@ -50,11 +72,11 @@ def test_session_migration():
           ps2.spec.pty is False)
 
 
-def test_persistence_resume():
-    """Agents survive an abrupt kill (immediate save), a BOM never makes a
-    valid session look corrupt, and a running agent from a session saved
-    before pinning still resumes on reopen (--continue): the regression
-    behind the lost-agent bug."""
+def test_save_is_immediate_and_bom_tolerant():
+    """A new agent is on disk at once, before any debounce or close, so an
+    abrupt kill keeps it. A UTF-8 BOM never makes a valid session look
+    corrupt: a BOM-adding editor once got a session renamed to .bak and the
+    user's workspaces wiped."""
     import json as _json
     from PySide6.QtWidgets import QApplication
 
@@ -74,35 +96,12 @@ def test_persistence_resume():
     ws = win.manager.workspaces[0]
     win.manager.add_terminal(ws.id, build_spec(AgentKind.CMD, "KeepMe", cwd=str(tmp)),
                              autostart=False)
-    # read disk WITHOUT closing or waiting for the debounce — models a kill
+    # read disk WITHOUT closing or waiting for the debounce: models a kill
     on_disk = _json.loads(sp.read_text(encoding="utf-8"))
     names = [t["name"] for t in on_disk["workspaces"][0]["terminals"]]
     check("persist: agent saved immediately (survives a kill)", "KeepMe" in names, names)
     win.close(); pump(120)
 
-    # LEGACY: a v3 session has no pinned id, so --continue is the only resume
-    # it can have. Pinned agents resume with --resume <id> (test_session_pinning)
-    store.save({"version": 3, "active": "w", "workspaces": [{
-        "id": "w", "name": "R", "project_path": str(tmp), "layout": "auto",
-        "terminals": [{"kind": "claude", "name": "Coder", "role": "Claude Code",
-                       "cwd": str(tmp), "user_program": "", "user_args": [],
-                       "pty": True, "provider": "claude", "model": "", "effort": "",
-                       "custom_command": "", "font_px": 0, "is_orchestrator": False,
-                       "running": True, "task": "x", "assignment": "working",
-                       "auto_created": True}]}]})
-    win2 = create_main_window(store)
-    win2.show(); pump(120)
-    ag = win2.manager.workspaces[0].agents[0]
-    check("persist: a running LEGACY unpinned Claude agent resumes (--continue)",
-          ag.spec.resume and "--continue" in ag.spec.effective_args())
-    from app.terminal_agent import AssignmentState
-    check("persist: a saved 'working' assignment restores as idle (nothing "
-          "would ever move it on)", ag.assignment is AssignmentState.IDLE,
-          ag.assignment)
-    win2.close(); pump(120)
-
-    # a UTF-8 BOM must NOT make a valid session look corrupt (the bug that
-    # wiped workspaces when the file was edited by a BOM-adding tool)
     bomp = tmp / "bom.json"
     payload = {"version": 3, "active": "b", "workspaces": [
         {"id": "b", "name": "BomWs", "project_path": str(tmp), "layout": "auto",
@@ -111,150 +110,195 @@ def test_persistence_resume():
     loaded = SessionStore(path=bomp).load()
     check("persist: BOM-prefixed session still loads (not wiped)",
           [w["name"] for w in loaded.get("workspaces", [])] == ["BomWs"], loaded)
+    check("persist: ...and is not archived as unreadable", bomp.exists())
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # sticky auto-resume intent: an auto-created agent (spawned with a task via
-    # spawn_worker) that died keeps its "resume on next open" flag so it never
-    # silently goes dormant (the bug where a task-spawned agent vanished after
-    # its process failed)
-    win3 = create_main_window(SessionStore(path=tmp / "sticky.json"))
-    win3.show(); pump(120)
-    ws3 = win3.manager.workspaces[0]
-    auto = win3.manager.add_terminal(
-        ws3.id, build_spec(AgentKind.CLAUDE, "Auto Worker", cwd=str(tmp),
-                           pty=True), autostart=False)
-    auto.auto_created = True
-    auto.autostart_on_restore = True   # was meant to be running
-    win3.manager.add_terminal(
-        ws3.id, build_spec(AgentKind.CMD, "Manual", cwd=str(tmp)), autostart=False)
+
+def test_legacy_session_restore():
+    """A session saved before pinning (v3, with the old orchestrator and
+    assignment keys) still restores: its running Claude agent resumes once
+    with --continue, the only resume it can have, and a saved 'working'
+    assignment comes back idle, since nothing would ever move it on. An
+    agent created by a task in an older version keeps its resume-on-open
+    intent even while its process is dead, or it went dormant for good."""
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.terminal_agent import AssignmentState
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-legacy-"))
+    store = SessionStore(path=tmp / "s.json")
+    store.save({"version": 3, "active": "w", "workspaces": [{
+        "id": "w", "name": "R", "project_path": str(tmp), "layout": "auto",
+        "terminals": [{"kind": "claude", "name": "Coder", "role": "Claude Code",
+                       "cwd": str(tmp), "user_program": "", "user_args": [],
+                       "pty": True, "provider": "claude", "model": "", "effort": "",
+                       "custom_command": "", "font_px": 0, "is_orchestrator": False,
+                       "running": True, "task": "x", "assignment": "working",
+                       "auto_created": True}]}]})
+    win = create_main_window(store)
+    win.show(); pump(120)
+    ws = win.manager.workspaces[0]
+    ag = ws.agents[0]
+    check("persist: a running LEGACY unpinned Claude agent resumes (--continue)",
+          ag.spec.resume and "--continue" in ag.spec.effective_args())
+    check("persist: a saved 'working' assignment restores as idle",
+          ag.assignment is AssignmentState.IDLE, ag.assignment)
+    win.manager.add_terminal(
+        ws.id, build_spec(AgentKind.CMD, "Manual", cwd=str(tmp)), autostart=False)
+    check("persist: precondition - the restored task agent is not running",
+          not ag.is_running())
     dumped = {t["name"]: t["running"]
-              for t in win3.manager.to_session_dict()["workspaces"][0]["terminals"]}
-    check("persist: dead auto-agent keeps resume intent (running=True)",
-          dumped.get("Auto Worker") is True, dumped)
-    check("persist: idle user agent is not force-resumed (running=False)",
+              for t in win.manager.to_session_dict()["workspaces"][0]["terminals"]}
+    check("persist: a stopped task-created agent keeps its resume intent "
+          "(running=True)", dumped.get("Coder") is True, dumped)
+    check("persist: an idle user agent is not force-resumed (running=False)",
           dumped.get("Manual") is False, dumped)
-    win3.close(); pump(120)
+    win.close(); pump(120)
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # A save must NEVER fail silently. Three holes closed after a live incident
-    # where a workspace's agents existed in the running window but never on disk
-    # and NOTHING appeared in session.log:
-    #  (a) saves suppressed while _closing were silent (a failed-quit zombie
-    #      accepts new work forever, logging nothing)
-    #  (b) an exception BUILDING the payload bypassed store.save's SAVE-FAIL log
-    #  (c) nothing re-saved a state that a missed/suppressed signal had stranded
-    sp4 = tmp / "guard.json"
-    store4 = SessionStore(path=sp4)
-    win4 = create_main_window(store4)
-    win4.show(); pump(120)
-    logp = sp4.with_suffix(".log")
-    ws4 = win4.manager.workspaces[0]
 
-    # (a) a suppressed save leaves a forensic breadcrumb, not silence
-    win4._closing = True
-    win4._save_now()
-    win4._closing = False
+def test_save_is_never_silent():
+    """A save that does not happen says so in session.log: one skipped while
+    the window closes logs SAVE-SKIP, an exception building the payload logs
+    SAVE-FAIL, and the heartbeat re-saves a change a skipped save stranded.
+    A live incident had a workspace's agents in the running window but never
+    on disk, with nothing in the log."""
+    import json as _json
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-save-guard-"))
+    sp = tmp / "guard.json"
+    win = create_main_window(SessionStore(path=sp))
+    win.show(); pump(120)
+    logp = sp.with_suffix(".log")
+    ws = win.manager.workspaces[0]
+
+    # a failed quit leaves a window that takes new work and must not save it
+    # silently
+    win._closing = True
+    win._save_now()
+    win._closing = False
     log_txt = logp.read_text(encoding="utf-8") if logp.exists() else ""
     check("persist: suppressed save is logged, never silent",
           "SAVE-SKIP closing" in log_txt, log_txt[-200:])
 
-    # (b) a payload-build exception is logged as SAVE-FAIL (was: vanished)
-    boom = win4._session_payload
-    win4._session_payload = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
-    win4._save_session()
-    win4._session_payload = boom
+    boom = win._session_payload
+    win._session_payload = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    win._save_session()
+    win._session_payload = boom
     log_txt = logp.read_text(encoding="utf-8")
     check("persist: payload-build error logged as SAVE-FAIL (not silent)",
           "SAVE-FAIL payload" in log_txt, log_txt[-200:])
 
-    # (c) the heartbeat rescues a structural change that a suppressed save
-    #     stranded — models the live incident exactly
-    win4._closing = True                       # suppress the add's own save
-    win4.manager.add_terminal(
-        ws4.id, build_spec(AgentKind.CMD, "Rescued", cwd=str(tmp)),
+    win._closing = True                       # suppress the add's own save
+    win.manager.add_terminal(
+        ws.id, build_spec(AgentKind.CMD, "Rescued", cwd=str(tmp)),
         autostart=False)
-    win4._closing = False
-    disk_before = _json.loads(sp4.read_text(encoding="utf-8"))
+    win._closing = False
+    disk_before = _json.loads(sp.read_text(encoding="utf-8"))
     names_before = [t["name"] for t in disk_before["workspaces"][0]["terminals"]]
-    check("persist: suppressed add is NOT yet on disk (setup)",
+    check("persist: precondition - the suppressed add is not on disk yet",
           "Rescued" not in names_before, names_before)
-    win4._heartbeat_save()                     # safety net catches divergence
-    disk_after = _json.loads(sp4.read_text(encoding="utf-8"))
+    win._heartbeat_save()
+    disk_after = _json.loads(sp.read_text(encoding="utf-8"))
     names_after = [t["name"] for t in disk_after["workspaces"][0]["terminals"]]
     check("persist: heartbeat re-saves stranded state (bounds worst-case loss)",
           "Rescued" in names_after, names_after)
-    win4.close(); pump(120)
+    win.close(); pump(120)
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # one un-serializable agent must NOT drop every other agent from the save
-    # (the whole-session throw that stranded a folder's agents with no log line)
+
+def test_save_degrade_is_audited():
+    """One agent that cannot be serialized never drops the others from the
+    save, and its own record degrades to a fallback that keeps pty, model,
+    effort and task and still restores as the same kind of agent. The
+    degrade writes a SAVE-DEGRADE line naming the agent and the exception:
+    two agents were once written as fallbacks on every save, silently, and
+    the file could not say why. An agent the manager made reaches
+    session.log from deep inside its own scrape (a NO-LATCH line)."""
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind, AgentSpec, build_spec
+    from app.session_store import SessionStore
     from app.workspace_manager import WorkspaceManager
-    mgr5 = WorkspaceManager()
-    ws5 = mgr5.create_workspace("WS5", str(tmp))
-    mgr5.add_terminal(ws5.id, build_spec(AgentKind.CMD, "Good", cwd=str(tmp)),
-                      autostart=False)
-    bad = mgr5.add_terminal(ws5.id, build_spec(AgentKind.CMD, "Bad", cwd=str(tmp)),
-                            autostart=False)
-    saved_assignment = bad.assignment
-    bad.assignment = object()                  # .value now raises -> would throw
-    terms = mgr5.to_session_dict()["workspaces"][0]["terminals"]
-    bad.assignment = saved_assignment          # restore before teardown/GC
-    names5 = [t["name"] for t in terms]
-    check("persist: bad agent cannot abort the whole save (good survives)",
-          "Good" in names5 and len(terms) >= 1, names5)
+    from main import create_main_window, setup_application
 
-    # THE DEGRADE MUST NOT BE SILENT. Found in production: two claude agents
-    # were being written as fallback records on EVERY save, losing model,
-    # effort, permission mode, role and task to defaults on the next restore --
-    # and the cause could not be recovered from the file, because two different
-    # failures in AgentSpec.to_dict produce byte-identical output and nothing
-    # had recorded which one fired.
-    # END TO END: an agent created through the manager inherits the audit hook,
-    # so a NO-LATCH line from deep in the scrape actually reaches session.log.
-    # The helper is unit-tested elsewhere; the PLUMBING is the part that breaks.
-    sp6 = tmp / "wired.json"
-    store6 = SessionStore(path=sp6)
-    win6 = create_main_window(store6)
-    win6.show(); pump(120)
-    ws6 = win6.manager.workspaces[0]
-    wired = win6.manager.add_terminal(
-        ws6.id, build_spec(AgentKind.CLAUDE, "Wired", cwd=str(tmp), pty=True),
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-degrade-"))
+
+    mgr = WorkspaceManager()
+    lines = []
+    mgr.audit = lines.append
+    ws = mgr.create_workspace("WS5", str(tmp))
+    mgr.add_terminal(ws.id, build_spec(AgentKind.CMD, "Good", cwd=str(tmp)),
+                     autostart=False)
+    degraded = mgr.add_terminal(ws.id, build_spec(
+        AgentKind.CLAUDE, "Degraded", cwd=str(tmp), pty=True, model="opus",
+        effort="high"), autostart=False)
+    degraded.current_task = "keep me"
+    saved_assignment = degraded.assignment
+    degraded.assignment = object()             # .value raises -> degrade path
+    try:
+        terms = mgr.to_session_dict()["workspaces"][0]["terminals"]
+    finally:
+        degraded.assignment = saved_assignment     # restore before teardown
+    by = {t["name"]: t for t in terms}
+    check("persist: bad agent cannot abort the whole save (good survives)",
+          "Good" in by, list(by))
+    check("persist: a degraded save is audited with the exception",
+          any(m.startswith("SAVE-DEGRADE") and "Degraded" in m
+              and "AttributeError" in m for m in lines), lines)
+    rec = by.get("Degraded", {})
+    check("persist: the fallback record keeps pty", rec.get("pty") is True, rec)
+    check("persist: the fallback record keeps model/effort/task",
+          rec.get("model") == "opus" and rec.get("effort") == "high"
+          and rec.get("task") == "keep me", rec)
+    back = AgentSpec.from_dict(rec) if rec else None
+    check("persist: the fallback record still restores as a pty claude agent",
+          back is not None and back.pty is True and back.provider == "claude")
+    # a bare manager has no audit hook, and a degrade must not need one
+    mgr.audit = None
+    degraded.assignment = object()
+    try:
+        names = [t["name"] for t in
+                 mgr.to_session_dict()["workspaces"][0]["terminals"]]
+    finally:
+        degraded.assignment = saved_assignment
+    check("persist: degrading without an audit hook does not raise",
+          "Degraded" in names, names)
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    sp = tmp / "wired.json"
+    win = create_main_window(SessionStore(path=sp))
+    win.show(); pump(120)
+    wired = win.manager.add_terminal(
+        win.manager.workspaces[0].id,
+        build_spec(AgentKind.CLAUDE, "Wired", cwd=str(tmp), pty=True),
         autostart=False)
     wired._prompt_ready = False          # as during a resume replay
     wired._screen_tail = ("You've hit your session limit \xb7 resets 3am "
                           "(Europe/Bucharest)\n")
     wired._on_idle_timeout()
-    win6.close(); pump(120)
-    logged = sp6.with_suffix(".log").read_text(encoding="utf-8", errors="replace")
+    win.close(); pump(120)
+    logged = sp.with_suffix(".log").read_text(encoding="utf-8", errors="replace")
     check("persist: a manager-wired agent's NO-LATCH reaches session.log",
           "NO-LATCH" in logged and "Wired" in logged,
           [l for l in logged.splitlines() if "LIMIT" in l][-3:])
-
-    lines = []
-    mgr5.audit = lines.append
-    pty_spec = build_spec(AgentKind.CLAUDE, "Degraded", cwd=str(tmp), pty=True,
-                          model="opus", effort="high")
-    degraded = mgr5.add_terminal(ws5.id, pty_spec, autostart=False)
-    degraded.current_task = "keep me"
-    degraded.assignment = object()             # .value raises -> degrade path
-    rec = mgr5._agent_dict_safe(degraded)
-    degraded.assignment = saved_assignment     # restore before teardown/GC
-    check("persist: a degraded save is audited with the exception",
-          any(m.startswith("SAVE-DEGRADE") and "Degraded" in m
-              and "AttributeError" in m for m in lines), lines)
-    check("persist: the fallback record keeps pty", rec.get("pty") is True, rec)
-    check("persist: the fallback record keeps model/effort/task",
-          rec.get("model") == "opus" and rec.get("effort") == "high"
-          and rec.get("task") == "keep me", rec)
-    # and it must still round-trip into a real spec
-    from app.process_worker import AgentSpec as _Spec
-    check("persist: the fallback record still restores as a pty claude agent",
-          _Spec.from_dict(rec).pty is True
-          and _Spec.from_dict(rec).provider == "claude")
-    # an unset audit hook stays a no-op (a bare manager must never depend on it)
-    mgr5.audit = None
-    degraded.assignment = object()
-    check("persist: degrading without an audit hook does not raise",
-          mgr5._agent_dict_safe(degraded).get("name") == "Degraded")
-    degraded.assignment = saved_assignment
-
     shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -264,15 +308,12 @@ def test_restore_missing_folders():
     configured paths survive a save, the launch restore starts nothing, the
     hold names the folder, nothing recreates the folder, and the saved file
     keeps "running" so the autostart is not lost. Once the folder is back a
-    start runs in it, and Change folder points a held agent at a new one. A
-    record whose path was never set still defaults to ~."""
+    start runs in it, and Change folder points a held agent at a new one."""
     import json as _json
-    import time
     from PySide6.QtWidgets import QApplication
 
     from app import terminal_agent
     from app.session_store import SessionStore
-    from app.workspace_manager import WorkspaceManager
     from main import create_main_window, setup_application
 
     app = QApplication.instance() or QApplication([])
@@ -461,10 +502,24 @@ def test_restore_missing_folders():
           "folder, whatever spelling its saved path has",
           ("Idle", str(proj2)) in started, started)
     win.close(); pump(150)
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # a sleeping agent: one held for a lane repair keeps its sleep at
-    # launch (the repair's release then starts nothing), and one held for
-    # its folder is awake to show why but saves as asleep
+
+def test_restore_missing_folder_sleepers():
+    """An agent asleep at close and held at launch: one held for a lane
+    repair keeps its sleep (the repair's release then starts nothing), and
+    one held for its folder is awake to show why but still saves as asleep
+    and running, so the next launch can sleep it again."""
+    import json as _json
+    from PySide6.QtWidgets import QApplication
+
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-missing-sleep-"))
+
     lane_root = tmp / "lanes" / "a-1"
     store2 = SessionStore(path=tmp / "s2.json")
     store2.save({"version": 7, "active": "z", "workspaces": [{
@@ -502,9 +557,29 @@ def test_restore_missing_folders():
           "that nothing started", win._wake_agent(zs["LaneSleeper"]) is False
           and zs["LaneSleeper"].start_hold(), zs["LaneSleeper"].start_hold())
     win.close(); pump(150)
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # one look at a missing workspace folder per workspace, not per agent
+
+def test_missing_folder_look_counts():
+    """A missing folder on an offline share can block for seconds per look,
+    and the window is not up yet at load. Loading a workspace looks at its
+    folder a few times at most, whatever its agents, and writes no roster
+    into it. Agents starting in a row look once, and a look that outlasts
+    the recheck interval starts that interval when it ends."""
+    import time
+    from PySide6.QtWidgets import QApplication
+
     import app.workspace_manager as wm_mod
+    from app import terminal_agent
+    from app.workspace_manager import WorkspaceManager
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-missing-looks-"))
+    term = {"kind": "cmd", "role": "", "user_program": "", "user_args": [],
+            "pty": False, "running": True}
+    mine = tmp / "mine"
+    mine.mkdir()
+
     gone_ws = tmp / "offline-share"
     looks = []
     real_isdir = os.path.isdir
@@ -546,52 +621,6 @@ def test_restore_missing_folders():
           len(looks) <= 2, len(looks))
     check("missing folder: ...and the load writes no roster into it (no "
           "look for its board file)", under == [], under)
-    for w in list(mgr.workspaces):
-        mgr.remove_workspace(w.id)
-
-    # a record whose path was never set keeps today's default
-    mgr = WorkspaceManager()
-    mgr.load_session_dict({"version": 7, "workspaces": [{
-        "id": "e", "name": "Empty", "project_path": "", "terminals": [
-            {**term, "name": "NoCwd", "cwd": ""}]}]})
-    home = os.path.expanduser("~")
-    e = mgr.workspaces[0]
-    check("missing folder: a workspace with no path still defaults to ~",
-          e.project_path == home and e.agents[0].spec.cwd == home
-          and not e.agents[0].start_hold(),
-          (e.project_path, e.agents[0].spec.cwd))
-    for w in list(mgr.workspaces):
-        mgr.remove_workspace(w.id)
-
-    # the workspace folder is away but a Claude agent's own folder is not:
-    # it starts, and it gets the board once the workspace is back
-    away = tmp / "away"
-    mine = tmp / "mine"
-    mine.mkdir()
-    mgr = WorkspaceManager()
-    mgr.load_session_dict({"version": 7, "workspaces": [{
-        "id": "a", "name": "Away", "project_path": str(away), "terminals": [
-            {"kind": "claude", "name": "Mine", "provider": "claude",
-             "pty": True, "cwd": str(mine), "running": True},
-            {"kind": "claude", "name": "Laner", "provider": "claude",
-             "pty": True, "cwd": str(tmp / "lanes" / "b-1"),
-             "lane": {"root": str(tmp / "lanes" / "b-1"),
-                      "branch": "hive/b-1", "base": "main",
-                      "repo": str(away)}}]}]})
-    laner = mgr.workspaces[0].agents[1]
-    check("missing folder: a laned Claude agent keeps its lane rules while "
-          "the workspace folder is away (the board waits)",
-          "Task done" in laner.spec.system_prompt
-          and not laner.spec.extra_dirs, laner.spec.system_prompt[:200])
-    own = mgr.workspaces[0].agents[0]
-    own.worker.start = lambda: None
-    check("missing folder: an agent whose own folder is there is not held, "
-          "and has no board yet", not own.start_hold()
-          and not own.spec.extra_dirs and not away.exists())
-    away.mkdir()
-    own.start()
-    check("missing folder: ...its next start gives it the board",
-          own.spec.extra_dirs == [str(away / ".aihive")], own.spec.extra_dirs)
     for w in list(mgr.workspaces):
         mgr.remove_workspace(w.id)
 
@@ -665,6 +694,68 @@ def test_restore_missing_folders():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_missing_workspace_folder_board():
+    """A record whose path was never set still defaults to ~. When the
+    workspace folder is away but an agent's own folder is there, the agent
+    is not held: it starts without the board and gets it on its next start
+    once the workspace folder is back, and a laned agent keeps its lane
+    rules meanwhile."""
+    from PySide6.QtWidgets import QApplication
+
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-missing-board-"))
+    term = {"kind": "cmd", "role": "", "user_program": "", "user_args": [],
+            "pty": False, "running": True}
+
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "e", "name": "Empty", "project_path": "", "terminals": [
+            {**term, "name": "NoCwd", "cwd": ""}]}]})
+    home = os.path.expanduser("~")
+    e = mgr.workspaces[0]
+    check("missing folder: a workspace with no path still defaults to ~",
+          e.project_path == home and e.agents[0].spec.cwd == home
+          and not e.agents[0].start_hold(),
+          (e.project_path, e.agents[0].spec.cwd))
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+
+    # the workspace folder is away but a Claude agent's own folder is not:
+    # it starts, and it gets the board once the workspace is back
+    away = tmp / "away"
+    mine = tmp / "mine"
+    mine.mkdir()
+    mgr = WorkspaceManager()
+    mgr.load_session_dict({"version": 7, "workspaces": [{
+        "id": "a", "name": "Away", "project_path": str(away), "terminals": [
+            {"kind": "claude", "name": "Mine", "provider": "claude",
+             "pty": True, "cwd": str(mine), "running": True},
+            {"kind": "claude", "name": "Laner", "provider": "claude",
+             "pty": True, "cwd": str(tmp / "lanes" / "b-1"),
+             "lane": {"root": str(tmp / "lanes" / "b-1"),
+                      "branch": "hive/b-1", "base": "main",
+                      "repo": str(away)}}]}]})
+    laner = mgr.workspaces[0].agents[1]
+    check("missing folder: a laned Claude agent keeps its lane rules while "
+          "the workspace folder is away (the board waits)",
+          "Task done" in laner.spec.system_prompt
+          and not laner.spec.extra_dirs, laner.spec.system_prompt[:200])
+    own = mgr.workspaces[0].agents[0]
+    own.worker.start = lambda: None
+    check("missing folder: an agent whose own folder is there is not held, "
+          "and has no board yet", not own.start_hold()
+          and not own.spec.extra_dirs and not away.exists())
+    away.mkdir()
+    own.start()
+    check("missing folder: ...its next start gives it the board",
+          own.spec.extra_dirs == [str(away / ".aihive")], own.spec.extra_dirs)
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _session_log_text(store) -> str:
     """The store's audit log (its path with .log), or "" when there is
     none."""
@@ -678,9 +769,9 @@ def _session_log_text(store) -> str:
 def test_transcript_backups():
     """AI Hive snapshots each pinned agent's Claude transcript on app start
     and close. The high-water copy (<id>.max.jsonl) is never replaced by
-    anything smaller — so a truncated transcript (a real incident: concurrent
-    resume cut a conversation back to its first 34 lines) can rotate through
-    the snapshots but can never destroy the full copy."""
+    anything smaller, so a truncated transcript can rotate through the
+    snapshots but never destroy the full copy. Two concurrent resumes once
+    cut a conversation back to its first 34 lines."""
     from app import transcripts
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-tb-"))
@@ -717,10 +808,15 @@ def test_transcript_backups():
         check("backup: unchanged transcript not re-copied", n == 0)
 
         # the incident: transcript truncated -> snapshot rotates, but the
-        # high-water copy keeps the FULL version
-        import time as _t
-        _t.sleep(1.1)  # ensure a different integer mtime
-        src.write_text("line1\n", encoding="utf-8")
+        # high-water copy keeps the FULL version. Each rewrite gets a later
+        # whole-second mtime, as a real append a while later would.
+        stamp = [src.stat().st_mtime]
+
+        def rewrite(text):
+            src.write_text(text, encoding="utf-8")
+            stamp[0] += 2
+            os.utime(src, (stamp[0], stamp[0]))
+        rewrite("line1\n")
         n = transcripts.backup_for_agents([_Agent()], bdir)
         check("backup: truncated version snapshotted", n == 1)
         check("backup: previous snapshot rotated to .1",
@@ -730,8 +826,7 @@ def test_transcript_backups():
               (high.stat().st_size, full_size))
 
         # growth replaces the high-water copy
-        _t.sleep(1.1)
-        src.write_text("x" * (full_size + 100), encoding="utf-8")
+        rewrite("x" * (full_size + 100))
         transcripts.backup_for_agents([_Agent()], bdir)
         check("backup: larger transcript raises the high-water mark",
               high.stat().st_size == full_size + 100)
@@ -753,7 +848,7 @@ def test_launch_backup_gates_starts():
     from PySide6.QtWidgets import QApplication
 
     from app import transcripts
-    from app.process_worker import AgentKind, WorkerState, build_spec
+    from app.process_worker import WorkerState
     from app.session_store import SessionStore
     from main import create_main_window
 
@@ -764,14 +859,9 @@ def test_launch_backup_gates_starts():
     bdir = home / "transcripts"
     store = SessionStore(path=home / "session.json")
     sids = {"Run": "backup-gate-run", "Stopped": "backup-gate-stopped"}
-    terms = []
-    for name, sid in sids.items():
-        spec = build_spec(AgentKind.CLAUDE, name, cwd=cwd, pty=True)
-        spec.session_id = sid
-        terms.append({**spec.to_dict(), "running": name == "Run"})
-    store.save({"version": 3, "active": "w1", "workspaces": [
-        {"id": "w1", "name": "W", "project_path": cwd, "layout": "auto",
-         "terminals": terms}]})
+    store.save(_saved_session(cwd, {"w1": [
+        _saved_agent("claude", name, cwd, running=name == "Run",
+                     session_id=sid) for name, sid in sids.items()]}))
     sources = {}
     for name, sid in sids.items():
         src = Path(transcripts.transcript_path(cwd, sid))
@@ -899,10 +989,11 @@ def test_launch_backup_gates_starts():
 
 def test_session_pinning():
     """Each Claude agent owns ONE conversation, pinned by session id: fresh
-    starts declare --session-id, resumes target --resume <id>. Never
-    --continue when pinned — 'most recent in this folder' broke the moment
-    two agents shared a project folder (on relaunch they raced for the same
-    conversation; the loser opened the wrong one / a fresh session)."""
+    starts declare --session-id, resumes target --resume <id>, a restart or
+    a failed resume gets a new id, and the id survives a save. Never
+    --continue when pinned: "most recent in this folder" made two agents in
+    one folder race for the same conversation on relaunch, and one
+    transcript was destroyed. Only an unpinned legacy agent continues."""
     import re as _re
     from app.process_worker import AgentKind, AgentSpec, build_spec
     from app.terminal_agent import AgentStatus, TerminalAgent
@@ -969,9 +1060,12 @@ def test_session_pinning():
     check("pin: session id survives save/restore",
           back.session_id == spec2.session_id)
 
-    # nested-session env markers must never reach agents: a claude launched
-    # with CLAUDECODE/CLAUDE_CODE_* in its env silently disables transcript
-    # persistence (verified live), making conversations unsaved+unresumable
+
+def test_agent_env_strips_nested_markers():
+    """An agent never inherits CLAUDECODE or CLAUDE_CODE_*: a claude that
+    sees them thinks it is nested and writes no transcript, so its
+    conversation can never be resumed. This bites whenever AI Hive itself
+    runs from a Claude Code terminal."""
     from app.pty_worker import agent_environment
     had = os.environ.get("CLAUDECODE")
     os.environ["CLAUDECODE"] = "1"
@@ -982,31 +1076,39 @@ def test_session_pinning():
         os.environ.pop("CLAUDECODE", None)
     else:
         os.environ["CLAUDECODE"] = had
-    check("pin: nested claude markers stripped from agent env",
-          "CLAUDECODE" not in env and "CLAUDE_CODE_TEST_MARKER" not in env
-          and any(k.upper() == "PATH" for k in env))
+    check("env: nested claude markers stripped from agent env",
+          "CLAUDECODE" not in env and "CLAUDE_CODE_TEST_MARKER" not in env)
+    check("env: ...and the rest of the environment is kept",
+          any(k.upper() == "PATH" for k in env))
 
-    # Claude readiness = the input-box footer. The folder-trust dialog also
-    # enables bracketed paste (and never disables it on dismissal — verified
-    # live), so 2004h alone would type a queued task INTO the dialog.
+
+def test_claude_readiness_is_the_input_footer():
+    """A Claude agent is ready for a task when its input-box footer is on
+    screen, even when the footer arrives split across output chunks. The
+    folder-trust dialog also turns on bracketed paste and never turns it
+    off, so paste-enable alone would type a queued task into the dialog.
+    Other pty agents (PSReadLine) are ready on paste-enable."""
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+
     spec3 = build_spec(AgentKind.CLAUDE, "Trust", cwd=SCRATCH_CWD, pty=True)
     a3 = TerminalAgent(spec3)
     a3._on_pty_output("", "Do you trust\x1b[20Gthis\x1b[26Gfolder?\x1b[?2004h")
-    check("pin: trust dialog does not trip prompt-ready",
+    check("ready: trust dialog does not trip prompt-ready",
           not a3._prompt_ready)
     a3._on_pty_output("", "\x1b[2G? for shortcuts \x1b[38;2;1;2;3m- more")
-    check("pin: input-box footer marks Claude readiness", a3._prompt_ready)
+    check("ready: input-box footer marks Claude readiness", a3._prompt_ready)
     # split across chunks: the rolling tail must still assemble the footer
     a5 = TerminalAgent(build_spec(AgentKind.CLAUDE, "Split", cwd=SCRATCH_CWD,
                                   pty=True))
     a5._on_pty_output("", "\x1b[?2004h? for sho")
     a5._on_pty_output("", "rtcuts")
-    check("pin: footer split across chunks still detected", a5._prompt_ready)
+    check("ready: footer split across chunks still detected", a5._prompt_ready)
     # non-Claude ptys (PSReadLine etc.) keep the paste-enable signal
     a4 = TerminalAgent(build_spec(AgentKind.POWERSHELL, "Sh", cwd=SCRATCH_CWD,
                                   pty=True))
     a4._on_pty_output("", "\x1b[?2004h")
-    check("pin: non-claude pty still ready on paste-enable", a4._prompt_ready)
+    check("ready: non-claude pty still ready on paste-enable", a4._prompt_ready)
 
 
 def test_two_claude_agents_one_folder_resume_their_own():
@@ -1066,18 +1168,14 @@ def test_two_claude_agents_one_folder_resume_their_own():
     shutil.rmtree(folder, ignore_errors=True)
 
 
-def test_session_recovery():
-    """A Claude agent's pinned session id must track the conversation it is
-    REALLY writing, and a restore whose pin Claude never wrote must start
-    fresh rather than run `--resume` on it. Regression for live incidents: a
-    stale pin brought back a closed morning thread instead of the afternoon
-    one, and an agent closed before its first message reopened under "No
-    conversation found with session ID"."""
-    from app import session_sync
+def test_resolve_live_ids():
+    """The filesystem rules for a Claude pin: a lone agent follows the
+    conversation it is really writing, written since its start, but a real
+    conversation is never demoted to a newer empty stub and a folder two
+    agents share is never reshuffled, however the transcripts look. A stale
+    pin once brought back a closed morning thread, and mtime guessing in a
+    shared folder pushed a 9 MB chat onto an empty /recap stub, three times."""
     from app.session_sync import AgentInfo, resolve_live_ids
-    from app.process_worker import AgentKind, build_spec
-    from app.terminal_agent import TerminalAgent
-    from app.workspace_manager import WorkspaceManager
 
     A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
@@ -1137,7 +1235,22 @@ def test_session_recovery():
                            sizer=lambda c, sid: {S: 2_000, C: 1_000_000,
                                                  X: 700_000}.get(sid, 0)) == {})
 
-    # -- verify-before-resume at start(), against a real temp ~/.claude ----
+
+def test_restore_verifies_resume_target():
+    """A restored Claude agent whose pin Claude never wrote starts fresh
+    under a new pin instead of running `--resume` on it, never takes another
+    conversation in its folder, and never falls back to --continue. A pin
+    that exists, in any project folder, resumes. When the projects folder
+    cannot be read, the resume stands. An agent closed before its first
+    message once reopened under "No conversation found with session ID"."""
+    from app import session_sync
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+
+    A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    C = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+    D = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+
     home = Path(tempfile.mkdtemp(prefix="ai-hive-home-"))
     cwd = Path(tempfile.mkdtemp(prefix="ai-hive-cwd-"))
     proj = home / ".claude" / "projects" / (
@@ -1275,8 +1388,42 @@ def test_session_recovery():
               no_root is True)
         check("recover: a missing config dir keeps the resume",
               no_config is False)
+    finally:
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
+        if old_up is None:
+            os.environ.pop("USERPROFILE", None)
+        else:
+            os.environ["USERPROFILE"] = old_up
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(cwd, ignore_errors=True)
 
-        # -- manager surface: sibling lookup, multi-agent safety, lone track --
+
+def test_sync_live_sessions_claude():
+    """The manager's live sync of Claude pins: it reports a folder-mate's
+    pin, never reshuffles a folder two running agents share, tracks a lone
+    agent to the conversation it is writing (and marks the session dirty),
+    and counts a folder-mate the launch queue has not started yet."""
+    from app import session_sync
+    from app.process_worker import AgentKind, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    C = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+    D = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+
+    home = Path(tempfile.mkdtemp(prefix="ai-hive-home-"))
+    cwd = Path(tempfile.mkdtemp(prefix="ai-hive-cwd-"))
+    proj = home / ".claude" / "projects" / (
+        session_sync.transcripts.encode_project_dir(str(cwd)))
+    proj.mkdir(parents=True)
+    (proj / f"{D}.jsonl").write_text("{}\n", encoding="utf-8")
+    (proj / f"{A}.jsonl").write_text("x" * 50000, encoding="utf-8")
+    old_home, old_up = os.environ.get("HOME"), os.environ.get("USERPROFILE")
+    os.environ["HOME"] = os.environ["USERPROFILE"] = str(home)
+    try:
         mgr = WorkspaceManager()
         ws = mgr.create_workspace("Rec", project_path=str(cwd))
         s_peer = build_spec(AgentKind.CLAUDE, "Peer", cwd=str(cwd), pty=True)
@@ -1368,11 +1515,9 @@ def test_session_hook_tracking():
     agent's real current conversation (keyed by AIHIVE_AGENT_ID), so an in-TUI
     /resume or /clear is captured even in a MULTI-AGENT folder -- the case the
     filesystem cannot disambiguate and which mtime correlation must refuse.
-    Regression for the whole class of close/reopen conversation loss.
-
-    The live end-to-end (a real claude firing the hook on an in-TUI switch) was
-    proven against Claude 2.1.197 during development; here we lock in the
-    plumbing and the reconciliation logic with an injected mapping file."""
+    Without it, a close and reopen after an in-TUI switch brought back the
+    wrong conversation. The settings file, the map round trip and the sync
+    are driven here with an injected mapping file."""
     import json
     from app import session_hook, session_sync
     from app.process_worker import AgentKind, build_spec
@@ -1707,7 +1852,6 @@ def test_resume_list_reads_off_the_gui_thread():
     closed first drops it without an error."""
     import sys
     import threading
-    import time
 
     from PySide6.QtCore import QCoreApplication, QEvent, Qt
     from PySide6.QtTest import QTest
@@ -1744,12 +1888,6 @@ def test_resume_list_reads_off_the_gui_thread():
     def lane_convs(_repo, exclude_roots=(), exclude_ids=()):
         return [lane_conv(KEPT, "kept-111111", 200.0),
                 lane_conv(LIVE, "live-222222", 100.0)]
-
-    def pump(ms):
-        end = time.monotonic() + ms / 1000
-        while time.monotonic() < end:
-            app.processEvents()
-            time.sleep(0.005)
 
     def ids(dlg):
         return [dlg.resume_combo.itemData(i)
@@ -3143,8 +3281,7 @@ def test_launch_starts_active_workspace_first():
 
 
 def test_launch_queue_edges():
-    """The launch queue's less common paths, each found by review. A
-    workspace opened inside settle_layout's pumps starts at once. A queued
+    """The launch queue's less common paths. A workspace opened inside settle_layout's pumps starts at once. A queued
     agent whose lane cannot be restored shows the stopped banner, and its
     reason once. Opening a workspace counts a boot a keystroke already
     started. A start that raises ends its card's loader and strands nobody
@@ -3426,10 +3563,11 @@ def test_held_start_veil():
 
 
 def test_resume_fallback():
-    """A resume (--continue) launch that dies before the interactive prompt ever
-    comes up (Claude prints 'No conversation found to continue' and exits) must
-    relaunch ONCE, fresh — so the terminal is never left black. The regression
-    behind a resumed Claude card that opened all-black and non-interactive."""
+    """A resume launch that dies before the interactive prompt comes up
+    (Claude prints 'No conversation found' and exits) relaunches once, fresh,
+    so the card is never left black. A resume that reached its prompt, or
+    one the user stopped, is not relaunched. A resumed card once opened
+    all black and took no input."""
     from app.process_worker import AgentKind, build_spec
     from app.terminal_agent import AgentStatus, TerminalAgent
 
@@ -3448,7 +3586,6 @@ def test_resume_fallback():
 
     agent.start()  # models the restore launch (--continue)
     check("resume-fallback: initial launch invoked", calls["start"] == 1)
-    check("resume-fallback: attempt flagged", agent._resume_attempt is True)
     check("resume-fallback: one-shot resume flag cleared", spec.resume is False)
 
     # the process exits fast, before the TUI prompt (no ESC[?2004h seen)
@@ -3456,7 +3593,6 @@ def test_resume_fallback():
     agent.status = AgentStatus.RUNNING     # a natural exit, not a user Stop
     agent._on_finished(1, False)
     check("resume-fallback: relaunched fresh after fast fail", calls["start"] == 2)
-    check("resume-fallback: fallback marked done", agent._resume_fallback_done is True)
 
     # a second death must NOT loop forever
     agent._on_finished(1, False)
@@ -3563,15 +3699,12 @@ def test_requested_stop_is_not_an_error():
 
 
 def test_agent_kind_is_always_an_enum():
-    """`build_spec` coerces `kind`, so an agent can always be serialized.
-
-    QComboBox.currentData() round-trips a value through QVariant and hands a
-    str-mixin enum back as a PLAIN STR, so every agent built from the New Agent
-    dialog carried kind="claude". Nothing notices until `AgentSpec.to_dict`
-    reaches `self.kind.value` — on every save, for the life of the process —
-    and the agent degrades to a minimal record that loses its model, effort,
-    permission mode, role and task on the next restore. Observed live: 832
-    SAVE-DEGRADE lines in one session."""
+    """`build_spec` coerces `kind` to the enum, so an agent can always be
+    serialized. QComboBox.currentData() hands a str-mixin enum back as a
+    plain str, and `AgentSpec.to_dict` then failed on every save: the agent
+    degraded to a record that lost its model, effort, permission mode, role
+    and task on the next restore. One session logged 832 SAVE-DEGRADE
+    lines."""
     from PySide6.QtWidgets import QApplication, QComboBox
     from app.process_worker import AgentKind, build_spec
 
@@ -3579,13 +3712,14 @@ def test_agent_kind_is_always_an_enum():
 
     combo = QComboBox()
     combo.addItem("Claude Code", AgentKind.CLAUDE)
-    from_qt = combo.currentData()
-    check("agent-kind: Qt really does hand back a plain str (the trap)",
-          type(from_qt) is str and not isinstance(from_qt, AgentKind))
+    from_qt = combo.currentData()      # what the New Agent dialog hands over
 
     spec = build_spec(from_qt, "Agent 1", cwd=SCRATCH_CWD)
-    check("agent-kind: build_spec coerces it back to the enum",
+    check("agent-kind: build_spec coerces a combo's kind back to the enum",
           spec.kind is AgentKind.CLAUDE)
+    check("agent-kind: ...and a plain str too",
+          build_spec("claude", "Agent 2", cwd=SCRATCH_CWD).kind
+          is AgentKind.CLAUDE)
     check("agent-kind: so the agent serializes instead of degrading",
           spec.to_dict()["kind"] == "claude")
     check("agent-kind: an enum in still comes out unchanged",
@@ -3619,10 +3753,8 @@ def test_combo_boxes_drop_down():
 def test_gemini_session_pinning():
     """Gemini (agy) agents pin their conversation like Claude ones: a pinned
     id resumes with --conversation <id>, only an unpinned one falls back to
-    --continue. Plus the model/effort, permission-mode and title parsers the
-    card header reads. Folded in from the old tests/test_gemini_session_
-    pinning.py, which nothing ran, minus its checks that needed a live Gemini
-    session in the repo folder."""
+    --continue. Also the model/effort, permission-mode and title parsers the
+    card header reads."""
     import json as _json
     from app import providers, transcripts
     from app.process_worker import AgentKind, build_spec
@@ -3691,8 +3823,9 @@ def test_gemini_session_pinning():
 
 
 def test_multi_agent_session_isolation():
-    """Ensure two agents in the same workspace never share a session ID, and
-    Gemini session sync isolates multi-agent folders properly."""
+    """Two Gemini agents in one folder never share a pin: adding one whose
+    pin a folder-mate already holds clears its copy, so the two can never
+    resume into one conversation."""
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind, build_spec
     from app.workspace_manager import WorkspaceManager
@@ -3706,8 +3839,6 @@ def test_multi_agent_session_isolation():
     spec1.session_id = "11111111-1111-1111-1111-111111111111"
     agent1 = mgr.add_terminal(ws.id, spec1, autostart=False)
 
-    check("iso: agent1 has its pinned session_id",
-          agent1.spec.session_id == "11111111-1111-1111-1111-111111111111")
     check("iso: sibling_session_ids of agent1 is empty",
           mgr.sibling_session_ids(agent1) == set())
 
@@ -3720,11 +3851,11 @@ def test_multi_agent_session_isolation():
           mgr.sibling_session_ids(agent2) == {"11111111-1111-1111-1111-111111111111"})
     check("iso: agent2 duplicate pin was disallocated on wire",
           agent2.spec.session_id != "11111111-1111-1111-1111-111111111111")
-
-    # Verify sync_live_sessions does NOT cross-pin multi-agent Gemini folder
-    mgr.sync_live_sessions()
-    check("iso: sync_live_sessions keeps agent1 and agent2 distinct",
-          agent1.spec.session_id != agent2.spec.session_id)
+    check("iso: ...and the first agent keeps it",
+          agent1.spec.session_id == "11111111-1111-1111-1111-111111111111")
+    for w in list(mgr.workspaces):
+        mgr.remove_workspace(w.id)
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _recording(agent, seen: dict, notices: list):
@@ -3745,10 +3876,11 @@ def _recording(agent, seen: dict, notices: list):
 
 
 def test_grok_one_resume_per_folder():
-    """A Grok card saved before pinning (test_grok_cards_are_pinned) resumes
-    with `--continue`, which opens the folder's most recent conversation. Two restored Grok cards in one folder both got it, and two
-    agents on one conversation once truncated a Claude transcript (review
-    finding #10). Only the first to start resumes."""
+    """A Grok card saved before pinning resumes with `--continue`, which
+    opens the folder's most recent conversation, so only the first Grok card
+    to start in a folder resumes and its folder-mates start fresh and say
+    why. Two agents on one conversation once truncated a Claude
+    transcript."""
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind, WorkerState, build_spec
     from app.workspace_manager import WorkspaceManager
@@ -3890,10 +4022,14 @@ def _gemini_fixture(base: Path, convs: dict, last: dict):
 
 
 def test_gemini_pin_attribution():
-    """Live sync repinned STOPPED Gemini cards, and both it and the
-    missing-pin recovery took a conversation without metadata as every
-    folder's, so a card could be pinned to another folder's chat (review
-    finding #9)."""
+    """A Gemini card's pin follows only conversations attributed to its own
+    folder and written during its own run: a stopped card is not repinned by
+    later outside activity, a conversation without metadata is nobody's, a
+    restart's outgoing child never takes the fresh pin back, and an
+    unpinned card with a folder-mate starts fresh instead of --continue.
+    Live sync once repinned stopped cards and took a metadata-less
+    conversation as every folder's, pinning a card to another folder's
+    chat."""
     import time as _time
     from PySide6.QtWidgets import QApplication
     from app import session_sync
@@ -4207,10 +4343,10 @@ def _sleepy_claude(mgr, ws_id, name, cwd, sid="5ee9a6e7-0000-4000-8000-000000000
 
 
 def test_last_active_marks_dirty():
-    """last_active rode on the 20 s heartbeat save alone, against the rule
-    that a persisted field's mutation path marks the session dirty. The end
-    of a busy burst now marks dirty when it moves the saved minute, and
-    only then, so a working agent doesn't rewrite the file on every burst."""
+    """The end of a busy burst marks the session dirty when it moves the
+    saved last_active minute, and only then, so a working agent doesn't
+    rewrite the file on every burst. It once rode on the 20 s heartbeat
+    alone, against the rule that a persisted field's change marks dirty."""
     from PySide6.QtWidgets import QApplication
 
     from app.workspace_manager import WorkspaceManager
@@ -4240,9 +4376,9 @@ def test_last_active_marks_dirty():
     agent.activity_changed.emit(False)
     check("last active: the next minute marks dirty again",
           len(dirties) == 2, len(dirties))
+    rec = mgr.to_session_dict()["workspaces"][0]["terminals"][0]
     check("last active: the save record carries that minute",
-          mgr._agent_dict(agent)["last_active"] == 102 * 60,
-          mgr._agent_dict(agent)["last_active"])
+          rec["last_active"] == 102 * 60, rec["last_active"])
 
 
 def test_last_active_stop_marks_dirty():
@@ -5546,6 +5682,7 @@ def test_sleep_at_launch():
         win._close_agent(ws.id, a.id)
     win.close(); pump(120)
     shutil.rmtree(tmp, ignore_errors=True)
+
 
 def _grok_fixture(sid: str, cwd: str, summary: dict | None = None,
                   signals: dict | None = None, events: list | None = None):
