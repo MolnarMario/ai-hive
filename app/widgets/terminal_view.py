@@ -251,9 +251,14 @@ Char = pyte.screens.Char
 _CHAR_FIELDS = len(Char._fields)
 _FaintChar = collections.namedtuple("_FaintChar", Char._fields + ("faint",))
 # (cursor attrs, SGR parameters, DECSCNM) -> the cursor attrs SGR leaves
-# (_FastHistoryScreen.select_graphic_rendition). Emptied when full.
+# (_FastHistoryScreen.select_graphic_rendition). Emptied when full. Only
+# lists of up to _SGR_CACHE_PARAMS parameters are kept, so the cache stays
+# a few MB at most: the longest real one, bold italic underline with a
+# truecolor fg and bg, is 13, and a child spraying distinct long lists
+# would otherwise pin thousands of them after its card closed.
 _SGR_CACHE: dict = {}
 _SGR_CACHE_MAX = 4096
+_SGR_CACHE_PARAMS = 16
 
 _NAMED = {
     "black": ANSI_16[0], "red": ANSI_16[1], "green": ANSI_16[2],
@@ -585,8 +590,9 @@ class _FastHistoryScreen(pyte.HistoryScreen):
 
         The new attrs depend only on the cursor's attrs, the parameters and
         DECSCNM (pyte's default_char reads it), so they are remembered in
-        _SGR_CACHE: Claude sets the same few colors thousands of times."""
-        if kwargs:
+        _SGR_CACHE: Claude sets the same few colors thousands of times.
+        A list longer than _SGR_CACHE_PARAMS is applied but not kept."""
+        if kwargs or len(attrs) > _SGR_CACHE_PARAMS:
             self._sgr(attrs, kwargs)
             return
         cursor = self.cursor
