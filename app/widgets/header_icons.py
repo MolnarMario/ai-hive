@@ -510,7 +510,9 @@ class LaneChip(QToolButton):
                            QPalette.ColorRole.ButtonText)
         p.end()
         # the stylesheet's own text ink for this state (#CardLane[lane=...])
-        ink = (Palette.CARDHEAD_SUB if self.property("lane") == "clean"
+        state = self.property("lane")
+        ink = (Palette.CARDHEAD_SUB if state == "clean"
+               else Palette.CARDHEAD_FG if state == "merged"
                else Palette.TEXT)
         _paint(self, self._icon_name, ink, left, size)
 

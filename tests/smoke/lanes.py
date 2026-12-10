@@ -5356,8 +5356,17 @@ def test_close_merged_agents_from_integrator_chip():
         check("merged chip: a shipped lane holding nothing newer says merged",
               chip(a).text() == "merged" and chip(f).text() == "merged"
               and "Merged: this agent's work up to aaaaaaa" in chip(a).toolTip()
-              and chip(a).property("lane") == "clean",
-              (chip(a).text(), chip(a).toolTip()))
+              and chip(a).property("lane") == "merged",
+              (chip(a).text(), chip(a).toolTip(), chip(a).property("lane")))
+        from app import ui_theme
+        check("merged chip: its own colour, never done's green, and only "
+              "on a merged chip",
+              chip(d).property("lane") == "done"
+              and chip(b).property("lane") == "clean"
+              and chip(i).property("lane") == "clean"
+              and '#CardLane[lane="merged"]' in ui_theme.build_qss(),
+              (chip(d).property("lane"), chip(b).property("lane"),
+               chip(i).property("lane")))
         check("merged chip: new uncommitted work, a flag waiting, or no own "
               "commit never says merged",
               "merged" not in chip(b).text() and chip(d).text() == "↑1 ✓"
