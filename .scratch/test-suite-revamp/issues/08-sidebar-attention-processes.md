@@ -1,6 +1,6 @@
 # Revamp tests: sidebar, attention and processes
 
-Status: ready-for-agent
+Status: claimed
 
 Spec: `../spec.md`. Read it first.
 
