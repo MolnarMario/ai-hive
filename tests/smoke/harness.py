@@ -167,6 +167,21 @@ def _guard_real_ai_launches():
 
     grok_usage._renew_runner = renew
 
+    # the model pickers' `codex debug models` ask (providers.
+    # fetch_codex_models) runs codex outside any worker too. Every New
+    # Agent and Reviewers dialog on a machine with codex asks it, so it is
+    # refused without failing the run: it is the dialog's own traffic, not
+    # a stray agent. A test of the ask stubs _run_codex_models itself.
+    from app import providers
+    real_models = providers._run_codex_models
+
+    def codex_models(program, env):
+        if _REAL_AI_ALLOWED:
+            return real_models(program, env)
+        return ""
+
+    providers._run_codex_models = codex_models
+
 
 PASS = 0
 FAIL = 0

@@ -151,7 +151,9 @@ switching projects never pauses anything.
   conversation. Right-click a usage pill to pick which login new agents of
   that AI start on, with each login's usage beside it; the pill then shows
   that login's usage, reviews run on it and the model lists show what its
-  plan offers. Running agents stay where they are. Gemini's agy keeps one Google login per Windows user.
+  plan offers. Models a login's plan leaves out (Codex's per-plan list,
+  Fable on Claude Pro, Gemini's `agy models`) stay listed in New Agent and
+  Reviewers, greyed out and unselectable. Running agents stay where they are. Gemini's agy keeps one Google login per Windows user.
 - **Switch accounts when one runs out.** When a Claude or Codex agent's
   login runs out of usage and another login of that AI still has room, AI
   Hive moves the agent there by itself and asks it to carry on, and the
@@ -339,7 +341,8 @@ Install AI Hive (https://github.com/MolnarMario/ai-hive) on this Windows machine
    a project folder. You can also paste a GitHub URL to clone it, or type a
    path that doesn't exist yet to create it.
 2. **Add agents.** Press **Ctrl+T** (or **+ New Agent** in the workspace
-   header), pick **Claude Code**, choose model,
+   header), pick **Claude Code** (each type in the list shows its
+   provider's icon), choose model,
    effort and mode, set **Count** to 3 and click Create. To pick up an older
    conversation instead, choose it in the **Conversation** list.
 3. **Give each one a task** by typing into its card. Watch the sidebar
@@ -526,7 +529,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6387 checks drive the real app headlessly with real child processes, in up
+6431 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
