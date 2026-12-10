@@ -6,7 +6,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check, skip
+from .harness import SCRATCH_CWD, check, pump, skip
 
 
 def _as_cli_wrote(rec):
@@ -97,7 +97,6 @@ def test_limit_blocked_live_ui():
     stale. The card is signal-driven (limit_blocked_changed), the sidebar
     AgentRow is polled (refresh() reads is_limit_blocked() directly) -- this
     exercises both paths end to end through the real clear_limit_block()."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent
     from app.process_worker import AgentKind, build_spec
@@ -105,9 +104,6 @@ def test_limit_blocked_live_ui():
     from app.widgets.sidebar import AgentRow
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Stuck", cwd=SCRATCH_CWD))
     card = TerminalCard(a)
@@ -244,7 +240,6 @@ def _auto_continue_on_limit_reset_body():
     action: the account-wide reading that fires the edge cannot say WHICH agents
     were mid-turn, so anything not parked on the limit banner is left alone."""
     import time as _time
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import claude_usage as cu
     from app import limit_ledger
@@ -261,9 +256,6 @@ def _auto_continue_on_limit_reset_body():
     # long enough to cover the Esc->type beat (shrunk to 100 ms by the
     # wrapper) plus the delayed submit CR (350 ms, never shrunk), with margin
     AUTO_CONTINUE_SETTLE_MS = 900
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def pump_until(pred, ceiling_ms):
         """Pump until pred() holds, for at most ceiling_ms. The ceiling is
@@ -1122,7 +1114,6 @@ def test_gemini_limit_detection():
       * no conversation on disk, so there is no second source to agree with.
     """
     import time as _time
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import limit_banner as lb
     from app.process_worker import AgentKind, build_spec
@@ -1134,9 +1125,6 @@ def test_gemini_limit_detection():
     app = QApplication.instance() or QApplication([])
     now = _time.time()
     AUTO_CONTINUE_SETTLE_MS = 1200
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     # exactly as agy renders it, wrapped across three rows, warning glyph and
     # all. The Error ID's trailing counter differs per message.
@@ -1354,7 +1342,6 @@ def test_startup_limit_recovery():
     message, no action."""
     import json as _json
     import time as _time
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import limit_banner, limit_ledger, transcripts
     from app.process_worker import AgentKind, build_spec
@@ -1364,9 +1351,6 @@ def test_startup_limit_recovery():
 
     app = QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-startup-rec-"))
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def iso(epoch):
         return _time.strftime("%Y-%m-%dT%H:%M:%S.000Z", _time.gmtime(epoch))
@@ -1725,7 +1709,7 @@ def test_startup_limit_recovery():
     # load-bearing rather than incidental: CLAUDE is in PTY_ONLY_KINDS, so
     # `build_spec` forces pty=True -- including inside `AgentSpec.from_dict`,
     # which is what makes a session record that has LOST its pty field (see
-    # the degraded-save fallback in test_v3_features) still restore as a real
+    # the degraded-save fallback in test_render_perm_mode_bridge) still restore as a real
     # terminal instead of a line-mode card that this feature would skip.
     from app.process_worker import AgentSpec as _Spec
     check("startup-recovery: a claude agent is pty even when asked not to be",
@@ -1790,7 +1774,6 @@ def test_limit_recovery_reliability():
     defeated it. See app/terminal_agent.py `_tail_lines` and `mark_limit_blocked`
     for the reasoning behind the fixes."""
     import time as _time
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
@@ -1802,9 +1785,6 @@ def test_limit_recovery_reliability():
 
     app = QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-limit-rel-"))
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     BANNER = ("You've hit your session limit \xb7 resets 9:30pm "
               "(Europe/Bucharest)")
@@ -2139,7 +2119,6 @@ def test_limit_detection_hardening():
     """
     import json as _json
     import time as _time
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import limit_banner as lb
     from app import limit_ledger, transcripts
@@ -2152,9 +2131,6 @@ def test_limit_detection_hardening():
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-limit-hard-"))
     cwd = str(tmp)
     now = _time.time()
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def jumps(text, col=3):
         """`text` the way Claude's classic renderer paints it: every word put
@@ -2903,7 +2879,7 @@ def test_limit_menu_quoted_in_prose():
         a._screen_tail = "I shipped it.\n" + text + "\n  ? for shortcuts\n"
         a._scrape_limit()
         check(f"limit-menu: {what} does not latch", not a.is_limit_blocked())
-        check(f"limit-menu: ...and does not read as the menu on screen",
+        check("limit-menu: ...and does not read as the menu on screen",
               not a.limit_menu_visible())
         a.dispose()
     check("limit-menu: every real rendering still reads as the menu",
@@ -3449,7 +3425,6 @@ def test_review_restarts_after_reviewer_limit_resets():
     (MainWindow._check_review_limits)."""
     import json as _json
     import time as _time
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import claude_usage as cu
     from app import review_limits as rl
@@ -3466,9 +3441,6 @@ def test_review_restarts_after_reviewer_limit_resets():
     win._save_timer.stop()
     ws = win.manager.create_workspace("Review", SCRATCH_CWD)
     writes = []
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     spec = build_spec(AgentKind.CMD, "Lane R", cwd=SCRATCH_CWD, pty=True)
     spec.lane = {"root": SCRATCH_CWD, "branch": "hive/x", "base": "main"}

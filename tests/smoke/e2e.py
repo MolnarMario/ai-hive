@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import check, real_profile, skip
+from .harness import check, pump, real_profile, skip
 
 
 def test_lifecycle_e2e():
@@ -20,7 +20,6 @@ def test_lifecycle_e2e():
     isn't installed. Bails at the first broken step instead of sitting out
     every later timeout."""
     import uuid as _uuid
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app import providers, transcripts
@@ -29,9 +28,6 @@ def test_lifecycle_e2e():
     app = QApplication.instance() or QApplication([])
     from main import setup_application
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-e2e-"))
     windows = []

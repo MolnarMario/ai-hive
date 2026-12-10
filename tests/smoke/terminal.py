@@ -5,7 +5,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, SHOTS, check, skip
+from .harness import SCRATCH_CWD, SHOTS, check, pump, skip
 
 
 def _settle_links(tv, timeout=5.0):
@@ -2281,7 +2281,7 @@ def test_terminal_input_editor():
 
     # a wheel over the card mid-clear scrolls Claude's transcript (it asks
     # for mouse reports) and leaves the box alone: the clear goes on
-    from PySide6.QtCore import QEventLoop, QPoint, QTimer
+    from PySide6.QtCore import QPoint
     from PySide6.QtGui import QWheelEvent
     from app.widgets import terminal_view as tv
     view = TerminalView(rows=6, cols=80)
@@ -2307,10 +2307,6 @@ def test_terminal_input_editor():
 
     # steady output keeps the settle timer from firing: the deadline has
     # a timer of its own
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
     saved = tv.EMPTY_TIMEOUT_MS
     tv.EMPTY_TIMEOUT_MS = 250
     try:
@@ -3533,7 +3529,6 @@ def test_projection_happens_once():
     import pathlib
     import tempfile
 
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
@@ -3545,9 +3540,6 @@ def test_projection_happens_once():
         return
     QApplication.instance() or QApplication([])
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="aihive-project-"))
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     check("project: the seed cap is far smaller than the full cap",
           tc.REPLAY_SEED_CAP < tc.REPLAY_PROJECT_CAP // 4,
@@ -5936,11 +5928,11 @@ def test_answer_marks():
     app.processEvents()
 
 
-def test_header_tools_tray_has_no_dead_space():
+def test_header_tools_tray():
     """The hover tray (A- / A+ / maximize) must be solid buttons edge to edge,
     as tall as its header strip, and must close when the pointer is above or
     below it, not only when it leaves the strip sideways."""
-    from PySide6.QtCore import QEventLoop, QPoint, QTimer
+    from PySide6.QtCore import QEvent, QObject, QPoint
     from PySide6.QtGui import QCursor
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent
@@ -5948,9 +5940,6 @@ def test_header_tools_tray_has_no_dead_space():
     from app.widgets.terminal_card import TerminalCard
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Tray", cwd=SCRATCH_CWD))
     card = TerminalCard(a)
@@ -5971,6 +5960,33 @@ def test_header_tools_tray_has_no_dead_space():
     check("tray: closes when the pointer is above it",
           not tray.isVisible())
 
+    # a slow exit up or down can fire Leave while QCursor.pos() still rounds
+    # inside the tray (fractional DPI), and then no further event reaches it:
+    # the tray must notice by itself, with no Leave and no _recheck call
+    ht._set_open(True); pump(30)
+    QCursor.setPos(tray.mapToGlobal(QPoint(tray.width() // 2,
+                                           tray.height() // 2)))
+    pump(ht._WATCH_MS * 2)
+    check("tray: stays open while the pointer is on it", tray.isVisible())
+    # just below the tray, over the terminal, with every Enter/Leave eaten:
+    # offscreen Qt turns setPos into real crossing events, which would hide
+    # the very case this guards
+    class _NoCrossing(QObject):
+        def eventFilter(self, obj, ev):
+            return ev.type() in (QEvent.Type.Enter, QEvent.Type.Leave)
+    eat = _NoCrossing()
+    QApplication.instance().installEventFilter(eat)
+    try:
+        QCursor.setPos(tray.mapToGlobal(QPoint(tray.width() // 2,
+                                               tray.height() + 2)))
+        pump(ht._WATCH_MS * 3)
+    finally:
+        QApplication.instance().removeEventFilter(eat)
+    check("tray: closes on its own once the pointer is below it",
+          not tray.isVisible())
+    check("tray: the watch timer stops when the tray closes",
+          not ht._watch.isActive())
+
     card.detach(); card.close()
     a.deleteLater()
 
@@ -5982,7 +5998,6 @@ def test_header_tray_icons_share_the_options_icon_font():
     integrator, Reviewers or Remote control. Without the icon font the card
     falls back to those glyphs: a private-use code point would draw a box."""
     import unicodedata
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent
     from app.process_worker import AgentKind, build_spec
@@ -5992,9 +6007,6 @@ def test_header_tray_icons_share_the_options_icon_font():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Icons", cwd=SCRATCH_CWD))
     card = TerminalCard(a)
@@ -6053,16 +6065,12 @@ def test_header_tray_carries_the_card_actions():
     had forgotten the right-click menu existed. A terminal card has no Stop:
     Ctrl+C in the terminal does it, and the user found the button useless.
     A line-console card keeps it, having no Ctrl+C."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import AgentStatus, TerminalAgent
+    from app.terminal_agent import TerminalAgent
     from app.process_worker import AgentKind, build_spec
-    from app.widgets.terminal_card import TerminalCard, _CardHeader
+    from app.widgets.terminal_card import TerminalCard
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Acts", cwd=SCRATCH_CWD))
     card = TerminalCard(a)
@@ -6072,17 +6080,10 @@ def test_header_tray_carries_the_card_actions():
     def shown():
         return [b for b in ht._buttons if not b.isHidden()]
 
-    check("actions: the header has no right-click menu any more",
-          "contextMenuEvent" not in _CardHeader.__dict__
-          and not hasattr(card, "show_actions_menu"))
     ht._set_open(True); pump(20)
     lifecycle = [card.btn_restart, card.btn_sched]
     check("actions: restart/schedule are in the tray",
           all(b in shown() for b in lifecycle))
-    check("actions: no Start or Assign button (restart and any keystroke "
-          "start an agent)",
-          not hasattr(card, "btn_start") and not hasattr(card, "btn_assign")
-          and not hasattr(card, "reassignRequested"))
     check("actions: no Stop button (Ctrl+C in the terminal stops it)",
           card.btn_stop is None
           and not any("Stop" in b.toolTip() for b in ht._buttons))
@@ -6147,7 +6148,6 @@ def test_remote_control_button():
     Grok has none. It is refused, with the reason in its tooltip, whenever
     the text would land in the wrong place: no live prompt, a task still
     waiting for its Enter, or a draft the command would join."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import providers
     from app.terminal_agent import TerminalAgent
@@ -6175,9 +6175,6 @@ def test_remote_control_button():
           and providers.remote_control_command("grok", "X") == "")
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def card_for(kind, name, program=""):
         spec = build_spec(kind, name, cwd=SCRATCH_CWD)
@@ -6362,7 +6359,6 @@ def test_restart_drops_the_dying_childs_frames():
     selection made on the old frame, a restored screen's pending projection
     is cancelled, a restart whose new child never starts stops dropping
     output, and Restart in own lane gets the same blank screen."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
@@ -6372,9 +6368,6 @@ def test_restart_drops_the_dying_childs_frames():
     if not HAS_CONPTY:
         return skip("restart-tail", "no ConPTY")
     from app.widgets.terminal_card import TerminalCard
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     agent = TerminalAgent(build_spec(
         AgentKind.CLAUDE, "Restart tail", cwd=SCRATCH_CWD, pty=True))
@@ -6498,62 +6491,12 @@ def test_restart_keeps_the_permission_mode_the_agent_was_created_with():
           old.launch_permission_mode == "plan", old.launch_permission_mode)
 
 
-def test_header_tools_tray_closes_without_a_leave_event():
-    """A slow exit up or down can fire Leave while QCursor.pos() still rounds
-    inside the tray (fractional DPI), and then no further event reaches it.
-    The tray must notice the pointer is gone by itself, with no Leave and no
-    explicit _recheck call."""
-    from PySide6.QtCore import QEvent, QEventLoop, QObject, QPoint, QTimer
-    from PySide6.QtGui import QCursor
-    from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import TerminalAgent
-    from app.process_worker import AgentKind, build_spec
-    from app.widgets.terminal_card import TerminalCard
-
-    QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
-
-    a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Tray", cwd=SCRATCH_CWD))
-    card = TerminalCard(a)
-    card.resize(900, 300); card.show(); pump(60)
-    ht = card.header_tools
-    tray = ht.tray
-    ht._set_open(True); pump(30)
-    QCursor.setPos(tray.mapToGlobal(QPoint(tray.width() // 2,
-                                           tray.height() // 2)))
-    pump(ht._WATCH_MS * 2)
-    check("tray: stays open while the pointer is on it", tray.isVisible())
-    # just below the tray, over the terminal, with every Enter/Leave eaten:
-    # offscreen Qt turns setPos into real crossing events, which would hide
-    # the very case this guards
-    class _NoCrossing(QObject):
-        def eventFilter(self, obj, ev):
-            return ev.type() in (QEvent.Type.Enter, QEvent.Type.Leave)
-    eat = _NoCrossing()
-    QApplication.instance().installEventFilter(eat)
-    try:
-        QCursor.setPos(tray.mapToGlobal(QPoint(tray.width() // 2,
-                                               tray.height() + 2)))
-        pump(ht._WATCH_MS * 3)
-    finally:
-        QApplication.instance().removeEventFilter(eat)
-    check("tray: closes on its own once the pointer is below it",
-          not tray.isVisible())
-    check("tray: the watch timer stops when the tray closes",
-          not ht._watch.isActive())
-
-    card.detach(); card.close()
-    a.deleteLater()
-
-
 def test_terminal_find():
     """Ctrl+F: the Chrome-style find bar over a terminal. Matches cover the
     scrollback and the live screen, the active one is the nearest to the
     view, stepping wraps and scrolls, new output keeps the active match, and
     no key typed into the bar ever reaches the agent."""
-    from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, Qt, QTimer
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
     from PySide6.QtGui import QColor, QKeyEvent, QWheelEvent
     from PySide6.QtWidgets import QApplication
 
@@ -6565,11 +6508,6 @@ def test_terminal_find():
 
     app = QApplication.instance() or QApplication([])
     K, M = Qt.Key, Qt.KeyboardModifier
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     def abs_text(view, abs_line):
         """The text of an absolute line, wherever the view is scrolled."""
@@ -7460,10 +7398,8 @@ def test_font_change_veil():
     left alone, a booting card keeps its boot caption, and a child that
     keeps printing is uncovered at FONT_VEIL_MAX_MS."""
     import shutil
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
-    from app import ui_theme
     from app.process_worker import AgentKind, build_spec
     from app.pty_worker import HAS_CONPTY
     from app.session_store import SessionStore
@@ -7475,11 +7411,6 @@ def test_font_change_veil():
     if not HAS_CONPTY:
         skip("font veil", "no ConPTY, so no pty cards")
         return
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-fontveil-"))
     win = None

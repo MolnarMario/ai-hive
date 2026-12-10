@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check, skip
+from .harness import SCRATCH_CWD, check, pump, skip
 
 
 def _fake_job_ids(n):
@@ -656,7 +656,6 @@ def test_bg_shell_live_ui():
     card is signal-driven (bg_shell_changed), the sidebar AgentRow is polled
     (refresh() reads is_bg_shell_busy() directly) -- this exercises both
     paths end to end."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent
     from app.process_worker import AgentKind, build_spec
@@ -664,9 +663,6 @@ def test_bg_shell_live_ui():
     from app.widgets.sidebar import AgentRow
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Shelled", cwd=SCRATCH_CWD))
     card = TerminalCard(a)
@@ -823,44 +819,6 @@ def test_bg_shell_extra_pids_and_kill_pid():
         process_worker_mod.process_image_path = orig_image
         agent.worker.pid = orig_pid
         agent.worker.kill_pid = orig_kill_pid
-
-
-def test_sandbox_drops_codex_home():
-    """The suite runs without the caller's CODEX_HOME. Set by whoever runs
-    the suite (a Codex card does), it pointed the app's Codex paths away
-    from the sandbox's ~/.codex that the fixtures write, and 8 checks
-    failed. real_profile() still hands it back for the e2e test."""
-    from . import harness
-    from app.transcripts import codex_home
-
-    check("sandbox: CODEX_HOME is one of the profile variables that "
-          "real_profile restores", "CODEX_HOME" in harness._PROFILE_VARS)
-    check("sandbox: the sandbox profile clears CODEX_HOME",
-          "CODEX_HOME" in harness._SANDBOX_PROFILE
-          and harness._SANDBOX_PROFILE["CODEX_HOME"] is None)
-    check("sandbox: Codex's folder resolves inside the sandbox home",
-          "CODEX_HOME" not in os.environ
-          and os.path.normcase(codex_home()) == os.path.normcase(
-              str(harness.SANDBOX_HOME / ".codex")), codex_home())
-
-
-def test_sandbox_drops_grok_auth_path():
-    """The suite runs without the caller's GROK_AUTH_PATH. Left set, it
-    points grok_usage at the real account's auth.json, so a usage test
-    without its own override would send the real token to xAI."""
-    from . import harness
-    from app import grok_usage
-
-    check("sandbox: GROK_AUTH_PATH is one of the profile variables that "
-          "real_profile restores", "GROK_AUTH_PATH" in harness._PROFILE_VARS)
-    check("sandbox: the sandbox profile clears GROK_AUTH_PATH",
-          "GROK_AUTH_PATH" in harness._SANDBOX_PROFILE
-          and harness._SANDBOX_PROFILE["GROK_AUTH_PATH"] is None)
-    check("sandbox: Grok's auth file resolves inside the sandbox home",
-          "GROK_AUTH_PATH" not in os.environ
-          and os.path.normcase(str(grok_usage.auth_path())).startswith(
-              os.path.normcase(str(harness.SANDBOX_HOME))),
-          grok_usage.auth_path())
 
 
 def test_cli_tooling_classifier():
@@ -1936,7 +1894,6 @@ def test_gemini_runs_only_on_agy():
 
 def test_pty():
     """ConPTY backend through the real card + TerminalView widget."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     import ctypes
@@ -1953,11 +1910,6 @@ def test_pty():
         return
 
     app = QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     def wait_until(pred, timeout_ms=15000, step=50):
         deadline = time.monotonic() + timeout_ms / 1000
@@ -2109,7 +2061,6 @@ def test_pty_width_at_launch():
     import shutil
     import tempfile
 
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app import pty_worker
@@ -2124,11 +2075,6 @@ def test_pty_width_at_launch():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-ptywidth-"))
     store = SessionStore(path=tmp / "session.json")

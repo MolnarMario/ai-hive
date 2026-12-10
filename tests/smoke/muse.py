@@ -149,7 +149,6 @@ def test_muse_cards_are_pinned():
     fresh, and Restart is a new conversation. The header follows the
     session's model and its first prompt."""
     from PySide6.QtWidgets import QApplication
-    from app import transcripts
     from app.process_worker import AgentKind, WorkerState, build_spec
     from app.workspace_manager import WorkspaceManager
 
@@ -625,7 +624,7 @@ def test_muse_usage_pill():
             win.resize(2400, 900)
             win.show()
             bar = win.top_bar
-            first, second = bar.muse_badge, bar.muse_secondary_badge
+            first = bar.muse_badge
             win._on_muse_usage_ready(usage)
             check("muse usage: the rolling window shows on the bar",
                   first.isVisible() and first._text.startswith("Muse 8% used")

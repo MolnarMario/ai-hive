@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import ROOT, check, outside_git
+from .harness import ROOT, check, outside_git, pump
 
 
 def test_self_update():
@@ -15,17 +15,12 @@ def test_self_update():
     button). Every git/pip call goes through a scripted fake runner against a
     temp folder: the suite runs FROM this clone and must never fetch or merge
     into it."""
-    from PySide6.QtCore import QEventLoop, Qt, QTimer
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
     from app import __version__, self_update
     from app.self_update import Status
 
     app = QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     def wait_until(pred, timeout_ms=5000):
         deadline = time.monotonic() + timeout_ms / 1000
@@ -772,7 +767,6 @@ def test_cli_auto_update():
     from app.cli_update import Status
     from app.session_store import SessionStore
     from app.widgets.main_window import TopBar
-    from app.workspace_manager import SESSION_VERSION
     from main import create_main_window
 
     app = QApplication.instance() or QApplication([])
@@ -985,7 +979,6 @@ def test_cli_auto_update():
     # --- 9. serial: two multi-hundred-MB installers never overlap ----------
     runner = _FakeCli(versions=("2.1.224 (Claude Code)",), available="2.1.224")
     outs = cli_update.run_gate([claude, agy], runner)
-    seen = [a[0] for a in runner.argvs() if a[0] != "tasklist"]
     first_agy = next(i for i, a in enumerate(runner.argvs())
                      if "agy.exe" in a[0])
     claude_after = [i for i, a in enumerate(runner.argvs())
@@ -1163,10 +1156,10 @@ def test_cli_auto_update():
     # whose binary this feature is notionally rewriting.
     from app.process_worker import AgentKind, build_spec
     ws = again.manager.create_workspace("CliUpdate", str(tmp))
-    gemini_agent = again.manager.add_terminal(
+    again.manager.add_terminal(
         ws.id, build_spec(AgentKind.GEMINI, "G1", cwd=str(tmp)),
         autostart=False)
-    claude_agent = again.manager.add_terminal(
+    again.manager.add_terminal(
         ws.id, build_spec(AgentKind.CLAUDE, "C1", cwd=str(tmp)),
         autostart=False)
     started = []
@@ -1249,7 +1242,7 @@ def test_cli_auto_update():
     # the CLI updated itself a minute later, and no surface afterwards could
     # say so. A self-updating target that we failed to check is a non event;
     # the same status on a package managed one is a genuinely missed update.
-    from app.widgets.update_splash import LINGER_CLOSE_MS, subtitle_for
+    from app.widgets.update_splash import subtitle_for
 
     native_claude = cli_update.Target(
         key="claude", label="Claude Code", exe=r"C:\fake\claude.exe",
@@ -2723,7 +2716,6 @@ def test_restart_to_update():
     the restart would interrupt, by workspace, and the user restarts anyway
     or waits while the button counts down. The relaunch is a stub: the suite
     must never start a second app."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     import main as main_mod
     from app import __version__, self_update
@@ -2734,11 +2726,6 @@ def test_restart_to_update():
     from main import create_main_window, setup_application
 
     app = QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     # --- the relaunch and the new process's wait ---------------------------
     argv = self_update.relaunch_argv(str(ROOT))
@@ -3152,7 +3139,6 @@ def test_workspace_sync():
     nothing local is ever lost. Real git against temp repos: an origin, the
     workspace clone, and a second clone standing in for the other computer
     that pushes."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import self_update, workspace_sync
     from app.session_store import SessionStore
@@ -3368,11 +3354,6 @@ def test_workspace_sync():
               "x", Outcome.FAILED)))
 
     # --- the notice over a workspace ----------------------------------------
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
-
     from app.widgets import workspace_page
     from app.widgets.workspace_page import SyncNotice
     store = SessionStore(path=tmp / "session.json")
@@ -3629,7 +3610,6 @@ def test_workspace_sync_connect():
     (workspace_sync.link_upstream). Real git against temp repos; the
     GitHub URL the stand-in dialog gives is rewritten to a local bare repo
     by the runner, so nothing reaches the network."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication, QDialog
     from app import workspace_sync
     from app.session_store import SessionStore
@@ -3641,11 +3621,6 @@ def test_workspace_sync_connect():
     setup_application(app)
     run = workspace_sync.sync_runner
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-wsconn-"))
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     seed = tmp / "seed"
     seed.mkdir()

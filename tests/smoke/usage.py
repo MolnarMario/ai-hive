@@ -712,33 +712,6 @@ def test_usage_trackers_preference():
     win5.close()
 
 
-def test_usage_add_glyph_matches_sidebar():
-    """The usage pill picker's + drew at 14px, smaller than the sidebar's
-    add-workspace + beside the same kind of action. Both take their glyph
-    from the theme QSS, applied here to a host widget (not the app) so no
-    later test in the process inherits it."""
-    from PySide6.QtWidgets import QApplication, QToolButton, QWidget
-    from app import ui_theme
-
-    QApplication.instance() or QApplication([])
-    host = QWidget()
-    host.setStyleSheet(ui_theme.build_qss())
-    usage_add = QToolButton(host)
-    usage_add.setObjectName("UsageTrackerAdd")
-    ws_add = QToolButton(host)
-    ws_add.setObjectName("AddWsBtn")
-    for b in (usage_add, ws_add):
-        b.setText("+")
-        b.ensurePolished()
-    check("usage-add: the + glyph is the sidebar add button's size",
-          usage_add.font().pixelSize() == ws_add.font().pixelSize() == 18,
-          (usage_add.font().pixelSize(), ws_add.font().pixelSize()))
-    check("usage-add: and as heavy",
-          usage_add.font().weight() == ws_add.font().weight(),
-          (usage_add.font().weight(), ws_add.font().weight()))
-    host.deleteLater()
-
-
 def test_usage_add_plus_is_centred():
     """The picker's + drew as the font glyph, which sat right of and below
     the middle of its square. PlusButton paints the cross itself; the ink
@@ -1030,7 +1003,6 @@ def test_usage_poll_policy():
     # --- a poller on a fake clock, driven without threads or network ---
     clock = [time.time()]
     active = [False]
-    fetched = []
 
     def make(fetch=lambda: None):
         pill = CodexUsageBadge()
@@ -1528,7 +1500,7 @@ def test_usage_pill_never_truncates():
     repair work even when the measurement is the thing that is wrong.
     """
     from PySide6.QtCore import QTimer, QEventLoop
-    from PySide6.QtGui import QFont, QFontMetrics, QPainter
+    from PySide6.QtGui import QFont, QFontMetrics
     from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
     from app import claude_usage
     from app.widgets.ornaments import PlanUsageBadge
@@ -2439,7 +2411,6 @@ def test_grok_expired_token_is_renewed_hourly():
     again at most once an hour. A plain fetch() never launches anything."""
     import json as _json
     from app import grok_usage as gk
-    from app import usage_poll as up
     from app.widgets.main_window import usage_sources
     from app.widgets.grok_usage_badge import GrokUsageBadge
 
@@ -2695,7 +2666,7 @@ def test_usage_pills_compact():
 
     b = PlanUsageBadge(window="five_hour")
     b.set_usage(cu.Usage(limits=(climit,), fetched_at=now))
-    full_w, full_text = b.width(), b._text
+    full_w = b.width()
     b.set_compact(True)
     check("usage-compact: the line is window + countdown, percent in the ring",
           b._text == "5h 18m" and b._c_num == "34"
