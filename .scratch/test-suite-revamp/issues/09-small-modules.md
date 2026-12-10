@@ -1,6 +1,6 @@
 # Revamp tests: the small modules
 
-Status: ready-for-agent
+Status: claimed
 
 Spec: `../spec.md`. Read it first.
 
