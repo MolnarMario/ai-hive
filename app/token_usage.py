@@ -335,7 +335,10 @@ def _read_cached(path: str, reader) -> FileRows:
         hit = _FILE_CACHE.get(path)
     if hit is not None and hit[:2] == stamp:
         return hit[2]
-    rows = reader(path)
+    try:
+        rows = reader(path)
+    except OSError:
+        rows = None     # it opened, then failed (a cloud file): next scan
     if rows is None:
         return {}       # a file another process holds is not cached empty
     with _CACHE_LOCK:

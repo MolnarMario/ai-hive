@@ -2989,6 +2989,11 @@ def test_token_history_reads_claude_and_codex():
     check("tokens: a transcript that could not be opened is not cached",
           tu._read_cached(held, lambda p: None) == {}
           and held not in tu._FILE_CACHE)
+    def broken(path):
+        raise OSError("the cloud file went away mid-read")
+    check("tokens: a transcript failing mid-read is skipped, not cached",
+          tu._read_cached(held, broken) == {}
+          and held not in tu._FILE_CACHE)
     tu._read_cached(held, tu.read_claude_file)
     check("tokens: a transcript gone from disk leaves the cache",
           gone not in tu._FILE_CACHE and str(claude) in tu._FILE_CACHE)

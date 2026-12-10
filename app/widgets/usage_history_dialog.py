@@ -250,7 +250,9 @@ class DailyChart(QWidget):
             label = datetime.strptime(self.days[i], "%Y-%m-%d").strftime(
                 "%b %d").upper()
             cx = plot.left() + slot * (i + 0.5)
-            p.drawText(QRectF(cx - 40, plot.bottom() + 4, 80, 16),
+            # centred on its bar, but never past the widget's edges
+            x = max(0.0, min(self.width() - 80.0, cx - 40))
+            p.drawText(QRectF(x, plot.bottom() + 4, 80, 16),
                        Qt.AlignmentFlag.AlignCenter, label)
         p.end()
 
