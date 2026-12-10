@@ -1338,8 +1338,6 @@ def test_terminal_mouse_words_links():
           v2._span_at(0, 30) is None, v2._span_at(0, 30))
 
     def move(view, row, col):
-        from PySide6.QtCore import QEvent, QPointF
-        from PySide6.QtGui import QMouseEvent
         p = QPointF(CELL_PAD_X + (col + 0.5) * view._cell_w,
                     CELL_PAD_Y + (row + 0.5) * view._cell_h)
         view.mouseMoveEvent(QMouseEvent(
@@ -1358,8 +1356,6 @@ def test_terminal_mouse_words_links():
 
     # Ctrl+left-click a link opens it (route to _open_target, without actually
     # launching a browser); a plain left-click selects instead of opening
-    from PySide6.QtCore import QEvent, QPointF
-    from PySide6.QtGui import QMouseEvent
     opened = []
     v2._open_target = opened.append
 
@@ -5273,30 +5269,16 @@ def test_render_replay_conhost_uses_card_parser():
           "pyte.Stream" not in called, sorted(called))
 
 
-def test_terminal_scrollbar():
-    """The terminal scrollbar and its prompt milestones.
-
-    Covers the coordinate identity everything rests on, the capture point (a
-    bare Enter and nothing else), the overlay's no-stolen-columns contract, and
-    every path that has to wipe a milestone."""
-    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-    from PySide6.QtGui import QKeyEvent, QMouseEvent, QPixmap, QWheelEvent
+def test_terminal_scrollbar_line_ids():
+    """The coordinates the scrollbar and its milestones rest on: viewChanged
+    fires on real changes only, an absolute line id names the line under
+    it however far the view is scrolled, and a history wipe (ED 3) keeps
+    counting ids up so no milestone points at another line."""
     from PySide6.QtWidgets import QApplication
 
-    import json
-
-    from app import session_hook, ui_theme
-    from app.process_worker import AgentKind, build_spec
-    from app.terminal_agent import PROMPT_MARK_CAP, TerminalAgent
-    from app.widgets.terminal_card import TerminalCard
-    from app.widgets.terminal_scrollbar import WIDTH, TerminalScrollBar
     from app.widgets.terminal_view import TerminalView
 
     QApplication.instance() or QApplication([])
-
-    def enter(view, mods=Qt.KeyboardModifier.NoModifier):
-        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress,
-                                     Qt.Key.Key_Return, mods))
 
     # ---- viewChanged: fires on real changes, silent on no-ops -----------
     v = TerminalView(rows=10, cols=40)
@@ -5346,6 +5328,28 @@ def test_terminal_scrollbar():
           row_text(v, 0) == "after the wipe"
           or v.abs_line_at_row(0) >= before, v.abs_line_at_row(0))
 
+
+def test_prompt_milestones():
+    """A prompt milestone is captured on a bare Enter over a typed prompt
+    and nothing else (not Shift/Ctrl/Alt+Enter, an empty box, a menu
+    answer or AI Hive's own writes), is capped FIFO with uids that are
+    never reused, lands on the same line in a rebuilt card, and goes away
+    with a replaced conversation, a cleared scrollback or a restart."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import PROMPT_MARK_CAP, TerminalAgent
+    from app.widgets.terminal_card import TerminalCard
+    from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+
+    def enter(view, mods=Qt.KeyboardModifier.NoModifier):
+        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress,
+                                     Qt.Key.Key_Return, mods))
+
     # ---- capture point: a bare Enter, and nothing else -------------------
     agent = TerminalAgent(build_spec(AgentKind.CLAUDE, "Marks", cwd=SCRATCH_CWD,
                                      pty=True))
@@ -5353,7 +5357,6 @@ def test_terminal_scrollbar():
     card = TerminalCard(agent)
     card.resize(640, 420)
     t = card.terminal
-    cols_without_bar = t.screen.columns
 
     t.feed("> refactor the parser")
     enter(t)
@@ -5445,6 +5448,55 @@ def test_terminal_scrollbar():
     agent2._pty_dropped = 10 ** 9      # everything has aged out of the buffer
     check("scrollbar: a milestone whose bytes aged out is dropped, not clamped",
           agent2.replay_marks() == [], agent2.replay_marks())
+
+    # ---- resets ---------------------------------------------------------
+    replaced = []
+    agent2.conversation_replaced.connect(lambda: replaced.append(1))
+    agent2.note_conversation_replaced()
+    check("scrollbar: a replaced conversation drops every milestone",
+          agent2.prompt_marks() == [] and replaced == [1])
+    c2.terminal.clear_history()
+    check("scrollbar: ...and its scrollback, so the bar goes away",
+          len(c2.terminal.screen.history.top) == 0
+          and c2._mark_lines == {} and c2.terminal.marks() == [])
+    # a stub: from IDLE, PtyWorker.restart() STARTS a real claude
+    agent.worker.restart = lambda: None
+    agent.restart()
+    check("scrollbar: a restart clears milestones and stream coordinates",
+          agent.prompt_marks() == [] and agent._pty_total == 0
+          and agent._pty_dropped == 0)
+
+    card.deleteLater()
+    c1.deleteLater()
+    c2.deleteLater()
+
+
+def test_terminal_scrollbar_overlay():
+    """The scrollbar overlays the terminal: a child of it that takes no
+    focus and no columns, hidden until there is scrollback, ranged over the
+    history depth and pinned to the right edge. A wheel over it reaches a
+    mouse-tracking agent at the cell under the pointer. Milestones paint at
+    their own position, including one still on the live screen, and a
+    click on one scrolls the view to it."""
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent, QPixmap, QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    from app import ui_theme
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+    from app.widgets.terminal_card import TerminalCard
+    from app.widgets.terminal_scrollbar import WIDTH, TerminalScrollBar
+    from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+    agent = TerminalAgent(build_spec(AgentKind.CLAUDE, "Bar", cwd=SCRATCH_CWD,
+                                     pty=True))
+    agent.worker.start = lambda: None  # a keypress on a stopped card wakes it
+    card = TerminalCard(agent)
+    card.resize(640, 420)
+    t = card.terminal
+    cols_without_bar = t.screen.columns
 
     # ---- the overlay contract ------------------------------------------
     check("scrollbar: it is a child of the terminal, not a layout sibling",
@@ -5561,10 +5613,24 @@ def test_terminal_scrollbar():
                 found = True
     check("scrollbar: ...and is actually painted, not waiting to scroll off",
           found)
+    card.detach()
+    card.deleteLater()
+    agent.deleteLater()
 
-    # ---- width change re-projects a restored snapshot's scrollback ---------
-    # (a stream drawn this run is replayed at its recorded sizes instead, see
-    # test_replay_reads_each_part_at_its_drawn_size)
+
+def test_restored_scrollback_reprojects_on_widen():
+    """A restored snapshot's scrollback is projected again when the card
+    widens, so its lines use the new width instead of staying wrapped for
+    a screen that is gone; a height-only change projects nothing. (A stream
+    drawn this run is replayed at its recorded sizes instead, see
+    test_replay_reads_each_part_at_its_drawn_size.)"""
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+    from app.widgets.terminal_card import TerminalCard
+
+    QApplication.instance() or QApplication([])
     wide = TerminalAgent(build_spec(AgentKind.CLAUDE, "Reflow", cwd=SCRATCH_CWD,
                                     pty=True))
     wcard = TerminalCard(wide)
@@ -5594,7 +5660,20 @@ def test_terminal_scrollbar():
           len(wt.screen.history.top) == before_cols)
     wcard.deleteLater()
 
-    # ---- milestones recovered for a conversation we did not watch --------
+
+def test_prompt_milestones_recovered_from_transcript():
+    """A conversation AI Hive did not watch being typed (resumed, or from
+    before a restart) gets its milestones back from Claude's transcript:
+    exactly the typed prompts, each dot on that prompt's own echoed line,
+    and no dot for a line that matches no typed prompt."""
+    import json
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+    from app.widgets.terminal_card import TerminalCard
+
+    QApplication.instance() or QApplication([])
     from app import transcripts
     rtmp = Path(tempfile.mkdtemp(prefix="ai-hive-marks-"))
     conv = rtmp / "conv.jsonl"
@@ -5680,44 +5759,31 @@ def test_terminal_scrollbar():
     finally:
         transcripts.transcript_path = real_tp
 
-    # ---- resets ---------------------------------------------------------
-    replaced = []
-    agent2.conversation_replaced.connect(lambda: replaced.append(1))
-    agent2.note_conversation_replaced()
-    check("scrollbar: a replaced conversation drops every milestone",
-          agent2.prompt_marks() == [] and replaced == [1])
-    c2.terminal.clear_history()
-    check("scrollbar: ...and its scrollback, so the bar goes away",
-          len(c2.terminal.screen.history.top) == 0
-          and c2._mark_lines == {} and c2.terminal.marks() == [])
-    # a stub: from IDLE, PtyWorker.restart() STARTS a real claude
-    agent.worker.restart = lambda: None
-    agent.restart()
-    check("scrollbar: a restart clears milestones and stream coordinates",
-          agent.prompt_marks() == [] and agent._pty_total == 0
-          and agent._pty_dropped == 0)
 
-    # ---- the tui renderer setting --------------------------------------
+def test_claude_settings_select_classic_renderer():
+    """The settings file AI Hive hands Claude selects the classic renderer
+    (tui='default') when AI Hive owns the scrollback, and leaves the key out
+    otherwise. Either way the SessionStart hook keeps its
+    resume|clear|compact matcher."""
+    import json
+
+    from app import session_hook
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-tui-"))
     sp, mp, ep = (str(tmp / "s.json"), str(tmp / "m.jsonl"),
                   str(tmp / "e.jsonl"))
     session_hook.write_settings_file(sp, mp, ep, tui="default")
     data = json.loads(Path(sp).read_text(encoding="utf-8"))
-    check("scrollbar: tui='default' selects the classic renderer",
+    check("tui setting: tui='default' selects the classic renderer",
           data.get("tui") == "default", data.get("tui"))
-    check("scrollbar: the renderer key never disturbs the hook matcher",
+    check("tui setting: the renderer key never disturbs the hook matcher",
           data["hooks"]["SessionStart"][0]["matcher"] == "resume|clear|compact",
           data["hooks"]["SessionStart"][0]["matcher"])
     session_hook.write_settings_file(sp, mp, ep)
     data = json.loads(Path(sp).read_text(encoding="utf-8"))
-    check("scrollbar: omitted when AI Hive is not owning the scrollback",
+    check("tui setting: omitted when AI Hive is not owning the scrollback",
           "tui" not in data, data)
-    check("scrollbar: ...and the hooks are still intact",
+    check("tui setting: ...and the hooks are still intact",
           data["hooks"]["SessionStart"][0]["matcher"] == "resume|clear|compact")
-
-    card.deleteLater()
-    c1.deleteLater()
-    c2.deleteLater()
 
 
 def test_answer_marks():
@@ -6293,8 +6359,9 @@ def test_restart_resets_the_agent_to_its_launch_defaults():
     kind. The permission mode the user shifted into (which the manager writes
     back to the spec), a /model override, the AI title, the context badge and
     the task all belonged to the old conversation and must not carry over.
-    The name, folder and launch model/effort stay."""
-    from app.process_worker import AgentKind, build_spec
+    The name, folder, launch model/effort and the permission mode picked in
+    the New Agent dialog stay, that last one through a save and load."""
+    from app.process_worker import AgentKind, AgentSpec, build_spec
     from app.terminal_agent import AssignmentState, TerminalAgent
 
     def make():
@@ -6332,6 +6399,36 @@ def test_restart_resets_the_agent_to_its_launch_defaults():
           a.spec.name == "Keep me" and a.spec.effort == "high")
     fresh.dispose()
     a.dispose()
+
+    # the mode picked in the New Agent dialog is a launch default: the
+    # manager writes the live mode back to spec.permission_mode, so the
+    # pick lives in its own field and survives a save and load
+    spec = build_spec(AgentKind.CLAUDE, "Edits", cwd=SCRATCH_CWD,
+                      permission_mode="acceptEdits")
+    spec.set_permission_mode("plan")          # the user shifted into plan
+    spec = AgentSpec.from_dict(spec.to_dict())  # and AI Hive restarted
+    check("launch-mode: a save and load keep the launch pick apart",
+          spec.permission_mode == "plan"
+          and spec.launch_permission_mode == "acceptEdits",
+          (spec.permission_mode, spec.launch_permission_mode))
+    a = TerminalAgent(spec)
+    a.worker.restart = lambda: None
+    a.restart()
+    args = a.spec.effective_args()
+    check("launch-mode: restart comes back in the mode it was created with",
+          a.spec.permission_mode == "acceptEdits"
+          and "plan" not in args
+          and args[args.index("--permission-mode") + 1] == "acceptEdits",
+          args)
+    a.dispose()
+
+    # a file written before that field existed keeps its stored mode
+    legacy = build_spec(AgentKind.CLAUDE, "Old", cwd=SCRATCH_CWD,
+                        permission_mode="plan").to_dict()
+    del legacy["launch_permission_mode"]
+    old = AgentSpec.from_dict(legacy)
+    check("launch-mode: an older session file keeps its stored mode",
+          old.launch_permission_mode == "plan", old.launch_permission_mode)
 
 
 def test_restart_blanks_the_card_screen():
@@ -6493,60 +6590,19 @@ def test_restart_drops_the_dying_childs_frames():
     adopt.dispose()
 
 
-def test_restart_keeps_the_permission_mode_the_agent_was_created_with():
-    """Restart drops a mode the user shifted into, but not the one they
-    picked in the New Agent dialog. The manager writes the live mode back to
-    spec.permission_mode, so the launch pick lives in its own field and has
-    to survive a save and load. A file written before that field existed
-    keeps its stored mode, which is what Restart did before."""
-    from app.process_worker import AgentKind, AgentSpec, build_spec
-    from app.terminal_agent import TerminalAgent
-
-    spec = build_spec(AgentKind.CLAUDE, "Edits", cwd=SCRATCH_CWD,
-                      permission_mode="acceptEdits")
-    spec.set_permission_mode("plan")          # the user shifted into plan
-    spec = AgentSpec.from_dict(spec.to_dict())  # and AI Hive restarted
-    check("launch-mode: a save and load keep the launch pick apart",
-          spec.permission_mode == "plan"
-          and spec.launch_permission_mode == "acceptEdits",
-          (spec.permission_mode, spec.launch_permission_mode))
-    a = TerminalAgent(spec)
-    # a stub: from IDLE, PtyWorker.restart() STARTS a real claude
-    a.worker.restart = lambda: None
-    a.restart()
-    args = a.spec.effective_args()
-    check("launch-mode: restart comes back in the mode it was created with",
-          a.spec.permission_mode == "acceptEdits"
-          and "plan" not in args
-          and args[args.index("--permission-mode") + 1] == "acceptEdits",
-          args)
-    a.dispose()
-
-    legacy = build_spec(AgentKind.CLAUDE, "Old", cwd=SCRATCH_CWD,
-                        permission_mode="plan").to_dict()
-    del legacy["launch_permission_mode"]
-    old = AgentSpec.from_dict(legacy)
-    check("launch-mode: an older session file keeps its stored mode",
-          old.launch_permission_mode == "plan", old.launch_permission_mode)
-
-
 def test_terminal_find():
-    """Ctrl+F: the Chrome-style find bar over a terminal. Matches cover the
-    scrollback and the live screen, the active one is the nearest to the
-    view, stepping wraps and scrolls, new output keeps the active match, and
-    no key typed into the bar ever reaches the agent."""
-    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-    from PySide6.QtGui import QColor, QKeyEvent, QWheelEvent
+    """The terminal's search: matches cover the scrollback and the live
+    screen, case-insensitive, on their real columns past wide glyphs. The
+    active match is the one nearest the view, stepping wraps and scrolls,
+    a refined query keeps it, new output and a history wipe keep it in
+    place, and the active and other matches paint in their own colors."""
+    from PySide6.QtGui import QColor
     from PySide6.QtWidgets import QApplication
 
-    from app.process_worker import AgentKind, build_spec
-    from app.terminal_agent import TerminalAgent
-    from app.widgets.terminal_card import TerminalCard
     from app.widgets.terminal_view import (FIND_ACTIVE, FIND_HIT,
                                            TerminalView)
 
-    app = QApplication.instance() or QApplication([])
-    K, M = Qt.Key, Qt.KeyboardModifier
+    QApplication.instance() or QApplication([])
 
     def abs_text(view, abs_line):
         """The text of an absolute line, wherever the view is scrolled."""
@@ -6559,9 +6615,6 @@ def test_terminal_find():
 
     def visible(view, abs_line):
         return 0 <= abs_line - view.abs_line_at_row(0) < view.screen.lines
-
-    def press(view, key, mods=M.NoModifier):
-        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, key, mods, ""))
 
     v = TerminalView(rows=10, cols=40)
     v.resize(400, 200)
@@ -6746,8 +6799,23 @@ def test_terminal_find():
           tick_active == f.find_matches()[f.find_state()[0] - 1][0],
           tick_active)
 
-    # keys: Ctrl+F asks for the bar and types nothing; F3 is the child's
-    # key until a search is open
+
+def test_terminal_find_keys():
+    """Ctrl+F asks for the find bar and types nothing, except on the
+    alternate screen, where less and vim page with it. F3 belongs to the
+    child until a search is open, then F3 and Shift+F3 step."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication
+
+    from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+    K, M = Qt.Key, Qt.KeyboardModifier
+
+    def press(view, key, mods=M.NoModifier):
+        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, key, mods, ""))
+
     k = TerminalView(rows=6, cols=40)
     sent, asked = [], []
     k.keyInput.connect(sent.append)
@@ -6775,7 +6843,28 @@ def test_terminal_find():
           asked == [] and sent == ["\x06"], (asked, sent))
     k.feed("\x1b[?1049l")
 
-    # the card: Ctrl+F opens the bar, the bar drives the view
+
+def test_terminal_find_bar():
+    """The card's find bar: Ctrl+F opens it at the top right with the last
+    query or a one-line selection, typing searches as you go, Enter,
+    Shift+Enter, Ctrl+G and the arrows step, Esc closes it and clears the
+    highlights, and no key typed into the bar ever reaches the agent. A
+    wheel over it reaches a mouse-tracking agent at the cell under it, and
+    a boot veil closes it."""
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QKeyEvent, QWheelEvent
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+    from app.widgets.terminal_card import TerminalCard
+
+    app = QApplication.instance() or QApplication([])
+    K, M = Qt.Key, Qt.KeyboardModifier
+
+    def press(view, key, mods=M.NoModifier):
+        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, key, mods, ""))
+
     agent = TerminalAgent(build_spec(AgentKind.CLAUDE, "Find", cwd=SCRATCH_CWD,
                                      pty=True))
     agent.worker.start = lambda: None       # a keypress wakes a stopped card
