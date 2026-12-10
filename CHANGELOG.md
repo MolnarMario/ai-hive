@@ -8,6 +8,11 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.79.2
+
+- A program that floods its card with unusual color codes no longer
+  leaves AI Hive holding extra memory after the card closes.
+
 ## 0.79.1
 
 - Agent cards keep up with busy terminals: output is processed about

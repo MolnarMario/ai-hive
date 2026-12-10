@@ -5179,6 +5179,48 @@ def test_fast_feed_matches_pyte():
           filled > 20, filled)
 
 
+def test_sgr_cache_skips_long_parameter_lists():
+    """_SGR_CACHE keeps only short SGR parameter lists: a child spraying
+    distinct long ones would otherwise pin up to 4096 of them for the life
+    of the process. A long list still styles the text exactly as pyte's
+    uncached SGR does, and a short one is still cached."""
+    import pyte
+    from app.widgets import terminal_view as tv
+
+    class Reference(tv._FastHistoryScreen):
+        def select_graphic_rendition(self, *attrs, **kwargs):
+            self._sgr(attrs, kwargs)
+
+    long_params = ";".join(["1", "3", "4"] + ["38;2;10;20;30"] * 8)
+    real = "0;1;3;4;38;2;1;2;3;48;2;4;5;6;58;2;7;8;9"
+    data = (f"\x1b[{long_params}mlong\x1b[0m "
+            f"\x1b[2;{long_params};2mfaint long\x1b[m "
+            f"\x1b[1;32mshort\x1b[m \x1b[{real}mreal\x1b[m")
+    tv._SGR_CACHE.clear()
+    fast = tv._new_history_screen(60, 4)
+    ref = Reference(60, 4, history=tv.HISTORY_LINES, ratio=0.25)
+    tv._FastStream(fast).feed(data)
+    pyte.Stream(ref).feed(data)
+    longest = max((len(key[1]) for key in tv._SGR_CACHE), default=0)
+    check("sgr cache: a long parameter list is not cached",
+          longest <= tv._SGR_CACHE_PARAMS, longest)
+    check("sgr cache: a short parameter list is still cached",
+          any(key[1] == (1, 32) for key in tv._SGR_CACHE),
+          [key[1] for key in tv._SGR_CACHE])
+    check("sgr cache: a reset with bold italic underline and three "
+          "truecolors (19 parameters) is still cached",
+          any(len(key[1]) == 19 for key in tv._SGR_CACHE),
+          [key[1] for key in tv._SGR_CACHE])
+    rows = lambda s: [sorted(s.buffer[y].items()) for y in range(s.lines)]
+    check("sgr cache: a long list styles the text the same as pyte's SGR",
+          rows(fast) == rows(ref)
+          and tuple(fast.cursor.attrs) == tuple(ref.cursor.attrs))
+    check("sgr cache: the long list's styles reached the cells",
+          fast.buffer[0][0].bold and fast.buffer[0][0].italics
+          and fast.buffer[0][0].underscore and fast.buffer[0][0].fg == "0a141e",
+          fast.buffer[0][0])
+
+
 def test_render_replay_conhost_uses_card_parser():
     """tools/render_replay.py --conhost compares conhost with the card's
     own screen (docs/agents/terminal-rendering.md), so it feeds through the
