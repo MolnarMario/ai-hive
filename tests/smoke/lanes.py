@@ -31,10 +31,37 @@ def _git(cwd, *args) -> str:
     return r.stdout.strip()
 
 
+# (name, remote) -> the folder holding one finished _make_repo build
+_REPO_TEMPLATES: dict = {}
+
+
 def _make_repo(tmp: Path, name: str = "proj", remote: bool = True) -> Path:
     """A repo with an ignored `.venv` (holding a marker file), an ignored
     `build/`, a `sub/` folder and, with `remote`, an origin whose HEAD is
-    main, the way a real clone looks."""
+    main, the way a real clone looks.
+
+    Built once per worker process and copied after that: the build is five
+    git processes (about 400 ms) and the lane tests make 59 of them. A copy
+    is the same repo byte for byte, except that the clone's origin url is
+    absolute and still names the template's origin, so it is pointed at
+    the copy's own origin. Nothing else in the three folders holds a path:
+    a bare clone records no remote, and the seed has none."""
+    key = (name, remote)
+    template = _REPO_TEMPLATES.get(key)
+    if template is None or not template.is_dir():
+        template = Path(tempfile.mkdtemp(prefix="ai-hive-repo-template-"))
+        _build_repo(template, name, remote)
+        _REPO_TEMPLATES[key] = template
+    for entry in template.iterdir():
+        shutil.copytree(entry, tmp / entry.name, symlinks=True)
+    work = tmp / name
+    if remote:
+        _git(work, "remote", "set-url", "origin",
+             str(tmp / f"{name}-origin.git"))
+    return work
+
+
+def _build_repo(tmp: Path, name: str, remote: bool) -> Path:
     seed = tmp / f"{name}-seed"
     seed.mkdir()
     _git(seed, "init", "-q", "-b", "main")
