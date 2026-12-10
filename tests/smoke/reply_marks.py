@@ -528,10 +528,12 @@ def test_reply_stamp_repaint_and_merge():
     # DELETING the attribute, never by assigning the bound method back: that
     # leaves view.__dict__["update"] holding a method bound to view, i.e. a
     # reference cycle that outlives deleteLater() and keeps a dead card's
-    # widget tree alive for the rest of the process.
+    # widget tree alive for the rest of the process. The class's own update
+    # is called with the view, so no bound method is held anywhere.
     painted = []
-    real_update = view.update
-    view.update = lambda *a, **k: (painted.append(1), real_update(*a, **k))[1]
+    real_update = type(view).update
+    view.update = lambda *a, **k: (painted.append(1),
+                                   real_update(view, *a, **k))[1]
     view.set_reply_marks([(3, "Aug 19, 19:14")])
     check("reply-paint: setting a reply stamp asks for a repaint", painted)
     # the SAME view state twice: _notify_view returns at its signature guard,
@@ -545,7 +547,6 @@ def test_reply_stamp_repaint_and_merge():
     check("reply-paint: a prompt milestone repaints too",
           len(painted) > before, (before, len(painted)))
     del view.update
-    del real_update
 
     # ---- the merge -------------------------------------------------------
     when = time.time() - 7200        # what the transcript recorded
