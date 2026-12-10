@@ -1848,6 +1848,8 @@ class TerminalCard(QFrame):
             elif view.merged and not integrator:
                 parts.append("merged")
         state = view.state if view is not None else "clean"
+        if state == "clean" and parts[-1:] == ["merged"]:
+            state = "merged"    # its own colour, apart from done's green
         self.lane_mark.setText(" ".join(parts))
         self.lane_mark.set_icon_name("merge" if integrator else "lanes")
         tip = self._lane_tooltip(lane, view)
@@ -1974,6 +1976,13 @@ class TerminalCard(QFrame):
         act_open.triggered.connect(
             lambda: self.laneActionRequested.emit(self.agent.id, "open"))
         menu.addAction(act_open)
+        act_diff = QAction("View changes…", menu)
+        act_diff.setToolTip("What this lane changed: its commits over the "
+                            "base branch (what its review read and what "
+                            "would ship), then anything not committed yet.")
+        act_diff.triggered.connect(
+            lambda: self.laneActionRequested.emit(self.agent.id, "diff"))
+        menu.addAction(act_diff)
         menu.addAction("Copy branch name",
                        lambda: QGuiApplication.clipboard().setText(branch))
         view = self._lane_view

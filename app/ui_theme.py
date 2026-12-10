@@ -364,6 +364,10 @@ GROK_PILL_INK_ON_LIGHT = "#6e2a78"
 # sit on top of Gemini's.
 MUSE_PILL_INK = "#6fd6e8"
 MUSE_PILL_INK_ON_LIGHT = "#0b6b7a"
+# The lane chip once its work is merged (#CardLane[lane="merged"]): a purple,
+# far from the done chip's green.
+MERGED_CHIP_BG = "rgba(137,87,229,0.40)"
+MERGED_CHIP_BORDER = "#a371f7"
 
 
 def usage_pill_ink(provider: str) -> str | None:
@@ -945,6 +949,16 @@ TerminalCard[focused="true"] {{ border: 1px solid {p.ACCENT_ORANGE}; }}
 #CardLane[lane="done-unverified"] {{
     background: rgba(70,170,90,0.12); color: {p.TEXT};
     border: 1px dashed {p.ACCENT_ORANGE};
+}}
+/* shipped: the lane's work is in the base and it holds nothing newer. Purple,
+   the colour git hosts give a merged pull request, so "merged" never reads as
+   the green of "Task done" (committed, not shipped yet), even from across the
+   room. Fixed across skins, like the provider pills: it is a status, not an
+   accent. Header ink, not body text: every card head is dark, and the
+   manuscript skin's dark body ink is unreadable on this purple. */
+#CardLane[lane="merged"] {{
+    background: {MERGED_CHIP_BG}; color: {p.CARDHEAD_FG};
+    border-color: {MERGED_CHIP_BORDER};
 }}
 /* after the state rules: equal specificity, so the later rule wins and a
    coloured chip still shows it is clickable */

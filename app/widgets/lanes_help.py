@@ -22,7 +22,7 @@ _ROWS = (
      "A glance at git status: 2 commits of its own, 3 uncommitted files, "
      "and ✓ once its agent marked the work done, which turns the chip "
      "green. Once that work is shipped and the lane holds nothing newer, "
-     "the chip says merged. Amber means another lane, or main, changed "
+     "the chip turns purple and says merged. Amber means another lane, or main, changed "
      "the same files; "
      "on a done lane that shows as a yellow border on the green chip. "
      "Red means a real merge conflict, and wins over green. A red lane "

@@ -68,6 +68,7 @@ from ..lane_service import LaneService
 from ..orchestrator_bridge import OrchestratorBridge
 from .activity_panel import PANEL_WIDTH as ACTIVITY_PANEL_WIDTH, ActivityPanel
 from .agent_file_map import AgentFileMapWindow
+from .diff_view import DiffWindow
 from .event_log_window import EventLogWindow
 from .fullscreen import FullscreenController
 from .lanes_help import help_link as lanes_help_link
@@ -4087,6 +4088,8 @@ class MainWindow(QMainWindow):
         self._pending_reviewers: dict = {}
         self._map_window: AgentFileMapWindow | None = None  # lazy, reused
         self._event_log_window: EventLogWindow | None = None  # lazy, reused
+        self._diff_windows: dict = {}   # agent uid -> DiffWindow (View changes)
+        self._diff_reads = 0            # View changes read counter
         self._event_log_state: dict = {}  # its filters/size (persisted)
         self.event_hub: EventHub | None = None
         self._focused_card: TerminalCard | None = None
@@ -7811,6 +7814,8 @@ class MainWindow(QMainWindow):
                 self._lane_message("Lane folder missing",
                                    f"The lane folder is missing:\n"
                                    f"{lane['root']}")
+        elif action == "diff":
+            self._show_lane_diff(ws_id, agent, lane)
         elif action == "refresh":
             # the chip's menu may have opened before the agent started a turn
             if agent.is_busy() or agent.is_waiting():
@@ -7833,6 +7838,43 @@ class MainWindow(QMainWindow):
             self._ship_lanes(ws_id, agent)
         elif action == "close_merged":
             self._close_merged_agents(ws_id, agent)
+
+    def _show_lane_diff(self, ws_id: str, agent, lane: dict) -> None:
+        """The chip's View changes: one window per agent (reused, so a
+        second click reads the lane again), shown at once and filled when
+        the diff read comes back. The read goes through lane_ops, which
+        holds the lane's folder lock while git runs inside it."""
+        uid = agent.spec.uid
+        win = self._diff_windows.get(uid)
+        if win is None:
+            win = DiffWindow(agent.spec.name, self, open_folder=lambda: (
+                self._on_lane_action(ws_id, agent.id, "open")))
+            win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            win.destroyed.connect(
+                lambda _o=None, u=uid: self._diff_windows.pop(u, None))
+            self._diff_windows[uid] = win
+        else:
+            win.set_loading()
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        # only the newest read fills the window: one from before a close
+        # and reopen would show an older diff as the current one
+        self._diff_reads += 1
+        win.read_token = token = self._diff_reads
+        self.lane_ops.submit(
+            lane["repo"], lanes.lane_diff, lane, label="diff",
+            callback=lambda res, err: self._on_lane_diff(
+                uid, token, res, err))
+
+    def _on_lane_diff(self, uid: str, token: int, result, error) -> None:
+        win = self._diff_windows.get(uid)
+        if win is None or getattr(win, "read_token", None) != token:
+            return                      # closed, or a newer read is coming
+        if error is not None:
+            win.set_error(str(error))
+        else:
+            win.set_diff(result)
 
     def _on_lane_refreshed(self, ws_id, agent_id, uid, name, lane, result,
                            error) -> None:

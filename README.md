@@ -117,8 +117,9 @@ switching projects never pauses anything.
 - **Agent lanes** (off by default). Give an agent its own git worktree and
   branch, so it can't reset, restage or commit anyone else's work. A chip on
   each card shows commits ahead and uncommitted files, turns amber when two
-  lanes touch the same file and red when they would conflict. Several
-  agents can share one lane when they work on the same thing.
+  lanes touch the same file and red when they would conflict. Its
+  **View changes** shows what the lane changed, file by file, as a diff.
+  Several agents can share one lane when they work on the same thing.
 - **Ship finished lanes.** A laned agent marks finished work with a
   `Task done` commit after its own code review. You pick the reviewers
   (Codex or Claude, with the model and effort you pick, one or several) per workspace for
@@ -377,7 +378,8 @@ Lanes are for git projects where several agents change code at once.
    unless you pick others: **Reviewers** beside the Lanes toggle for the
    workspace, Reviewers in a card's `⋯` or its lane chip's menu for one agent),
    fixes what it finds, and commits `Task done`. Its chip gets a check mark
-   and turns green. AI Hive checks the flag itself: a `Task done` no
+   and turns green, and **View changes** in the chip's menu shows the code
+   it changed. AI Hive checks the flag itself: a `Task done` no
    finished review saw, or one with work left uncommitted, shows `✓?` on a
    dashed chip that says what is missing, and Auto-ship waits for it. A Codex lane gets no overlap notices, since those run
    on Claude Code hooks, and Codex's sandbox keeps `.git` read-only, so its
@@ -529,7 +531,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6431 checks drive the real app headlessly with real child processes, in up
+6453 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

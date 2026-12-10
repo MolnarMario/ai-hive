@@ -5356,8 +5356,17 @@ def test_close_merged_agents_from_integrator_chip():
         check("merged chip: a shipped lane holding nothing newer says merged",
               chip(a).text() == "merged" and chip(f).text() == "merged"
               and "Merged: this agent's work up to aaaaaaa" in chip(a).toolTip()
-              and chip(a).property("lane") == "clean",
-              (chip(a).text(), chip(a).toolTip()))
+              and chip(a).property("lane") == "merged",
+              (chip(a).text(), chip(a).toolTip(), chip(a).property("lane")))
+        from app import ui_theme
+        check("merged chip: its own colour, never done's green, and only "
+              "on a merged chip",
+              chip(d).property("lane") == "done"
+              and chip(b).property("lane") == "clean"
+              and chip(i).property("lane") == "clean"
+              and '#CardLane[lane="merged"]' in ui_theme.build_qss(),
+              (chip(d).property("lane"), chip(b).property("lane"),
+               chip(i).property("lane")))
         check("merged chip: new uncommitted work, a flag waiting, or no own "
               "commit never says merged",
               "merged" not in chip(b).text() and chip(d).text() == "↑1 ✓"
@@ -9101,4 +9110,161 @@ def test_shared_lane_window():
     app.processEvents()
     check("shared lane: the real .venv survived",
           (work / ".venv" / "marker.txt").read_text() == "real venv")
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_lane_diff_reads_what_the_lane_adds():
+    """View changes reads `<base>...HEAD` (what the review read and what
+    would ship), so a base change the agent merged into its lane is left
+    out. Then the uncommitted diff, the untracked files by name, renames
+    and binary files counted, and a diff past the cap cut at a file
+    boundary."""
+    from app import lanes
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lane-diff-"))
+    work = _make_repo(tmp)
+    lane = _lane_for(work, "Differ", "d1ff00" + "0" * 26)
+    root = lane["root"]
+    try:
+        d = lanes.lane_diff(lane)
+        check("lane-diff: a fresh lane is empty", d.empty and not d.truncated)
+        _commit(root, "a.txt", "a\nmore\n", "lane change")
+        _commit(root, "new.txt", "one\ntwo\n", "lane add")
+        _git(root, "mv", "sub/b.txt", "sub/c.txt")
+        _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit",
+             "-q", "-m", "rename")
+        Path(root, "img.bin").write_bytes(b"\0\1\2\3" * 10)
+        _git(root, "add", "img.bin")
+        _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit",
+             "-q", "-m", "binary")
+        # the base moves on and the lane merges it in, as a lane agent does
+        _commit(work, "base.txt", "from main\n", "base change")
+        _git(work, "push", "-q", "origin", "main")
+        _git(root, "fetch", "-q", "origin")
+        _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "merge",
+             "-q", "--no-edit", "origin/main")
+        Path(root, "a.txt").write_text("a\nmore\nuncommitted\n")
+        Path(root, "loose.txt").write_text("untracked\n")
+        d = lanes.lane_diff(lane)
+        by = {f.path: f for f in d.committed}
+        check("lane-diff: the lane's commits, not the merged base change",
+              set(by) == {"a.txt", "new.txt", "sub/c.txt", "img.bin"}, by)
+        check("lane-diff: line counts",
+              (by["a.txt"].added, by["a.txt"].removed) == (1, 0)
+              and (by["new.txt"].added, by["new.txt"].removed) == (2, 0))
+        check("lane-diff: a rename keeps its old name",
+              by["sub/c.txt"].old_path == "sub/b.txt", by["sub/c.txt"])
+        check("lane-diff: a binary file has no line counts",
+              by["img.bin"].added is None)
+        check("lane-diff: the committed text is a unified diff",
+              "+more" in d.committed_text
+              and "base.txt" not in d.committed_text
+              and d.committed_text.count("\ndiff --git ") == 3)
+        check("lane-diff: uncommitted against HEAD",
+              [f.path for f in d.uncommitted] == ["a.txt"]
+              and "+uncommitted" in d.uncommitted_text
+              and "+more" not in d.uncommitted_text)
+        check("lane-diff: untracked files by name",
+              d.untracked == ["loose.txt"], d.untracked)
+        check("lane-diff: base_ref is the review's base",
+              d.base_ref == "origin/main", d.base_ref)
+        check("lane-diff: the patch keeps its final newline",
+              d.committed_text.endswith("\n")
+              and d.uncommitted_text.endswith("\n"))
+        gone = lanes.lane_diff(dict(lane, base="no-such-branch"))
+        check("lane-diff: a base that is gone says so, never empty",
+              gone.base_missing and not gone.committed
+              and [f.path for f in gone.uncommitted] == ["a.txt"])
+        cap = lanes.DIFF_MAX_CHARS
+        lanes.DIFF_MAX_CHARS = d.committed_text.index("\ndiff --git ") + 5
+        try:
+            small = lanes.lane_diff(lane)
+        finally:
+            lanes.DIFF_MAX_CHARS = cap
+        check("lane-diff: past the cap, cut at a file boundary",
+              small.truncated and small.committed_text.startswith("diff --git ")
+              and small.committed_text.count("diff --git ") == 1
+              and len(small.committed) == 4 and small.uncommitted_text == "",
+              small.committed_text[-200:])
+    finally:
+        _drop_lane_folder(root)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_view_changes_from_lane_chip():
+    """The lane chip's View changes opens one window per agent, filled by
+    the diff read on the lane queue; a file click scrolls to its diff, and
+    a second click reuses the window."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets.diff_view import AnchorRole, DiffWindow
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-view-changes-"))
+    work = _make_repo(tmp)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    lane = _lane_for(work, "Viewer", "f1e100" + "0" * 26)
+    # an emoji before the second file's header: Qt counts it as two
+    Path(lane["root"], "a.txt").write_text(
+        "a\n" + "\U0001F7E2 x\n" * 300, encoding="utf-8")
+    _git(lane["root"], "add", "-A")
+    _git(lane["root"], "commit", "-q", "-m", "long change")
+    _commit(lane["root"], "z.txt", "zed\n", "second file")
+    with _stub_starts():
+        spec = build_spec(AgentKind.CLAUDE, "Viewer", cwd=lane["root"],
+                          pty=True)
+        spec.uid = "f1e100" + "0" * 26
+        spec.lane = lane
+        agent = win.manager.add_terminal(ws.id, spec, autostart=False)
+        app.processEvents()
+        menu = win._pages[ws.id].card_for(agent.id)._lane_menu()
+        act = next((a for a in menu.actions()
+                    if a.text().startswith("View changes")), None)
+        check("view-changes: the lane chip offers it", act is not None)
+        act.trigger()
+        dw = win._diff_windows.get(agent.spec.uid)
+        check("view-changes: a window opens at once",
+              isinstance(dw, DiffWindow) and dw.isVisible()
+              and "Reading" in dw.summary.text())
+        win.lane_ops.drain(60)
+        rows = [dw.files.item(i) for i in range(dw.files.count())]
+        files = [r for r in rows if r.data(AnchorRole) is not None]
+        check("view-changes: the files listed with counts",
+              [r.text() for r in files] == ["a.txt   +300 -0",
+                                             "z.txt   +1 -0"],
+              [r.text() for r in rows])
+        check("view-changes: the summary counts them",
+              "2 files committed since origin/main" in dw.summary.text(),
+              dw.summary.text())
+        dw.files.setCurrentItem(files[1])
+        block = dw.view.document().findBlock(files[1].data(AnchorRole))
+        check("view-changes: a file click scrolls to its diff",
+              block.text().startswith("diff --git a/z.txt")
+              and dw.view.verticalScrollBar().value() > 0)
+        check("view-changes: Copy diff copies a patch git can apply",
+              dw._text.endswith("\n") and dw.copy_btn.isEnabled())
+        act.trigger()
+        check("view-changes: a second click reuses the window",
+              win._diff_windows.get(agent.spec.uid) is dw)
+        stale = dw.read_token - 1
+        win._on_lane_diff(agent.spec.uid, stale, None, RuntimeError("old"))
+        check("view-changes: an older read never fills the window",
+              "Reading" in dw.summary.text(), dw.summary.text())
+        win.lane_ops.drain(60)
+        dw.close()
+        app.processEvents()
+        from PySide6.QtCore import QCoreApplication, QEvent
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        check("view-changes: a closed window is forgotten",
+              agent.spec.uid not in win._diff_windows)
+        for a in list(ws.agents):
+            win._close_agent(ws.id, a.id)
+        win.lane_ops.drain(60)
+    win.close()
+    app.processEvents()
+    if os.path.isdir(lane["root"]):
+        _drop_lane_folder(lane["root"])
     shutil.rmtree(tmp, ignore_errors=True)
