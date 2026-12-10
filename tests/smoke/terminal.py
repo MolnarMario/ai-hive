@@ -31,11 +31,15 @@ def test_terminal_relative_link():
     """Ctrl+click a path in a conversation opens it: absolute paths work, and a
     RELATIVE path resolves against the agent cwd set via set_base_dir (the
     common case, since Claude prints repo-relative paths). Opening a file emits
-    fileActivated(abspath) so the app can reveal it in the sidebar tree."""
+    fileActivated(abspath) so the app can reveal it in the sidebar tree.
+
+    Right-clicking a path offers Open, Open with, Reveal in folder and Copy
+    path, resolved to the absolute path (Explorer needs one). Only the copy
+    actions are triggered: the others would launch a real program."""
     import os
     import tempfile
     from PySide6.QtCore import QEvent, QPointF, Qt
-    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtGui import QGuiApplication, QMouseEvent
     from PySide6.QtWidgets import QApplication
     from app.widgets.terminal_view import (CELL_PAD_X, CELL_PAD_Y, TerminalView)
     QApplication.instance() or QApplication([])
@@ -80,34 +84,11 @@ def test_terminal_relative_link():
     tv.mousePressEvent(ev)
     check("link: Ctrl+click a path emits fileActivated(abspath)",
           got == [os.path.abspath(absf)], got)
-    tv.deleteLater()
 
-
-def test_terminal_link_context_menu():
-    """Right-clicking a path in the output offers Reveal in folder / Copy path,
-    resolved to the ABSOLUTE path (Explorer needs an absolute path, and the
-    token Claude prints is usually repo-relative). Drives _build_context_menu
-    directly: contextMenuEvent's exec() would block the headless suite.
-
-    Only the COPY actions are triggered here -- triggering Open, Open with or
-    Reveal would launch a real program out of the test run."""
-    import os
-    import tempfile
-    from PySide6.QtGui import QGuiApplication
-    from PySide6.QtWidgets import QApplication
-    from app.widgets.terminal_view import TerminalView
-    QApplication.instance() or QApplication([])
-
-    base = tempfile.mkdtemp(prefix="aihive_menu_")
-    os.makedirs(os.path.join(base, "app", "widgets"), exist_ok=True)
-    absf = os.path.join(base, "app", "widgets", "sidebar.py")
-    with open(absf, "w", encoding="utf-8") as fh:
-        fh.write("x = 1\n")
-
-    tv = TerminalView(rows=6, cols=80)
-    tv.resize(700, 200)
-    tv.set_base_dir(base)
-    tv.feed("app/widgets/sidebar.py plainword https://example.com/a\r\n")
+    # the right-click menu: _build_context_menu is driven directly, since
+    # contextMenuEvent's exec() would block the headless suite
+    tv.feed("\x1b[2J\x1b[Happ/widgets/sidebar.py plainword "
+            "https://example.com/a\r\n")
 
     def texts(col):
         return [a.text() for a in tv._build_context_menu(0, col).actions()
@@ -816,6 +797,9 @@ def test_terminal_link_underline():
 
 
 def test_ansi():
+    """The line-console SGR parser colors text, carries an escape split
+    across reads, strips OSC titles, and recovers from an OSC that never
+    ends instead of swallowing the rest of the stream."""
     from app.ansi_parser import AnsiSgrParser
 
     p = AnsiSgrParser()
@@ -852,7 +836,11 @@ def test_ansi():
 
 
 def test_terminal_keys():
-    """Focused terminal maps keys to the right VT sequences (Shift+Tab etc.)."""
+    """A focused terminal sends each key as the VT bytes the child expects,
+    keeps Tab for itself, and layers editor shortcuts on top: Ctrl+A
+    highlights the input box (never the transcript above it), Backspace,
+    typing, Ctrl+C and Ctrl+X act on that highlight, and with nothing
+    selected Ctrl+C is still the interrupt."""
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
@@ -938,7 +926,7 @@ def test_terminal_keys():
     check("keys: typing over the highlight Backspaces the box then sends "
           "the char", sent == ["\x7f" * len("my prompt"), "x"], sent)
     check("keys: typing over the highlight drops the highlight",
-          view.selected_text() == "" and not view._input_selected)
+          view.selected_text() == "")
 
     # a box the view can't map (here _delete_selection refuses) falls back
     # to Claude's double-Esc clear
@@ -1269,7 +1257,10 @@ def test_terminal_image_paste():
 
 
 def test_terminal_mouse_words_links():
-    """Double-click selects a word; middle-click classifies URLs / files."""
+    """Double-click selects a whitespace-delimited word. A URL or an existing
+    file under the pointer is a link: hovering it shows a hand, Ctrl+click
+    or a middle click opens it, a plain click places the caret instead (by
+    arrow keys, never past the input's end or off its rows)."""
     import os
 
     from PySide6.QtCore import QEvent, QPointF, Qt
@@ -1283,19 +1274,17 @@ def test_terminal_mouse_words_links():
     v = TerminalView(rows=10, cols=80)
     v.feed("the quick brown fox")
 
-    # word run is whitespace-delimited; a blank cell has no word
-    check("mouse: _word_at finds the word range", v._word_at(0, 11) == (10, 14),
-          v._word_at(0, 11))
-    check("mouse: _word_at on a space is None", v._word_at(0, 9) is None)
-
-    # a real double-click event selects that word, ready for Ctrl+C
+    # a double-click selects the word under it, ready for Ctrl+C
     def pos(row, col):
         return QPointF(CELL_PAD_X + (col + 0.5) * v._cell_w,
                        CELL_PAD_Y + (row + 0.5) * v._cell_h)
-    v.mouseDoubleClickEvent(QMouseEvent(
-        QEvent.Type.MouseButtonDblClick, pos(0, 11),
-        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
-        Qt.KeyboardModifier.NoModifier))
+
+    def dbl(col):
+        v.mouseDoubleClickEvent(QMouseEvent(
+            QEvent.Type.MouseButtonDblClick, pos(0, col),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier))
+    dbl(11)
     check("mouse: double-click selects the word", v.selected_text() == "brown",
           v.selected_text())
 
@@ -1500,8 +1489,6 @@ def test_terminal_mouse_tracking_click():
     v.feed("\x1b[?1000h\x1b[?1006h")
     # put selectable text on screen row 3 (1-based row 4): "hello world"
     v.feed("\x1b[4;1Hhello world")
-    check("mouse-track: DECSET turned on tracking", v._mouse_tracking)
-    check("mouse-track: DECSET turned on SGR encoding", v._mouse_sgr)
 
     out = []
     v.keyInput.connect(out.append)
@@ -1521,8 +1508,6 @@ def test_terminal_mouse_tracking_click():
     click(3, 5)
     check("mouse-track: stationary left-click forwards SGR press+release",
           out == ["\x1b[<0;6;4M", "\x1b[<0;6;4m"], out)
-    check("mouse-track: forwarding clears the pending-forward state",
-          v._pending_fwd is None)
     out.clear()
 
     # a DRAG selects text locally and forwards NOTHING -- this is the regression
@@ -1540,7 +1525,6 @@ def test_terminal_mouse_tracking_click():
     check("mouse-track: drag selects locally, forwards no report", out == [], out)
     check("mouse-track: drag while tracking still yields a copyable selection",
           v.selected_text() == "hello", repr(v.selected_text()))
-    check("mouse-track: drag left no pending forward", v._pending_fwd is None)
     out.clear()
 
     # a double-click word-selects locally (a selection gesture), forwards nothing
@@ -1565,8 +1549,6 @@ def test_terminal_mouse_tracking_click():
     # legacy X10 encoding (no ?1006): press byte = 32+button, release = 32+3
     v2 = TerminalView(rows=8, cols=80)
     v2.feed("\x1b[?1000h")
-    check("mouse-track: X10 tracking on, SGR off",
-          v2._mouse_tracking and not v2._mouse_sgr)
     out2 = []
     v2.keyInput.connect(out2.append)
     a = (QPointF(CELL_PAD_X + 5.5 * v2._cell_w, CELL_PAD_Y + 3.5 * v2._cell_h),
@@ -1580,14 +1562,11 @@ def test_terminal_mouse_tracking_click():
 
 
 def test_terminal_click_menu_guard():
-    """Regression guard for the "AskUserQuestion vanishes on click" bug,
-    reopened once the classic/"default" TUI renderer became the default
-    (ui.terminal_scrollback=True): that renderer never negotiates mouse
-    tracking, so a click on a menu falls through to local caret-repositioning
-    (_reposition_cursor), which sends raw arrow/backspace bytes and corrupts
-    an interactive menu that has no readline caret for them to land on. The
-    fix is set_waiting_probe(agent.is_waiting) -- while it reports True, a
-    click (or a selection edit) must send NOTHING to the child."""
+    """While the agent waits on an interactive menu (set_waiting_probe), a
+    click or a selection edit sends nothing to the child. Claude's classic
+    renderer never asks for mouse reports, so a click on an AskUserQuestion
+    menu fell through to caret placement, whose arrow and Backspace bytes
+    made the question vanish unanswered."""
     from PySide6.QtCore import QEvent, QPointF, Qt
     from PySide6.QtGui import QMouseEvent
     from PySide6.QtWidgets import QApplication
@@ -1647,30 +1626,36 @@ def test_terminal_click_menu_guard():
     check("click-guard: a click on the caret's own blank row sends nothing",
           blanks == [], blanks)
 
-    # _delete_selection carries its own copy of the guard (it sends real
-    # Backspace bytes unconditionally after repositioning, so suppressing only
-    # the reposition would still corrupt the menu with stray deletes).
+    # Backspace over a selection carries its own copy of the guard: it
+    # sends real Backspace bytes after moving the caret, so guarding only
+    # the caret move would still corrupt the menu with stray deletes
+    from PySide6.QtGui import QKeyEvent
     v3 = TerminalView(rows=6, cols=80)
     v3.feed("hello")
-    v3._sel_anchor, v3._sel_end = (0, 0), (0, 4)  # select "hell"
-    v3.set_waiting_probe(lambda: True)
-    check("click-guard: _delete_selection refuses while waiting_probe is True",
-          v3._delete_selection() is False)
     dels = []
     v3.keyInput.connect(dels.append)
-    check("click-guard: _delete_selection sent nothing while waiting",
-          dels == [], dels)
+
+    def backspace_over_hell():
+        v3._sel_anchor, v3._sel_end = (0, 0), (0, 3)  # select "hell"
+        v3.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Backspace,
+                                   Qt.KeyboardModifier.NoModifier, ""))
+    v3.set_waiting_probe(lambda: True)
+    backspace_over_hell()
+    check("click-guard: Backspace over a selection sends nothing while waiting",
+          dels == [] and v3.selected_text() == "", dels)
     v3.set_waiting_probe(lambda: False)
-    check("click-guard: _delete_selection works again once the probe clears",
-          v3._delete_selection() is True)
+    backspace_over_hell()
+    check("click-guard: ...and deletes it again once the probe clears",
+          dels == ["\x1b[D", "\x7f" * 4], dels)
 
 
 def test_terminal_selection_edit():
     """A mouse selection (double-click word / drag) is editable like an editor
     selection: Backspace/Del deletes it, Ctrl+X cuts it, Ctrl+C copies it.
     Delete/cut drive the child's caret + Backspace, so they act ONLY on a
-    single-row selection on the caret's live-screen line; off the input line
-    the key is swallowed and only the selection is dropped."""
+    selection in the input box; off it the key is swallowed and only the
+    selection is dropped. A word stops at the no-break space after Claude's
+    prompt glyph."""
     from PySide6.QtCore import QEvent, QPointF, Qt
     from PySide6.QtGui import QGuiApplication, QKeyEvent, QMouseEvent
     from PySide6.QtWidgets import QApplication
@@ -1746,6 +1731,24 @@ def test_terminal_selection_edit():
     check("seledit: off-line Backspace still clears the selection",
           v3.selected_text() == "")
 
+    # Claude paints a no-break space after its prompt glyph, and a word
+    # used to end only at a plain space: a double-click on the prompt's
+    # first word took the glyph too and copied as "\u276f\xa0hello". A
+    # Ctrl+Shift+Arrow word step shares the same notion of a word.
+    v4 = TerminalView(rows=6, cols=80)
+    v4.feed("\u276f\xa0hello world")
+    sent4 = []
+    v4.keyInput.connect(sent4.append)
+    dbl(v4, 0, 3)
+    check("seledit: double-click on the prompt's first word selects just it",
+          v4.selected_text() == "hello", repr(v4.selected_text()))
+    v4._sel_anchor = v4._sel_end = None
+    press(v4, K.Key_Left, ctrl=True, shift=True)
+    press(v4, K.Key_Left, ctrl=True, shift=True)
+    press(v4, K.Key_Backspace)
+    check("seledit: two word steps left stop at the prompt's first word",
+          sent4 == ["\x7f" * len("hello world")], sent4)
+
 
 def test_terminal_altgr_and_paste_replace():
     """Two gaps next to typing-over-a-selection. Qt on Windows reports AltGr
@@ -1788,7 +1791,7 @@ def test_terminal_altgr_and_paste_replace():
     key(v, K.Key_BraceLeft, altgr, "{")
     check("altgr: an AltGr character replaces the selection",
           sent == ["\x7f" * 5, "{"], sent)
-    check("altgr: ...and drops it", v._selection_range() is None)
+    check("altgr: ...and drops it", v.selected_text() == "")
 
     v, sent = fresh(select=False)
     key(v, K.Key_Home, altgr)
@@ -1800,7 +1803,7 @@ def test_terminal_altgr_and_paste_replace():
     key(v, K.Key_V, M.ControlModifier)
     check("paste: Ctrl+V over a selection replaces it",
           sent == ["\x7f" * 5, "\x1b[200~HI\x1b[201~"], sent)
-    check("paste: ...and drops it", v._selection_range() is None)
+    check("paste: ...and drops it", v.selected_text() == "")
 
     v, sent = fresh()
     v.paste_clipboard()                 # the context menu's Paste
@@ -1822,8 +1825,7 @@ def test_terminal_altgr_and_paste_replace():
     key(v, K.Key_V, M.ControlModifier)
     check("paste: Ctrl+V over the Ctrl+A highlight Backspaces the box first",
           sent == ["\x7f" * len("old prompt"), "\x1b[200~NEW\x1b[201~"], sent)
-    check("paste: ...and drops the highlight",
-          not v._input_selected and v.selected_text() == "")
+    check("paste: ...and drops the highlight", v.selected_text() == "")
 
     # the caret moved up a row: the highlight stops at the caret's row, but
     # the replace still takes the whole box, the row below included
@@ -1844,32 +1846,6 @@ def test_terminal_altgr_and_paste_replace():
     v._hold_timer.timeout.emit()
     check("hold: a reset drops keys held for the old child's prompt",
           sent == ["\x1b\x1b"], sent)
-
-
-def test_terminal_word_stops_at_no_break_space():
-    """Claude paints a no-break space after its prompt glyph, and a word only
-    ended at a plain space: double-clicking the prompt's first word selected
-    the glyph too and copied as ">\\xa0hello". Ctrl+Shift+Arrow word steps
-    share the same notion of a word."""
-    from PySide6.QtCore import QEvent, QPointF, Qt
-    from PySide6.QtGui import QMouseEvent
-    from PySide6.QtWidgets import QApplication
-
-    from app.widgets.terminal_view import (CELL_PAD_X, CELL_PAD_Y,
-                                            TerminalView)
-
-    QApplication.instance() or QApplication([])
-    LB = Qt.MouseButton.LeftButton
-    view = TerminalView(rows=6, cols=80)
-    view.feed("❯\xa0hello world")
-    pos = QPointF(CELL_PAD_X + 3.5 * view._cell_w, CELL_PAD_Y + 0.5 * view._cell_h)
-    view.mouseDoubleClickEvent(QMouseEvent(
-        QEvent.Type.MouseButtonDblClick, pos, LB, LB,
-        Qt.KeyboardModifier.NoModifier))
-    check("word: double-click on the prompt's first word selects just it",
-          view.selected_text() == "hello", repr(view.selected_text()))
-    check("word: a word step left from 'hello' stops at its start",
-          view._word_col(0, 4, -1) == 2, view._word_col(0, 4, -1))
 
 
 def test_copy_of_input_box_leaves_out_the_prompt():
@@ -2021,7 +1997,7 @@ def test_terminal_selection_typing_replaces():
     type_key(v, K.Key_X, "x")
     check("seltype: typing over a double-clicked word replaces it",
           sent == ["\x1b[D" * 6, "\x7f" * 5, "x"], sent)
-    check("seltype: typing drops the selection", v._selection_range() is None)
+    check("seltype: typing drops the selection", v.selected_text() == "")
     sent.clear()
     type_key(v, K.Key_Y, "y")
     check("seltype: the next character is plain typing",
@@ -2064,7 +2040,7 @@ def test_terminal_selection_typing_replaces():
     check("seltype: an IME commit replaces the selection",
           sent == ["\x1b[D" * 6, "\x7f" * 5, "é"], sent)
     check("seltype: the IME commit drops the selection",
-          v._selection_range() is None)
+          v.selected_text() == "")
 
     # a word off the input line can't be deleted: it is dropped and the
     # character goes in at the caret, never swallowed
@@ -2076,7 +2052,7 @@ def test_terminal_selection_typing_replaces():
     check("seltype: typing over an off-line selection only types",
           sent == ["q"], sent)
     check("seltype: the off-line selection is dropped",
-          v._selection_range() is None)
+          v.selected_text() == "")
 
     # an open menu: no caret moves or Backspaces, the key still reaches it
     v, sent = fresh("hello world")
@@ -2096,9 +2072,9 @@ def test_terminal_selection_typing_replaces():
 
 def test_terminal_input_editor():
     """Desktop-text-area conveniences layered on the passthrough terminal:
-    keyboard text-selection (Shift+Arrow/Home/End, Ctrl for word), Shift+click
-    extend, triple-click line-select, multi-row selection delete inside the
-    input box, and an approximate whole-input undo/redo on Ctrl+Z/Y."""
+    keyboard text-selection (Shift+Arrow, Ctrl for word) that sends nothing
+    to the child, Shift+click extend, triple-click line-select, and
+    Backspace over a selection that spans several rows of the input box."""
     from PySide6.QtCore import QEvent, QPointF, Qt
     from PySide6.QtGui import QKeyEvent, QMouseEvent
     from PySide6.QtWidgets import QApplication
@@ -2147,7 +2123,7 @@ def test_terminal_input_editor():
     # a plain (unshifted) arrow collapses the selection, then forwards
     press(view, K.Key_Left)
     check("kbdsel: plain arrow collapses the selection",
-          view._selection_range() is None)
+          view.selected_text() == "")
     check("kbdsel: the collapsing arrow still forwards to the child",
           sent == ["\x1b[D"], sent)
 
@@ -2173,22 +2149,44 @@ def test_terminal_input_editor():
     view.keyInput.connect(out.append)
     view._sel_anchor = (0, 2)            # just after the '> ' prompt
     view._sel_end = (1, 7)              # last char of "line two"
-    view._delete_selection()
+    press(view, K.Key_Backspace)
     # "line one"(8) + one newline + "line two"(8) = 17 backspaces; caret already
     # sits at the selection end (row1 col8) so no arrows are emitted
     check("multidel: multi-row input selection backspaces the whole span",
           out == ["\x7f" * 17], out)
 
-    # a selection that escapes the input box (output row) touches nothing
+    # a selection that reaches above the input box (an output row) is only
+    # dropped: nothing reaches the child
     view = TerminalView(rows=6, cols=80)
     view.feed("output line\r\n> prompt")  # row0 output, row1 input box
     out = []
     view.keyInput.connect(out.append)
     view._sel_anchor = (0, 0)
-    view._sel_end = (0, 5)
-    check("multidel: off-input-box selection returns False",
-          view._delete_selection() is False)
-    check("multidel: off-input-box delete sends nothing", out == [], out)
+    view._sel_end = (1, 5)
+    press(view, K.Key_Backspace)
+    check("multidel: a selection reaching out of the box deletes nothing",
+          out == [] and view.selected_text() == "", out)
+
+
+def test_terminal_empty_input_box():
+    """empty_input_then, what Ship finished lanes uses before typing into
+    the integrator: it Backspaces the whole input box, calls done once the
+    box reads empty, and gives up (failed, with a reason) when it can't map
+    the box, the user types, the child restarts or output never settles.
+    Claude's faint prompt suggestion counts as an empty box, and the
+    erased draft lands on the undo stack."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication
+
+    from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+    K = Qt.Key
+
+    def press(view, k, text=""):
+        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, k,
+                                     Qt.KeyboardModifier.NoModifier, text))
 
     # empty_input_then (Ship finished lanes): the same Backspaces over the
     # whole box, then a callback once the box reads empty
@@ -2392,7 +2390,31 @@ def test_terminal_input_editor():
           "reads the suggestion as no text", view._input_text() == "",
           view._input_text())
 
-    # --- approximate undo / redo --------------------------------------------
+
+def test_terminal_input_undo():
+    """Ctrl+Z / Ctrl+Y undo and redo the whole input box, approximately:
+    each typed burst snapshots the box, undo Backspaces it and pastes the
+    older text. Claude's dim hint in an empty box is never a draft, a box
+    Claude didn't draw ('\u203a') falls back to the double-Esc clear, a
+    repeated Ctrl+Z before Claude redraws is dropped, and a submit forgets
+    the history."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication
+
+    from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+    K = Qt.Key
+
+    def press(view, k, ctrl=False, shift=False, text=""):
+        mods = Qt.KeyboardModifier.NoModifier
+        if ctrl:
+            mods |= Qt.KeyboardModifier.ControlModifier
+        if shift:
+            mods |= Qt.KeyboardModifier.ShiftModifier
+        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, k, mods, text))
+
     view = TerminalView(rows=6, cols=80)
     view.feed("> ")                     # empty prompt
     out = []
@@ -2517,12 +2539,28 @@ def test_terminal_click_over_collapsed_paste():
     after it, and a delete across it took that many extra characters. The
     screens are the ones the real Claude painted: "❯" plus a no-break
     space, and rows below the first indented by two."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QKeyEvent, QMouseEvent
     from PySide6.QtWidgets import QApplication
 
-    from app.widgets.terminal_view import TerminalView
+    from app.widgets.terminal_view import CELL_PAD_X, CELL_PAD_Y, TerminalView
 
     QApplication.instance() or QApplication([])
     L, R, U = "\x1b[D", "\x1b[C", "\x1b[A"
+    LB, NOMOD = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+
+    def mouse_click(view, row, col):
+        p = QPointF(CELL_PAD_X + (col + 0.5) * view._cell_w,
+                    CELL_PAD_Y + (row + 0.5) * view._cell_h)
+        view.mousePressEvent(QMouseEvent(
+            QEvent.Type.MouseButtonPress, p, LB, LB, NOMOD))
+        view.mouseReleaseEvent(QMouseEvent(
+            QEvent.Type.MouseButtonRelease, p, LB, Qt.MouseButton.NoButton,
+            NOMOD))
+
+    def backspace(view):
+        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress,
+                                     Qt.Key.Key_Backspace, NOMOD, ""))
     P = "❯\xa0"
     TOKEN_ROW = P + "abc [Pasted text #1 +4 lines] xyz"   # token: cols 6..30
 
@@ -2536,7 +2574,7 @@ def test_terminal_click_over_collapsed_paste():
 
     def click(rows, caret, at):
         view, out = box(rows, caret)
-        view._reposition_cursor(*at)
+        mouse_click(view, *at)
         return out
 
     # the reported bug: caret at the end, click on "b" before the paste
@@ -2573,7 +2611,7 @@ def test_terminal_click_over_collapsed_paste():
                   + "\x1b[%d;%dH" % (caret[0] + 1, caret[1] + 1))
         out = []
         view.keyInput.connect(out.append)
-        view._reposition_cursor(*at)
+        mouse_click(view, *at)
         return out
 
     split = [P + "b" * 54 + "[Pas", "  ted text #1 +4 lines] tail"]
@@ -2612,43 +2650,44 @@ def test_terminal_click_over_collapsed_paste():
     # delete across the token: "c [Pasted text #1 +4 lines] x"
     view, out = box([TOKEN_ROW], (0, 35))
     view._sel_anchor, view._sel_end = (0, 4), (0, 32)
-    view._delete_selection()
+    backspace(view)
     check("pastecaret: a delete counts the token as one Backspace",
           out == [L * 2, "\x7f" * 5], out)
     # a selection inside the token takes all of it
     view, out = box([TOKEN_ROW], (0, 35))
     view._sel_anchor, view._sel_end = (0, 10), (0, 14)
-    view._delete_selection()
+    backspace(view)
     check("pastecaret: a selection inside a token deletes the whole token",
           out == [L * 4, "\x7f"], out)
     # "line here\nsecond" across Claude's two-space indent: 16, not 18
     view, out = box([P + "first line here", "  second line"], (1, 13))
     view._sel_anchor, view._sel_end = (0, 8), (1, 7)
-    view._delete_selection()
+    backspace(view)
     check("pastecaret: a multi-row delete skips the indent below the prompt",
           out == [L * 5, "\x7f" * 16], out)
 
     view, _ = box([P + "hello"], (0, 7))
-    check("pastecaret: the inferred input drops the no-break space",
-          view._input_text() == "hello", repr(view._input_text()))
+    prefill = []
+    view.scheduleRequested.connect(prefill.append)
+    view.keyPressEvent(QKeyEvent(
+        QEvent.Type.KeyPress, Qt.Key.Key_Return,
+        Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        ""))
+    check("pastecaret: the input read for Schedule drops the no-break space",
+          prefill == ["hello"], prefill)
 
 
 def test_input_gap_self_heal():
-    """Claude's classic renderer can scroll the screen for a transient
-    dropdown or a slash-command menu and never scroll back on dismissal,
-    stranding the input box above a dead run of blank rows (see
-    TerminalView._check_input_gap).
+    """An input box stranded high above blank rows asks for a redraw
+    (staleLayoutDetected) once, and never for a fresh conversation, an open
+    menu, a box near the bottom or a caret on plain output. Claude's
+    classic renderer scrolls the screen for a dropdown or a slash-command
+    menu and never scrolls back when it closes.
 
-    Every fixture here draws the box Claude REALLY draws -- a top border, the
-    '> ' row, a bottom border, and a footer hint that wraps onto a second row
-    -- because the shipped check never fired once on a real screen: its
-    blank-row scan aborted on that border, and the old fixture ('> ' plus a
-    one-row footer, no border) drew a screen Claude never paints. Same
-    fixture blind spot that hid the reply_anchor_line bug.
-
-    _check_input_gap is called directly rather than pumping the real
-    _gap_timer / _snap_timer debounces, matching the suite's existing
-    settled-handler pattern."""
+    The fixtures draw the box Claude really draws (a top border, the '> '
+    row, a bottom border, a footer that wraps): the first check never fired
+    on a real screen because its scan stopped at that border. The handler
+    behind the settle timers (_check_input_gap) is called directly."""
     from app.widgets.terminal_view import TerminalView
 
     RULE = "─" * 30
