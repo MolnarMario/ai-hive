@@ -98,6 +98,7 @@ class ReviewerRow(QWidget):
         lay.addWidget(self.remove)
         self.set_value(value)
         self.provider.currentIndexChanged.connect(self._on_provider)
+        self.model.activated.connect(self._on_model_picked)
         self.remove.clicked.connect(lambda: self.removeRequested.emit(self))
 
     def _rows(self, provider: str) -> list:
@@ -110,6 +111,9 @@ class ReviewerRow(QWidget):
                 for label, mid in reviewers.model_choices(provider)]
 
     def _fill(self, provider: str, model: str, effort: str) -> None:
+        # no model named: the row's pick is ours, not the user's, so
+        # fresher rows (set_choices) may move it off a model they grey out
+        self._auto = not model
         self.model.clear()
         rows = self._rows(provider)
         for label, mid, ok in rows:
@@ -155,11 +159,16 @@ class ReviewerRow(QWidget):
         self._fill(self.provider.currentData(), "", self.effort.currentData())
         self.changed.emit()
 
+    def _on_model_picked(self, _index: int) -> None:
+        self._auto = False
+
     def set_choices(self, choices) -> None:
-        """Fresher model rows; the current pick stays."""
+        """Fresher model rows; a saved or hand-picked model stays, a
+        start pick moves to one the login has."""
         self._choices = choices or {}
-        self._fill(self.provider.currentData(), self.model.currentData()
-                   or "", self.effort.currentData() or "")
+        model = "" if self._auto else (self.model.currentData() or "")
+        self._fill(self.provider.currentData(), model,
+                   self.effort.currentData() or "")
 
     def set_value(self, value: dict) -> None:
         r = (reviewers.clean([value]) or list(reviewers.DEFAULT_REVIEWERS))[0]

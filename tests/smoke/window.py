@@ -3073,6 +3073,26 @@ def test_plan_gated_model_choices():
           added.value()["provider"] == "claude"
           and added.model.currentData() == "claude-opus-5-5",
           added.value())
+    # a start pick the plan answer later greys out moves to one the login
+    # has; a model the user picked by hand stays, greyed (code review)
+    lone.editors["lane"].set_choices({
+        "openai": choices["openai"],
+        "claude": [("Opus 5.5", "claude-opus-5-5", False),
+                   ("Sonnet 5.5", "claude-sonnet-5-5", True)]})
+    check("plan choices: a start pick the fresher rows grey out moves to "
+          "a model the login has",
+          added.model.currentData() == "claude-sonnet-5-5",
+          added.model.currentData())
+    other.model.setCurrentIndex(other.model.findData("gpt-6-luna"))
+    other.model.activated.emit(other.model.currentIndex())
+    lone.editors["lane"].set_choices({
+        "openai": [("GPT-6-Luna", "gpt-6-luna", False),
+                   ("GPT-6.2-Sol", "gpt-6.2-sol", True)],
+        "claude": choices["claude"]})
+    check("plan choices: a hand-picked model stays when fresher rows grey "
+          "it out",
+          other.model.currentData() == "gpt-6-luna",
+          other.model.currentData())
     lone.deleteLater()
     row.provider.setCurrentIndex(row.provider.findData("claude"))
     fable = box.findData("claude-fable-5-2")
