@@ -954,9 +954,10 @@ TerminalCard[focused="true"] {{ border: 1px solid {p.ACCENT_ORANGE}; }}
    the colour git hosts give a merged pull request, so "merged" never reads as
    the green of "Task done" (committed, not shipped yet), even from across the
    room. Fixed across skins, like the provider pills: it is a status, not an
-   accent. */
+   accent. Header ink, not body text: every card head is dark, and the
+   manuscript skin's dark body ink is unreadable on this purple. */
 #CardLane[lane="merged"] {{
-    background: {MERGED_CHIP_BG}; color: {p.TEXT};
+    background: {MERGED_CHIP_BG}; color: {p.CARDHEAD_FG};
     border-color: {MERGED_CHIP_BORDER};
 }}
 /* after the state rules: equal specificity, so the later rule wins and a
