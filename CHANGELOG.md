@@ -8,6 +8,13 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.77.0
+
+- New Agent and Reviewers grey out the models a login's plan does not
+  offer (Codex's per-plan list, Fable on Claude Pro, Gemini's list), so
+  you can no longer pick a model that would fail to start.
+- Each type in New Agent's Type list shows its provider's icon.
+
 ## 0.76.3
 
 - A Muse agent in its own lane now follows the project's CLAUDE.md too.
