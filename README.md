@@ -539,7 +539,7 @@ Each of these has a regression test:
 ```
 
 6533 checks drive the real app headlessly with real child processes, in up
-to six worker processes, each in a throwaway Windows profile so a test can
+to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
 checks the same conversation comes back on the same card. Any other test
