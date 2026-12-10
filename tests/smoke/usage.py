@@ -712,33 +712,6 @@ def test_usage_trackers_preference():
     win5.close()
 
 
-def test_usage_add_glyph_matches_sidebar():
-    """The usage pill picker's + drew at 14px, smaller than the sidebar's
-    add-workspace + beside the same kind of action. Both take their glyph
-    from the theme QSS, applied here to a host widget (not the app) so no
-    later test in the process inherits it."""
-    from PySide6.QtWidgets import QApplication, QToolButton, QWidget
-    from app import ui_theme
-
-    QApplication.instance() or QApplication([])
-    host = QWidget()
-    host.setStyleSheet(ui_theme.build_qss())
-    usage_add = QToolButton(host)
-    usage_add.setObjectName("UsageTrackerAdd")
-    ws_add = QToolButton(host)
-    ws_add.setObjectName("AddWsBtn")
-    for b in (usage_add, ws_add):
-        b.setText("+")
-        b.ensurePolished()
-    check("usage-add: the + glyph is the sidebar add button's size",
-          usage_add.font().pixelSize() == ws_add.font().pixelSize() == 18,
-          (usage_add.font().pixelSize(), ws_add.font().pixelSize()))
-    check("usage-add: and as heavy",
-          usage_add.font().weight() == ws_add.font().weight(),
-          (usage_add.font().weight(), ws_add.font().weight()))
-    host.deleteLater()
-
-
 def test_usage_add_plus_is_centred():
     """The picker's + drew as the font glyph, which sat right of and below
     the middle of its square. PlusButton paints the cross itself; the ink

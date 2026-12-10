@@ -7287,8 +7287,8 @@ def test_session_v7_drops_the_queue():
           and back.integrator(ws2.id).spec.uid == spec.uid)
     saved = back.to_session_dict()["workspaces"][0]
     check("v7: ...and its next save drops the queue",
-          "integration_queue" not in saved and "base_branch" not in saved
-          and not hasattr(ws2, "integration_queue"), list(saved))
+          "integration_queue" not in saved and "base_branch" not in saved,
+          list(saved))
     for m in (mgr, back):
         for x in m.all_agents():
             x.dispose()

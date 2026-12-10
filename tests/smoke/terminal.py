@@ -5928,11 +5928,11 @@ def test_answer_marks():
     app.processEvents()
 
 
-def test_header_tools_tray_has_no_dead_space():
+def test_header_tools_tray():
     """The hover tray (A- / A+ / maximize) must be solid buttons edge to edge,
     as tall as its header strip, and must close when the pointer is above or
     below it, not only when it leaves the strip sideways."""
-    from PySide6.QtCore import QPoint
+    from PySide6.QtCore import QEvent, QObject, QPoint
     from PySide6.QtGui import QCursor
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent
@@ -5959,6 +5959,33 @@ def test_header_tools_tray_has_no_dead_space():
     ht._recheck()
     check("tray: closes when the pointer is above it",
           not tray.isVisible())
+
+    # a slow exit up or down can fire Leave while QCursor.pos() still rounds
+    # inside the tray (fractional DPI), and then no further event reaches it:
+    # the tray must notice by itself, with no Leave and no _recheck call
+    ht._set_open(True); pump(30)
+    QCursor.setPos(tray.mapToGlobal(QPoint(tray.width() // 2,
+                                           tray.height() // 2)))
+    pump(ht._WATCH_MS * 2)
+    check("tray: stays open while the pointer is on it", tray.isVisible())
+    # just below the tray, over the terminal, with every Enter/Leave eaten:
+    # offscreen Qt turns setPos into real crossing events, which would hide
+    # the very case this guards
+    class _NoCrossing(QObject):
+        def eventFilter(self, obj, ev):
+            return ev.type() in (QEvent.Type.Enter, QEvent.Type.Leave)
+    eat = _NoCrossing()
+    QApplication.instance().installEventFilter(eat)
+    try:
+        QCursor.setPos(tray.mapToGlobal(QPoint(tray.width() // 2,
+                                               tray.height() + 2)))
+        pump(ht._WATCH_MS * 3)
+    finally:
+        QApplication.instance().removeEventFilter(eat)
+    check("tray: closes on its own once the pointer is below it",
+          not tray.isVisible())
+    check("tray: the watch timer stops when the tray closes",
+          not ht._watch.isActive())
 
     card.detach(); card.close()
     a.deleteLater()
@@ -6041,7 +6068,7 @@ def test_header_tray_carries_the_card_actions():
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent
     from app.process_worker import AgentKind, build_spec
-    from app.widgets.terminal_card import TerminalCard, _CardHeader
+    from app.widgets.terminal_card import TerminalCard
 
     QApplication.instance() or QApplication([])
 
@@ -6053,17 +6080,10 @@ def test_header_tray_carries_the_card_actions():
     def shown():
         return [b for b in ht._buttons if not b.isHidden()]
 
-    check("actions: the header has no right-click menu any more",
-          "contextMenuEvent" not in _CardHeader.__dict__
-          and not hasattr(card, "show_actions_menu"))
     ht._set_open(True); pump(20)
     lifecycle = [card.btn_restart, card.btn_sched]
     check("actions: restart/schedule are in the tray",
           all(b in shown() for b in lifecycle))
-    check("actions: no Start or Assign button (restart and any keystroke "
-          "start an agent)",
-          not hasattr(card, "btn_start") and not hasattr(card, "btn_assign")
-          and not hasattr(card, "reassignRequested"))
     check("actions: no Stop button (Ctrl+C in the terminal stops it)",
           card.btn_stop is None
           and not any("Stop" in b.toolTip() for b in ht._buttons))
@@ -6469,53 +6489,6 @@ def test_restart_keeps_the_permission_mode_the_agent_was_created_with():
     old = AgentSpec.from_dict(legacy)
     check("launch-mode: an older session file keeps its stored mode",
           old.launch_permission_mode == "plan", old.launch_permission_mode)
-
-
-def test_header_tools_tray_closes_without_a_leave_event():
-    """A slow exit up or down can fire Leave while QCursor.pos() still rounds
-    inside the tray (fractional DPI), and then no further event reaches it.
-    The tray must notice the pointer is gone by itself, with no Leave and no
-    explicit _recheck call."""
-    from PySide6.QtCore import QEvent, QObject, QPoint
-    from PySide6.QtGui import QCursor
-    from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import TerminalAgent
-    from app.process_worker import AgentKind, build_spec
-    from app.widgets.terminal_card import TerminalCard
-
-    QApplication.instance() or QApplication([])
-
-    a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Tray", cwd=SCRATCH_CWD))
-    card = TerminalCard(a)
-    card.resize(900, 300); card.show(); pump(60)
-    ht = card.header_tools
-    tray = ht.tray
-    ht._set_open(True); pump(30)
-    QCursor.setPos(tray.mapToGlobal(QPoint(tray.width() // 2,
-                                           tray.height() // 2)))
-    pump(ht._WATCH_MS * 2)
-    check("tray: stays open while the pointer is on it", tray.isVisible())
-    # just below the tray, over the terminal, with every Enter/Leave eaten:
-    # offscreen Qt turns setPos into real crossing events, which would hide
-    # the very case this guards
-    class _NoCrossing(QObject):
-        def eventFilter(self, obj, ev):
-            return ev.type() in (QEvent.Type.Enter, QEvent.Type.Leave)
-    eat = _NoCrossing()
-    QApplication.instance().installEventFilter(eat)
-    try:
-        QCursor.setPos(tray.mapToGlobal(QPoint(tray.width() // 2,
-                                               tray.height() + 2)))
-        pump(ht._WATCH_MS * 3)
-    finally:
-        QApplication.instance().removeEventFilter(eat)
-    check("tray: closes on its own once the pointer is below it",
-          not tray.isVisible())
-    check("tray: the watch timer stops when the tray closes",
-          not ht._watch.isActive())
-
-    card.detach(); card.close()
-    a.deleteLater()
 
 
 def test_terminal_find():

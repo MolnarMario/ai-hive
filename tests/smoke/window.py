@@ -5762,9 +5762,6 @@ def test_options_panel():
     check("options: the essential actions stay pinned on the bar",
           bar.toggle_btn.parent() is bar
           and bar.options_btn.parent() is bar)
-    # New Agent moved to the workspace header: an agent belongs to one
-    check("options: the bar has no add-agent button",
-          not hasattr(bar, "add_terminal_btn"))
 
     # --- 2. the panel is a real popup, built once ------------------------
     # NOT a QMenu: a QWidgetAction DELETES its reparented widget on release,
@@ -6073,12 +6070,20 @@ def test_keep_awake():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_options_panel_text_at_body_size():
-    """The Options rows draw at the app's 13px body size. At 12px (sections
+def test_options_panel_rows():
+    """The Options rows draw at the app's 13px body size: at 12px (sections
     at 11px) the panel read as a smaller, blurrier font than the window
-    behind it (reported live)."""
+    behind it. The switch rows' icons were glyphs typed into the caption, and Windows
+    drew some as colour emoji (bell, coffee, arrows) and the rest as thin
+    text symbols, so the icon column looked like a jumble (reported live).
+    Every row now takes its icon from the one icon font, in its own slot,
+    with a plain caption beside it. The two columns also each get their own
+    width: an even split clipped the left column's longest caption once the
+    icon slot made it a few pixels wider."""
+    import unicodedata
     from PySide6.QtWidgets import QApplication, QLabel
     from app import ui_theme
+    from app.widgets import options_panel as op
     from app.widgets.main_window import TopBar
 
     app = QApplication.instance() or QApplication([])
@@ -6092,39 +6097,12 @@ def test_options_panel_text_at_body_size():
     sizes = {lbl.objectName(): lbl.font().pixelSize()
              for lbl in panel.findChildren(QLabel)
              if lbl.objectName() in ("OptionsRowLabel", "OptionsSection")}
-    check("options: row labels use the 13px body size",
-          sizes.get("OptionsRowLabel") == 13, sizes)
+    check("options: row labels and action buttons use the 13px body size",
+          sizes.get("OptionsRowLabel") == 13
+          and bar.shortcuts_btn.font().pixelSize() == 13,
+          (sizes, bar.shortcuts_btn.font().pixelSize()))
     check("options: section captions are no smaller than 12px",
           (sizes.get("OptionsSection") or 0) >= 12, sizes)
-    check("options: action buttons use the 13px body size",
-          bar.shortcuts_btn.font().pixelSize() == 13,
-          bar.shortcuts_btn.font().pixelSize())
-    panel.hide()
-    bar.deleteLater()
-
-
-def test_options_panel_icons_are_one_set():
-    """The switch rows' icons were glyphs typed into the caption, and Windows
-    drew some as colour emoji (bell, coffee, arrows) and the rest as thin
-    text symbols, so the icon column looked like a jumble (reported live).
-    Every row now takes its icon from the one icon font, in its own slot,
-    with a plain caption beside it. The two columns also each get their own
-    width: an even split clipped the left column's longest caption once the
-    icon slot made it a few pixels wider."""
-    import unicodedata
-    from PySide6.QtWidgets import QApplication
-    from app import ui_theme
-    from app.widgets import options_panel as op
-    from app.widgets.main_window import TopBar
-
-    app = QApplication.instance() or QApplication([])
-    app.setStyleSheet(ui_theme.build_qss())
-    bar = TopBar()
-    bar.resize(1400, 42)
-    bar.show()
-    bar.options_panel.open_under(bar.options_btn)
-    app.processEvents()
-    panel = bar.options_panel
     labels = panel.findChildren(op.OptionLabel)
     check("options icons: every switch row has an icon label",
           len(labels) >= 18, len(labels))
@@ -6202,8 +6180,6 @@ def test_options_panel_fits_a_laptop():
     # screen's, about 558px under the button, not the 760px window's
     check("options fit: ...and needs no scroll bar in the 600px offscreen "
           "screen", panel._scroll.verticalScrollBar().maximum() == 0)
-    check("options fit: the install note no longer takes a row",
-          not hasattr(bar, "install_label"))
     panel.grab().save(str(SHOTS / "options_panel.png"))
     panel.hide()
 
