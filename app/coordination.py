@@ -495,9 +495,28 @@ def _with_muse_project_rules(text: str, project: str) -> str:
             f"{MUSE_PROJECT_RULES_FILENAME}{nl}{nl}muse loads this "
             f"{MUSE_RULES_FILENAME} instead of the lane's "
             f"{MUSE_PROJECT_RULES_FILENAME} beside it, so AI Hive copies "
-            f"that file here, below. Edit {MUSE_PROJECT_RULES_FILENAME}, "
-            f"not this copy: AI Hive refreshes it every time it writes "
-            f"this file.{nl}{nl}" + project.rstrip(nl) + nl)
+            f"that file here, below, and refreshes the copy every time "
+            f"it writes this file. Follow it like the rules above; don't "
+            f"edit the copy.{nl}{nl}" + project.rstrip(nl) + nl)
+
+
+def _read_project_rules(path: str) -> str | None:
+    """A lane's CLAUDE.md as text, None when there is none. It decodes as
+    Windows editors save it: UTF-8 with or without a BOM, UTF-16 with
+    one, and a stray byte of another code page (a cp1252 smart quote)
+    becomes U+FFFD, not a lane without its rules. Raises OSError when the
+    file can't be read at all (locked, a folder)."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("utf-8-sig", errors="replace")
 
 
 def write_muse_rules(lane_root: str, text: str) -> str:
@@ -508,8 +527,9 @@ def write_muse_rules(lane_root: str, text: str) -> str:
 
     A CLAUDE.md at the lane's root is copied into the file below the
     lane rules (_with_muse_project_rules), read fresh on every call so
-    a merge that changes it is carried at the next write; one that
-    cannot be read fails the write, never a lane-only file. Never over
+    a merge that changes it is carried at the next write
+    (_read_project_rules decodes what Windows editors save); one that
+    cannot be read at all fails the write, never a lane-only file. Never over
     the repo's own file: a tracked AGENTS.md would put the rules
     in the lane's diff (and a merge of the base would fight them), and an
     untracked one without MUSE_RULES_MARK is somebody's notes. A Muse
@@ -542,12 +562,9 @@ def write_muse_rules(lane_root: str, text: str) -> str:
         return (f"the lane has an {MUSE_RULES_FILENAME} AI Hive did not "
                 f"write")
     try:
-        with open(os.path.join(lane_root, MUSE_PROJECT_RULES_FILENAME),
-                  encoding="utf-8") as f:
-            project = f.read()
-    except FileNotFoundError:
-        project = None
-    except (OSError, ValueError):
+        project = _read_project_rules(
+            os.path.join(lane_root, MUSE_PROJECT_RULES_FILENAME))
+    except OSError:
         return (f"{MUSE_PROJECT_RULES_FILENAME} in the lane could not "
                 f"be read")
     if project is not None:

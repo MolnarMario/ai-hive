@@ -8334,13 +8334,28 @@ def test_muse_lanes_carry_the_project_claude_md():
               and "Never delete the session file."
               not in rules.read_text(encoding="utf-8"),
               rules.read_text(encoding="utf-8")[:400])
-        project.write_bytes(b"\xff\xfe not utf-8")
+        rule = "- Keep \u201cbackups\u201d always.\n"
+        for label, data in (
+                ("a UTF-8 BOM", b"\xef\xbb\xbf" + rule.encode("utf-8")),
+                ("UTF-16", rule.encode("utf-16")),
+                ("a cp1252 byte", rule.encode("cp1252"))):
+            project.write_bytes(data)
+            got = (coordination.write_muse_rules(lane["root"], text),
+                   rules.read_text(encoding="utf-8"))
+            check(f"muse lane: a CLAUDE.md with {label} is carried, not a "
+                  f"lane without rules",
+                  got[0] == "" and "\ufeff" not in got[1]
+                  and "backups" in got[1] and "Keep" in got[1], got)
+        check("muse lane: the copy is not offered as something to edit",
+              "Edit CLAUDE.md" not in rules.read_text(encoding="utf-8"))
         before = rules.read_text(encoding="utf-8")
+        project.unlink()
+        project.mkdir()                 # can't be read at all
         why = coordination.write_muse_rules(lane["root"], text)
         check("muse lane: an unreadable CLAUDE.md fails closed, never "
               "lane rules alone", "CLAUDE.md" in why
               and rules.read_text(encoding="utf-8") == before, why)
-        project.unlink()
+        project.rmdir()
         check("muse lane: with no CLAUDE.md the file is the lane text",
               coordination.write_muse_rules(lane["root"], text) == ""
               and rules.read_text(encoding="utf-8") == text)
