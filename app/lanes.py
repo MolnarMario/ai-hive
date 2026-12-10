@@ -1372,6 +1372,117 @@ def base_paths(root: str, base_ref: str) -> list:
     return _z_list(r.out) if r.ok else []
 
 
+# The lane chip's View changes (app/widgets/diff_view.py): what the lane
+# adds, the same `<base>...HEAD` range `aihive-review --base` reviews, so
+# the user reads what was reviewed and what would ship. Read-only, run on
+# the LaneOps queue (it holds the lane's folder lock). Past DIFF_MAX_CHARS
+# the text is cut at a file boundary: a lane that vendored a library must
+# not freeze the window that shows it.
+DIFF_MAX_CHARS = 2_000_000
+DIFF_TIMEOUT = 60.0
+
+
+@dataclass
+class DiffFile:
+    path: str
+    added: int | None = None        # None: a binary file
+    removed: int | None = None
+    old_path: str = ""              # a rename's old name
+
+
+@dataclass
+class LaneDiff:
+    base_ref: str = ""
+    head: str = ""
+    committed: list = field(default_factory=list)       # [DiffFile]
+    committed_text: str = ""
+    uncommitted: list = field(default_factory=list)     # [DiffFile]
+    uncommitted_text: str = ""
+    untracked: list = field(default_factory=list)       # [path]
+    truncated: bool = False
+
+    @property
+    def empty(self) -> bool:
+        return not (self.committed or self.uncommitted or self.untracked)
+
+
+def _numstat(out: str) -> list:
+    """`diff --numstat -z`: "added\\tremoved\\tpath" per file, or, for a
+    rename, "added\\tremoved\\t" followed by the old and new name as two
+    tokens of their own. A binary file counts "-"."""
+    toks, files, i = (out or "").split("\0"), [], 0
+    while i < len(toks):
+        parts = toks[i].split("\t", 2)
+        i += 1
+        if len(parts) != 3:
+            continue
+        a, r, path = parts
+        old = ""
+        if not path and i + 1 < len(toks):
+            old, path = toks[i], toks[i + 1]
+            i += 2
+        if not path:
+            continue
+        files.append(DiffFile(path, int(a) if a.isdigit() else None,
+                              int(r) if r.isdigit() else None, old))
+    return files
+
+
+def _cap_diff(text: str, room: int) -> tuple:
+    """`text` cut to at most `room` chars at a file boundary ("diff --git"
+    line), and whether it was cut."""
+    if len(text) <= room:
+        return text, False
+    mark = "\ndiff --git "
+    # a marker that STARTS at or before `room`: rfind wants it whole
+    cut = text.rfind(mark, 0, max(room, 0) + len(mark))
+    return (text[:cut] if cut > 0 else ""), True
+
+
+def lane_diff(lane: dict) -> LaneDiff:
+    """What the lane adds over its base: the committed diff of
+    `<base>...HEAD` (the fork point to HEAD, so what a merge of the base
+    brought in is left out), the uncommitted diff against HEAD and the
+    untracked files by name. Raises LaneError when the lane can't be
+    read."""
+    root, repo = lane["root"], lane["repo"]
+    if not os.path.isdir(root):
+        raise LaneError("missing", f"the lane folder is missing: {root}")
+    base = lane.get("base") or default_base(repo)
+    base_ref = start_ref(repo, base)
+    r = git(["rev-parse", "HEAD"], root)
+    if not r.ok:
+        raise LaneError("git", f"could not read the lane's HEAD: {r.err}")
+    out = LaneDiff(base_ref=base_ref, head=r.out)
+    opts = ["--no-optional-locks", "-c", "core.quotePath=false", "diff",
+            "--no-color", "--no-ext-diff", "--find-renames"]
+    room = DIFF_MAX_CHARS
+    for rng, files_attr, text_attr in (
+            ([f"{base_ref}...HEAD"] if base_ref else None,
+             "committed", "committed_text"),
+            (["HEAD"], "uncommitted", "uncommitted_text")):
+        if rng is None:
+            continue
+        r = git(opts + ["--numstat", "-z", *rng], root, DIFF_TIMEOUT)
+        if not r.ok:
+            raise LaneError("git", f"could not read the lane's diff: {r.err}")
+        setattr(out, files_attr, _numstat(r.out))
+        if not getattr(out, files_attr):
+            continue
+        r = git(opts + [*rng], root, DIFF_TIMEOUT)
+        if not r.ok:
+            raise LaneError("git", f"could not read the lane's diff: {r.err}")
+        text, cut = _cap_diff(r.out, room)
+        room -= len(text)
+        out.truncated = out.truncated or cut
+        setattr(out, text_attr, text)
+    r = git(["--no-optional-locks", "-c", "core.quotePath=false",
+             "ls-files", "--others", "--exclude-standard", "-z"], root)
+    if r.ok:
+        out.untracked = _z_list(r.out)
+    return out
+
+
 def merge_conflicts(cwd: str, a: str, b: str):
     """Paths that would conflict if commits `a` and `b` were merged, from a
     real three-way merge done in memory (`git merge-tree --write-tree`). []

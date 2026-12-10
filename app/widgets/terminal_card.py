@@ -1974,6 +1974,13 @@ class TerminalCard(QFrame):
         act_open.triggered.connect(
             lambda: self.laneActionRequested.emit(self.agent.id, "open"))
         menu.addAction(act_open)
+        act_diff = QAction("View changes…", menu)
+        act_diff.setToolTip("What this lane changed: its commits over the "
+                            "base branch (what its review read and what "
+                            "would ship), then anything not committed yet.")
+        act_diff.triggered.connect(
+            lambda: self.laneActionRequested.emit(self.agent.id, "diff"))
+        menu.addAction(act_diff)
         menu.addAction("Copy branch name",
                        lambda: QGuiApplication.clipboard().setText(branch))
         view = self._lane_view
