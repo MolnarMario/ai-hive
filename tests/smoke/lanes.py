@@ -8288,6 +8288,71 @@ def test_muse_lanes_get_their_rules_file():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_muse_lanes_carry_the_project_claude_md():
+    """muse ignores a lane's CLAUDE.md when an AGENTS.md is beside it
+    (its startup warning), so the AGENTS.md AI Hive writes for a Muse
+    lane must carry the project's CLAUDE.md below the lane rules, read
+    fresh on every write. Otherwise a Muse lane in a CLAUDE.md repo
+    silently loses every project rule that file holds."""
+    from app import coordination
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-muse-claude-"))
+    try:
+        work = _make_repo(tmp)
+        _commit(work, "CLAUDE.md",
+                "# Project rules\n\n- Never delete the session file.\n",
+                "project rules")
+        _git(work, "push", "-q", "origin", "main")
+        lane = _lane_for(work, "Muse A", "a05e11" + "0" * 26)
+        root = Path(lane["root"])
+        rules = root / coordination.MUSE_RULES_FILENAME
+        project = root / "CLAUDE.md"
+        text = coordination.system_prompt_text(
+            "WS", "Muse A", "C:/p/.aihive/board.md", lane=lane, aware=True,
+            provider="muse")
+        check("muse lane: the rules file carries the lane's CLAUDE.md",
+              coordination.write_muse_rules(lane["root"], text) == ""
+              and rules.read_text(encoding="utf-8").startswith(
+                  coordination.MUSE_RULES_MARK)
+              and "Never delete the session file."
+              in rules.read_text(encoding="utf-8")
+              and rules.read_text(encoding="utf-8").find("AI Hive lane rules")
+              < rules.read_text(encoding="utf-8").find(
+                  "Never delete the session file.")
+              and "Never delete the session file." in project.read_text(
+                  encoding="utf-8"),
+              rules.read_text(encoding="utf-8")[:400])
+        check("muse lane: a carried CLAUDE.md leaves git status clean",
+              _git(root, "status", "--porcelain") == "",
+              _git(root, "status", "--porcelain"))
+        project.write_text("# Project rules\n\n- Always keep a backup.\n",
+                           encoding="utf-8")
+        check("muse lane: a changed CLAUDE.md is carried fresh",
+              coordination.write_muse_rules(lane["root"], text) == ""
+              and "Always keep a backup."
+              in rules.read_text(encoding="utf-8")
+              and "Never delete the session file."
+              not in rules.read_text(encoding="utf-8"),
+              rules.read_text(encoding="utf-8")[:400])
+        project.write_bytes(b"\xff\xfe not utf-8")
+        before = rules.read_text(encoding="utf-8")
+        why = coordination.write_muse_rules(lane["root"], text)
+        check("muse lane: an unreadable CLAUDE.md fails closed, never "
+              "lane rules alone", "CLAUDE.md" in why
+              and rules.read_text(encoding="utf-8") == before, why)
+        project.unlink()
+        check("muse lane: with no CLAUDE.md the file is the lane text",
+              coordination.write_muse_rules(lane["root"], text) == ""
+              and rules.read_text(encoding="utf-8") == text)
+        project.write_text("# Project rules\n", encoding="utf-8")
+        check("muse lane: empty text still removes only AI Hive's file",
+              coordination.write_muse_rules(lane["root"], "") == ""
+              and not rules.exists() and project.exists())
+        _drop_lane_folder(lane["root"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_grok_lanes_get_the_review():
     """A Grok agent can have a lane like a Claude, Codex or Gemini agent,
     and gets the Codex lane's flow: merge the newest base, `aihive-review`,
