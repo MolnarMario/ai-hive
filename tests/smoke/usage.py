@@ -3122,6 +3122,13 @@ def test_token_usage_window():
     dlg.set_breakdown("model")
     check("usage window: a dated id and its bare id are one row",
           dlg.table.rowCount() == 1 and dlg.table.item(0, 1).text() == "$3.00")
+    hist = tu.History(days=["2026-12-09"])
+    hist.cells[("2026-12-09", "claude", "claude-opus-5-5", "")] = tu.Cell(
+        turns=1)
+    dlg.histories[dlg.days] = hist
+    dlg.set_breakdown("model")
+    check("usage window: a priced model with no tokens costs $0.00",
+          dlg.table.rowCount() == 1 and dlg.table.item(0, 1).text() == "$0.00")
     chart = DailyChart()
     chart.mode = "cost"
     ticks = DailyChart.ticks(0.004)

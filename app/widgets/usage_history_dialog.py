@@ -781,7 +781,10 @@ class UsageHistoryDialog(QDialog):
                 first.setToolTip("AI Hive has no price for this model: its "
                                  "tokens are counted, its cost is not.")
             share = cell.cost / total.cost * 100 if total.cost > 0 else 0.0
-            cost = (format_cost(cell.cost) if cell.unpriced < cell.tokens
+            # a zero-token row (a reply cut off before any usage) of a
+            # priced model is $0.00, not "unpriced"
+            cost = (format_cost(cell.cost)
+                    if cell.unpriced == 0 or cell.unpriced < cell.tokens
                     else "unpriced")
             cells = (first, QTableWidgetItem(cost),
                      QTableWidgetItem(f"{share:.1f}%"),

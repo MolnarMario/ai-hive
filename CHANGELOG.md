@@ -11,9 +11,9 @@ em dashes: this text is shown in the app.
 ## 0.79.0
 
 - Accounts and integrations shows each login as a card with its plan and
-  a meter per usage window, in that AI's colour, with a mark for an even
-  pace and the time until it resets. Its Show usage left is the same
-  switch as the one in Options.
+  a meter per usage window, in the colour of that AI's usage pill, with a
+  mark for an even pace and the time until it resets. Its Show usage left
+  is the same switch as the one in Options.
 - New Token usage window, from Accounts and integrations: reads Claude
   Code's and Codex's own transcripts for the last 7, 30 or 90 days and
   shows a daily chart of cost or tokens, the tokens processed, cached and
