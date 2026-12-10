@@ -2959,7 +2959,7 @@ def test_plan_gated_model_choices():
         seen = {}
 
         def fake_run(program, env):
-            seen.update(env)
+            seen["CODEX_HOME"] = env.get("CODEX_HOME")
             return "not json"
         with patch.object(providers, "detected", lambda key: True), \
                 patch.object(providers, "_run_codex_models", fake_run):
@@ -2968,6 +2968,26 @@ def test_plan_gated_model_choices():
               "a bad answer changes nothing",
               got == () and seen.get("CODEX_HOME") == empty
               and providers.codex_listed_models(empty) is None, seen)
+
+        answer = json.dumps({"models": [
+            {"slug": "gpt-6-luna", "visibility": "list", "priority": 1}]})
+        with patch.object(providers, "detected", lambda key: True), \
+                patch.object(providers, "_run_codex_models",
+                             lambda program, env: answer):
+            providers.fetch_codex_models(go)
+        try:
+            os.utime(Path(go, "models_cache.json"),
+                     (time.time() - 60, time.time() - 60))
+            catalog(plus, "gpt-6-luna")
+            catalog(go, "gpt-6-luna", "gpt-6.2-sol")
+            later = time.time() + 60
+            os.utime(Path(go, "models_cache.json"), (later, later))
+            check("plan choices: a cache Codex rewrote after the ask wins "
+                  "over the ask's answer",
+                  [v for _l, v in providers.codex_listed_models(go)]
+                  == ["", "gpt-6-luna", "gpt-6.2-sol"])
+        finally:
+            providers._CODEX_FETCHED.pop(providers._codex_key(go), None)
 
     rows = providers.claude_model_choices("pro", False)
     off = [v for _l, v, st in rows if st == OFF]
@@ -3032,6 +3052,16 @@ def test_plan_gated_model_choices():
     check("plan choices: fresher rows keep the pick and can turn it on",
           box.model().item(box.findData("gpt-6.2-sol")).isEnabled()
           and box.currentData() == "gpt-6.2-sol")
+    lone = ReviewersDialog("Reviewers: W", "intro", [("lane", "I", [
+        {"provider": "claude", "model": "claude-opus-5-5",
+         "effort": "high"}], None)], choices)
+    other = lone.editors["lane"].rows[0]
+    other.provider.setCurrentIndex(other.provider.findData("openai"))
+    check("plan choices: switching a row's CLI starts on a model the login "
+          "has, not the greyed default",
+          other.model.currentData() == "gpt-6-luna",
+          other.model.currentData())
+    lone.deleteLater()
     row.provider.setCurrentIndex(row.provider.findData("claude"))
     fable = box.findData("claude-fable-5-2")
     check("plan choices: the Claude reviewer row greys out its lacks too",

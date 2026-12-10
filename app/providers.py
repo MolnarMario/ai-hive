@@ -802,8 +802,9 @@ def parse_codex_models(data) -> tuple[tuple[str, str], ...]:
 # writes the cache, so the dialogs ask it (fetch_codex_models) and draw the
 # models a login lacks greyed out (codex_model_choices).
 
-# home (normcased) -> the last list `codex debug models` gave for it. Set
-# from a worker thread, read on the GUI thread; one dict item assignment.
+# home (normcased) -> (when, the list `codex debug models` gave for it).
+# Set from a worker thread, read on the GUI thread; one dict item
+# assignment. A cache file Codex rewrote since wins (codex_listed_models).
 _CODEX_FETCHED: dict = {}
 
 
@@ -814,12 +815,14 @@ def _codex_key(codex_home: str) -> str:
 def codex_listed_models(codex_home: str) -> tuple | None:
     """The picker rows `codex_home`'s login offers, None when nothing says
     (no usable cache and no answer from `codex debug models` yet)."""
-    fetched = _CODEX_FETCHED.get(_codex_key(codex_home))
-    if fetched:
-        return fetched
-    rows = parse_codex_models(
-        _json_file(os.path.join(codex_home, "models_cache.json")))
-    return rows or None
+    path = os.path.join(codex_home, "models_cache.json")
+    when, fetched = _CODEX_FETCHED.get(_codex_key(codex_home), (0.0, ()))
+    try:
+        newer = os.path.getmtime(path) > when
+    except OSError:
+        newer = False
+    rows = parse_codex_models(_json_file(path)) if newer or not fetched else ()
+    return rows or fetched or None
 
 
 def codex_available_models(codex_home: str) -> tuple[tuple[str, str], ...]:
@@ -858,7 +861,8 @@ def fetch_codex_models(codex_home: str) -> tuple[tuple[str, str], ...]:
     except ValueError:
         rows = ()
     if rows:
-        _CODEX_FETCHED[_codex_key(codex_home)] = rows
+        import time
+        _CODEX_FETCHED[_codex_key(codex_home)] = (time.time(), rows)
     return rows
 
 

@@ -131,6 +131,12 @@ class ReviewerRow(QWidget):
             # a model the catalog no longer lists stays as it was picked
             self.model.addItem(model, model)
         at = self.model.findData(model or reviewers.DEFAULT_MODELS[provider])
+        if not model and (at < 0
+                          or not self.model.model().item(at).isEnabled()):
+            # a new pick starts on a model the login has, never a greyed one
+            at = next((i for i in range(self.model.count())
+                       if self.model.model().item(i).isEnabled()
+                       and self.model.itemData(i)), 0)
         self.model.setCurrentIndex(max(at, 0))
         # the list opens as wide as its longest name, not just the box, so
         # two IDs that differ at the end stay told apart
