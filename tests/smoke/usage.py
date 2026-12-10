@@ -2977,6 +2977,12 @@ def test_token_history_reads_claude_and_codex():
     check("tokens: an unchanged file is not read again",
           tu._FILE_CACHE[str(claude)][2] is not None
           and again.total().tokens == hist.total().tokens)
+    gone = str(tmp / "claude" / "proj" / "gone.jsonl")
+    tu._FILE_CACHE[gone] = (0, 0, {})
+    tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
+                    codex_dirs=(str(codex_dir),))
+    check("tokens: a transcript gone from disk leaves the cache",
+          gone not in tu._FILE_CACHE and str(claude) in tu._FILE_CACHE)
     check("tokens: model ids lose their date and context suffix",
           tu.price_key("claude-haiku-4-5-20251001") == "claude-haiku-4-5"
           and tu.price_key("claude-opus-5-5[1m]") == "claude-opus-5-5"
@@ -3054,7 +3060,8 @@ def test_token_usage_window():
     check("usage window: a new period is read once",
           asked == [30, 7] and len(dlg.history().days) in (7, 8))
     dlg.set_days(30)
-    check("usage window: a period read before is kept", asked == [30, 7])
+    check("usage window: a period read before is kept", asked == [30, 7]
+          and dlg.status.text().startswith("Read "))
     slow = []
     dlg._reader = lambda days, now=None: slow.append(days) or time.sleep(0.3) \
         or reader(days, now)
@@ -3093,6 +3100,10 @@ def test_token_usage_window():
     chart = DailyChart()
     chart.mode = "cost"
     ticks = DailyChart.ticks(0.004)
+    ticks6 = DailyChart.ticks(6.2)
+    check("usage window: a $2.50 step keeps its cents",
+          [chart._fmt_tick(v, ticks6[1] - ticks6[0]) for v in ticks6]
+          == ["$0.00", "$2.50", "$5.00", "$7.50"])
     check("usage window: sub-cent grid labels stay distinct",
           len({chart._fmt_tick(v, ticks[1] - ticks[0]) for v in ticks})
           == len(ticks))

@@ -240,8 +240,9 @@ class AccountCard(QFrame):
         self._on_step = on_step
         if on_click is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
-            # the cards replace a table: Tab reaches them, focus selects
-            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            # the cards replace a table: Tab reaches the selected one,
+            # Up/Down move the pick (set_selected keeps one Tab stop)
+            self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 8, 12, 10)
         lay.setSpacing(4)
@@ -308,6 +309,11 @@ class AccountCard(QFrame):
             meter.tick()
 
     def set_selected(self, on: bool) -> None:
+        if self._on_click is not None:
+            # one Tab stop per list, like the table's: Tab leaves the
+            # list from the picked card instead of picking the next
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus if on
+                                else Qt.FocusPolicy.ClickFocus)
         if bool(self.property("selected")) != bool(on):
             self.setProperty("selected", bool(on))
             _repolish(self)
@@ -748,6 +754,8 @@ class AccountsDialog(QDialog):
             sec.cards[to].setFocus(Qt.FocusReason.TabFocusReason)
 
     def _tick(self) -> None:
+        if self.stale_at:
+            self._fill_tables()     # the "Last read" notes age too
         for sec in self.sections.values():
             for card in sec.cards:
                 card.tick()
@@ -1079,11 +1087,12 @@ class AccountsDialog(QDialog):
                 newest[k] = max(options, key=lambda r: getattr(
                     r, "fetched_at", 0.0) or 0.0)
         fresh = {k for k, r in known.items() if self.is_fresh(r)}
-        # the pills' fresh readings show at once; only the rest go out
+        # the pills' fresh readings show at once (or a newer read of this
+        # dialog's, so a number never moves back); only the rest go out
         if fresh:
-            self._on_usages({k: (accounts.usage_text(known[k]),
-                                 str(getattr(known[k], "plan", "") or ""),
-                                 known[k]) for k in fresh}, None)
+            self._on_usages({k: (accounts.usage_text(newest[k]),
+                                 str(getattr(newest[k], "plan", "") or ""),
+                                 newest[k]) for k in fresh}, None)
         targets = [(key, acc) for key, acc in signed
                    if force or (key, acc.id) not in fresh]
         read_usage = self._read_usage

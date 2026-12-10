@@ -913,6 +913,11 @@ def test_accounts_dialog():
         QTest.keyClick(dlg.card("claude", ""), Qt.Key.Key_Down)
         check("dashboard: Down selects the one below",
               dlg._selected("claude").id == acc.id)
+        check("dashboard: the cards are one Tab stop, the picked one",
+              dlg.card("claude", acc.id).focusPolicy()
+              == Qt.FocusPolicy.StrongFocus
+              and dlg.card("claude", "").focusPolicy()
+              == Qt.FocusPolicy.ClickFocus)
         dlg.select("claude", acc.id)
         # long enough to need shortening in any font
         long_name = " ".join(["Production coding account (Shared)"] * 4)
@@ -2573,6 +2578,10 @@ def test_accounts_dialog_starts_from_the_pill_reading():
         wait(dlg)
         check("accounts usage: a failed read keeps the newest number",
               [m.used for m in main.meters] == [20.0])
+        dlg.refresh()
+        wait(dlg)
+        check("accounts usage: a fresh pill number never moves a newer one "
+              "back", [m.used for m in main.meters] == [20.0])
         check("accounts usage: an old pill reading is read again",
               AccountsDialog.is_fresh(pill, now)
               and not AccountsDialog.is_fresh(

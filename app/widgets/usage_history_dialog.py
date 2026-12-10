@@ -148,7 +148,7 @@ class DailyChart(QWidget):
         if self.mode != "cost":
             return format_tokens(value)
         import math
-        places = 0 if step >= 1 else max(2, min(
+        places = 0 if step >= 1 and float(step).is_integer() else max(2, min(
             6, math.ceil(-math.log10(step) - 1e-9)
             + (0 if round(step / 10 ** math.floor(math.log10(step)), 6)
                in (1, 2, 5) else 1)))
@@ -566,6 +566,7 @@ class UsageHistoryDialog(QDialog):
             # another period may still be reading: this one is not
             self._job = None
             self.refresh_btn.setEnabled(True)
+            self.status.setText(self._read_text(self.histories[self.days]))
             self._render()
         else:
             self.load()
@@ -613,13 +614,15 @@ class UsageHistoryDialog(QDialog):
         self.refresh_btn.setEnabled(True)
         if isinstance(result, token_usage.History):
             self.histories[days] = result
-            self.status.setText(
-                f"Read {result.files} transcript files in "
-                f"{result.read_s:.1f} s.")
+            self.status.setText(self._read_text(result))
         else:
             self.status.setText(f"Could not read the transcripts "
                                 f"({type(result).__name__}).")
         self._render()
+
+    @staticmethod
+    def _read_text(hist) -> str:
+        return f"Read {hist.files} transcript files in {hist.read_s:.1f} s."
 
     # ------------------------------------------------------------ drawing
 

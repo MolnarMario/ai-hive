@@ -445,6 +445,7 @@ def read_history(days: int, providers=PROVIDERS, now: float | None = None,
     seen_dirs: set = set()
     # reply and step keys already counted: a fork repeats its parent's
     seen: set = set()
+    visited: set = set()
     period = set(hist.days)
 
     def add(prov, row, cell):
@@ -465,12 +466,35 @@ def read_history(days: int, providers=PROVIDERS, now: float | None = None,
             seen_dirs.add(real)
             for path in _files(root, since):
                 hist.files += 1
+                visited.add(path)
                 for key, (row, cell) in _read_cached(path, reader).items():
                     if (prov, key) not in seen:
                         seen.add((prov, key))
                         add(prov, row, cell)
+    _evict(visited, now)
     hist.read_s = time.monotonic() - started
     return hist
+
+
+# the cache keeps a file no scan visits only while it is this young: past
+# the longest period a file can't hold anything a scan would show
+KEEP_S = 92 * 86400
+
+
+def _evict(visited: set, now: float) -> None:
+    """Drop cached files this scan did not visit that are gone or older
+    than any period, so the cache does not grow with every transcript ever
+    read."""
+    with _CACHE_LOCK:
+        paths = [p for p in _FILE_CACHE if p not in visited]
+    for path in paths:
+        try:
+            keep = now - os.path.getmtime(path) < KEEP_S
+        except OSError:
+            keep = False
+        if not keep:
+            with _CACHE_LOCK:
+                _FILE_CACHE.pop(path, None)
 
 
 # ------------------------------------------------------------ formatting
