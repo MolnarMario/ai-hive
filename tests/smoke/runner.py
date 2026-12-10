@@ -185,3 +185,30 @@ def test_stale_temp_sweep():
     check("sweep: fresh test folders and other folders stay",
           left == ["ai-hive-home-fresh", "aihive-theme", "someone-elses-old"],
           left)
+
+
+def test_sandbox_profile():
+    """Every provider home variable the app reads is cleared for the suite
+    and comes back only inside real_profile(). Left set by whoever runs the
+    suite (a Codex card sets CODEX_HOME), one pointed the app's paths away
+    from the sandbox the fixtures write, and GROK_AUTH_PATH would have sent
+    the real token to xAI from a usage test."""
+    from app import grok_usage, muse_usage, transcripts
+
+    from . import harness
+
+    home = os.path.normcase(str(harness.SANDBOX_HOME))
+    resolvers = {"CLAUDE_CONFIG_DIR": transcripts.projects_root,
+                 "CODEX_HOME": transcripts.codex_home,
+                 "GROK_HOME": transcripts.grok_home,
+                 "GROK_AUTH_PATH": grok_usage.auth_path,
+                 "MUSE_AUTH_PATH": muse_usage.auth_path,
+                 "XDG_CONFIG_HOME": muse_usage.auth_path}
+    for var, resolve in resolvers.items():
+        check(f"sandbox: {var} is cleared and restored by real_profile",
+              var in harness._PROFILE_VARS
+              and harness._SANDBOX_PROFILE.get(var, "x") is None
+              and var not in os.environ)
+        where = os.path.normcase(str(resolve()))
+        check(f"sandbox: what {var} names resolves inside the sandbox",
+              where.startswith(home), where)

@@ -1213,7 +1213,7 @@ def test_account_fallback_offer_and_switch_back():
     on; with Move back on, it returns once its own login has room."""
     import time
     from PySide6.QtWidgets import QApplication
-    from app import account_fallback, accounts
+    from app import accounts
     from app.process_worker import AgentKind, AgentSpec, build_spec
     from app.session_store import SessionStore
     from app.terminal_agent import AgentStatus
@@ -1897,7 +1897,7 @@ def test_review_retries_on_another_account():
     """With Retry reviews on another account on, a reviewer that ran out of
     usage runs again on the provider's next login, on the strongest model
     that login lists when it lacks the reviewer's, and the review counts."""
-    from app import account_fallback, accounts, reviewers
+    from app import account_fallback, reviewers
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-review-acc-"))
     work = tmp / "work"
@@ -1999,13 +1999,13 @@ def test_usage_pill_account_menu():
     picker. The pill's own menu replaces the top bar's on a right-click."""
     import time
     from types import SimpleNamespace
-    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtCore import QPoint
     from PySide6.QtGui import QContextMenuEvent
     from PySide6.QtWidgets import QApplication
     from app import accounts
     from app.session_store import SessionStore
     from app.process_worker import AgentKind, build_spec
-    from app.widgets.pill_account_menu import PillAccountMenu, row_text
+    from app.widgets.pill_account_menu import row_text
     from main import create_main_window, setup_application
 
     app = QApplication.instance() or QApplication([])

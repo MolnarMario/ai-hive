@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check
+from .harness import SCRATCH_CWD, check, pump
 
 
 def _project(folder) -> str:
@@ -601,3 +601,189 @@ def test_board_never_creates_the_project_folder():
     check("board-missing: an existing .aihive is reused where the project "
           "folder denies creating entries", reused is True)
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_log_activity_is_scoped_to_the_workspace():
+    """log_activity, the only agent-to-GUI operation, lands on the caller's
+    own workspace board and never another's; the removed orchestration ops
+    are unknown; an activity line never disturbs the roster; and each
+    workspace's mcp config binds AIHIVE_WS. Lone surrogates (JSON from an
+    MCP call can carry them) are stripped from a task, and the roster write
+    stays strict UTF-8: one such task crashed the app at startup."""
+    import json
+    from PySide6.QtWidgets import QApplication
+
+    from app import coordination
+    from app.orchestrator_bridge import OrchestratorBridge, _RpcError
+    from app.process_worker import AgentKind, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-board-scope-"))
+    (tmp / "a").mkdir()
+    (tmp / "d").mkdir()       # the board never creates the folder
+    mgr = WorkspaceManager()
+    ws_a = mgr.create_workspace("ScopeA", project_path=str(tmp / "a"))
+    ws_d = mgr.create_workspace("ScopeD", project_path=str(tmp / "d"))
+    bridge = OrchestratorBridge(mgr, str(tmp), active_ws=lambda: ws_a.id)
+    logged = bridge._dispatch(
+        "log_activity", {"agent": "Docs Writer", "message": "wrote the docs"},
+        ws=ws_a.id)
+    check("board: log_activity binds to the caller's workspace",
+          logged.get("logged") is True
+          and logged.get("workspace_id") == ws_a.id, logged)
+    check("board: log_activity entry lands on the board",
+          any("wrote the docs" in t for t in ws_a.board.read_log_tail()))
+    bridge._dispatch("log_activity", {"agent": "X", "message": "note for D"},
+                     ws=ws_d.id)
+    check("board: a note lands only on its own workspace board",
+          not any("note for D" in t for t in ws_a.board.read_log_tail())
+          and any("note for D" in t for t in ws_d.board.read_log_tail()))
+    try:
+        bridge._dispatch("spawn_agent", {"task": "x"}, ws=ws_a.id)
+        unknown_ok = False
+    except _RpcError as e:
+        unknown_ok = e.code == "bad_args"
+    check("board: removed orchestration ops are unknown", unknown_ok)
+
+    ws_a.board.update_roster([{"name": "A1", "role": "", "provider":
+                               "claude", "model": "", "status": "idle",
+                               "task": "keep me"}])
+    ws_a.board.append_activity("A1", "another line")
+    body = Path(ws_a.board.path).read_text(encoding="utf-8")
+    check("board: roster survives an activity append",
+          "keep me" in body and body.count("AIHIVE:ROSTER:BEGIN") == 1
+          and "another line" in body)
+
+    bridge.pipe_name = "test-pipe"
+    cfg = json.loads(Path(bridge.mcp_config_path_for(ws_a.id)).read_text(
+        encoding="utf-8"))
+    env = cfg["mcpServers"]["aihive"]["env"]
+    check("board: mcp config binds AIHIVE_WS to the workspace",
+          env.get("AIHIVE_WS") == ws_a.id
+          and env.get("AIHIVE_PIPE") == "test-pipe", env)
+
+    bad = "reconcile the docs \udc81 with reality"
+    a1 = mgr.add_terminal(ws_a.id, build_spec(AgentKind.CMD, "Agent 1",
+                                              cwd=str(tmp)), autostart=False)
+    a1.set_task(bad)
+    check("mojibake: set_task strips lone surrogates",
+          "\udc81" not in a1.current_task
+          and a1.current_task.startswith("reconcile"), ascii(a1.current_task))
+    board = coordination.WorkspaceBoard(str(tmp / "d"))
+    ok = board.update_roster([{"name": "X", "role": "", "provider": "claude",
+                               "model": "", "status": "idle", "task": bad}])
+    body = Path(board.path).read_text(encoding="utf-8")   # strict decode
+    check("mojibake: the roster write survives surrogates, strict UTF-8",
+          ok and "| X |" in body)
+    for a in mgr.all_agents():
+        a.dispose()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_bridge_files_follow_the_store():
+    """The board bridge keeps orchestrator.json and the agents' mcp configs
+    next to the session file. It used to find its folder through
+    QStandardPaths, which on Windows ignores the suite's sandbox APPDATA, so
+    every test window purged the RUNNING app's mcp folder and each live agent
+    failed its next /clear with "MCP config file not found"."""
+    from PySide6.QtCore import QStandardPaths
+    from PySide6.QtWidgets import QApplication
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+
+    def under(path, root):
+        path = os.path.normcase(os.path.abspath(path))
+        root = os.path.normcase(os.path.abspath(root))
+        return path == root or path.startswith(root + os.sep)
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-bridge-dir-"))
+    store_dir = tmp / "store"
+    stale = store_dir / "mcp" / "aihive-0123456789ab.json"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("{}", encoding="utf-8")
+    try:
+        win = create_main_window(SessionStore(path=store_dir / "s.json"))
+        bridge = win.bridge
+        check("bridge-dir: the bridge is listening", bridge.enabled)
+        check("bridge-dir: the endpoint file sits next to the session",
+              Path(bridge.endpoint_path) == store_dir / "orchestrator.json"
+              and Path(bridge.endpoint_path).is_file(), bridge.endpoint_path)
+        check("bridge-dir: start() purges stale configs from the store's "
+              "own mcp folder", not stale.exists())
+        cfg = bridge.mcp_config_path_for("0123456789abcdef")
+        check("bridge-dir: an agent's mcp config lands in the store's folder",
+              Path(cfg) == store_dir / "mcp" / "aihive-0123456789ab.json"
+              and Path(cfg).is_file(), cfg)
+        # Qt's own answer here is the user's REAL AppData folder, whatever
+        # the sandbox did to APPDATA. The bridge must stay out of it.
+        qt_appdata = QStandardPaths.writableLocation(
+            QStandardPaths.StandardLocation.AppDataLocation)
+        check("bridge-dir: nothing of the bridge's is in Qt's AppData folder",
+              not any(under(p, qt_appdata)
+                      for p in (bridge.endpoint_path, bridge._mcp_dir, cfg)),
+              qt_appdata)
+        win.close(); pump(30)
+        check("bridge-dir: closing removes the endpoint from the store folder",
+              not (store_dir / "orchestrator.json").exists())
+        win.deleteLater(); pump(30)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_board_pipe_round_trip():
+    """log_activity from the MCP server reaches the board over the real
+    named pipe."""
+    import threading
+    import time
+
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    from app.orchestrator_bridge import HAS_QTNETWORK, OrchestratorBridge
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    if not HAS_QTNETWORK:
+        return
+    from app import mcp_server
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-pipe-trip-"))
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("W", str(tmp))
+    bridge = OrchestratorBridge(mgr, str(tmp / "bridge"),
+                                active_ws=lambda: ws.id)
+    check("bridge: named pipe listening", bridge.start())
+    os.environ["AIHIVE_PIPE"] = bridge.pipe_name
+    os.environ["AIHIVE_WS"] = ws.id
+    res = {}
+    ev = threading.Event()
+
+    def rpc():
+        try:
+            res["log"] = mcp_server._rpc(
+                "log_activity", {"agent": "Echo", "message": "wired the parser"})
+        except Exception as e:
+            res["err"] = repr(e)
+        finally:
+            ev.set()
+
+    try:
+        threading.Thread(target=rpc, daemon=True).start()
+        deadline = time.monotonic() + 15
+        while not ev.is_set() and time.monotonic() < deadline:
+            loop = QEventLoop()
+            QTimer.singleShot(50, loop.quit)
+            loop.exec()
+        check("bridge: MCP client + pipe RPC round-trip",
+              "err" not in res and res.get("log", {}).get("logged") is True,
+              res.get("err"))
+        check("bridge: log_activity note lands on the board",
+              "wired the parser" in "\n".join(ws.board.read_log_tail()))
+    finally:
+        bridge.stop()
+        os.environ.pop("AIHIVE_WS", None)
+        os.environ.pop("AIHIVE_PIPE", None)
+        shutil.rmtree(tmp, ignore_errors=True)

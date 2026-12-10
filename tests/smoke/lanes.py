@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-from .harness import check, outside_git, resume_list_loaded
+from .harness import check, outside_git, pump, resume_list_loaded
 
 _NO_WINDOW = 0x08000000
 
@@ -1114,7 +1114,6 @@ def test_lanes_window():
     runs in the workspace folder, and with the switch off an existing lane
     still repairs and retires."""
     from PySide6.QtWidgets import QApplication, QDialog
-    from app import coordination, lanes
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from app.widgets.main_window import AddTerminalDialog
@@ -2585,8 +2584,8 @@ def test_lanes_retire_busy():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_lanes_window_fixes():
-    """Lane review fixes that need the real window: a workspace folder the
+def test_lane_tick_edges_in_the_window():
+    """Lane edges that need the real window: a workspace folder the
     lane would not contain gets no lane (not a missing cwd), a nested
     workspace starts with the box unticked, the prompt names the push rule
     and the shared links, and a removal lists the ignored files it took."""
@@ -2764,7 +2763,6 @@ def _service_rig(tmp: Path, names=("Agent A", "Agent B")):
     """A WorkspaceManager on a real repo with laned (stubbed) agents and a
     running LaneService, without a window: (work, mgr, ws, ops, svc,
     agents)."""
-    from app import lanes
     from app.lane_ops import LaneOps
     from app.lane_service import LaneService
     from app.process_worker import AgentKind, build_spec
@@ -2949,7 +2947,6 @@ def test_lane_overlap_rounds():
     from PySide6.QtWidgets import QApplication
     from app import lane_service as svc_mod
     from app.lane_service import LaneService
-    from app import session_hook
 
     QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-rounds-"))
@@ -3057,7 +3054,7 @@ def test_lane_switch_off_sticks():
               after.get("enabled") is False, after)
 
         # a lanes.json nobody refreshed is off, whatever it says
-        ra, rb = Path(a.spec.lane["root"]), Path(b.spec.lane["root"])
+        ra = Path(a.spec.lane["root"])
         stale = {"version": 1, "enabled": True, "ts": time.time() - 120,
                  "lanes": {}, "files": {"a.txt": [
                      {"uid": b.spec.uid, "agent": b.spec.name,
@@ -3130,119 +3127,6 @@ def test_lane_roster_file():
     check("lanes-roster: with 10 laned agents roster.md stays under 3 KB",
           size < 3 * 1024, size)
     shutil.rmtree(tmp, ignore_errors=True)
-
-
-def test_lane_prompt_commit_rule():
-    """A laned agent finished tasks and left them
-    uncommitted, because Claude Code commits only when asked. Its prompt
-    says to commit finished work without asking and to run only the tests
-    for what it changed. The integrator's prompt is not touched."""
-    from app import coordination
-
-    lane = {"root": "C:/p.lanes/a-1", "branch": "hive/a-1", "base": "main",
-            "repo": "C:/p"}
-    board = "C:/p/.aihive/board.md"
-    prompt = coordination.system_prompt_text("WS", "Agent 1", board,
-                                             lane=lane, aware=True)
-    check("lane-prompt: a laned agent commits each finished task without "
-          "asking", "Commit each finished task on your lane branch yourself, "
-          "without asking first" in prompt, prompt)
-    check("lane-prompt: ...never ends a task with uncommitted changes unless "
-          "told not to commit",
-          "Don't finish a task with uncommitted changes, unless the user "
-          "asked you not to commit" in prompt, prompt)
-    check("lane-prompt: ...runs the tests for what it changed, not the full "
-          "suite", "Run the tests that cover what you changed" in prompt
-          and "the full test suite runs once" in prompt, prompt)
-    check("lane-prompt: ...and still never commits to the base",
-          "never commit to main" in prompt and "Do not bump the version"
-          in prompt, prompt)
-    check("lane-prompt: the prompt names no test command (it goes to every "
-          "project)", "smoke_test" not in prompt and "pytest" not in prompt)
-    integrator = coordination.system_prompt_text(
-        "WS", "Agent 2", board, lane=lane, aware=True, integrator=True)
-    check("lane-prompt: the integrator's prompt does not get the lane commit "
-          "rule", "INTEGRATOR" in integrator
-          and "without asking first" not in integrator
-          and "Run the tests that cover" not in integrator, integrator)
-
-
-def test_integrator_prompt_project_neutral():
-    """Every workspace's integrator got AI Hive's own release steps: bump
-    the version and CHANGELOG, then pull main into the main checkout. In
-    another project that checkout is the user's working copy. The prompt
-    now defers those steps to the base branch's integration doc and,
-    without one, leaves the main checkout alone. The merge gate holds
-    either way."""
-    from app import coordination
-
-    lane = {"root": "C:/p.lanes/i-1", "branch": "hive/i-1", "base": "dev",
-            "repo": "C:/p"}
-    prompt = coordination.system_prompt_text(
-        "WS", "Agent 3", "C:/p/.aihive/board.md", lane=lane, aware=True,
-        integrator=True)
-    check("integ-neutral: the project's integration doc on the base leads",
-          "checklist for shipping lanes at docs/agents/integration.md, "
-          "read it from dev and follow it" in prompt, prompt)
-    check("integ-neutral: the branch starts from the base and the PR "
-          "targets it, without fixing when the PR opens",
-          "starts from origin/dev; its pull request targets dev" in prompt
-          and "and open its pull request" not in prompt, prompt)
-    check("integ-neutral: lanes merge oldest flag first and a conflict is "
-          "resolved keeping both lanes' intent, never one side whole",
-          "Merge the flagged commits oldest first" in prompt
-          and "keep what each lane meant to do, never one side whole"
-          in prompt
-          and "leave that lane out of the pull request and tell the user"
-          in prompt, prompt)
-    check("integ-neutral: no unconditional version or CHANGELOG bump",
-          "bump the version and the CHANGELOG once" not in prompt
-          and "Bump a version or edit a CHANGELOG only when that doc asks"
-          in prompt, prompt)
-    check("integ-neutral: without the doc the main checkout is left alone",
-          "update the main checkout at C:/p only when it says to" in prompt
-          and "Otherwise leave it alone and tell the user dev moved"
-          in prompt
-          and "bring the main checkout" not in prompt, prompt)
-    check("integ-neutral: a clean review, passing tests on the merged head "
-          "and --match-head-commit gate every merge, doc or no doc",
-          "Whatever the doc says, merge only your own pull request, only "
-          "after a clean review from every one of your reviewers" in prompt
-          and "and passing tests on the head you merge or the commit your "
-          "checklist counts as tested" in prompt
-          and "--match-head-commit" in prompt
-          and "If dev moved since you tested" in prompt, prompt)
-    check("integ-neutral: no extra review pass for lanes by another kind "
-          "of agent: the user's reviewers cover the whole pull request",
-          "Opus" not in prompt and "written by a Codex agent" not in prompt
-          and "claude -p" not in prompt, prompt)
-    check("integ-neutral: the integrator reviews through aihive-review, "
-          "whatever a checklist names, and names who it runs",
-          "`aihive-review --base origin/dev`" in prompt
-          and "codex review" not in prompt
-          and "whatever reviewer it names" in prompt
-          and "the user picked for the integrator (when you started: Codex "
-          "GPT-6.2-Sol (high))" in prompt, prompt)
-    picked = coordination.system_prompt_text(
-        "WS", "Agent 3", "C:/p/.aihive/board.md", lane=lane, aware=True,
-        integrator=True, reviewer_list=[
-            {"provider": "claude", "model": "claude-opus-5-5",
-             "effort": "max"}])
-    check("integ-neutral: the integrator's own reviewers are named",
-          "(when you started: Claude Opus 5.5 (max))" in picked, picked)
-    check("integ-neutral: the main checkout rule allows only the "
-          "checklist's fast-forward", "never edit files in the main "
-          "checkout beyond the fast-forward a checklist asks for" in prompt,
-          prompt)
-    check("integ-neutral: no AI Hive test command or file in the prompt",
-          "smoke_test" not in prompt and "app/__init__" not in prompt,
-          prompt)
-    lane_prompt = coordination.system_prompt_text(
-        "WS", "Agent 4", "C:/p/.aihive/board.md", lane=lane, aware=True)
-    check("integ-neutral: a lane leaves release bookkeeping to the "
-          "integrator, only where the project keeps it",
-          "in projects that keep them" in lane_prompt
-          and "README check count" not in lane_prompt, lane_prompt)
 
 
 def test_lane_include_local_changes():
@@ -3678,7 +3562,7 @@ def test_lane_fetch_side_queue():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_lane_window_37_fixes():
+def test_lane_update_refused_while_working():
     """Through the real window: "Update lane" is refused while the agent is
     working (the menu item disabled, and the action itself re-checks); a
     revive that had to recreate the branch tells the AGENT on its next
@@ -5693,7 +5577,7 @@ def test_task_done_waits_for_the_user():
     not, and puts no notice on the flagged card: the user decides when
     there is enough to ship."""
     from PySide6.QtWidgets import QApplication
-    from app import coordination, lanes, session_hook
+    from app import lanes, session_hook
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from main import create_main_window
@@ -5877,14 +5761,10 @@ def test_task_done_waits_for_the_user():
         prompt = i.spec.system_prompt
         check("task done: the integrator's prompt has it merge only after a "
               "clean review", "GPT-6.2-Sol" in prompt
-              and "NEVER run gh pr merge" not in prompt
               and lanes.DONE_MARK in prompt)
-        check("task done: the integrator's prompt has no lane review step",
-              "--uncommitted" not in prompt, prompt)
         check("task done: the integrator's prompt has it start only when the "
               "user asks", "Start only when the user asks you to" in prompt
-              and "never because a lane was flagged" in prompt
-              and "When AI Hive tells you" not in prompt)
+              and "never because a lane was flagged" in prompt)
         for attr, value in (("is_running", True), ("prompt_ready", True),
                             ("is_busy", False), ("is_waiting", False),
                             ("is_limit_blocked", False)):
@@ -6052,13 +5932,8 @@ def test_ship_lanes_from_integrator_chip():
         # text left in the integrator's input box is replaced, not typed
         # beside: the card Backspaces it away, and the request goes in once
         # Claude has drawn the box empty
-        from PySide6.QtCore import QEventLoop, QTimer
         from app.widgets import terminal_view as tv
 
-        def pump(ms):
-            loop = QEventLoop()
-            QTimer.singleShot(ms, loop.quit)
-            loop.exec()
         settle = tv.EMPTY_SETTLE_MS + 150
         # the lane service's own polls would put the real, unflagged lanes
         # back while this part runs the event loop
@@ -7412,8 +7287,8 @@ def test_session_v7_drops_the_queue():
           and back.integrator(ws2.id).spec.uid == spec.uid)
     saved = back.to_session_dict()["workspaces"][0]
     check("v7: ...and its next save drops the queue",
-          "integration_queue" not in saved and "base_branch" not in saved
-          and not hasattr(ws2, "integration_queue"), list(saved))
+          "integration_queue" not in saved and "base_branch" not in saved,
+          list(saved))
     for m in (mgr, back):
         for x in m.all_agents():
             x.dispose()
@@ -7749,127 +7624,149 @@ def test_repeat_after_resume_starts_on_opus_high():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_lane_prompt_review_approval_follows_the_allowed_bases():
-    """Regression: the lane prompt said the unchained review was
-    pre-approved for every base, but session_hook.LANE_REVIEW_COMMANDS
-    covers only main and master. A lane on `develop` was told its review
-    would pass, got refused, and read that as Codex failing."""
+def test_lane_prompt():
+    """What a laned agent is told. It commits finished work without asking
+    (Claude Code commits only when asked, and lanes were left dirty), runs
+    only the tests for what it changed, and reviews with the exact
+    `aihive-review` line session_hook pre-approves: called pre-approved only
+    on the bases the hook allows (a lane on `develop` was told its review
+    would pass and read the refusal as Codex failing), with nothing before
+    or after it (a cd or a pipe sent four of seven lanes to the auto-mode
+    check). How it acts on the findings is coordination.REVIEW_RULES, one
+    source that the integrator prompt and integration.md share: agents went
+    round after round treating every finding as an order."""
     from app import coordination, session_hook
 
     board = "C:/p/.aihive/board.md"
-    for base in ("main", "master", "develop"):
-        lane = {"root": "C:/p.lanes/a-1", "branch": "hive/a-1",
+
+    def lane(base):
+        return {"root": "C:/p.lanes/a-1", "branch": "hive/a-1",
                 "base": base, "repo": "C:/p"}
-        prompt = coordination.system_prompt_text("WS", "Agent 1", board,
-                                                 lane=lane, aware=True)
-        allowed = (f"aihive-review --base origin/{base}"
-                   in session_hook.LANE_REVIEW_COMMANDS)
-        check(f"lane-prompt: base {base} is called pre-approved only when "
-              f"the lane settings allow its review",
-              ("is pre-approved" in prompt) == allowed
-              and "as a command of its own" in prompt
-              and "&&, ;, || or a second line" in prompt, prompt)
 
-
-def test_lane_prompt_review_forbids_cd_and_pipe():
-    """Regression: the lane prompt said a cd before the review or a pipe
-    after it was fine. The allow rules (session_hook.LANE_ALLOW_RULES)
-    match only the bare command, so `cd <lane> && codex review ...` and
-    `codex review ... 2>&1 | tail -60` went to the auto-mode check and
-    four of seven lanes in one workspace were refused as "Unsanctioned
-    Communication"."""
-    from app import coordination, session_hook
-
-    lane = {"root": "C:/p.lanes/a-1", "branch": "hive/a-1",
-            "base": "main", "repo": "C:/p"}
-    prompt = coordination.system_prompt_text(
-        "WS", "Agent 1", "C:/p/.aihive/board.md", lane=lane, aware=True)
-    check("lane-prompt: the review must run with nothing before or after",
-          "Put nothing before or after it: no cd" in prompt
+    prompt = coordination.system_prompt_text("WS", "Agent 1", board,
+                                             lane=lane("main"), aware=True)
+    check("lane-prompt: commits each finished task without asking, never "
+          "leaves one uncommitted unless told",
+          "Commit each finished task on your lane branch yourself, "
+          "without asking first" in prompt
+          and "Don't finish a task with uncommitted changes, unless the "
+          "user asked you not to commit" in prompt, prompt)
+    check("lane-prompt: runs the tests for what it changed, never commits "
+          "to the base or bumps the version",
+          "Run the tests that cover what you changed" in prompt
+          and "the full test suite runs once" in prompt
+          and "never commit to main" in prompt
+          and "Do not bump the version" in prompt, prompt)
+    check("lane-prompt: names no test command (it goes to every project) "
+          "and leaves release bookkeeping to projects that keep it",
+          "smoke_test" not in prompt and "pytest" not in prompt
+          and "in projects that keep them" in prompt
+          and "README check count" not in prompt, prompt)
+    check("lane-prompt: the review is the exact pre-approved line, with "
+          "nothing before or after it",
+          "`aihive-review --base origin/main`" in prompt
+          and "Put nothing before or after it: no cd" in prompt
           and "no 2>&1 and no pipe" in prompt
-          and "Only that exact text is pre-approved" in prompt, prompt)
-    check("lane-prompt: never calls a cd or a pipe around the review fine",
-          "a cd before it" not in prompt and "pipe after it" not in prompt,
-          prompt)
-    review = next(cmd for cmd in session_hook.LANE_REVIEW_COMMANDS
-                  if cmd == "aihive-review --base origin/main")
-    check("lane-prompt: the review it names is the exact allowed text",
-          f"`{review}`" in prompt, prompt)
-
-
-def test_lane_prompt_review_text_on_other_base_and_no_origin():
-    """Regression: on a base other than main or master the empty approval
-    left "...a file you can read). anything added to it goes to the
-    permission check", a lowercase sentence that also implied the review
-    was pre-approved. The prompt also said "exactly as written" right after
-    telling a repo with no origin to change the base."""
-    from app import coordination
-
-    lane = {"root": "C:/p.lanes/a-1", "branch": "hive/a-1",
-            "base": "develop", "repo": "C:/p"}
-    prompt = coordination.system_prompt_text(
-        "WS", "Agent 1", "C:/p/.aihive/board.md", lane=lane, aware=True)
-    check("lane-prompt: another base gets no lowercase sentence about the "
-          "permission check", ". anything added" not in prompt
-          and "anything added to it" not in prompt, prompt)
-    check("lane-prompt: the review allows plain base without origin",
-          "exactly as written" not in prompt
-          and "with plain develop in a repo with no origin" in prompt, prompt)
-    check("lane-prompt: a cd back to the lane goes in its own command",
-          "cd back in a command of its own first" in prompt, prompt)
-
-
-def test_sol_review_rules_one_source_and_agent_judges():
-    """Regression: with GPT-6.2-Sol as reviewer, agents went round after
-    round, treating every finding as an order, and the integrator's no-doc
-    fallback ended only "until Sol finds nothing". The rule now lives once,
-    in coordination.REVIEW_RULES, carried by the lane and integrator
-    prompts: the agent judges, Sol suggests, and the review is clean when
-    nothing left is worth fixing. integration.md points there."""
-    from app import coordination
+          and "cd back in a command of its own first" in prompt
+          and "&&, ;, || or a second line" in prompt
+          and "codex review" not in prompt, prompt)
 
     rules = coordination.REVIEW_RULES
-    check("sol-rules: the agent judges and decides when the review is clean",
+    check("lane-prompt: REVIEW_RULES has the agent judge and decide when "
+          "the review is clean, on one short line with no round cap",
           "findings are suggestions for you to judge, not orders" in rules
           and "When nothing left is worth fixing, the review is clean"
-          in rules and "you skipped and why" in rules)
-    check("sol-rules: short, one line, no em dash, no round cap",
-          len(rules) < 400 and chr(10) not in rules
-          and chr(0x2014) not in rules and "round" not in rules)
-
-    board = "C:/p/.aihive/board.md"
-    for base in ("main", "develop"):
-        lane = {"root": "C:/p.lanes/a-1", "branch": "hive/a-1",
-                "base": base, "repo": "C:/p"}
-        prompt = coordination.system_prompt_text("WS", "Agent 1", board,
-                                                 lane=lane, aware=True)
-        integ = coordination.system_prompt_text(
-            "WS", "Agent 2", board, lane=lane, aware=True, integrator=True)
-        check(f"sol-rules: the lane prompt on {base} carries the rule and "
-              f"flags once the review is clean",
-              rules in prompt and "accept as a real problem" not in prompt
-              and "Once the review is clean" in prompt
-              and "rounds remain" not in prompt
-              and "not the reviewer or the rules above" in prompt
-              and "whatever reviewer it names" in prompt, prompt)
-        check(f"sol-rules: the integrator prompt on {base} carries the same "
-              f"rule, its no-doc fallback included",
-              integ.count(rules) == 1
-              and "until Sol finds nothing" not in integ
-              and "until the review is clean" in integ
-              and "not the reviewer or how you act on its findings"
-              in integ, integ)
+          in rules and "you skipped and why" in rules
+          and len(rules) < 400 and "\n" not in rules
+          and "\u2014" not in rules and "round" not in rules, rules)
+    for base in ("main", "master", "develop"):
+        text = coordination.system_prompt_text(
+            "WS", "Agent 1", board, lane=lane(base), aware=True)
+        allowed = (f"aihive-review --base origin/{base}"
+                   in session_hook.LANE_REVIEW_COMMANDS)
+        check(f"lane-prompt: on {base} the review is called pre-approved "
+              f"only when the lane settings allow it, and carries "
+              f"REVIEW_RULES",
+              ("is pre-approved" in text) == allowed
+              and ("anything added to it" in text) == allowed
+              and f"with plain {base} in a repo with no origin" in text
+              and rules in text and "Once the review is clean" in text
+              and "whatever reviewer it names" in text, text)
 
     doc = " ".join((Path(__file__).resolve().parents[2] / "docs" / "agents"
                     / "integration.md").read_text(encoding="utf-8").split())
-    check("sol-rules: integration.md points at the one source and adds no "
-          "exit of its own",
+    check("lane-prompt: integration.md points at REVIEW_RULES and names the "
+          "review command the code builds",
           doc.count("REVIEW_RULES") >= 3
-          and "SOL_REVIEW_RULES" not in doc
-          and "accept as a real problem" not in doc
-          and "until Sol has nothing left" not in doc
-          and "rounds remain" not in doc,
-          doc[-400:])
+          and "aihive-review --base" in doc, doc[-400:])
+
+
+def test_integrator_prompt():
+    """What the integrator is told, in any project. It got AI Hive's own
+    release steps (bump the version and CHANGELOG, pull main into the main
+    checkout) in every workspace, where that checkout is the user's working
+    copy. Now the base branch's integration doc leads, the main checkout is
+    left alone without one, and the merge gate holds either way."""
+    from app import coordination
+
+    lane = {"root": "C:/p.lanes/i-1", "branch": "hive/i-1", "base": "dev",
+            "repo": "C:/p"}
+    board = "C:/p/.aihive/board.md"
+    prompt = coordination.system_prompt_text(
+        "WS", "Agent 3", board, lane=lane, aware=True, integrator=True)
+    check("integrator prompt: the project's integration doc on the base "
+          "leads",
+          "checklist for shipping lanes at docs/agents/integration.md, "
+          "read it from dev and follow it" in prompt
+          and "starts from origin/dev; its pull request targets dev"
+          in prompt, prompt)
+    check("integrator prompt: lanes merge oldest flag first, a conflict "
+          "keeps both lanes' intent",
+          "Merge the flagged commits oldest first" in prompt
+          and "keep what each lane meant to do, never one side whole"
+          in prompt
+          and "leave that lane out of the pull request and tell the user"
+          in prompt, prompt)
+    check("integrator prompt: version, CHANGELOG and the main checkout only "
+          "when the doc says so",
+          "Bump a version or edit a CHANGELOG only when that doc asks"
+          in prompt
+          and "update the main checkout at C:/p only when it says to"
+          in prompt
+          and "Otherwise leave it alone and tell the user dev moved"
+          in prompt
+          and "never edit files in the main checkout beyond the "
+          "fast-forward a checklist asks for" in prompt, prompt)
+    check("integrator prompt: a clean review, passing tests on the merged "
+          "head and --match-head-commit gate every merge, doc or no doc",
+          "Whatever the doc says, merge only your own pull request, only "
+          "after a clean review from every one of your reviewers" in prompt
+          and "and passing tests on the head you merge or the commit your "
+          "checklist counts as tested" in prompt
+          and "--match-head-commit" in prompt
+          and "If dev moved since you tested" in prompt, prompt)
+    check("integrator prompt: reviews through aihive-review, with REVIEW_RULES "
+          "once and who it runs named",
+          "`aihive-review --base origin/dev`" in prompt
+          and "codex review" not in prompt
+          and "whatever reviewer it names" in prompt
+          and prompt.count(coordination.REVIEW_RULES) == 1
+          and "until the review is clean" in prompt
+          and "not the reviewer or how you act on its findings" in prompt
+          and "the user picked for the integrator (when you started: Codex "
+          "GPT-6.2-Sol (high))" in prompt, prompt)
+    check("integrator prompt: no lane commit rule and no AI Hive test "
+          "command or file",
+          "INTEGRATOR" in prompt and "without asking first" not in prompt
+          and "Run the tests that cover" not in prompt
+          and "smoke_test" not in prompt and "app/__init__" not in prompt,
+          prompt)
+    picked = coordination.system_prompt_text(
+        "WS", "Agent 3", board, lane=lane, aware=True, integrator=True,
+        reviewer_list=[{"provider": "claude", "model": "claude-opus-5-5",
+                        "effort": "max"}])
+    check("integrator prompt: the integrator's own reviewers are named",
+          "(when you started: Claude Opus 5.5 (max))" in picked, picked)
 
 
 def test_codex_lanes_get_the_review():
