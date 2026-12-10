@@ -120,6 +120,12 @@ def draw(screen, data: str) -> None:
     dirty = screen.dirty
     autowrap = mo.DECAWM in screen.mode
     insert = mo.IRM in screen.mode
+    # a cell is cursor.attrs with its data replaced. Built directly, not
+    # with namedtuple _replace, which was most of this draw's time; nothing
+    # in the loop changes the cursor's attrs
+    kind = type(cursor.attrs)
+    rest = cursor.attrs[1:]
+    make = tuple.__new__
     for char in data:
         code_width, width, may_join = _props(char)
         if code_width < 0:
@@ -142,7 +148,7 @@ def draw(screen, data: str) -> None:
             else:
                 cursor.x -= width
         elif width == 2 and x == columns - 1 and autowrap:
-            buffer[cursor.y][x] = cursor.attrs._replace(data=" ")
+            buffer[cursor.y][x] = make(kind, (" ",) + rest)
             dirty.add(cursor.y)
             screen.carriage_return()
             screen.linefeed()
@@ -150,9 +156,9 @@ def draw(screen, data: str) -> None:
             screen.insert_characters(width)
         line = buffer[cursor.y]
         x = cursor.x
-        line[x] = cursor.attrs._replace(data=char)
+        line[x] = make(kind, (char,) + rest)
         if width == 2 and x + 1 < columns:
-            line[x + 1] = cursor.attrs._replace(data="")
+            line[x + 1] = make(kind, ("",) + rest)
         cursor.x = min(x + width, columns)
     dirty.add(cursor.y)
 

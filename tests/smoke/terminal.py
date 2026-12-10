@@ -5113,6 +5113,72 @@ def test_history_screen_wrapper_removed():
               raised, raised)
 
 
+def test_fast_feed_matches_pyte():
+    """The view's fast feed path (_FastStream's CSI and C0 shortcuts,
+    _draw_ascii, the SGR cache) leaves exactly the screen pyte's own
+    parser, draw and SGR leave, for a stream of the escapes those shortcuts
+    take and of the ones they hand back to pyte, split at every kind of
+    boundary (a sequence across two feeds goes to pyte's parser)."""
+    import pyte
+    from app.widgets import terminal_view as tv
+
+    class Reference(tv._FastHistoryScreen):
+        """The view's screen with pyte's draw for ASCII and SGR uncached."""
+
+        def _draw_ascii(self, data):
+            pyte.HistoryScreen.draw(self, data)
+
+        def select_graphic_rendition(self, *attrs, **kwargs):
+            self._sgr(attrs, kwargs)
+
+    parts = [
+        "plain \x1b[1;31mbold red\x1b[m \x1b[0mreset \x1b[;4munder\x1b[0m\r\n",
+        "\x1b[38;2;153;153;153mtrue\x1b[38;5;200m256\x1b[48;5;17mbg\x1b[m\r\n",
+        "\x1b[2mfaint\x1b[22m not \x1b[2;7mfaint rev\x1b[27m\x1b[0m\r\n",
+        "\x1b[?25l\x1b[5;10Hmoved\x1b[H\x1b[3Bdown\x1b[99999Cfar\x1b[K\r\n",
+        "\x1b[?7l" + "w" * 70 + "\x1b[?7h" + "x" * 70 + "\r\n",
+        "\x1b[4hins\x1b[1;1Hert\x1b[4l\r\n",
+        "\x1b[2\r;5Hctl in csi\x1b[3\x18xcan\x1b[2$pdollar\x1b[2 qsp\r\n",
+        "\x1b]0;a title\x07\x1b]2;st title\x1b\\\x1b[5zunknown\r\n",
+        "\x1b(0lqqk\x1b(B\x0e\x0fso si\x00\x7fnul del\x08\x08bs\tt\r\n",
+        "héllo ⏺ 日本 ⚔️ é\r\n",
+        "\x1b7\x1b[10;3Hsaved\x1b8\x1bMrev\x1bDind\x1bEnel\r\n",
+        "\x1b[?5h\x1b[mscreen reverse\x1b[1m\x1b[?5l\x1b[0mback\r\n",
+        "\x1b[2;8rmargins\x1b[r\x1b[3L\x1b[2M\x1b[4P\x1b[3@\x1b[2X\r\n",
+    ]
+    lines = "".join(f"\x1b[3{i % 8}mline {i} " + "y" * (i * 7 % 50) + "\r\n"
+                    for i in range(40))
+    data = "".join(parts) + lines + "".join(parts) + "\x1b[2J\x1b[3Jend"
+
+    def state(screen):
+        rows = [sorted(screen.buffer[y].items()) for y in range(screen.lines)]
+        hist = [sorted(line.items()) for line in screen.history.top]
+        cur = screen.cursor
+        return (rows, hist, (cur.x, cur.y, cur.hidden, tuple(cur.attrs)),
+                sorted(screen.mode), screen.margins)
+
+    filled = 0
+    for step in (1, 2, 3, 7, 64, len(data)):
+        for upto in (len(data) - len("\x1b[2J\x1b[3Jend"), len(data)):
+            fast = tv._new_history_screen(60, 12)
+            ref = Reference(60, 12, history=tv.HISTORY_LINES, ratio=0.25)
+            fast_stream = tv._FastStream(fast)
+            ref_stream = pyte.Stream(ref)
+            for i in range(0, upto, step):
+                fast_stream.feed(data[i:min(i + step, upto)])
+                ref_stream.feed(data[i:min(i + step, upto)])
+            got, want = state(fast), state(ref)
+            if upto < len(data):
+                filled = max(filled, len(want[1]))
+            check(f"fast feed: same screen as pyte, step {step}, "
+                  f"{'whole stream' if upto == len(data) else 'before ED 3'}",
+                  got == want,
+                  next((n for n, (a, b) in enumerate(zip(got, want))
+                        if a != b), None))
+    check("fast feed: the stream scrolled into history before ED 3",
+          filled > 20, filled)
+
+
 def test_terminal_scrollbar():
     """The terminal scrollbar and its prompt milestones.
 
