@@ -8,6 +8,13 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.78.0
+
+- A lane chip's menu has View changes: what the lane changed, file by
+  file, as a diff, its commits first and then anything not committed yet.
+- A merged lane's chip is now purple, so it no longer looks like a done
+  lane's green.
+
 ## 0.77.0
 
 - New Agent and Reviewers grey out the models a login's plan does not
