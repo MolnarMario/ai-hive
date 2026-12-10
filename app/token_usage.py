@@ -8,7 +8,9 @@ Read from the transcripts the CLIs already write, never from the network:
   hour, cache reads, output), the model and the effort it ran at. Claude
   writes one record per content block of a reply, all with the same message
   id and request id, so a reply counts once: the last record of each id
-  wins (its output count is the final one).
+  wins (its output count is the final one). A forked conversation's file
+  starts with a copy of its parent's replies, so a reply counts once
+  across files too.
 * Codex: a rollout file (<CODEX_HOME>/sessions/YYYY/MM/DD/*.jsonl, and
   archived_sessions) has `turn_context` records naming the model and effort
   and `token_count` events with a running `total_token_usage`. A turn's use
@@ -119,7 +121,7 @@ def price_of(model: str):
 COLUMNS = ("input", "cache_write", "cache_read", "output", "reasoning")
 
 
-@dataclass
+@dataclass(slots=True)
 class Cell:
     """Tokens of one (day, provider, model, effort), and their cost."""
 
@@ -128,7 +130,7 @@ class Cell:
     cache_read: int = 0
     output: int = 0         # includes reasoning
     reasoning: int = 0
-    turns: int = 0
+    turns: int = 0          # model requests: Claude replies, Codex steps
     cost: float = 0.0       # USD at list price; 0 when unpriced
     savings: float = 0.0    # what the cache reads saved against full input
     unpriced: int = 0       # tokens of a model PRICES does not know
@@ -185,8 +187,12 @@ def _day(stamp) -> str:
 FileRows = dict
 
 
-def read_claude_file(path: str) -> FileRows:
-    """Rows of one Claude transcript. Never raises on a bad line."""
+def read_claude_file(path: str) -> dict:
+    """The replies of one Claude transcript: {(message id, request id):
+    ((day, model, effort), Cell)}. Kept per reply, not summed per file, so
+    `read_history` can count a reply once across files: a forked
+    conversation's file starts with a copy of the replies it was forked
+    from. Never raises on a bad line."""
     replies: dict = {}
     try:
         fh = open(path, "r", encoding="utf-8", errors="replace")
@@ -214,8 +220,8 @@ def read_claude_file(path: str) -> FileRows:
                    rec.get("requestId") or "")
             replies[key] = (_day(rec.get("timestamp")), model,
                             str(rec.get("effort") or ""), usage)
-    rows: FileRows = {}
-    for day, model, effort, usage in replies.values():
+    out: dict = {}
+    for key, (day, model, effort, usage) in replies.items():
         if not day:
             continue
         writes = usage.get("cache_creation")
@@ -233,8 +239,8 @@ def read_claude_file(path: str) -> FileRows:
         cell = _cell(model, _int(usage.get("input_tokens")), w5m, w1h,
                      _int(usage.get("cache_read_input_tokens")),
                      _int(usage.get("output_tokens")), thinking)
-        rows.setdefault((day, model, effort), Cell()).add(cell)
-    return rows
+        out[key] = ((day, model, effort), cell)
+    return out
 
 
 _TOTAL_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens",
@@ -394,13 +400,14 @@ class History:
 
 
 def period_days(days: int, now: float | None = None) -> list:
-    """The last `days` local calendar days, oldest first, today last."""
+    """The last `days` local calendar days, oldest first, today last.
+    Counted in dates, not 86400 s steps, which skip or repeat a date
+    across a clock change."""
+    from datetime import date, timedelta
     now = time.time() if now is None else now
-    out = []
-    for back in range(days - 1, -1, -1):
-        out.append(time.strftime("%Y-%m-%d", time.localtime(now - back * 86400)))
-    # a DST change can repeat or skip a day name on the 86400 step
-    return sorted(set(out))
+    today = date.fromtimestamp(now)
+    return [(today - timedelta(days=back)).isoformat()
+            for back in range(days - 1, -1, -1)]
 
 
 def read_history(days: int, providers=PROVIDERS, now: float | None = None,
@@ -424,6 +431,14 @@ def read_history(days: int, providers=PROVIDERS, now: float | None = None,
         sources.append(("openai", codex_dirs if codex_dirs is not None
                         else codex_roots(), read_codex_file))
     seen_dirs: set = set()
+    # Claude reply keys already counted: a fork repeats its parent's
+    seen_replies: set = set()
+
+    def add(prov, row, cell):
+        day, model, effort = row
+        if day >= first:
+            hist.cells.setdefault((day, prov, model, effort),
+                                  Cell()).add(cell)
     for prov, roots, reader in sources:
         for root in roots:
             try:
@@ -435,12 +450,15 @@ def read_history(days: int, providers=PROVIDERS, now: float | None = None,
             seen_dirs.add(real)
             for path in _files(root, since):
                 hist.files += 1
-                for (day, model, effort), cell in _read_cached(
-                        path, reader).items():
-                    if day < first:
-                        continue
-                    hist.cells.setdefault((day, prov, model, effort),
-                                          Cell()).add(cell)
+                found = _read_cached(path, reader)
+                if reader is read_claude_file:
+                    for key, (row, cell) in found.items():
+                        if key not in seen_replies:
+                            seen_replies.add(key)
+                            add(prov, row, cell)
+                else:
+                    for row, cell in found.items():
+                        add(prov, row, cell)
     hist.read_s = time.monotonic() - started
     return hist
 
@@ -453,8 +471,10 @@ def format_tokens(n: float) -> str:
     for size, unit in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
         if abs(n) >= size:
             value = n / size
-            text = f"{value:.2f}" if value < 10 else (
-                f"{value:.1f}" if value < 100 else f"{value:.0f}")
+            if value >= 100:
+                return f"{value:.0f}{unit}"
+            text = f"{value:.2f}" if value < 10 else f"{value:.1f}"
+            # only the fraction's zeros go: 100K stays 100K
             return text.rstrip("0").rstrip(".") + unit
     return f"{n:.0f}"
 

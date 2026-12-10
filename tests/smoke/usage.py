@@ -2902,6 +2902,12 @@ def test_token_history_reads_claude_and_codex():
         {"type": "user", "timestamp": stamp, "message": {"content": "hi"}},
         "not json at all",
     ])
+    # a fork of that conversation starts with a copy of reply m1
+    _write_jsonl(tmp / "claude" / "proj" / "fork.jsonl", [
+        {"type": "assistant", "timestamp": stamp, "requestId": "r1",
+         "effort": "high", "message": {"id": "m1", "model": "claude-opus-5-5",
+                                       "usage": usage}},
+    ])
     codex_dir = tmp / "codex" / "sessions"
 
     def count(total, last):
@@ -2921,7 +2927,8 @@ def test_token_history_reads_claude_and_codex():
     hist = tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
                            codex_dirs=(str(codex_dir),))
     opus = hist.by("model", "claude").get(("claude", "claude-opus-5-5"))
-    check("tokens: a Claude reply counts once, with its final output",
+    check("tokens: a Claude reply counts once, in its fork too, with its "
+          "final output",
           opus is not None and opus.turns == 1 and opus.output == 50
           and opus.cache_read == 100_000 and opus.cache_write == 1000
           and opus.reasoning == 20)
@@ -2947,6 +2954,12 @@ def test_token_history_reads_claude_and_codex():
     check("tokens: effort is kept per provider",
           ("openai", "medium") in hist.by("effort")
           and ("claude", "high") in hist.by("effort"))
+    from datetime import date, timedelta
+    span = tu.period_days(10, now)
+    check("tokens: the period counts dates, one per day",
+          len(span) == 10 and len(set(span)) == 10
+          and all(date.fromisoformat(b) - date.fromisoformat(a)
+                  == timedelta(days=1) for a, b in zip(span, span[1:])))
     check("tokens: the period is its days, today last",
           len(hist.days) in (30, 31)
           and hist.days[-1] == time.strftime("%Y-%m-%d"))
@@ -2963,6 +2976,8 @@ def test_token_history_reads_claude_and_codex():
           tu.format_tokens(48_000_000_000) == "48B"
           and tu.format_tokens(1_270_000_000) == "1.27B"
           and tu.format_tokens(162_000) == "162K"
+          and tu.format_tokens(100_000) == "100K"
+          and tu.format_tokens(900_000) == "900K"
           and tu.format_cost(41615.03) == "$41,615.03"
           and tu.format_cost(0.001) == "<$0.01")
 
@@ -3021,6 +3036,23 @@ def test_token_usage_window():
           asked == [30, 7] and len(dlg.history().days) in (7, 8))
     dlg.set_days(30)
     check("usage window: a period read before is kept", asked == [30, 7])
+    slow = []
+    dlg._reader = lambda days, now=None: slow.append(days) or time.sleep(0.3) \
+        or reader(days, now)
+    dlg.set_days(90)
+    check("usage window: a new period clears the old figures while it reads",
+          dlg.cost.text() == "..." and dlg.table.rowCount() == 0
+          and "Reading" in dlg.quality.text())
+    while dlg._job is not None and time.monotonic() < deadline + 10:
+        app.processEvents()
+        time.sleep(0.01)
+    check("usage window: then shows the new period", dlg.cost.text() == "$2.50*")
+    chart = DailyChart()
+    chart.mode = "cost"
+    ticks = DailyChart.ticks(0.004)
+    check("usage window: sub-cent grid labels stay distinct",
+          len({chart._fmt_tick(v, ticks[1] - ticks[0]) for v in ticks})
+          == len(ticks))
     dlg.resize(980, 860)
     dlg.show()
     app.processEvents()

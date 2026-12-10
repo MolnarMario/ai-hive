@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import html
 import re
+import time
 
 from PySide6.QtCore import QEvent, QTimer, Qt
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox,
@@ -77,7 +78,8 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox,
 from .. import accounts, providers, token_usage
 from ..ui_theme import Palette
 from .self_update_dialog import Job
-from .usage_meter import FULL_PCT, WARN_PCT, UsageMeter, provider_ink
+from .usage_meter import (FULL_PCT, WARN_PCT, UsageMeter, countdown,
+                          provider_ink)
 from ..perf_sections import perf_section
 
 # (key, text, tooltip) of the account fallback switches
@@ -107,6 +109,10 @@ _PCT = re.compile(r"(\d+(?:\.\d+)?)%")
 # how often an open dialog looks for a login that a sign-in console finished
 LOGIN_POLL_MS = 2000
 CHECKING = "checking..."
+# a pill's reading younger than this is reused instead of read again
+KNOWN_FRESH_S = 300
+# how often an open dialog moves the meters' countdowns and pace marks
+CLOCK_MS = 30_000
 USAGE_LEFT_TIP = ("The same switch as Options > Show usage left: every "
                   "meter here and every usage pill counts down what "
                   "remains instead of counting up what you used.")
@@ -223,15 +229,19 @@ class AccountCard(QFrame):
     in as, and a meter per usage window (or why there is no number). A
     click selects it."""
 
-    def __init__(self, key: str, on_click=None, parent=None):
+    def __init__(self, key: str, on_click=None, parent=None, on_step=None):
         super().__init__(parent)
         self.setObjectName("AccountCard")
         self.setProperty("selected", False)
         self.key = key
         self.account = None
         self._on_click = on_click
+        # Up/Down: the card above or below takes the focus and the pick
+        self._on_step = on_step
         if on_click is not None:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
+            # the cards replace a table: Tab reaches them, focus selects
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 8, 12, 10)
         lay.setSpacing(4)
@@ -274,6 +284,28 @@ class AccountCard(QFrame):
                 and event.button() == Qt.MouseButton.LeftButton):
             self._on_click()
         super().mousePressEvent(event)
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        if self._on_click is not None:
+            self._on_click()
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if self._on_click is not None and key in (
+                Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._on_click()
+            return
+        if self._on_step is not None and key in (Qt.Key.Key_Up,
+                                                 Qt.Key.Key_Down):
+            self._on_step(-1 if key == Qt.Key.Key_Up else 1)
+            return
+        super().keyPressEvent(event)
+
+    def tick(self) -> None:
+        """Time passed: move the countdowns and pace marks."""
+        for meter in self.meters:
+            meter.tick()
 
     def set_selected(self, on: bool) -> None:
         if bool(self.property("selected")) != bool(on):
@@ -465,6 +497,13 @@ class AccountsDialog(QDialog):
         self._poll = QTimer(self)
         self._poll.setInterval(LOGIN_POLL_MS)
         self._poll.timeout.connect(self._poll_logins)
+        self._clock = QTimer(self)
+        self._clock.setInterval(CLOCK_MS)
+        self._clock.timeout.connect(self._tick)
+        self._clock.start()
+        # (provider, account id) -> when the pill reading shown in place of
+        # a failed read was taken
+        self.stale_at: dict = {}
 
         self._fill_tables()
         self.refresh()
@@ -604,6 +643,12 @@ class AccountsDialog(QDialog):
         note = "" if limits else usage
         if note and note != CHECKING and not limits:
             note = f"Usage: {note}"
+        stale = self.stale_at.get((key, acc.id))
+        if limits and stale:
+            ago = countdown(time.time() - stale)
+            note = (f"Last read {ago} ago" if ago != "now" else
+                    "Last read just now") + (
+                "; reading it again failed. Refresh to try again.")
         return who, tip, not st.signed_in, plan, note, limits
 
     def _fill_tables(self) -> None:
@@ -627,7 +672,9 @@ class AccountsDialog(QDialog):
             while len(sec.cards) < len(sec.rows):
                 i = len(sec.cards)
                 card = AccountCard(key, lambda k=key, i=i: self._click(k, i),
-                                   sec.panel)
+                                   sec.panel,
+                                   on_step=lambda d, k=key, i=i:
+                                   self._step(k, i, d))
                 sec.cards.append(card)
                 sec.list.addWidget(card)
             active = self.registry.active(key)
@@ -684,6 +731,20 @@ class AccountsDialog(QDialog):
         sec = self.sections[key]
         if index < len(sec.rows):
             self._set_selected(key, sec.rows[index].id)
+
+    def _step(self, key: str, index: int, delta: int) -> None:
+        """Up/Down on a card: the next card takes the focus, and with it
+        the selection."""
+        sec = self.sections[key]
+        to = index + delta
+        if 0 <= to < len(sec.cards) and to < len(sec.rows):
+            self._set_selected(key, sec.rows[to].id)
+            sec.cards[to].setFocus(Qt.FocusReason.TabFocusReason)
+
+    def _tick(self) -> None:
+        for sec in self.sections.values():
+            for card in sec.cards:
+                card.tick()
 
     def _set_selected(self, key: str, account_id) -> None:
         sec = self.sections[key]
@@ -940,6 +1001,18 @@ class AccountsDialog(QDialog):
             return None
         return reading if limits_of(reading) else None
 
+    @staticmethod
+    def is_fresh(reading, now: float | None = None) -> bool:
+        """A pill's reading recent enough to show without reading again: a
+        poller keeps its last good number through failures and while its
+        pills are closed, and a window that reset since says nothing."""
+        now = time.time() if now is None else now
+        at = getattr(reading, "fetched_at", 0.0) or 0.0
+        if now - at > KNOWN_FRESH_S:
+            return False
+        return not any((r := getattr(lim, "resets_at", None)) and r <= now
+                       for lim in limits_of(reading))
+
     def refresh(self, force: bool = False) -> None:
         """Read every login (fast, files) and then every usage (network),
         both off the GUI thread. `force` (the Refresh button) reads the
@@ -989,13 +1062,14 @@ class AccountsDialog(QDialog):
                   and st.signed_in]
         known = {(key, acc.id): r for key, acc in signed
                  if (r := self._known(key, acc.id)) is not None}
-        # the pills' readings show at once; only the rest go out
-        if known:
-            self._on_usages({k: (accounts.usage_text(r),
-                                 str(getattr(r, "plan", "") or ""), r)
-                             for k, r in known.items()}, None)
+        fresh = {k for k, r in known.items() if self.is_fresh(r)}
+        # the pills' fresh readings show at once; only the rest go out
+        if fresh:
+            self._on_usages({k: (accounts.usage_text(known[k]),
+                                 str(getattr(known[k], "plan", "") or ""),
+                                 known[k]) for k in fresh}, None)
         targets = [(key, acc) for key, acc in signed
-                   if force or (key, acc.id) not in known]
+                   if force or (key, acc.id) not in fresh]
         read_usage = self._read_usage
 
         def usages():
@@ -1003,11 +1077,13 @@ class AccountsDialog(QDialog):
             for key, acc in targets:
                 reading = read_usage(acc)
                 fallback = known.get((key, acc.id))
+                stale = 0.0
                 if not limits_of(reading) and fallback is not None:
                     reading = fallback   # the pill's number beats an error
+                    stale = getattr(fallback, "fetched_at", 0.0) or 0.0
                 out[(key, acc.id)] = (accounts.usage_text(reading),
                                       str(getattr(reading, "plan", "") or ""),
-                                      reading)
+                                      reading, stale)
             return out
         if not targets:
             self._usage_job = None
@@ -1025,6 +1101,10 @@ class AccountsDialog(QDialog):
             for k, value in result.items():
                 text, plan = value[0], value[1]
                 reading = value[2] if len(value) > 2 else None
+                if len(value) > 3 and value[3]:
+                    self.stale_at[k] = value[3]
+                else:
+                    self.stale_at.pop(k, None)
                 self.usages[k] = text
                 self.readings[k] = reading
                 if plan:
@@ -1052,6 +1132,7 @@ class AccountsDialog(QDialog):
 
     def done(self, r: int) -> None:
         self._poll.stop()
+        self._clock.stop()
         super().done(r)
 
 

@@ -901,6 +901,13 @@ def test_accounts_dialog():
               and dlg.card("claude", acc.id).property("selected")
               and not dlg.card("claude", "").property("selected")
               and "Work" in dlg.sections["claude"].target.full_text())
+        QTest.keyClick(dlg.card("claude", acc.id), Qt.Key.Key_Up)
+        check("dashboard: Up on a card selects the one above",
+              dlg._selected("claude").id == ""
+              and dlg.card("claude", "").property("selected"))
+        QTest.keyClick(dlg.card("claude", ""), Qt.Key.Key_Down)
+        check("dashboard: Down selects the one below",
+              dlg._selected("claude").id == acc.id)
         dlg.select("claude", acc.id)
         # long enough to need shortening in any font
         long_name = " ".join(["Production coding account (Shared)"] * 4)
@@ -2510,7 +2517,8 @@ def test_accounts_dialog_starts_from_the_pill_reading():
         reg = accounts.Registry.load()
         work = reg.add("claude", "Work")
         pill = Usage(limits=(Limit("five_hour", "x", "5h", 12.0, None),
-                             Limit("seven_day", "x", "7d", 40.0, None)))
+                             Limit("seven_day", "x", "7d", 40.0, None)),
+                     fetched_at=time.time())
         fetched = []
         flips = []
 
@@ -2550,7 +2558,16 @@ def test_accounts_dialog_starts_from_the_pill_reading():
         check("accounts usage: Refresh reads the pill's login too",
               ("claude", "") in fetched)
         check("accounts usage: a failed read keeps the pill's number",
-              [m.used for m in main.meters] == [12.0, 40.0])
+              [m.used for m in main.meters] == [12.0, 40.0]
+              and "Last read" in main.usage_note.text())
+        now = time.time()
+        check("accounts usage: an old pill reading is read again",
+              AccountsDialog.is_fresh(pill, now)
+              and not AccountsDialog.is_fresh(
+                  Usage(limits=pill.limits, fetched_at=now - 3600), now)
+              and not AccountsDialog.is_fresh(Usage(limits=(Limit(
+                  "five_hour", "x", "5h", 99.0, now - 5),),
+                  fetched_at=now), now))
         dlg.usage_left_box.setChecked(True)
         check("accounts usage: the dialog's switch flips the app's",
               flips == [True] and all(m.show_left for m in main.meters)

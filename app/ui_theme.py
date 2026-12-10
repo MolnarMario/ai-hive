@@ -1356,6 +1356,7 @@ QFrame#AccountCard {{
     border-radius: 6px;
 }}
 QFrame#AccountCard:hover {{ border-color: {p.BORDER}; }}
+QFrame#AccountCard:focus {{ border-color: {p.ACCENT_GOLD}; }}
 QFrame#AccountCard[selected="true"] {{
     background: {p.BG_ACTIVE}; border: 1px solid {p.ACCENT_GOLD_DIM};
 }}

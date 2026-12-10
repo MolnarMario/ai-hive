@@ -142,11 +142,17 @@ class DailyChart(QWidget):
         return format_cost(value) if self.mode == "cost" \
             else format_tokens(value)
 
-    def _fmt_tick(self, value: float) -> str:
-        if self.mode == "cost":
-            return f"${value:,.0f}" if value >= 10 or value == 0 else \
-                f"${value:,.2f}".rstrip("0").rstrip(".")
-        return format_tokens(value)
+    def _fmt_tick(self, value: float, step: float) -> str:
+        """A grid label with as many decimals as the step needs, so a
+        period of fractions of a cent still has distinct labels."""
+        if self.mode != "cost":
+            return format_tokens(value)
+        import math
+        places = 0 if step >= 1 else max(2, min(
+            6, math.ceil(-math.log10(step) - 1e-9)
+            + (0 if round(step / 10 ** math.floor(math.log10(step)), 6)
+               in (1, 2, 5) else 1)))
+        return f"${value:,.{places}f}"
 
     def top_value(self) -> float:
         totals = [sum(self.values.get(d, {}).values()) for d in self.days]
@@ -197,7 +203,7 @@ class DailyChart(QWidget):
             p.drawText(QRectF(0, y - 8, self.PAD_L - 8, 16),
                        Qt.AlignmentFlag.AlignRight
                        | Qt.AlignmentFlag.AlignVCenter,
-                       self._fmt_tick(value))
+                       self._fmt_tick(value, ticks[1] - ticks[0]))
         if not self.days:
             p.end()
             return
@@ -557,6 +563,7 @@ class UsageHistoryDialog(QDialog):
             self._render()
         else:
             self.load()
+            self._render()      # the old period's figures go at once
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
@@ -623,7 +630,8 @@ class UsageHistoryDialog(QDialog):
             self.span.setText(f"{first:%b %d} to {last:%b %d}")
         total = hist.total(prov) if hist is not None else \
             token_usage.Cell()
-        self.cost.setText(format_cost(total.cost) + "*")
+        loading = hist is None and self._job is not None
+        self.cost.setText("..." if loading else format_cost(total.cost) + "*")
         all_cost = sum(hist.total(p).cost for p in shown) \
             if hist is not None else 0.0
         for key, (box, value, bar, sub) in self.shares.items():
@@ -712,7 +720,10 @@ class UsageHistoryDialog(QDialog):
         name_col = {"model": "Model", "effort": "Effort", "day": "Day"}[
             self.breakdown]
         self.table.setHorizontalHeaderLabels(
-            [name_col, "Cost", "Share", "Tokens", "Turns"])
+            [name_col, "Cost", "Share", "Tokens", "Requests"])
+        self.table.horizontalHeaderItem(4).setToolTip(
+            "Model requests: each reply Claude wrote, each step Codex "
+            "reported. A turn with tool calls makes several.")
         self.table.horizontalHeaderItem(0).setTextAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         rows = self._rows(hist, prov)
@@ -765,6 +776,8 @@ class UsageHistoryDialog(QDialog):
         else:
             self.quality.setText("" if hist is None else
                                  "No tokens in this period.")
+        if hist is None and self._job is not None:
+            self.quality.setText("Reading transcripts...")
 
     def changeEvent(self, event) -> None:
         """A theme switch: the chart and the legend take their colours from

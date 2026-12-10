@@ -171,6 +171,11 @@ class UsageMeter(QWidget):
         self.setToolTip(self.tip())
         self.update()
 
+    def tick(self) -> None:
+        """Time passed: the countdown, the pace mark and the tooltip move."""
+        self.setToolTip(self.tip())
+        self.update()
+
     def shown_pct(self) -> float:
         """The number on the meter: used, or left with the switch on."""
         return 100.0 - self.used if self.show_left else self.used
