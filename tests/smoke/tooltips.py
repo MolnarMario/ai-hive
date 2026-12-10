@@ -56,8 +56,14 @@ def _shown_tip() -> str:
 
 
 def test_tooltip_wrap_caps_the_width():
+    """Every tooltip is held to one pixel width: a long tip wraps into a
+    table of that width, keeps its indents, and is measured in the window's
+    font (a tip judged in a 40 pt terminal font wrapped a one-liner). The
+    Options switch's OFF hides a showing tip and silences every later one,
+    including tips a widget draws itself."""
     from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication, QLabel
+    from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
     from app import tooltips
 
@@ -73,6 +79,20 @@ def test_tooltip_wrap_caps_the_width():
           f'width="{limit}"' in wrapped and "<br>" in wrapped, wrapped[:80])
     check("tooltip: wrapping escapes plain text",
           "x &lt; y &amp;" in tooltips.wrap("x < y & " + "word " * 80))
+    indented = tooltips.wrap("Overlaps:\n    app/lanes.py with Agent 2\n"
+                             + "word " * 80)
+    check("tooltip: a wrapped plain tip keeps a line's indent",
+          "<br>&nbsp;&nbsp;&nbsp;&nbsp;app/lanes.py" in indented,
+          indented[:160])
+    win = QWidget()
+    win.setFont(QFont("Segoe UI", 8))
+    child = QLabel("x", win)
+    child.setFont(QFont("Consolas", 40))
+    narrow = "word " * 5       # narrow in the window's font, wide at 40pt
+    check("tooltip: the width is measured in the window's font",
+          tooltips.wrap(narrow, child) == narrow,
+          tooltips.wrap(narrow, child)[:60])
+    win.deleteLater()
 
     tooltips.install(app)
     tooltips.set_enabled(True)
@@ -111,42 +131,10 @@ def test_tooltip_wrap_caps_the_width():
         host.deleteLater()
 
 
-def test_tooltip_menu_and_wrap_details():
-    """Review fixes: a menu item with no tooltip of its own shows none, a
-    wrapped plain tip keeps its indents, and the width is judged in the
-    window's font, not the hovered widget's."""
-    from PySide6.QtGui import QAction, QFont
-    from PySide6.QtWidgets import QApplication, QLabel, QWidget
-
-    from app import tooltips
-
-    QApplication.instance() or QApplication([])
-    plain = QAction("&Open lane folder...")
-    check("tooltip: a menu item without a tip of its own shows none",
-          tooltips._menu_tip(plain) == "", plain.toolTip())
-    tipped = QAction("Update lane")
-    tipped.setToolTip("Merge the base into this lane")
-    check("tooltip: a menu item's own tip still shows",
-          tooltips._menu_tip(tipped) == "Merge the base into this lane")
-
-    wrapped = tooltips.wrap("Overlaps:\n    app/lanes.py with Agent 2\n"
-                            + "word " * 80)
-    check("tooltip: a wrapped plain tip keeps a line's indent",
-          "<br>&nbsp;&nbsp;&nbsp;&nbsp;app/lanes.py" in wrapped, wrapped[:160])
-
-    win = QWidget()
-    win.setFont(QFont("Segoe UI", 8))
-    child = QLabel("x", win)
-    child.setFont(QFont("Consolas", 40))
-    text = "word " * 5       # narrow in the window's font, wide at 40pt
-    check("tooltip: the width is measured in the window's font",
-          tooltips.wrap(text, child) == text, tooltips.wrap(text, child)[:60])
-    win.deleteLater()
-
-
 def test_tooltips_option_toggle():
     """The "Tooltips" switch in the Options panel defaults ON, flips the
-    app-wide flag, and persists under ui."""
+    app-wide flag, marks the session for saving, and comes back from the
+    session file, OFF included."""
     from PySide6.QtWidgets import QApplication
 
     from app import tooltips
@@ -160,56 +148,58 @@ def test_tooltips_option_toggle():
     try:
         bar = TopBar()
         check("tooltips toggle: defaults to ON",
-              bar._tooltips and bar.tooltips_btn.isChecked())
+              bar.tooltips_btn.isChecked())
         emitted = []
         bar.tooltipsToggled.connect(emitted.append)
         bar.tooltips_btn.click()
         check("tooltips toggle: a click turns it off and emits False",
-              emitted == [False] and not bar._tooltips, emitted)
+              emitted == [False] and not bar.tooltips_btn.isChecked(),
+              emitted)
         bar.set_tooltips(True)
         check("tooltips toggle: set_tooltips does not re-emit",
-              bar._tooltips and emitted == [False])
+              bar.tooltips_btn.isChecked() and emitted == [False])
         check("tooltips toggle: the switch has a row in the Options panel",
               bar.options_panel.isAncestorOf(bar.tooltips_btn))
         bar.deleteLater()
 
-        win = create_main_window(SessionStore(path=tmp / "session.json"))
+        store = SessionStore(path=tmp / "session.json")
+        win = create_main_window(store)
+        switch = win.top_bar.tooltips_btn
         check("tooltips toggle: a fresh window has tooltips on",
-              win._tooltips and tooltips.enabled())
+              switch.isChecked() and tooltips.enabled())
         win._save_timer.stop()
-        win._on_tooltips_toggled(False)
+        switch.click()
         check("tooltips toggle: OFF flips the app-wide flag",
-              not tooltips.enabled())
+              not switch.isChecked() and not tooltips.enabled())
         check("tooltips toggle: flipping it marks the session for saving",
               win._save_timer.isActive())
         check("tooltips toggle: the preference is persisted under ui",
               win._session_payload()["ui"]["tooltips"] is False)
-        win._on_tooltips_toggled(True)
-
-        win._restore_ui_state({"ui": {"tooltips": False}})
-        check("tooltips toggle: restored onto the window, bar and flag",
-              not win._tooltips and not win.top_bar._tooltips
-              and not tooltips.enabled())
-        win._restore_ui_state({"ui": {}})
-        check("tooltips toggle: a session that predates it defaults ON",
-              win._tooltips and tooltips.enabled())
-
-        win._tooltips = False
-        win.top_bar.set_tooltips(False)
         win._save_session()
         win.close()
         app.processEvents()
+        tooltips.set_enabled(True)    # only the reopen may turn it off
+
         again = create_main_window(SessionStore(path=tmp / "session.json"))
-        check("tooltips toggle: OFF survives a close and reopen",
-              not again._tooltips and not again.top_bar._tooltips
-              and not tooltips.enabled())
         again._save_timer.stop()
+        check("tooltips toggle: OFF survives a close and reopen, onto the "
+              "switch and the flag",
+              not again.top_bar.tooltips_btn.isChecked()
+              and not tooltips.enabled())
         again.close()
+        app.processEvents()
+
+        older = SessionStore(path=tmp / "older.json")
+        older.save({"ui": {}})
+        old_win = create_main_window(older)
+        old_win._save_timer.stop()
+        check("tooltips toggle: a session that predates it defaults ON",
+              old_win.top_bar.tooltips_btn.isChecked() and tooltips.enabled())
+        old_win.close()
         app.processEvents()
     finally:
         tooltips.set_enabled(True)   # the flag is global
         shutil.rmtree(tmp, ignore_errors=True)
-
 
 
 def test_tooltip_filter_after_the_build():
@@ -218,7 +208,8 @@ def test_tooltip_filter_after_the_build():
     Python cost 1 to 4 s of the build. The main window installs it once it
     shows. It stays app-wide, so every kind of tip still comes out wrapped:
     a widget given its tip after it was built, a menu action and an
-    item-view row. The off switch still silences all three."""
+    item-view row, while a menu action with no tip of its own shows none.
+    The off switch still silences all three."""
     from PySide6.QtWidgets import (QApplication, QLabel, QListWidget,
                                    QListWidgetItem, QMenu, QToolTip,
                                    QVBoxLayout, QWidget)
@@ -271,6 +262,9 @@ def test_tooltip_filter_after_the_build():
     menu.setToolTipsVisible(True)
     action = menu.addAction("Update lane")
     action.setToolTip(LONG_TIP)
+    # Qt gives an action with no tip its text as toolTip(); a menu shows
+    # nothing for that, so neither may AI Hive
+    untipped = menu.addAction("&Open lane folder...")
     menu.popup(host.mapToGlobal(host.rect().center()))
     app.processEvents()
     hovers = (
@@ -291,6 +285,10 @@ def test_tooltip_filter_after_the_build():
             hover()
             check(f"tooltip filter: {label} shows the wrapped tip",
                   _shown_tip() == wrapped, _shown_tip()[:80])
+        fresh()
+        _hover(menu, menu.actionGeometry(untipped).center())
+        check("tooltip filter: a menu action without a tip of its own "
+              "shows none", _gone(), _shown_tip()[:80])
         tooltips.set_enabled(False)
         for label, hover in hovers:
             fresh()
