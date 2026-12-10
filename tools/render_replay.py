@@ -165,7 +165,6 @@ def compare_conhost(src: dict) -> int:
     import tempfile
     import threading
 
-    import pyte
     from winpty import PtyProcess
 
     if len(src["sizes"]) > 1:
@@ -195,13 +194,15 @@ def compare_conhost(src: dict) -> int:
     with open(out_path, encoding="utf-8") as fh:
         frames = json.load(fh)
     sys.path.insert(0, ROOT)
-    from app.widgets.terminal_view import _PRIVATE_CSI_RE, _new_history_screen
+    from app.widgets.terminal_view import (
+        _PRIVATE_CSI_RE, _FastStream, _new_history_screen)
 
     # the card's own screen, grapheme clusters and all (app/grapheme_cells.py),
-    # fed what TerminalView.feed hands it: pyte draws the "u" of a keyboard
+    # through the card's own parser (_FastStream's CSI and C0 shortcuts), fed
+    # what TerminalView.feed hands it: pyte draws the "u" of a keyboard
     # protocol reply such as ESC[<u, so the view strips those first
     screen = _new_history_screen(cols, rows)
-    feed = pyte.Stream(screen).feed
+    feed = _FastStream(screen).feed
 
     def cell_text(data: str) -> str:
         # conhost hands back a cluster that isn't one UTF-16 unit as U+FFFD,

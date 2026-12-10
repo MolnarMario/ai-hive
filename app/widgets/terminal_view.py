@@ -226,6 +226,8 @@ import re
 import time
 
 import pyte
+from pyte import control as _ctrl
+from pyte import modes as _mo
 from PySide6.QtCore import QEvent, QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication,
                            QPainter, QPainterPath, QPen, QStaticText,
@@ -248,6 +250,10 @@ from ..word_starts import word_spans
 Char = pyte.screens.Char
 _CHAR_FIELDS = len(Char._fields)
 _FaintChar = collections.namedtuple("_FaintChar", Char._fields + ("faint",))
+# (cursor attrs, SGR parameters, DECSCNM) -> the cursor attrs SGR leaves
+# (_FastHistoryScreen.select_graphic_rendition). Emptied when full.
+_SGR_CACHE: dict = {}
+_SGR_CACHE_MAX = 4096
 
 _NAMED = {
     "black": ANSI_16[0], "red": ANSI_16[1], "green": ANSI_16[2],
@@ -477,7 +483,10 @@ def _find_row_text(line, cols: int):
 
 def _row_text(row, cols: int, blank) -> str:
     """A row's text with trailing blanks dropped, for the repaint rules."""
-    return "".join(row.get(x, blank).data for x in range(cols)).rstrip()
+    if not row:
+        return ""
+    get = row.get
+    return "".join([get(x, blank).data for x in range(cols)]).rstrip()
 
 
 def _row_cells(row, cols: int, blank) -> tuple:
@@ -572,7 +581,25 @@ class _FastHistoryScreen(pyte.HistoryScreen):
         _FaintChar cells, so faint rides in the cell itself: pyte's draws
         and erases copy it from the cursor, scrolls and line inserts move
         it with the text, and DECSC/DECRC save and restore it with the
-        cursor. Cells drawn without faint stay plain pyte Chars."""
+        cursor. Cells drawn without faint stay plain pyte Chars.
+
+        The new attrs depend only on the cursor's attrs, the parameters and
+        DECSCNM (pyte's default_char reads it), so they are remembered in
+        _SGR_CACHE: Claude sets the same few colors thousands of times."""
+        if kwargs:
+            self._sgr(attrs, kwargs)
+            return
+        cursor = self.cursor
+        key = (cursor.attrs, attrs, _mo.DECSCNM in self.mode)
+        hit = _SGR_CACHE.get(key)
+        if hit is None:
+            self._sgr(attrs, kwargs)
+            if len(_SGR_CACHE) >= _SGR_CACHE_MAX:
+                _SGR_CACHE.clear()
+            hit = _SGR_CACHE[key] = cursor.attrs
+        cursor.attrs = hit
+
+    def _sgr(self, attrs, kwargs) -> None:
         faint = getattr(self.cursor.attrs, "faint", False)
         super().select_graphic_rendition(*attrs, **kwargs)
         if not attrs:
@@ -600,12 +627,48 @@ class _FastHistoryScreen(pyte.HistoryScreen):
         # pyte measures code points one at a time and drops the rest of a
         # run at a VS16 or ZWJ, so `⚔️` shifted every row after it (see
         # app/grapheme_cells.py). A printable ASCII run never forms a
-        # cluster, and pyte's own draw is the fast path for it.
-        if ((data.isascii() and data.isprintable())
-                or not grapheme_cells.AVAILABLE):
+        # cluster, so it takes _draw_ascii.
+        if data.isascii() and data.isprintable():
+            self._draw_ascii(data)
+        elif not grapheme_cells.AVAILABLE:
             super().draw(data)
         else:
             grapheme_cells.draw(self, data)
+
+    def _draw_ascii(self, data: str) -> None:
+        """pyte's draw for printable ASCII, which is one cell per character:
+        no width lookup per character and no namedtuple _replace per cell
+        (half of pyte's draw time). Every step is pyte's, in pyte's order,
+        so the screen comes out the same (test_fast_feed_matches_pyte). A
+        DEC line-drawing charset turns letters into box glyphs, which goes
+        back to pyte's draw."""
+        text = data.translate(
+            self.g1_charset if self.charset else self.g0_charset)
+        if not (text.isascii() and text.isprintable()):
+            super().draw(data)
+            return
+        cursor = self.cursor
+        cols = self.columns
+        buffer = self.buffer
+        wrap = _mo.DECAWM in self.mode
+        insert = _mo.IRM in self.mode
+        attrs = cursor.attrs
+        kind = type(attrs)
+        rest = tuple(attrs)[1:]
+        make = tuple.__new__
+        for char in text:
+            if cursor.x == cols:
+                if wrap:
+                    self.dirty.add(cursor.y)
+                    self.carriage_return()
+                    self.linefeed()
+                else:
+                    cursor.x -= 1
+            if insert:
+                self.insert_characters(1)
+            buffer[cursor.y][cursor.x] = make(kind, (char,) + rest)
+            cursor.x = min(cursor.x + 1, cols)
+        self.dirty.add(cursor.y)
 
     @property
     def display(self) -> list:
@@ -666,6 +729,79 @@ def _new_history_screen(cols: int, rows: int):
     except Exception:
         pass
     return screen
+
+
+# A CSI sequence with nothing in it but an optional leading "?", digits and
+# semicolons, and a final byte: almost every escape Claude and ConPTY write.
+_FAST_CSI_RE = re.compile(r"\x1b\[(\?)?([0-9;]*)([@-~])")
+
+
+class _FastStream(pyte.Stream):
+    """pyte's Stream with the common escapes taken out of its parser.
+
+    pyte runs every character outside plain text through a generator, one
+    `send` each, so `ESC[38;2;153;153;153m` is 18 sends. Measured on saved
+    Claude screens, that parser was a third of all feed time. Here a whole
+    CSI sequence of the _FAST_CSI_RE shape is read with one regex match and
+    dispatched to the same screen method with the same arguments pyte's
+    parser would pass (each parameter clipped to 9999, an empty one 0,
+    `private=True` after a "?"). A C0 control that pyte would dispatch
+    straight away (CR, LF, BS...) skips the generator too. Anything else,
+    and anything arriving while pyte's parser is part way through a
+    sequence (one split between two feeds), goes to pyte's parser as
+    before, so the result is pyte's (test_fast_feed_matches_pyte)."""
+
+    def attach(self, screen) -> None:
+        super().attach(screen)
+        listener = self.listener
+        self._csi_handlers = {char: getattr(listener, name)
+                              for char, name in self.csi.items()}
+        # SI and SO are ignored in UTF-8 mode, which pyte's parser decides
+        self._basic_handlers = {char: getattr(listener, name)
+                                for char, name in self.basic.items()
+                                if char not in (_ctrl.SI, _ctrl.SO)}
+
+    def feed(self, data: str) -> None:
+        if self.listener is None:
+            raise RuntimeError("Listener is not set")
+        send = self._send_to_parser
+        draw = self.listener.draw
+        debug = self.listener.debug
+        match_text = self._text_pattern.match
+        match_csi = _FAST_CSI_RE.match
+        csi = self._csi_handlers
+        basic = self._basic_handlers
+        taking_plain_text = self._taking_plain_text
+        length = len(data)
+        offset = 0
+        while offset < length:
+            char = data[offset]
+            if taking_plain_text:
+                if char == "\x1b":
+                    m = match_csi(data, offset)
+                    if m is not None:
+                        private, params, final = m.groups()
+                        args = [min(int(p or 0), 9999)
+                                for p in params.split(";")]
+                        if private:
+                            csi.get(final, debug)(*args, private=True)
+                        else:
+                            csi.get(final, debug)(*args)
+                        offset = m.end()
+                        continue
+                elif char in basic:
+                    basic[char]()
+                    offset += 1
+                    continue
+                else:
+                    m = match_text(data, offset)
+                    if m is not None:
+                        offset = m.end()
+                        draw(m.group())
+                        continue
+            taking_plain_text = send(char)
+            offset += 1
+        self._taking_plain_text = taking_plain_text
 
 # legibility guarantee: a child process (Claude Code, etc.) emits fg colors
 # tuned for a DARK terminal. On a light-background theme those land near-
@@ -1022,7 +1158,7 @@ class TerminalView(QWidget):
         self._apply_metrics(resize="")
 
         self.screen = _new_history_screen(cols, rows)
-        self.stream = pyte.Stream(self.screen)
+        self.stream = _FastStream(self.screen)
         # the screen as the current ConPTY frame found it (see _feed_frames)
         self._frame_ref = None
         # between REFLOW_BEGIN and REFLOW_END: the tall reprint is fresh
@@ -1699,19 +1835,27 @@ class TerminalView(QWidget):
         cols = scr.columns
         buf = scr.buffer
         blank = scr.default_char
-        then = []
+        # a row's text is built only when a comparison needs it: building
+        # every row's up front was most of this method's time
+        then = [None] * len(rows_then)
+
+        def text_then(y):
+            if then[y] is None:
+                then[y] = _row_text(rows_then[y], cols, blank)
+            return then[y]
+
         for y, old in enumerate(rows_then):
             now = buf[y] if y in buf else {}
-            old_text = _row_text(old, cols, blank)
             if now != old:
                 # text first, it rules out ordinary scrolling cheaply; then
                 # colors, since the same text in new colors is a change too
-                if (_row_text(now, cols, blank) != old_text
+                if (_row_text(now, cols, blank) != text_then(y)
                         or _row_cells(now, cols, blank)
                         != _row_cells(old, cols, blank)):
                     return 0
-            then.append(old_text)
-        if all(then[y] == then[y + k] for y in range(cursor_then - k)):
+        if all(rows_then[y] == rows_then[y + k]
+               or text_then(y) == text_then(y + k)
+               for y in range(cursor_then - k)):
             return 0
         # a full history evicted a row per push, and those rows go back in
         # front (_take_back)
@@ -1733,7 +1877,7 @@ class TerminalView(QWidget):
             self.screen.history.top.pushed = pushed
         except Exception:
             pass
-        self.stream = pyte.Stream(self.screen)
+        self.stream = _FastStream(self.screen)
         self._frame_ref = None
         self._reflowing = False
         self._frame_open = False
@@ -5206,7 +5350,7 @@ class TerminalView(QWidget):
                  for row in range(self.screen.lines)]
         _cols = self.screen.columns
         sig = (off, _cols,
-               tuple("".join((ln[c].data or "") for c in range(_cols))
+               tuple("".join([ln[c].data or "" for c in range(_cols)])
                      for ln in lines))
         if sig != self._link_sig:
             self._link_sig = sig
@@ -5244,7 +5388,8 @@ class TerminalView(QWidget):
                                              char.reverse):
                         break
                     run_end += 1
-                text = "".join(line[i].data or " " for i in range(col, run_end))
+                text = "".join([line[i].data or " "
+                                for i in range(col, run_end)])
 
                 fg = self._color(char.fg, Palette.CONSOLE_FG)
                 bg = self._color(char.bg, Palette.BG_CONSOLE)
