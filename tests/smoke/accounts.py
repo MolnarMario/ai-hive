@@ -2171,10 +2171,13 @@ def test_picked_login_moves_pill_reviewers_and_models():
                   "label": "x", "env": {"PATH": "C:/evil"}, "unset": []},
                   "gemini": win.manager.review_logins["openai"]}) == {})
 
-        catalog, _found = win._reviewer_dialog_inputs()
-        check("picked login: the Reviewers dialog lists the picked login's "
-              "models",
-              [v for _l, v in catalog] == ["", "gpt-6.2-sol", "gpt-6-luna"],
+        choices, _found = win._reviewer_dialog_inputs()
+        catalog = choices.get("openai", [])
+        check("picked login: the Reviewers dialog offers the picked login's "
+              "models and greys out the ones its plan lacks",
+              [v for _l, v, ok in catalog if ok]
+              == ["gpt-6.2-sol", "gpt-6-luna"]
+              and "gpt-6.2-astra" in [v for _l, v, ok in catalog if not ok],
               catalog)
 
         dlg = AddTerminalDialog("Agent 1", cwd=SCRATCH_CWD)
@@ -2184,14 +2187,16 @@ def test_picked_login_moves_pill_reviewers_and_models():
             dlg.kind_combo.setCurrentIndex(codex)
             dlg._on_kind_changed(codex)
             values = [dlg.model_combo.itemData(i)
-                      for i in range(dlg.model_combo.count())]
+                      for i in range(dlg.model_combo.count())
+                      if dlg.model_combo.model().item(i).isEnabled()]
             check("picked login: New Agent lists the picked login's models",
                   dlg.account_combo.currentData() == plus.id
                   and values == ["", "gpt-6.2-sol", "gpt-6-luna"], values)
             dlg.account_combo.setCurrentIndex(0)
             dlg._follow_account_pick()
             values = [dlg.model_combo.itemData(i)
-                      for i in range(dlg.model_combo.count())]
+                      for i in range(dlg.model_combo.count())
+                      if dlg.model_combo.model().item(i).isEnabled()]
             check("picked login: picking Main lists Main's models",
                   values != ["", "gpt-6.2-sol", "gpt-6-luna"], values)
         dlg.close()
@@ -2243,10 +2248,11 @@ def test_picked_login_moves_pill_reviewers_and_models():
         pro = accounts.Registry.load().add("openai", "Pro")
         _codex_catalog(pro.home, "gpt-pro-only")
         accounts.Registry.load().set_active("openai", pro.id)
-        catalog, _found = win._reviewer_dialog_inputs()
-        check("picked login: a never signed-in pick doesn't list its models "
+        choices, _found = win._reviewer_dialog_inputs()
+        catalog = choices.get("openai", [])
+        check("picked login: a never signed-in pick doesn't offer its models "
               "for reviewers that won't run on it",
-              "gpt-pro-only" not in [v for _l, v in catalog or []]
+              "gpt-pro-only" not in [v for _l, v, ok in catalog if ok]
               and account_fallback.reviewer_logins().get(
                   "openai", {}).get("id") != pro.id, catalog)
         accounts.Registry.load().set_active("openai", plus.id)

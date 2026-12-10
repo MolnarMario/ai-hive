@@ -163,6 +163,38 @@ def model_catalog(provider: str, account) -> tuple:
 # lists); the others list what the CLI version offers every login
 PER_LOGIN_CATALOG = ("openai", "grok")
 
+# providers whose picker greys out the models the login's plan lacks
+# (`model_choices`); Gemini does it on its own, from `agy models`
+PLAN_GATED = ("openai", "claude")
+
+
+def codex_homes(registry=None) -> list:
+    """Every Codex login's folder, the main one first."""
+    reg = registry or accounts.load()
+    return [accounts.home_of(acc) for acc in reg.accounts("openai")]
+
+
+def model_choices(provider: str, account, registry=None) -> tuple:
+    """((label, value, state), ...) a picker offers for `account`: the
+    models its plan includes first (providers.MODEL_OK), then the ones it
+    lacks (providers.MODEL_UNAVAILABLE), which the dialogs grey out. A
+    Codex login's plan is its own catalog, beside every other login's;
+    a Claude login's is its subscription (providers.CLAUDE_PLAN_LACKS)."""
+    if account is None:
+        account = accounts.main_account(provider)
+    if provider == "openai":
+        others = [h for h in codex_homes(registry)
+                  if h != accounts.home_of(account)]
+        return providers.codex_model_choices(accounts.home_of(account),
+                                             others)
+    if provider == "claude":
+        st = accounts.status(account)
+        return providers.claude_model_choices(
+            st.plan if st.signed_in else "",
+            accounts.claude_extra_usage(account))
+    return tuple((label, value, providers.MODEL_OK)
+                 for label, value in model_catalog(provider, account))
+
 
 def fallback_model(provider: str, current: str, catalog,
                    unavailable=frozenset()) -> tuple:

@@ -15,12 +15,19 @@ two things. A card's own list stays visible while the workspace's is picked,
 disabled and grayed (the theme's :disabled rules), so the user sees what
 "its own" would start from; picking that option enables it.
 
+A model the login a reviewer runs on can't use (its plan leaves it out)
+is listed below a separator, greyed out and unselectable, saying why. The
+caller passes the rows (`choices`: {provider: [(label, id, ok)]}) and may
+hand fresher ones later (`set_choices`); a saved pick stays as it was,
+even a greyed one, so nothing changes without the user.
+
 The dialog only collects the choice; MainWindow hands it to the manager,
 which rewrites the reviewers files running agents read at their next
 review, so nothing restarts.
 """
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog,
                                QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
                                QLayout,
@@ -28,7 +35,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog,
                                QSizePolicy,
                                QToolButton, QVBoxLayout, QWidget)
 
-from .. import reviewers
+from .. import providers, reviewers, ui_theme
 from ..perf_sections import perf_section
 
 
@@ -49,10 +56,10 @@ class ReviewerRow(QWidget):
     removeRequested = Signal(object)    # self
     changed = Signal()      # the CLI changed, so the column widths may
 
-    def __init__(self, value: dict, codex_catalog=None, found=None,
+    def __init__(self, value: dict, choices=None, found=None,
                  parent=None):
         super().__init__(parent)
-        self._codex_catalog = codex_catalog
+        self._choices = choices or {}
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
@@ -93,11 +100,33 @@ class ReviewerRow(QWidget):
         self.provider.currentIndexChanged.connect(self._on_provider)
         self.remove.clicked.connect(lambda: self.removeRequested.emit(self))
 
+    def _rows(self, provider: str) -> list:
+        """(label, id, ok) rows for `provider`: the caller's, else every
+        model the CLI offers."""
+        rows = self._choices.get(provider)
+        if rows:
+            return list(rows)
+        return [(label, mid, True)
+                for label, mid in reviewers.model_choices(provider)]
+
     def _fill(self, provider: str, model: str, effort: str) -> None:
         self.model.clear()
-        choices = reviewers.model_choices(provider, self._codex_catalog)
-        for label, mid in choices:
-            self.model.addItem(label, mid)
+        rows = self._rows(provider)
+        for label, mid, ok in rows:
+            if ok:
+                self.model.addItem(label, mid)
+        faint = QColor(ui_theme.Palette.TEXT_FAINT)
+        off = [(label, mid) for label, mid, ok in rows if not ok]
+        if off:
+            self.model.insertSeparator(self.model.count())
+        for label, mid in off:
+            # the id stays as data: a saved pick shows as it is, greyed
+            self.model.addItem(f"{label} ({providers.UNAVAILABLE_NOTE})", mid)
+            item = self.model.model().item(self.model.count() - 1)
+            item.setEnabled(False)
+            item.setForeground(faint)
+            item.setToolTip(f"The account this reviewer runs on doesn't "
+                            f"include {label} in its plan.")
         if model and self.model.findData(model) < 0:
             # a model the catalog no longer lists stays as it was picked
             self.model.addItem(model, model)
@@ -120,6 +149,12 @@ class ReviewerRow(QWidget):
         self._fill(self.provider.currentData(), "", self.effort.currentData())
         self.changed.emit()
 
+    def set_choices(self, choices) -> None:
+        """Fresher model rows; the current pick stays."""
+        self._choices = choices or {}
+        self._fill(self.provider.currentData(), self.model.currentData()
+                   or "", self.effort.currentData() or "")
+
     def set_value(self, value: dict) -> None:
         r = (reviewers.clean([value]) or list(reviewers.DEFAULT_REVIEWERS))[0]
         self.provider.blockSignals(True)
@@ -138,9 +173,9 @@ class ReviewerListEditor(QWidget):
     CLI / Model / Effort column labels."""
     resized = Signal()      # a row came or went
 
-    def __init__(self, value, codex_catalog=None, found=None, parent=None):
+    def __init__(self, value, choices=None, found=None, parent=None):
         super().__init__(parent)
-        self._codex_catalog = codex_catalog
+        self._choices = choices
         self._found = found
         self.rows: list[ReviewerRow] = []
         self._lay = QVBoxLayout(self)
@@ -175,7 +210,7 @@ class ReviewerListEditor(QWidget):
         self.set_value(value)
 
     def _add(self, value: dict) -> None:
-        row = ReviewerRow(value, self._codex_catalog, self._found, self)
+        row = ReviewerRow(value, self._choices, self._found, self)
         row.removeRequested.connect(self._remove)
         row.changed.connect(self._sync)
         self.rows.append(row)
@@ -224,6 +259,11 @@ class ReviewerListEditor(QWidget):
         self._head_pad.setFixedWidth(remove)
         self.resized.emit()
 
+    def set_choices(self, choices) -> None:
+        self._choices = choices
+        for row in self.rows:
+            row.set_choices(choices)
+
     def set_value(self, value) -> None:
         for row in list(self.rows):
             row.setParent(None)
@@ -245,11 +285,13 @@ class ReviewersDialog(QDialog):
 
     A section with an `inherited` list shows two choices instead of a
     heading: the workspace's list, or one of its own. `self.inherit[key]`
-    is the first choice's button; checked means the workspace's."""
+    is the first choice's button; checked means the workspace's.
+    `choices`: {provider: [(label, model id, ok)]}, the rows each CLI's
+    model picker offers (ReviewerRow)."""
 
     @perf_section("dialog")
     def __init__(self, title: str, intro: str, sections: list,
-                 codex_catalog=None, found=None, parent=None):
+                 choices=None, found=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setObjectName("ReviewersDialog")
@@ -289,7 +331,7 @@ class ReviewersDialog(QDialog):
             box.setContentsMargins(14, 12, 14, 12)
             box.setSpacing(4)
             editor = ReviewerListEditor(
-                value if value else inherited, codex_catalog, found, panel)
+                value if value else inherited, choices, found, panel)
             if inherited is None:
                 if heading:
                     head = QLabel(heading, panel)
@@ -419,6 +461,11 @@ class ReviewersDialog(QDialog):
         editor.setEnabled(not on)
         if on and inherited is not None:
             editor.set_value(inherited)
+
+    def set_choices(self, choices) -> None:
+        """Fresher model rows (a login's plan asked meanwhile)."""
+        for editor in self.editors.values():
+            editor.set_choices(choices)
 
     def reset(self) -> None:
         for key, editor in self.editors.items():

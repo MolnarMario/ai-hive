@@ -2281,6 +2281,10 @@ class AddTerminalDialog(QDialog):
         self._resume_loaded = False     # the read has started (once per dialog)
         # `agy models` has been asked, once per dialog, for the Gemini picker
         self._gemini_check = None       # None, "running" or "done"
+        # Codex logins whose `codex debug models` has been asked, once per
+        # login per dialog (_ensure_codex_checked); the one asking now
+        self._codex_checked: set = set()
+        self._codex_checking = ""
         self._resume_job = None         # the read in flight
         self._count = 1
         # the user chose Model / Effort by hand (_follow_resume_pick)
@@ -2643,18 +2647,34 @@ class AddTerminalDialog(QDialog):
         that login offers it too."""
         kind = self._kind()
         key = AI_KINDS.get(kind)
-        if key not in account_fallback.PER_LOGIN_CATALOG:
+        if (key not in account_fallback.PER_LOGIN_CATALOG
+                and key not in account_fallback.PLAN_GATED):
             return
+        self._redraw_models(providers.get(key))
+
+    def _redraw_models(self, prov) -> None:
+        """Fill the Model picker again, keeping the pick when the picked
+        login offers it."""
         was = self.model_combo.currentData()
-        self._populate_models(providers.get(key))
-        i = self.model_combo.findData(was)
-        if i >= 0:
+        picked = self._model_picked
+        self.model_combo.blockSignals(True)
+        self._populate_models(prov)
+        i = self.model_combo.findData(was) if was is not None else -1
+        if i >= 0 and self.model_combo.model().item(i).isEnabled():
             self.model_combo.setCurrentIndex(i)
+            self._model_picked = picked
+        self.model_combo.blockSignals(False)
+        if prov is not None and prov.key == "claude":
+            # a pick the new login lacks falls back to the start model
+            self._follow_resume_pick()
 
     def _populate_models(self, prov) -> None:
         self.model_combo.clear()
         if prov and prov.key == "gemini":
             self._populate_gemini_models()
+            return
+        if prov and prov.key in account_fallback.PLAN_GATED:
+            self._populate_plan_models(prov)
             return
         if prov and prov.key in account_fallback.PER_LOGIN_CATALOG:
             # the picked login's own catalog: its plan decides what it lists
@@ -2664,11 +2684,72 @@ class AddTerminalDialog(QDialog):
             models = prov.models if prov else ()
         for label, value in models:
             self.model_combo.addItem(label, value)
-        if prov is not None and prov.key == "claude":
+
+    def _populate_plan_models(self, prov) -> None:
+        """Codex and Claude rows for the picked login: what its plan
+        includes, then a separator and the models it lacks, greyed out and
+        unselectable, each saying why (account_fallback.model_choices)."""
+        account = self._picked_account(prov.key)
+        if prov.key == "openai":
+            self._ensure_codex_checked(account)
+        combo = self.model_combo
+        model = combo.model()
+        faint = QColor(ui_theme.Palette.TEXT_FAINT)
+        separated = False
+        for label, value, state in account_fallback.model_choices(
+                prov.key, account):
+            if state == providers.MODEL_OK:
+                combo.addItem(label, value)
+                continue
+            if not separated:
+                combo.insertSeparator(combo.count())
+                separated = True
+            combo.addItem(f"{label} ({providers.UNAVAILABLE_NOTE})", None)
+            item = model.item(combo.count() - 1)
+            item.setEnabled(False)
+            item.setForeground(faint)
+            item.setToolTip(self._plan_tip(prov.key, label))
+        if prov.key == "claude":
             self._name_claude_default(
-                self.model_combo, self._claude_default_model(), "/model",
+                combo, self._claude_default_model(), "/model",
                 "--model", "run /model in a terminal and choose Default")
             self._model_picked = False
+
+    @staticmethod
+    def _plan_tip(key: str, label: str) -> str:
+        if key == "openai":
+            return (f"{label} is in Codex's model list, but the login "
+                    "picked under Account doesn't include it (OpenAI "
+                    "leaves it out of that plan's models). Upgrade the "
+                    "plan or pick another account to use it.")
+        return (f"The Claude subscription picked under Account doesn't "
+                f"include {label}. Upgrade the plan, turn on extra usage "
+                "or pick another account to use it.")
+
+    def _ensure_codex_checked(self, account) -> None:
+        """Ask `codex debug models` which models `account`'s plan includes,
+        once per login per dialog, off the GUI thread. The picker opens on
+        the login's cached list (or, with none, every model) and
+        `_on_codex_checked` redraws it. Asked every dialog, like agy: a plan
+        changed while AI Hive runs shows up on the next New Agent."""
+        home = accounts.home_of(account)
+        if (not home or home in self._codex_checked or self._codex_checking
+                or not providers.detected("openai")):
+            return
+        self._codex_checked.add(home)
+        self._codex_checking = home
+        from .self_update_dialog import Job
+        self._codex_job = Job(lambda: providers.fetch_codex_models(home),
+                              self, name="ai-hive-codex-models", poll_ms=50)
+        self._codex_job.finished.connect(self._on_codex_checked)
+        self._codex_job.start()
+
+    def _on_codex_checked(self, _result) -> None:
+        self._codex_checking = ""
+        if self._kind() != AgentKind.OPENAI:
+            return
+        # another login picked meanwhile asks for its own list now
+        self._redraw_models(providers.get("openai"))
 
     def _ensure_gemini_checked(self, detected: bool) -> None:
         """Ask `agy models` which models the signed-in plan includes, once per
@@ -8657,32 +8738,63 @@ class MainWindow(QMainWindow):
         self._refresh_lane_cards(ws_id)
         self._refresh_workspace_lane_toggles(ws_id)
 
+    @staticmethod
+    def _reviewer_login(provider: str):
+        """The login `provider`'s reviewers run on (reviewers.clean_logins):
+        a picked one never signed in leaves them on the main one."""
+        acc = accounts.active_account(provider)
+        if accounts.login_known(acc) is False:
+            acc = accounts.main_account(provider)
+        return acc
+
     def _reviewer_dialog_inputs(self) -> tuple:
-        """(live Codex model catalog, {provider: CLI found}) for the
-        dialog's rows."""
+        """({provider: [(label, model id, ok)]}, {provider: CLI found}) for
+        the dialog's rows: each CLI's models, the ones the login its
+        reviewers run on lacks marked not ok."""
+        choices = {}
         try:
-            # the login Codex reviewers run on (reviewers.clean_logins):
-            # a picked one never signed in leaves them on the main one
-            acc = accounts.active_account("openai")
-            if accounts.login_known(acc) is False:
-                acc = accounts.main_account("openai")
-            catalog = account_fallback.model_catalog("openai", acc)
+            rows = account_fallback.model_choices(
+                "openai", self._reviewer_login("openai"))
+            usable = {v for _l, v in reviewers.model_choices("openai", [
+                (l, v) for l, v, _st in rows])}
+            choices["openai"] = [(l, v, st == providers.MODEL_OK)
+                                 for l, v, st in rows if v in usable]
         except Exception:
-            catalog = None
+            pass
+        try:
+            acc = self._reviewer_login("claude")
+            st = accounts.status(acc)
+            choices["claude"] = [
+                (l, v, state == providers.MODEL_OK)
+                for l, v, state in providers.claude_model_choices(
+                    st.plan if st.signed_in else "",
+                    accounts.claude_extra_usage(acc),
+                    models=reviewers.model_choices("claude"))]
+        except Exception:
+            pass
         found = {}
         for key in reviewers.REVIEWER_PROVIDERS:
             try:
                 found[key] = providers.detected(key)
             except Exception:
                 found[key] = True
-        return catalog, found
+        return choices, found
 
     def _ask_reviewers(self, title: str, intro: str, sections: list):
         """Open the Reviewers dialog; {key: list or None}, or None when
-        cancelled (tests replace it)."""
+        cancelled (tests replace it). The Codex login's plan is asked
+        meanwhile (`codex debug models`), and the rows follow its answer."""
         from .reviewers_dialog import ReviewersDialog
-        catalog, found = self._reviewer_dialog_inputs()
-        dlg = ReviewersDialog(title, intro, sections, catalog, found, self)
+        choices, found = self._reviewer_dialog_inputs()
+        dlg = ReviewersDialog(title, intro, sections, choices, found, self)
+        if found.get("openai"):
+            home = accounts.home_of(self._reviewer_login("openai"))
+            from .self_update_dialog import Job
+            job = Job(lambda: providers.fetch_codex_models(home), dlg,
+                      name="ai-hive-codex-models", poll_ms=50)
+            job.finished.connect(
+                lambda _r: dlg.set_choices(self._reviewer_dialog_inputs()[0]))
+            job.start()
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return None
         return dlg.values()

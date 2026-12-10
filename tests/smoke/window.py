@@ -2779,12 +2779,14 @@ def test_app():
 
 
 def test_codex_model_picker():
-    """New Codex terminals use the CLI catalog's exact model IDs."""
+    """New Codex terminals use the CLI catalog's exact model IDs, and grey
+    out the models the picked login's plan lacks."""
     import json
     from unittest.mock import patch
 
     from PySide6.QtWidgets import QApplication
 
+    from app import providers
     from app.process_worker import AgentKind
     from app.widgets.main_window import AddTerminalDialog
 
@@ -2824,19 +2826,219 @@ def test_codex_model_picker():
             ]}), encoding="utf-8")
             dlg.kind_combo.setCurrentIndex(shell_idx)
             dlg.kind_combo.setCurrentIndex(codex_idx)
+            model = combo.model()
             rows = [(combo.itemText(i), combo.itemData(i))
-                    for i in range(combo.count())]
-            check("codex picker: uses only visible cached models in CLI order",
+                    for i in range(combo.count())
+                    if model.item(i).isEnabled()]
+            check("codex picker: offers only visible cached models in CLI "
+                  "order",
                   rows == [("Default", ""), ("GPT-6.2-Astra", "gpt-6.2-astra"),
                            ("GPT-6-Luna", "gpt-6-luna")], rows)
+            grey = [combo.itemText(i) for i in range(combo.count())
+                    if not model.item(i).isEnabled() and combo.itemText(i)]
+            note = providers.UNAVAILABLE_NOTE
+            check("codex picker: the models the login's plan lacks show "
+                  "greyed out, saying why, and never launch",
+                  f"GPT-6.2-Sol ({note})" in grey
+                  and not any("Astra" in t and "6.2" in t for t in grey)
+                  and all(combo.itemData(i) is None
+                          for i in range(combo.count())
+                          if not model.item(i).isEnabled()), grey)
             combo.setCurrentIndex(combo.findText("GPT-6.2-Astra"))
             check("codex picker: launches a cached entry with its exact ID",
                   dlg.result_spec(SCRATCH_CWD).effective_args()[-2:]
                   == ["--model", "gpt-6.2-astra"])
         finally:
+            # its own `codex debug models` ask ends before the next dialog
+            end = time.monotonic() + 5
+            while dlg._codex_checking and time.monotonic() < end:
+                app.processEvents()
+                time.sleep(0.01)
             dlg.done(0)
             dlg.deleteLater()
             app.processEvents()
+
+    # a login Codex never ran interactively has no cache: every model was
+    # offered, a Go plan's included. The dialog asks `codex debug models`
+    # for the picked login and redraws on its answer, keeping the pick.
+    go = json.dumps({"models": [
+        {"slug": "gpt-6-luna", "display_name": "GPT-6-Luna",
+         "visibility": "list", "priority": 2},
+        {"slug": "gpt-5.6-luna", "display_name": "GPT-5.6-Luna",
+         "visibility": "list", "priority": 3}]})
+    asked = []
+
+    def fake_run(program, env):
+        asked.append(env.get("CODEX_HOME"))
+        return go
+
+    with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ, {"CODEX_HOME": folder}), \
+            patch.object(providers, "detected", lambda key: True), \
+            patch.object(providers, "_run_codex_models", fake_run):
+        dlg = AddTerminalDialog("Agent 1")
+        try:
+            dlg.kind_combo.setCurrentIndex(
+                dlg.kind_combo.findData(AgentKind.OPENAI))
+            combo = dlg.model_combo
+            check("codex picker: with nothing known every model is offered",
+                  combo.findText("GPT-6.2-Sol") > 0
+                  and combo.model().item(
+                      combo.findText("GPT-6.2-Sol")).isEnabled())
+            combo.setCurrentIndex(combo.findText("GPT-6-Luna"))
+            end = time.monotonic() + 5
+            while dlg._codex_checking and time.monotonic() < end:
+                app.processEvents()
+                time.sleep(0.01)
+            model = combo.model()
+            on = [combo.itemData(i) for i in range(combo.count())
+                  if model.item(i).isEnabled()]
+            check("codex picker: the login's answer greys out what its plan "
+                  "lacks and keeps the pick",
+                  asked == [folder] and on == ["", "gpt-6-luna",
+                                               "gpt-5.6-luna"]
+                  and combo.currentData() == "gpt-6-luna"
+                  and not model.item(combo.findText(
+                      f"GPT-6.2-Sol ({providers.UNAVAILABLE_NOTE})"))
+                  .isEnabled(), (asked, on))
+            dlg.kind_combo.setCurrentIndex(
+                dlg.kind_combo.findData(AgentKind.POWERSHELL))
+            dlg.kind_combo.setCurrentIndex(
+                dlg.kind_combo.findData(AgentKind.OPENAI))
+            check("codex picker: one ask per login per dialog",
+                  asked == [folder], asked)
+        finally:
+            providers._CODEX_FETCHED.pop(providers._codex_key(folder), None)
+            dlg.done(0)
+            dlg.deleteLater()
+            app.processEvents()
+
+
+def test_plan_gated_model_choices():
+    """Models a login's plan lacks are greyed out, never hidden or offered:
+    Codex by the login's own catalog beside the others' (a Go login got
+    only the Lunas from OpenAI), Claude by its subscription (Pro has no
+    Fable unless extra usage is on). The New Agent picker and the
+    Reviewers dialog both draw them greyed and unselectable."""
+    import json
+    from unittest.mock import patch
+
+    from PySide6.QtWidgets import QApplication
+
+    from app import providers
+    from app.process_worker import AgentKind
+    from app.widgets.main_window import AddTerminalDialog
+    from app.widgets.reviewers_dialog import ReviewersDialog
+
+    app = QApplication.instance() or QApplication([])
+    OK, OFF = providers.MODEL_OK, providers.MODEL_UNAVAILABLE
+
+    def catalog(home, *slugs):
+        os.makedirs(home, exist_ok=True)
+        Path(home, "models_cache.json").write_text(json.dumps({"models": [
+            {"slug": s_, "display_name": s_.upper(), "visibility": "list",
+             "priority": i} for i, s_ in enumerate(slugs)]}),
+            encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as root:
+        go, plus = os.path.join(root, "go"), os.path.join(root, "plus")
+        catalog(go, "gpt-6-luna")
+        catalog(plus, "gpt-6.2-sol", "gpt-pro-x", "gpt-6-luna")
+        rows = providers.codex_model_choices(go, [plus, go])
+        check("plan choices: a Codex login offers its own list first, then "
+              "greys out every other model it lacks, once each",
+              [v for _l, v, st in rows if st == OK] == ["", "gpt-6-luna"]
+              and "gpt-pro-x" in [v for _l, v, st in rows if st == OFF]
+              and "gpt-6.2-astra" in [v for _l, v, st in rows if st == OFF]
+              and len({v for _l, v, _st in rows}) == len(rows), rows)
+        empty = os.path.join(root, "empty")
+        check("plan choices: a login with nothing known offers every model",
+              [(l, v) for l, v, st in providers.codex_model_choices(
+                  empty, [plus]) if st == OK] == list(providers.CODEX_MODELS))
+
+        seen = {}
+
+        def fake_run(program, env):
+            seen.update(env)
+            return "not json"
+        with patch.object(providers, "detected", lambda key: True), \
+                patch.object(providers, "_run_codex_models", fake_run):
+            got = providers.fetch_codex_models(empty)
+        check("plan choices: the Codex ask runs on that login's folder and "
+              "a bad answer changes nothing",
+              got == () and seen.get("CODEX_HOME") == empty
+              and providers.codex_listed_models(empty) is None, seen)
+
+    rows = providers.claude_model_choices("pro", False)
+    off = [v for _l, v, st in rows if st == OFF]
+    check("plan choices: Claude Pro greys out every Fable, and only those",
+          off and all("fable" in v for v in off)
+          and "fable" in off and "claude-fable-5" in off
+          and [r[2] for r in rows] == sorted((r[2] for r in rows),
+                                             key=lambda x: x != OK), rows)
+    check("plan choices: extra usage, Max or an unknown plan keeps Fable",
+          all(st == OK for _l, _v, st in providers.claude_model_choices(
+              "pro", True))
+          and all(st == OK for _l, _v, st in providers.claude_model_choices(
+              "max", False))
+          and all(st == OK for _l, _v, st in providers.claude_model_choices(
+              "", False)))
+
+    with tempfile.TemporaryDirectory() as home, patch.dict(
+            os.environ, {"CLAUDE_CONFIG_DIR": home}):
+        Path(home, ".credentials.json").write_text(json.dumps(
+            {"claudeAiOauth": {"subscriptionType": "pro"}}), encoding="utf-8")
+        Path(home, ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"hasExtraUsageEnabled": False}}),
+            encoding="utf-8")
+        dlg = AddTerminalDialog("Agent 1", cwd=SCRATCH_CWD)
+        try:
+            dlg.kind_combo.setCurrentIndex(
+                dlg.kind_combo.findData(AgentKind.CLAUDE))
+            combo = dlg.model_combo
+            model = combo.model()
+            fable = combo.findText(
+                f"Fable 5.1 ({providers.UNAVAILABLE_NOTE})")
+            check("plan choices: New Agent greys out Fable on a Pro login "
+                  "and still starts on Opus",
+                  fable > 0 and not model.item(fable).isEnabled()
+                  and combo.itemData(fable) is None
+                  and combo.findData("fable") < 0
+                  and combo.currentData() == providers.CLAUDE_START_MODEL,
+                  [combo.itemText(i) for i in range(combo.count())])
+        finally:
+            dlg.done(0)
+            dlg.deleteLater()
+            app.processEvents()
+
+    inh = [{"provider": "openai", "model": "gpt-6.2-sol", "effort": "high"}]
+    choices = {"openai": [("GPT-6-Luna", "gpt-6-luna", True),
+                          ("GPT-6.2-Sol", "gpt-6.2-sol", False)],
+               "claude": [("Opus 5.5", "claude-opus-5-5", True),
+                          ("Fable 5.2", "claude-fable-5-2", False)]}
+    dlg = ReviewersDialog("Reviewers: W", "intro",
+                          [("lane", "Implementers", inh, None)], choices)
+    row = dlg.editors["lane"].rows[0]
+    box = row.model
+    sol = box.findData("gpt-6.2-sol")
+    check("plan choices: Reviewers greys out what the reviewer's login "
+          "lacks and keeps a saved pick as it was",
+          sol > 0 and not box.model().item(sol).isEnabled()
+          and box.model().item(box.findData("gpt-6-luna")).isEnabled()
+          and providers.UNAVAILABLE_NOTE in box.itemText(sol)
+          and dlg.values()["lane"][0]["model"] == "gpt-6.2-sol")
+    dlg.set_choices({**choices,
+                     "openai": [("GPT-6.2-Sol", "gpt-6.2-sol", True)]})
+    check("plan choices: fresher rows keep the pick and can turn it on",
+          box.model().item(box.findData("gpt-6.2-sol")).isEnabled()
+          and box.currentData() == "gpt-6.2-sol")
+    row.provider.setCurrentIndex(row.provider.findData("claude"))
+    fable = box.findData("claude-fable-5-2")
+    check("plan choices: the Claude reviewer row greys out its lacks too",
+          fable >= 0 and not box.model().item(fable).isEnabled()
+          and box.currentData() != "claude-fable-5-2")
+    dlg.deleteLater()
+    app.processEvents()
 
 
 def test_grok_model_picker():
