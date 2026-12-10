@@ -19,4 +19,10 @@ This ticket owns these files. No other ticket edits them.
 
 ## Answer
 
+Baseline (before edits): `tests/smoke/lanes.py` 9292 lines, 71 tests,
+1065 checks, `-m lanes` 48 s wall (8 workers, 2026-12-10).
+
+Progress: claimed and baseline recorded. Verdict table and edits not
+started (stopped on a usage limit).
+
 ## Comments
