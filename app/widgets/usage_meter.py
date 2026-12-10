@@ -77,6 +77,10 @@ def window_meta(limit) -> tuple[str, float | None]:
         short = getattr(limit, "short", "")
     if period in _PERIODS:
         name, length = _PERIODS[period]
+        if getattr(limit, "kind", "") in ("monthly", "ondemand"):
+            # Grok's 30 days there is a guess when it names no start: no
+            # pace mark beats a wrong one
+            return name, None
         return name, seconds or length
     if getattr(limit, "kind", "") == "window":
         return "Short window", seconds

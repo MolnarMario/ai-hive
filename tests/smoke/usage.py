@@ -2902,12 +2902,15 @@ def test_token_history_reads_claude_and_codex():
         {"type": "user", "timestamp": stamp, "message": {"content": "hi"}},
         "not json at all",
     ])
-    # a fork of that conversation starts with a copy of reply m1
-    _write_jsonl(tmp / "claude" / "proj" / "fork.jsonl", [
-        {"type": "assistant", "timestamp": stamp, "requestId": "r1",
-         "effort": "high", "message": {"id": "m1", "model": "claude-opus-5-5",
-                                       "usage": usage}},
-    ])
+    # forks of that conversation start with a copy of reply m1, one of
+    # them only its early block, in front of the original in either order
+    for name, part in (("a-fork.jsonl", first), ("z-fork.jsonl", usage)):
+        _write_jsonl(tmp / "claude" / "proj" / name, [
+            {"type": "assistant", "timestamp": stamp, "requestId": "r1",
+             "effort": "high", "message": {"id": "m1",
+                                           "model": "claude-opus-5-5",
+                                           "usage": part}},
+        ])
     codex_dir = tmp / "codex" / "sessions"
 
     def count(total, last):
@@ -2981,6 +2984,12 @@ def test_token_history_reads_claude_and_codex():
     tu._FILE_CACHE[gone] = (0, 0, {})
     tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
                     codex_dirs=(str(codex_dir),))
+    held = str(claude)
+    tu._FILE_CACHE.pop(held, None)
+    check("tokens: a transcript that could not be opened is not cached",
+          tu._read_cached(held, lambda p: None) == {}
+          and held not in tu._FILE_CACHE)
+    tu._read_cached(held, tu.read_claude_file)
     check("tokens: a transcript gone from disk leaves the cache",
           gone not in tu._FILE_CACHE and str(claude) in tu._FILE_CACHE)
     check("tokens: model ids lose their date and context suffix",

@@ -755,8 +755,10 @@ def test_usage_meter_windows_and_pace():
           um.window_meta(CodexLimit(1, None, 7 * 86400))[0] == "Weekly"
           and um.window_meta(CodexLimit(1, None, 30 * 86400))
           == ("Monthly", 30 * 86400))
-    check("meter: grok's monthly has no known length",
-          um.window_meta(GrokLimit(1, None, "monthly")) == ("Monthly", None))
+    check("meter: grok's monthly has no known length, even guessed",
+          um.window_meta(GrokLimit(1, None, "monthly")) == ("Monthly", None)
+          and um.window_meta(GrokLimit(1, None, "monthly", 30 * 86400))
+          == ("Monthly", None))
     check("meter: muse's short window",
           um.window_meta(MuseLimit(1, None, "window"))[0] == "Short window")
     check("meter: pace is the share of the window gone",

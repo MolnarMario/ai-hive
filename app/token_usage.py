@@ -193,7 +193,7 @@ def _day(stamp) -> str:
 FileRows = dict
 
 
-def read_claude_file(path: str) -> dict:
+def read_claude_file(path: str) -> dict | None:
     """The replies of one Claude transcript: {(message id, request id):
     ((day, model, effort), Cell)}. Kept per reply, not summed per file, so
     `read_history` can count a reply once across files: a forked
@@ -203,7 +203,7 @@ def read_claude_file(path: str) -> dict:
     try:
         fh = open(path, "r", encoding="utf-8", errors="replace")
     except OSError:
-        return {}
+        return None      # not read: try again next scan
     with fh:
         for number, line in enumerate(fh):
             if '"usage"' not in line or '"assistant"' not in line:
@@ -255,7 +255,7 @@ _TOTAL_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens",
                "reasoning_output_tokens")
 
 
-def read_codex_file(path: str) -> dict:
+def read_codex_file(path: str) -> dict | None:
     """The usage steps of one Codex rollout file: {(stamp, running
     totals): ((day, model, effort), Cell)}, keyed like Claude's replies so
     a rollout that copies another's events counts them once. Never raises
@@ -266,7 +266,7 @@ def read_codex_file(path: str) -> dict:
     try:
         fh = open(path, "r", encoding="utf-8", errors="replace")
     except OSError:
-        return {}
+        return None      # not read: try again next scan
     with fh:
         for line in fh:
             is_turn = '"turn_context"' in line
@@ -336,6 +336,8 @@ def _read_cached(path: str, reader) -> FileRows:
     if hit is not None and hit[:2] == stamp:
         return hit[2]
     rows = reader(path)
+    if rows is None:
+        return {}       # a file another process holds is not cached empty
     with _CACHE_LOCK:
         _FILE_CACHE[path] = (*stamp, rows)
     return rows
@@ -444,7 +446,8 @@ def read_history(days: int, providers=PROVIDERS, now: float | None = None,
                         else codex_roots(), read_codex_file))
     seen_dirs: set = set()
     # reply and step keys already counted: a fork repeats its parent's
-    seen: set = set()
+    # key -> (provider, row, cell) of every reply or step seen
+    seen: dict = {}
     visited: set = set()
     period = set(hist.days)
 
@@ -468,9 +471,13 @@ def read_history(days: int, providers=PROVIDERS, now: float | None = None,
                 hist.files += 1
                 visited.add(path)
                 for key, (row, cell) in _read_cached(path, reader).items():
-                    if (prov, key) not in seen:
-                        seen.add((prov, key))
-                        add(prov, row, cell)
+                    old = seen.get((prov, key))
+                    # a copy may hold an early block of the reply: the
+                    # record with the most output is the final one
+                    if old is None or cell.output > old[2].output:
+                        seen[(prov, key)] = (prov, row, cell)
+    for prov, row, cell in seen.values():
+        add(prov, row, cell)
     _evict(visited, now)
     hist.read_s = time.monotonic() - started
     return hist
