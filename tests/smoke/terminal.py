@@ -1733,17 +1733,16 @@ def test_terminal_selection_edit():
     # Ctrl+Shift+Arrow word step shares the same notion of a word.
     v4 = TerminalView(rows=6, cols=80)
     v4.feed("\u276f\xa0hello world")
-    sent4 = []
-    v4.keyInput.connect(sent4.append)
     dbl(v4, 0, 3)
     check("seledit: double-click on the prompt's first word selects just it",
           v4.selected_text() == "hello", repr(v4.selected_text()))
-    v4._sel_anchor = v4._sel_end = None
-    press(v4, K.Key_Left, ctrl=True, shift=True)
-    press(v4, K.Key_Left, ctrl=True, shift=True)
-    press(v4, K.Key_Backspace)
-    check("seledit: two word steps left stop at the prompt's first word",
-          sent4 == ["\x7f" * len("hello world")], sent4)
+    # from the caret on the glyph, one word step right lands on the first
+    # letter of "hello" (the end cell is selected too), not past the word
+    v4 = TerminalView(rows=6, cols=80)
+    v4.feed("\u276f\xa0hello world\x1b[1;1H")
+    press(v4, K.Key_Right, ctrl=True, shift=True)
+    check("seledit: a word step from the prompt glyph stops at the first word",
+          v4.selected_text() == "h", repr(v4.selected_text()))
 
 
 def test_terminal_altgr_and_paste_replace():
