@@ -151,7 +151,9 @@ switching projects never pauses anything.
   conversation. Right-click a usage pill to pick which login new agents of
   that AI start on, with each login's usage beside it; the pill then shows
   that login's usage, reviews run on it and the model lists show what its
-  plan offers. Running agents stay where they are. Gemini's agy keeps one Google login per Windows user.
+  plan offers. Models a login's plan leaves out (Codex's per-plan list,
+  Fable on Claude Pro, Gemini's `agy models`) stay listed in New Agent and
+  Reviewers, greyed out and unselectable. Running agents stay where they are. Gemini's agy keeps one Google login per Windows user.
 - **Switch accounts when one runs out.** When a Claude or Codex agent's
   login runs out of usage and another login of that AI still has room, AI
   Hive moves the agent there by itself and asks it to carry on, and the

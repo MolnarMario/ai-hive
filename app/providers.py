@@ -763,12 +763,14 @@ def _json_file(path: str) -> dict:
     return data
 
 
-def codex_available_models(codex_home: str) -> tuple[tuple[str, str], ...]:
-    """Use the CLI's last cached picker catalog, ordered by its priority."""
-    models = _json_file(os.path.join(codex_home, "models_cache.json")).get("models")
+def parse_codex_models(data) -> tuple[tuple[str, str], ...]:
+    """A Codex catalog (models_cache.json, or `codex debug models` output:
+    both are {"models": [...]}) as picker rows, ordered by its priority,
+    "Default" first. Only entries the CLI's own picker lists
+    (visibility "list"). () when it lists none."""
+    models = data.get("models") if isinstance(data, dict) else None
     if not isinstance(models, list):
-        return CODEX_MODELS
-
+        return ()
     entries = {}
     for model in models:
         if not isinstance(model, dict) or model.get("visibility") != "list":
@@ -784,12 +786,146 @@ def codex_available_models(codex_home: str) -> tuple[tuple[str, str], ...]:
         if type(priority) is not int:
             priority = float("inf")
         entries.setdefault(slug, (priority, label or slug))
-
     if not entries:
-        return CODEX_MODELS
+        return ()
     ordered = sorted(entries.items(), key=lambda item: item[1][0])
     return (("Default", ""),) + tuple(
         (label, slug) for slug, (_, label) in ordered)
+
+
+# CODEX MODELS ARE PER PLAN. OpenAI's server answers each login's model
+# request with what its plan includes (measured 2026-12-10, codex 0.172: a
+# Go login got GPT-6-Luna and GPT-5.6-Luna, the Plus login every model), and
+# Codex caches that answer in <CODEX_HOME>/models_cache.json. A login Codex
+# never ran interactively has no cache, and the picker then offered every
+# model, Go included. `codex debug models` asks the server the same way and
+# writes the cache, so the dialogs ask it (fetch_codex_models) and draw the
+# models a login lacks greyed out (codex_model_choices).
+
+# home (normcased) -> (when, the list `codex debug models` gave for it).
+# Set from a worker thread, read on the GUI thread; one dict item
+# assignment. A cache file Codex rewrote since wins (codex_listed_models).
+_CODEX_FETCHED: dict = {}
+
+
+def _codex_key(codex_home: str) -> str:
+    return os.path.normcase(os.path.normpath(codex_home or ""))
+
+
+def codex_listed_models(codex_home: str) -> tuple | None:
+    """The picker rows `codex_home`'s login offers, None when nothing says
+    (no usable cache and no answer from `codex debug models` yet)."""
+    path = os.path.join(codex_home, "models_cache.json")
+    when, fetched = _CODEX_FETCHED.get(_codex_key(codex_home), (0.0, ()))
+    try:
+        newer = os.path.getmtime(path) > when
+    except OSError:
+        newer = False
+    rows = parse_codex_models(_json_file(path)) if newer or not fetched else ()
+    return rows or fetched or None
+
+
+def codex_available_models(codex_home: str) -> tuple[tuple[str, str], ...]:
+    """The login's own catalog, ordered by its priority; CODEX_MODELS when
+    it has none."""
+    return codex_listed_models(codex_home) or CODEX_MODELS
+
+
+def _run_codex_models(program: str, env: dict) -> str:
+    """`codex debug models`'s stdout, "" on any failure. Replaced in the
+    test suite, which never starts a real AI CLI."""
+    import subprocess
+    try:
+        res = subprocess.run(
+            [program, "debug", "models"], capture_output=True, text=True,
+            timeout=20, encoding="utf-8", errors="replace", env=env,
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    return res.stdout if res.returncode == 0 else ""
+
+
+def fetch_codex_models(codex_home: str) -> tuple[tuple[str, str], ...]:
+    """Ask `codex debug models` which models `codex_home`'s login includes
+    (under a second; call it off the GUI thread). Codex writes the answer
+    to that login's models_cache.json as well. () when the CLI is missing,
+    the ask fails or lists nothing, and then the cache stays the answer."""
+    if not codex_home or not detected("openai"):
+        return ()
+    env = {k: v for k, v in os.environ.items() if k.upper() != "CODEX_HOME"}
+    env["CODEX_HOME"] = codex_home
+    try:
+        rows = parse_codex_models(json.loads(
+            _run_codex_models(resolve_program("openai"), env) or "{}"))
+    except ValueError:
+        rows = ()
+    if rows:
+        import time
+        _CODEX_FETCHED[_codex_key(codex_home)] = (time.time(), rows)
+    return rows
+
+
+# a picker row's state, for every provider: launchable, or not in the
+# signed-in plan (shown greyed out, never launched)
+MODEL_OK, MODEL_UNAVAILABLE = "ok", "unavailable"
+
+
+def codex_model_choices(codex_home: str, other_homes=()
+                        ) -> tuple[tuple[str, str, str], ...]:
+    """The Codex picker's rows for `codex_home`'s login: (label, model id,
+    state). What the login lists comes first, MODEL_OK; then every model
+    CODEX_MODELS or another login (`other_homes`) lists that this one
+    doesn't, MODEL_UNAVAILABLE. With nothing known about the login every
+    CODEX_MODELS entry is offered: an unknown plan greyed out would block
+    models it may well have."""
+    listed = codex_listed_models(codex_home)
+    if not listed:
+        return tuple((label, value, MODEL_OK) for label, value in CODEX_MODELS)
+    rows = [(label, value, MODEL_OK) for label, value in listed]
+    have = {value for _, value in listed}
+    catalog = list(CODEX_MODELS)
+    for home in other_homes:
+        if _codex_key(home) != _codex_key(codex_home):
+            catalog += list(codex_listed_models(home) or ())
+    for label, value in catalog:
+        if value and value not in have:
+            have.add(value)
+            rows.append((label, value, MODEL_UNAVAILABLE))
+    return tuple(rows)
+
+
+# CLAUDE MODELS PER PLAN. Claude keeps no list of what a plan includes that
+# AI Hive can read (its server-side model access answer lives only inside
+# the CLI), so this is the plan rule as the user's own account shows it: a
+# Pro subscription doesn't include Fable; Claude bills it to extra usage
+# (its flag tengu_usage_overage_included_models names every Fable), so with
+# extra usage turned on it stays launchable. Plan names are the
+# subscriptionType in .credentials.json; families match the --model value
+# ("fable", "claude-fable-5", "claude-fable-5-2").
+CLAUDE_PLAN_LACKS = {"pro": ("fable",)}
+
+
+def claude_plan_lacks(model: str, plan: str, extra_usage: bool) -> bool:
+    """Whether a Claude login on `plan` can't run `model`."""
+    if extra_usage:
+        return False
+    low = (model or "").lower()
+    return any(family in low
+               for family in CLAUDE_PLAN_LACKS.get((plan or "").lower(), ()))
+
+
+def claude_model_choices(plan: str = "", extra_usage: bool = False,
+                         models=None) -> tuple[tuple[str, str, str], ...]:
+    """The Claude picker's rows for a login on `plan`: (label, --model value,
+    state), the models it can run first and the rest MODEL_UNAVAILABLE."""
+    rows = tuple((label, value,
+                  MODEL_UNAVAILABLE if value and claude_plan_lacks(
+                      value, plan, extra_usage) else MODEL_OK)
+                 for label, value in (CLAUDE_MODELS if models is None
+                                      else models))
+    return (tuple(r for r in rows if r[2] == MODEL_OK)
+            + tuple(r for r in rows if r[2] != MODEL_OK))
 
 
 # A model id becomes one -m argument, including through a .cmd shim.
@@ -865,8 +1001,10 @@ _GEMINI_MODELS_CACHE: tuple | None = None
 
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
-# shown after a model the live list leaves out (no em dash: user visible)
-GEMINI_UNAVAILABLE_NOTE = "unavailable on your connected subscription"
+# shown after a model the signed-in plan leaves out, for every provider
+# (no em dash: user visible)
+UNAVAILABLE_NOTE = "unavailable on your connected subscription"
+GEMINI_UNAVAILABLE_NOTE = UNAVAILABLE_NOTE
 
 
 def parse_gemini_models(stdout: str) -> tuple[tuple[str, str], ...]:
@@ -917,7 +1055,8 @@ def fetch_gemini_models() -> tuple[tuple[str, str], ...]:
 
 # a picker row's state: launchable, missing from the plan's live list, or a
 # family row while nothing is known about the plan (never launchable)
-GEMINI_OK, GEMINI_UNAVAILABLE, GEMINI_UNKNOWN = "ok", "unavailable", "unknown"
+GEMINI_OK, GEMINI_UNAVAILABLE = MODEL_OK, MODEL_UNAVAILABLE
+GEMINI_UNKNOWN = "unknown"
 
 
 def gemini_model_choices(live: tuple | None = None

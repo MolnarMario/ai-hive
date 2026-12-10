@@ -619,6 +619,17 @@ def _status(account: Account, runner) -> Status:
     return Status(False)
 
 
+def claude_extra_usage(account: Account) -> bool:
+    """Whether a Claude login has extra usage turned on (its global state's
+    oauthAccount.hasExtraUsageEnabled, which the CLI refreshes from the
+    profile). False when unknown. Never raises."""
+    if account.provider != "claude":
+        return False
+    state = _json(_claude_state_path(home_of(account), account.is_main))
+    acct = state.get("oauthAccount") if isinstance(state, dict) else None
+    return isinstance(acct, dict) and acct.get("hasExtraUsageEnabled") is True
+
+
 GEMINI_CREDENTIAL = "gemini:antigravity"
 
 
