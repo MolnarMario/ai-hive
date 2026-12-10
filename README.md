@@ -29,6 +29,11 @@ the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
   Muse login in Options > Accounts and integrations, pick it in New Agent,
   or move running agents onto it. Nothing gets logged out, and each agent
   keeps its own conversation.
+- **Token usage.** Accounts and integrations > Token usage reads Claude
+  Code's and Codex's own transcripts for the last 7, 30 or 90 days: a
+  daily chart of cost or tokens, the tokens processed, cached and written,
+  and a breakdown by model, effort or day, with what it would cost at API
+  list prices.
 - **Switch accounts when one runs out.** When a Claude or Codex agent hits
   its usage limit and another login of the same AI still has room, AI Hive
   offers to move it there, with the same model or the strongest one that login
@@ -145,8 +150,10 @@ switching projects never pauses anything.
   Options > Compact usage pills shrinks each one to its percent, window
   and countdown, for a small screen.
 - **More than one account per AI.** Options > Accounts and integrations
-  shows which AI CLIs are installed and signed in, with each login's plan
-  and usage. Add a second Claude, Codex, Grok or Muse login (each lives in
+  shows which AI CLIs are installed and signed in, each login as a card
+  with its plan and a meter per usage window, in that AI's pill colour,
+  with a mark for an even pace and the time to reset. Its Show usage
+  left is the same switch as the one in Options. Add a second Claude, Codex, Grok or Muse login (each lives in
   its own folder, so nothing is logged out), pick it in New Agent, or move
   running agents onto it when a limit runs low; each keeps its own
   conversation. Right-click a usage pill to pick which login new agents of
@@ -559,6 +566,7 @@ app/
   claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,
   muse_usage.py
   usage_poll.py                            usage pills
+  token_usage.py        token history and API-price cost, from transcripts
   self_update.py        updating AI Hive from GitHub
   widgets/              the Qt UI
 tests/

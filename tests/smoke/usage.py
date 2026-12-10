@@ -2855,3 +2855,290 @@ def test_usage_pills_compact():
           and not win2.top_bar.usage_badge._compact)
     win2.close()
     app.processEvents()
+
+
+def _write_jsonl(path, records):
+    import json as _json
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(_json.dumps(rec) + "\n")
+
+
+def test_token_history_reads_claude_and_codex():
+    """Token usage counts each Claude reply once (its blocks share a
+    message id), splits cache writes by their lifetime, skips the synthetic
+    model, steps Codex's running totals (a repeated event adds nothing),
+    prices known models and reports the rest as unpriced."""
+    from app import token_usage as tu
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-token-usage-"))
+    now = time.time()
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - 3600)) + "Z"
+    old = time.strftime("%Y-%m-%dT%H:%M:%S",
+                        time.gmtime(now - 40 * 86400)) + "Z"
+    usage = {"input_tokens": 10, "cache_creation_input_tokens": 1000,
+             "cache_read_input_tokens": 100_000, "output_tokens": 50,
+             "cache_creation": {"ephemeral_1h_input_tokens": 1000,
+                                "ephemeral_5m_input_tokens": 0},
+             "output_tokens_details": {"thinking_tokens": 20}}
+    first = dict(usage, output_tokens=5)
+    claude = tmp / "claude" / "proj" / "s.jsonl"
+    _write_jsonl(claude, [
+        # two blocks of one reply: the last one's output count is final
+        {"type": "assistant", "timestamp": stamp, "requestId": "r1",
+         "effort": "high", "message": {"id": "m1", "model": "claude-opus-5-5",
+                                       "usage": first}},
+        {"type": "assistant", "timestamp": stamp, "requestId": "r1",
+         "effort": "high", "message": {"id": "m1", "model": "claude-opus-5-5",
+                                       "usage": usage}},
+        {"type": "assistant", "timestamp": stamp, "message": {
+            "id": "m2", "model": "<synthetic>", "usage": usage}},
+        {"type": "assistant", "timestamp": stamp, "requestId": "r3",
+         "message": {"id": "m3", "model": "claude-future-9",
+                     "usage": usage}},
+        {"type": "assistant", "timestamp": old, "requestId": "r4",
+         "message": {"id": "m4", "model": "claude-opus-5-5", "usage": usage}},
+        {"type": "user", "timestamp": stamp, "message": {"content": "hi"}},
+        "not json at all",
+    ])
+    # forks of that conversation start with a copy of reply m1, one of
+    # them only its early block, in front of the original in either order
+    for name, part in (("a-fork.jsonl", first), ("z-fork.jsonl", usage)):
+        _write_jsonl(tmp / "claude" / "proj" / name, [
+            {"type": "assistant", "timestamp": stamp, "requestId": "r1",
+             "effort": "high", "message": {"id": "m1",
+                                           "model": "claude-opus-5-5",
+                                           "usage": part}},
+        ])
+    codex_dir = tmp / "codex" / "sessions"
+
+    def count(total, last):
+        keys = ("input_tokens", "cached_input_tokens", "output_tokens",
+                "reasoning_output_tokens")
+        return {"timestamp": stamp, "type": "event_msg", "payload": {
+            "type": "token_count", "info": {
+                "total_token_usage": dict(zip(keys, total)),
+                "last_token_usage": dict(zip(keys, last))}}}
+    rollout = [
+        {"timestamp": stamp, "type": "turn_context",
+         "payload": {"model": "gpt-6.2-sol", "effort": "medium"}},
+        count((1000, 400, 100, 30), (1000, 400, 100, 30)),
+        count((1000, 400, 100, 30), (1000, 400, 100, 30)),   # repeated
+        count((3000, 1400, 150, 30), (2000, 1000, 50, 0)),
+    ]
+    _write_jsonl(codex_dir / "2026" / "r.jsonl", rollout)
+    # a rollout that copies the events it was forked from, then goes on
+    _write_jsonl(codex_dir / "2026" / "fork.jsonl", rollout + [
+        {"timestamp": "2099-01-01T00:00:00Z", "type": "turn_context",
+         "payload": {"model": "gpt-6.2-sol", "effort": "medium"}},
+        dict(count((3100, 1400, 160, 30), (100, 0, 10, 0)),
+             timestamp="2099-01-01T00:00:00Z"),
+    ])
+    hist = tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
+                           codex_dirs=(str(codex_dir),))
+    opus = hist.by("model", "claude").get(("claude", "claude-opus-5-5"))
+    check("tokens: a Claude reply counts once, in its fork too, with its "
+          "final output",
+          opus is not None and opus.turns == 1 and opus.output == 50
+          and opus.cache_read == 100_000 and opus.cache_write == 1000
+          and opus.reasoning == 20)
+    # 10 x $4 + 1000 x $8 (1 hour write) + 100000 x $0.20 + 50 x $20, per M
+    want = (10 * 4 + 1000 * 8 + 100_000 * 0.20 + 50 * 20) / 1e6
+    check("tokens: Claude priced with the 1 hour cache write",
+          abs(opus.cost - want) < 1e-9, (opus.cost, want))
+    check("tokens: the synthetic model is not a model",
+          not any(m == "<synthetic>" for (_p, m) in hist.by("model")))
+    future = hist.by("model").get(("claude", "claude-future-9"))
+    check("tokens: an unknown model is counted, unpriced",
+          future is not None and future.cost == 0
+          and future.unpriced == future.tokens > 0)
+    check("tokens: a record before the period is left out",
+          hist.total("claude").turns == 2)
+    gpt = hist.by("model", "openai").get(("openai", "gpt-6.2-sol"))
+    check("tokens: Codex steps its running totals, repeats add nothing, "
+          "a fork's copies count once, a future stamp not at all",
+          gpt is not None and gpt.turns == 2 and gpt.input == 1600
+          and gpt.cache_read == 1400 and gpt.output == 150)
+    want = (1600 * 2 + 1400 * 0.10 + 150 * 10) / 1e6
+    check("tokens: Codex priced with its cached input rate",
+          abs(gpt.cost - want) < 1e-9, (gpt.cost, want))
+    check("tokens: effort is kept per provider",
+          ("openai", "medium") in hist.by("effort")
+          and ("claude", "high") in hist.by("effort"))
+    from datetime import date, timedelta
+    span = tu.period_days(10, now)
+    check("tokens: the period counts dates, one per day",
+          len(span) == 10 and len(set(span)) == 10
+          and all(date.fromisoformat(b) - date.fromisoformat(a)
+                  == timedelta(days=1) for a, b in zip(span, span[1:])))
+    check("tokens: the period is its days, today last",
+          len(hist.days) in (30, 31)
+          and hist.days[-1] == time.strftime("%Y-%m-%d"))
+    again = tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
+                            codex_dirs=(str(codex_dir),))
+    check("tokens: an unchanged file is not read again",
+          tu._FILE_CACHE[str(claude)][2] is not None
+          and again.total().tokens == hist.total().tokens)
+    gone = str(tmp / "claude" / "proj" / "gone.jsonl")
+    tu._FILE_CACHE[gone] = (0, 0, {})
+    tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
+                    codex_dirs=(str(codex_dir),))
+    held = str(claude)
+    tu._FILE_CACHE.pop(held, None)
+    check("tokens: a transcript that could not be opened is not cached",
+          tu._read_cached(held, lambda p: None) is None
+          and held not in tu._FILE_CACHE)
+    def broken(path):
+        raise OSError("the cloud file went away mid-read")
+    check("tokens: a transcript failing mid-read is skipped, not cached",
+          tu._read_cached(held, broken) is None
+          and held not in tu._FILE_CACHE)
+    real_reader = tu.read_claude_file
+    tu.read_claude_file = broken
+    try:
+        partial = tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
+                                  codex_dirs=(str(codex_dir),))
+    finally:
+        tu.read_claude_file = real_reader
+    from app.widgets.usage_history_dialog import UsageHistoryDialog
+    check("tokens: unreadable transcripts make the totals say partial",
+          partial.unreadable >= 1 and partial.total("openai").turns == 2
+          and "partial" in UsageHistoryDialog._read_text(partial))
+    tu._read_cached(held, tu.read_claude_file)
+    check("tokens: a transcript gone from disk leaves the cache",
+          gone not in tu._FILE_CACHE and str(claude) in tu._FILE_CACHE)
+    check("tokens: model ids lose their date and context suffix",
+          tu.price_key("claude-haiku-4-5-20251001") == "claude-haiku-4-5"
+          and tu.price_key("claude-opus-5-5[1m]") == "claude-opus-5-5"
+          and tu.price_key("openai/gpt-6.2-sol") == "gpt-6.2-sol"
+          and tu.price_key("gpt-5.4-2026-03-05") == "gpt-5.4")
+    bad = tmp / "bad" / "b.jsonl"
+    _write_jsonl(bad, [{"type": "assistant", "timestamp": stamp,
+                        "requestId": ["x"], "message": {
+                            "id": {"no": 1}, "model": "claude-opus-5-5",
+                            "usage": usage}}] * 2)
+    odd = tu.read_history(30, now=now, claude_dir=str(tmp / "bad"),
+                          codex_dirs=())
+    check("tokens: a record with odd ids neither raises nor merges",
+          odd.total().turns == 2)
+    check("tokens: number formats",
+          tu.format_tokens(48_000_000_000) == "48B"
+          and tu.format_tokens(1_270_000_000) == "1.27B"
+          and tu.format_tokens(162_000) == "162K"
+          and tu.format_tokens(100_000) == "100K"
+          and tu.format_tokens(900_000) == "900K"
+          and tu.format_cost(41615.03) == "$41,615.03"
+          and tu.format_cost(0.001) == "<$0.01")
+
+
+def test_token_usage_window():
+    """The Token usage window shows the period's cost, a bar per day, the
+    breakdowns, and follows its provider, period and mode picks."""
+    from PySide6.QtWidgets import QApplication
+    from app import token_usage as tu
+    from app.widgets.usage_history_dialog import DailyChart, UsageHistoryDialog
+
+    app = QApplication.instance() or QApplication([])
+    now = time.time()
+    asked = []
+
+    def reader(days, now=None):
+        asked.append(days)
+        hist = tu.History(days=tu.period_days(days, now))
+        today = hist.days[-1]
+        a = tu.Cell(input=100, cache_read=900, output=50, turns=3, cost=2.0)
+        b = tu.Cell(input=10, output=5, turns=1, cost=0.5)
+        hist.cells[(today, "claude", "claude-opus-5-5", "high")] = a
+        hist.cells[(hist.days[0], "openai", "gpt-6.2-sol", "medium")] = b
+        return hist
+
+    dlg = UsageHistoryDialog("claude", None, reader=reader, clock=lambda: now)
+    deadline = time.monotonic() + 10
+    while dlg._job is not None and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    check("usage window: opens on the picked provider and 30 days",
+          dlg.provider == "claude" and asked == [30]
+          and dlg.cost.text() == "$2.00*")
+    check("usage window: the breakdown lists that provider's models",
+          dlg.table.rowCount() == 1
+          and dlg.table.item(0, 0).text() == "claude-opus-5-5")
+    dlg.set_provider(None)
+    check("usage window: all providers add up",
+          dlg.cost.text() == "$2.50*" and dlg.table.rowCount() == 2
+          and dlg.chart.series == ["claude", "openai"])
+    dlg.set_breakdown("effort")
+    check("usage window: by effort names the provider",
+          dlg.table.item(0, 0).text() == "Claude Code, high")
+    dlg.set_breakdown("day")
+    check("usage window: by day, newest first",
+          dlg.table.rowCount() == 2 and dlg.table.item(0, 1).text() == "$2.00")
+    dlg.set_mode("tokens")
+    today = dlg.history().days[-1]
+    check("usage window: the chart switches to tokens",
+          dlg.chart.values[today]["claude"] == 1050)
+    dlg.set_days(7)
+    while dlg._job is not None and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    check("usage window: a new period is read once",
+          asked == [30, 7] and len(dlg.history().days) in (7, 8))
+    dlg.set_days(30)
+    check("usage window: a period read before is kept", asked == [30, 7]
+          and dlg.status.text().startswith("Read "))
+    slow = []
+    dlg._reader = lambda days, now=None: slow.append(days) or time.sleep(0.3) \
+        or reader(days, now)
+    dlg.set_days(90)
+    check("usage window: a new period clears the old figures while it reads",
+          dlg.cost.text() == "..." and dlg.table.rowCount() == 0
+          and "Reading" in dlg.quality.text())
+    while dlg._job is not None and time.monotonic() < deadline + 10:
+        app.processEvents()
+        time.sleep(0.01)
+    check("usage window: then shows the new period", dlg.cost.text() == "$2.50*")
+    calls = []
+
+    def counted(days, now=None):
+        calls.append(days)
+        time.sleep(0.2)
+        return reader(days, now)
+    dlg._reader = counted
+    dlg.load(force=True)
+    dlg.set_days(30)
+    dlg.set_days(90)
+    check("usage window: a period picked again while it reads is read once",
+          calls.count(90) <= 1)
+    while dlg._job is not None and time.monotonic() < deadline + 20:
+        app.processEvents()
+        time.sleep(0.01)
+    hist = tu.History(days=["2026-12-09"])
+    hist.cells[("2026-12-09", "claude", "claude-haiku-4-5", "")] = tu.Cell(
+        input=1, cost=1.0, turns=1)
+    hist.cells[("2026-12-09", "claude", "claude-haiku-4-5-20251001",
+                "")] = tu.Cell(input=2, cost=2.0, turns=1)
+    dlg.histories[dlg.days] = hist
+    dlg.set_breakdown("model")
+    check("usage window: a dated id and its bare id are one row",
+          dlg.table.rowCount() == 1 and dlg.table.item(0, 1).text() == "$3.00")
+    chart = DailyChart()
+    chart.mode = "cost"
+    ticks = DailyChart.ticks(0.004)
+    ticks6 = DailyChart.ticks(6.2)
+    check("usage window: a $2.50 step keeps its cents",
+          [chart._fmt_tick(v, ticks6[1] - ticks6[0]) for v in ticks6]
+          == ["$0.00", "$2.50", "$5.00", "$7.50"])
+    check("usage window: sub-cent grid labels stay distinct",
+          len({chart._fmt_tick(v, ticks[1] - ticks[0]) for v in ticks})
+          == len(ticks))
+    dlg.resize(980, 860)
+    dlg.show()
+    app.processEvents()
+    dlg.grab()      # paints without raising
+    check("usage window: grid values are round",
+          DailyChart.ticks(93.4) == [0, 50, 100]
+          and DailyChart.ticks(9200) == [0, 5000, 10000]
+          and DailyChart.ticks(0) == [0.0, 1.0])
+    dlg.close()
+    app.processEvents()

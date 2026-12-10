@@ -6817,6 +6817,12 @@ class MainWindow(QMainWindow):
         key under "ui" like `taskbar_badge` (no SESSION_VERSION bump)."""
         self._usage_left = bool(enabled)
         self._schedule_save()
+        dlg = getattr(self, "_accounts_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.show_usage_left(self._usage_left)
+            except RuntimeError:        # closed: WA_DeleteOnClose freed it
+                self._accounts_dialog = None
 
     def _on_usage_compact_toggled(self, enabled: bool) -> None:
         """User flipped "Compact usage pills". The top bar has already
@@ -10227,11 +10233,31 @@ class MainWindow(QMainWindow):
                              on_login=self._audit_account_login,
                              options=self.account_options,
                              set_option=self.set_account_option,
-                             on_change=self._on_accounts_changed)
+                             on_change=self._on_accounts_changed,
+                             usage_left=lambda: self._usage_left,
+                             set_usage_left=self._set_usage_left_here,
+                             known_reading=self._pill_reading_of)
         dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         dlg.finished.connect(lambda _r: self._on_accounts_changed())
         self._accounts_dialog = dlg
         dlg.show()
+
+    def _set_usage_left_here(self, on: bool) -> None:
+        """Accounts and integrations flipped "Show usage left": the same
+        switch as Options, so the pills and the saved choice follow."""
+        self.top_bar.set_usage_left(on)
+        self.top_bar.usageLeftToggled.emit(bool(on))
+
+    def _pill_reading_of(self, provider: str, account_id: str):
+        """The top bar's latest reading of one login, or None when no pill
+        reads that login (accounts_dialog USAGE READINGS)."""
+        for source in usage_sources():
+            if source.agent_providers[:1] != (provider,):
+                continue
+            poller = self._usage_pollers.get(source.name)
+            if poller is not None and poller.login() == account_id:
+                return poller.reading()
+        return None
 
     def _on_accounts_changed(self) -> None:
         """Accounts and integrations changed something, or closed. An
