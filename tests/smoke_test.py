@@ -17,9 +17,9 @@ smoke/harness.py.
 The tests live in tests/smoke/<topic>.py. Every `test_*` function in a module
 listed in MODULES runs, so a new test needs no registration.
 
-By default the tests run in parallel worker processes (-j, default up to 6).
+By default the tests run in parallel worker processes (-j, default up to 8).
 Most of the suite's time is spent waiting on child processes and timers, so
-6 workers cut the quick run from about 6 minutes to about 1. Each worker
+8 workers cut the quick run from about 6 minutes to about 75 s. Each worker
 imports smoke.harness itself and so gets its own throwaway profile; the
 parent hands out one test at a time, slowest first by the durations the last
 run saved in tests/.smoke-times.json, and prints each test's output as one
@@ -62,10 +62,13 @@ MODULES = [sidebar, attention, processes, terminal, word_starts,
 # merge; --quick is for the edit-run loop.
 SLOW_TESTS = {"test_lifecycle_e2e"}
 
-# 8 workers on an 8-core machine saved about 7 s of 62 over 6 and push the
-# timing-sensitive tests (task delivery waits for Claude's echo) closer to
-# their limits.
-DEFAULT_JOBS = max(1, min(6, os.cpu_count() or 1))
+# Most of a test's time is a wait on a child process or a timer, so 6
+# workers left a 12-core machine about 40% idle. 8 took the quick run from
+# 89 s to 71-77 s there (2026-12-10). 10 was faster again (70 s) but held the CPU
+# above 90%, which pushes the timing-sensitive tests (task delivery waits
+# for Claude's echo) toward their limits, worse when two lanes run the
+# suite at once. Never more workers than cores.
+DEFAULT_JOBS = max(1, min(8, os.cpu_count() or 1))
 TIMES_FILE = Path(__file__).resolve().parent / ".smoke-times.json"
 # A worker prints this, then JSON, after each test. Nothing else in the suite
 # prints it.

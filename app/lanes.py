@@ -659,14 +659,70 @@ def _is_worktree(root: str, repo: str) -> bool:
         return False
     r = git(["rev-parse", "--path-format=absolute", "--show-toplevel",
              "--git-common-dir"], root)
+    return r.ok and _checkout_of(_git_lines(r.out), root, repo)
+
+
+def _git_lines(out: str) -> list:
     # git's own delimiter only: splitlines() also splits on U+2028 and the
     # like, which a Windows folder name may hold
-    lines = [ln.rstrip("\r") for ln in r.out.split("\n")] if r.ok else []
+    return [ln.rstrip("\r") for ln in out.split("\n")]
+
+
+def _checkout_of(lines: list, root: str, repo: str) -> bool:
+    """_is_worktree's test, on the toplevel and common dir `rev-parse`
+    printed for `root` (the first two of `lines`)."""
     if len(lines) < 2 or not same_path(lines[0], root):
         return False
     mine = lines[1]
     return (_same_dir(mine, read_common_dir(repo))
             or _same_dir(mine, common_dir(repo)))
+
+
+def _worktree_head(root: str, repo: str) -> tuple:
+    """(_is_worktree(root, repo), the checkout's HEAD sha) for the lane
+    poll, in one git call where it used to take two: HEAD rides on the
+    rev-parse that reads the toplevel and common dir. The sha is None when
+    that call failed (an unborn HEAD fails it whole), and then the answer
+    is _is_worktree's own, so the caller reads HEAD the old way and an
+    unreadable HEAD is still reported as one, never as a missing lane."""
+    if not os.path.isdir(root) or not os.path.exists(os.path.join(root, ".git")):
+        return False, None
+    r = git(["rev-parse", "--path-format=absolute", "--show-toplevel",
+             "--git-common-dir", "HEAD"], root)
+    lines = _git_lines(r.out) if r.ok else []
+    if len(lines) < 3 or not lines[2]:
+        return _is_worktree(root, repo), None
+    return _checkout_of(lines, root, repo), lines[2]
+
+
+def _base_ref_sha(repo: str, base: str) -> tuple:
+    """(start_ref(repo, base), the commit it names) in one git call where
+    the poll used to take up to three (`show-ref` per candidate, then
+    `rev-parse`). for-each-ref prints only the refs that exist and never
+    fails for a missing one. Its patterns also match below a name
+    (refs/heads/main matches refs/heads/main/x), so only exact names
+    count. Branch names can't hold the glob characters `*?[`. A failed
+    call falls back to the separate reads."""
+    if not base:
+        return "", ""
+    remote, local = f"refs/remotes/origin/{base}", f"refs/heads/{base}"
+    r = git(["for-each-ref", "--format=%(objectname) %(refname)",
+             remote, local], repo)
+    if not r.ok:
+        ref = start_ref(repo, base)
+        if not ref:
+            return "", ""
+        s = git(["rev-parse", ref], repo)
+        return ref, (s.out if s.ok else "")
+    found = {}
+    for line in _git_lines(r.out):
+        sha, _, name = line.partition(" ")
+        found[name] = sha
+    if remote in found:
+        return f"origin/{base}", found[remote]
+    if local in found:
+        return base, found[local]
+    return "", ""
 
 
 def _foreign_checkout(root: str, repo: str) -> bool:
@@ -1731,15 +1787,23 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
                     root=root, base=lane.get("base") or "",
                     role=entry.get("role", ""), read_at=time.time())
     try:
-        if not _is_worktree(root, repo):
+        # A poll reads every lane every few seconds, so its fixed git calls
+        # are folded: HEAD comes with the worktree check, the base's sha
+        # with its ref (_worktree_head, _base_ref_sha). Each is still read
+        # live for this lane, never shared between lanes.
+        is_checkout, head = _worktree_head(root, repo)
+        if not is_checkout:
             snap.exists = False
             return snap
         snap.base = snap.base or default_base(repo)
-        snap.base_ref = start_ref(repo, snap.base)
-        r = git(["rev-parse", "HEAD"], root)
-        if not r.ok:
-            raise LaneError("git", f"could not read the lane's HEAD: {r.err}")
-        snap.head = r.out
+        snap.base_ref, base_sha = _base_ref_sha(repo, snap.base)
+        if head is None:
+            r = git(["rev-parse", "HEAD"], root)
+            if not r.ok:
+                raise LaneError("git",
+                                f"could not read the lane's HEAD: {r.err}")
+            head = r.out
+        snap.head = head
         snap.dirty = status_paths(root)
         if snap.base_ref:
             r = git(["rev-list", "--left-right", "--count",
@@ -1753,12 +1817,12 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
                 snap.committed = committed_paths(root, snap.base_ref)
             if snap.behind:
                 snap.base_changed = base_paths(root, snap.base_ref)
-            r = git(["rev-parse", snap.base_ref], root)
-            snap.base_head = r.out if r.ok else ""
+            snap.base_head = base_sha
             snap.fork = _fork(root, snap.head, snap.base_head, cache)
             if snap.ahead and snap.role != INTEGRATOR_ROLE:
                 snap.done = _done_commit(root, snap.head, snap.base_ref,
-                                         cache, snap.branch)
+                                         cache, snap.branch,
+                                         base_sha=snap.base_head)
                 if snap.done == snap.head:      # the usual case
                     snap.done_paths = list(snap.committed)
                 elif snap.done:
@@ -1846,7 +1910,7 @@ def _own_flag(root: str, flags: list, reflog: tuple, base: str) -> str:
 
 
 def _done_commit(root: str, head: str, base_ref: str, cache,
-                 branch: str = "") -> str:
+                 branch: str = "", base_sha: str = "") -> str:
     """The newest commit in `head` flagged "Task done", when the base lacks
     some change the lane made up to it, or "". The flag is often an empty
     commit (`--allow-empty`, the lane prompt's last step) that stands for
@@ -1868,11 +1932,16 @@ def _done_commit(root: str, head: str, base_ref: str, cache,
     branch's reflog says how each commit arrived (`_own_flag`); the
     newest flag that did not arrive by a merge, pull or reset counts. With
     no reflog to tell (expired, or git without one) a flag still counts,
-    the way it did before: a done lane left out of a ship loses work."""
-    r = git(["rev-parse", base_ref], root)
-    if not r.ok:
-        return ""
-    key = ("done", head, branch, r.out)
+    the way it did before: a done lane left out of a ship loses work.
+
+    `base_sha` is what `base_ref` resolved to in the caller's same read,
+    which saves resolving it again; without it the ref is resolved here."""
+    if not base_sha:
+        r = git(["rev-parse", base_ref], root)
+        if not r.ok:
+            return ""
+        base_sha = r.out
+    key = ("done", head, branch, base_sha)
     if cache is not None and key in cache:
         return cache[key]
     # the cheap read first: most lanes have no flag at all, and only a
@@ -1881,12 +1950,12 @@ def _done_commit(root: str, head: str, base_ref: str, cache,
     # the first flag that passes is the newest
     m = git(["log", "--topo-order", "--format=%H", "-i", "-E",
              f"--grep={DONE_GREP}",
-             f"{r.out}..{head}"], root)
+             f"{base_sha}..{head}"], root)
     flags = m.out.split() if m.ok else []
     done = ""
     if flags:
-        done = _own_flag(root, flags, _reflog_moves(root, branch), r.out)
-    if done and _landed(root, done, r.out):
+        done = _own_flag(root, flags, _reflog_moves(root, branch), base_sha)
+    if done and _landed(root, done, base_sha):
         done = ""
     if cache is not None:
         cache[key] = done

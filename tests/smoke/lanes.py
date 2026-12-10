@@ -31,10 +31,37 @@ def _git(cwd, *args) -> str:
     return r.stdout.strip()
 
 
+# (name, remote) -> the folder holding one finished _make_repo build
+_REPO_TEMPLATES: dict = {}
+
+
 def _make_repo(tmp: Path, name: str = "proj", remote: bool = True) -> Path:
     """A repo with an ignored `.venv` (holding a marker file), an ignored
     `build/`, a `sub/` folder and, with `remote`, an origin whose HEAD is
-    main, the way a real clone looks."""
+    main, the way a real clone looks.
+
+    Built once per worker process and copied after that: the build is five
+    git processes (about 400 ms) and the lane tests make 59 of them. A copy
+    is the same repo byte for byte, except that the clone's origin url is
+    absolute and still names the template's origin, so it is pointed at
+    the copy's own origin. Nothing else in the three folders holds a path:
+    a bare clone records no remote, and the seed has none."""
+    key = (name, remote)
+    template = _REPO_TEMPLATES.get(key)
+    if template is None or not template.is_dir():
+        template = Path(tempfile.mkdtemp(prefix="ai-hive-repo-template-"))
+        _build_repo(template, name, remote)
+        _REPO_TEMPLATES[key] = template
+    for entry in template.iterdir():
+        shutil.copytree(entry, tmp / entry.name, symlinks=True)
+    work = tmp / name
+    if remote:
+        _git(work, "remote", "set-url", "origin",
+             str(tmp / f"{name}-origin.git"))
+    return work
+
+
+def _build_repo(tmp: Path, name: str, remote: bool) -> Path:
     seed = tmp / f"{name}-seed"
     seed.mkdir()
     _git(seed, "init", "-q", "-b", "main")
@@ -2269,6 +2296,103 @@ def test_lane_service_window():
     win.deleteLater()
     check("lane service: the real .venv survived",
           (work / ".venv" / "marker.txt").read_text() == "real venv")
+
+
+def test_lane_poll_folded_reads():
+    """The poll folds its fixed git reads (_worktree_head, _base_ref_sha)
+    and must answer exactly what the separate reads did: _is_worktree
+    plus `rev-parse HEAD`, and start_ref plus `rev-parse` of it. Including
+    a ref nested below the base's name, which for-each-ref's pattern
+    matches, an unborn HEAD, a foreign repo at the lane path, and a git
+    call that fails."""
+    from app import lanes
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-fold-"))
+    work = _make_repo(tmp)
+    branch = "hive/agent-1-f01d00"
+    lane_root = tmp / "proj.lanes" / "agent-1-f01d00"
+    lane_root.parent.mkdir()
+    _git(work, "worktree", "add", "-q", "--no-track", "-b", branch,
+         str(lane_root), "origin/main")
+
+    def old_pair(root, repo):
+        ok = lanes._is_worktree(root, repo)
+        r = lanes.git(["rev-parse", "HEAD"], root)
+        return ok, (r.out if r.ok else None)
+
+    def old_base(repo, base):
+        ref = lanes.start_ref(repo, base)
+        if not ref:
+            return "", ""
+        r = lanes.git(["rev-parse", ref], repo)
+        return ref, (r.out if r.ok else "")
+
+    ok, head = lanes._worktree_head(str(lane_root), str(work))
+    check("poll fold: a lane reads as a checkout with its HEAD, as before",
+          (ok, head) == old_pair(str(lane_root), str(work)) and ok and head,
+          (ok, head))
+    check("poll fold: a plain folder is no checkout",
+          lanes._worktree_head(str(tmp), str(work)) == (False, None))
+    foreign = tmp / "foreign"
+    foreign.mkdir()
+    _git(foreign, "init", "-q", "-b", "main")
+    check("poll fold: an unborn HEAD falls back to the separate reads "
+          "(no HEAD to fold, so the caller reads it and reports it)",
+          lanes._worktree_head(str(foreign), str(foreign))
+          == (lanes._is_worktree(str(foreign), str(foreign)), None))
+    (foreign / "f.txt").write_text("x")
+    _git(foreign, "add", ".")
+    _git(foreign, "commit", "-q", "-m", "x")
+    check("poll fold: a foreign repo at a lane path is no checkout of ours",
+          lanes._worktree_head(str(foreign), str(work))[0] is False)
+
+    check("poll fold: the remote base, as start_ref and rev-parse said",
+          lanes._base_ref_sha(str(work), "main") == old_base(str(work), "main")
+          and lanes._base_ref_sha(str(work), "main")[0] == "origin/main")
+    # no origin/solo, a local solo, and refs NESTED below both names
+    _git(work, "branch", "solo")
+    sha = _git(work, "rev-parse", "HEAD")
+    _git(work, "update-ref", "refs/remotes/origin/solo/x", sha)
+    check("poll fold: a ref nested below the remote name is not the "
+          "remote base, the local branch is",
+          lanes._base_ref_sha(str(work), "solo") == ("solo", sha)
+          == old_base(str(work), "solo"),
+          lanes._base_ref_sha(str(work), "solo"))
+    _git(work, "update-ref", "refs/heads/gone/x", sha)
+    check("poll fold: a base with neither ref has none, as before",
+          lanes._base_ref_sha(str(work), "gone") == ("", "")
+          == old_base(str(work), "gone"))
+    check("poll fold: no base, no ref", lanes._base_ref_sha(str(work), "")
+          == ("", ""))
+
+    orig = lanes.RUNNER
+
+    def no_for_each_ref(args, cwd, timeout):
+        if args[:1] == ["for-each-ref"]:
+            return lanes.GitResult(128, "", "fatal: simulated")
+        return orig(args, cwd, timeout)
+    lanes.RUNNER = no_for_each_ref
+    try:
+        failed = lanes._base_ref_sha(str(work), "main")
+    finally:
+        lanes.RUNNER = orig
+    check("poll fold: a failed for-each-ref falls back to the old reads",
+          failed == old_base(str(work), "main"), failed)
+
+    # and the poll itself: a flagged lane reads the same sha everywhere
+    (lane_root / "a.txt").write_text("changed\n")
+    _git(lane_root, "commit", "-qam", "work\n\nTask done")
+    snap = lanes.lane_snap({"uid": "u1", "agent": "A", "lane": {
+        "root": str(lane_root), "branch": branch, "base": "main",
+        "repo": str(work)}})
+    check("poll fold: the poll's snap has the lane's HEAD and the base's sha",
+          not snap.error and snap.exists
+          and snap.head == _git(lane_root, "rev-parse", "HEAD")
+          and snap.base_ref == "origin/main"
+          and snap.base_head == _git(work, "rev-parse", "origin/main")
+          and snap.ahead == 1 and snap.done == snap.head,
+          (snap.error, snap.head, snap.base_ref, snap.base_head, snap.ahead,
+           snap.done))
 
 
 def _commit_on(repo, parent: str, message: str) -> str:
