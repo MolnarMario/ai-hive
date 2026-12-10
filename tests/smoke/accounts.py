@@ -631,6 +631,22 @@ def test_switch_agent_account_flow():
                    and time.monotonic() < deadline):
                 app.processEvents()
                 time.sleep(0.01)
+            win.top_bar.set_usage_left(True)
+            win.top_bar.usageLeftToggled.emit(True)
+            check("switch: Options' Show usage left moves the dialog's meters",
+                  dlg.show_left and dlg.usage_left_box.isChecked())
+            dlg.usage_left_box.setChecked(False)
+            check("switch: the dialog's Show usage left is the Options one",
+                  not win._usage_left and not win.top_bar._usage_left)
+            from app.claude_usage import Limit, Usage
+            pill = Usage(limits=(Limit("five_hour", "x", "5h", 12.0, None),))
+            poller = win._usage_pollers["claude"]
+            real_reading = poller.reading
+            poller.reading = lambda: pill
+            check("switch: the dialog can start from the pill's reading",
+                  win._pill_reading_of("claude", poller.login()) is pill
+                  and win._pill_reading_of("claude", "elsewhere") is None)
+            poller.reading = real_reading
             dlg.close()
             app.processEvents()
         check("switch: the old login's cut-off is not swept back on",
@@ -690,13 +706,13 @@ def test_new_agent_account_picker():
 
 
 def test_accounts_dialog_usage_colors():
-    """A nearly spent login reads yellow, then red, and keeps that color on
-    the selected row (the delegate, not the selection color, paints it)."""
-    from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication, QTableWidgetItem
-    from app import accounts
+    """A nearly spent login reads yellow, then red, on its meter; the rest
+    wear the provider's pill ink."""
+    from PySide6.QtWidgets import QApplication
+    from app import ui_theme
     from app.ui_theme import Palette
     from app.widgets import accounts_dialog as ad
+    from app.widgets import usage_meter as um
 
     QApplication.instance() or QApplication([])
     check("usage peak: highest percent of several",
@@ -704,32 +720,65 @@ def test_accounts_dialog_usage_colors():
     check("usage peak: none when there is no number",
           ad.usage_peak("can't read (auth)") is None
           and ad.usage_peak("") is None)
-    signed = accounts.Status(True, who="me")
-
-    def fg(text, col=ad.COL_USAGE, st=signed):
-        item = QTableWidgetItem(text)
-        ad.AccountsDialog._style_cell(item, col, text, st)
-        brush = item.data(Qt.ItemDataRole.ForegroundRole)
-        return brush.color().name() if brush is not None else None
-
-    check("usage colors: low usage keeps the text color",
-          fg("5h 10%, 7d 20%") is None)
+    check("usage colors: low usage keeps the provider's ink",
+          um.state_color(20) is None and ad.usage_state(20) == "")
     check("usage colors: warn and full",
-          fg("5h 80%") == Palette.YELLOW.lower()
-          and fg("7d 96%") == Palette.RED.lower())
-    item = QTableWidgetItem("x")
-    ad.AccountsDialog._style_cell(item, ad.COL_ACTIVE, "Default", signed)
-    check("usage colors: Default is bold text color, not the accent",
-          item.foreground().color().name() == Palette.TEXT.lower()
-          and item.font().bold())
+          um.state_color(80) == Palette.YELLOW
+          and um.state_color(96) == Palette.RED
+          and ad.usage_state(80) == "warn" and ad.usage_state(96) == "full")
+    check("usage colors: a meter wears its provider's pill ink",
+          um.provider_ink("claude") == ui_theme.usage_pill_ink("claude")
+          and um.provider_ink("openai") == ui_theme.usage_pill_ink("codex"))
     from PySide6.QtGui import QTextDocument
     doc = QTextDocument()
     doc.setHtml(ad.plain_tip("<b>Work</b>" + chr(10) + "C:/Foo  Bar"))
     check("tooltips: names, line breaks and double spaces show literally",
           doc.toPlainText() == "<b>Work</b>" + chr(10) + "C:/Foo  Bar")
-    check("usage colors: a missing login reads yellow",
-          fg("not signed in", 1, accounts.Status(False)) ==
-          Palette.YELLOW.lower())
+
+
+def test_usage_meter_windows_and_pace():
+    """Every provider's window gets a name and, where its length is known,
+    a pace mark; the number follows "Show usage left"."""
+    from PySide6.QtWidgets import QApplication
+    from app.claude_usage import Limit
+    from app.codex_usage import CodexLimit
+    from app.grok_usage import GrokLimit
+    from app.muse_usage import MuseLimit
+    from app.widgets import usage_meter as um
+
+    QApplication.instance() or QApplication([])
+    now = 1_000_000.0
+    check("meter: claude's 5h window",
+          um.window_meta(Limit("five_hour", "x", "5h", 1, None))
+          == ("Session (5h)", 5 * 3600))
+    check("meter: codex's weekly and monthly windows",
+          um.window_meta(CodexLimit(1, None, 7 * 86400))[0] == "Weekly"
+          and um.window_meta(CodexLimit(1, None, 30 * 86400))
+          == ("Monthly", 30 * 86400))
+    check("meter: grok's monthly has no known length",
+          um.window_meta(GrokLimit(1, None, "monthly")) == ("Monthly", None))
+    check("meter: muse's short window",
+          um.window_meta(MuseLimit(1, None, "window"))[0] == "Short window")
+    check("meter: pace is the share of the window gone",
+          um.pace_pct(now + 3600, 4 * 3600, now) == 75.0
+          and um.pace_pct(None, 3600, now) is None
+          and um.pace_pct(now + 60, None, now) is None)
+    check("meter: countdowns",
+          um.countdown(3 * 3600 + 53 * 60) == "3h 53m"
+          and um.countdown(3 * 86400 + 4 * 3600) == "3d 4h"
+          and um.countdown(45 * 60) == "45m" and um.countdown(0) == "now")
+    meter = um.UsageMeter("claude", clock=lambda: now)
+    meter.set_limit(Limit("five_hour", "x", "5h", 30, now + 2.5 * 3600))
+    check("meter: used by default",
+          meter.shown_pct() == 30 and meter.pace() == 50.0
+          and "points under it" in meter.tip())
+    meter.set_show_left(True)
+    check("meter: left with the switch on", meter.shown_pct() == 70)
+    meter.resize(520, 48)
+    meter.grab()      # paints without raising
+    meter.set_limit(MuseLimit(14, None, "weekly", as_of=now - 60))
+    check("meter: a carried weekly number says it is the last known",
+          meter.last_known and "last known" in meter.tip())
 
 
 def test_accounts_dialog():
@@ -799,18 +848,20 @@ def test_accounts_dialog():
         check("dashboard: a section per provider",
               set(dlg.sections) == {"claude", "openai", "gemini", "grok",
                                     "muse"})
-        t = dlg.sections["claude"].table
-        check("dashboard: main login row with who and plan",
-              t.rowCount() == 1 and t.item(0, 1).text() == "me@example.com"
-              and t.item(0, 2).text() == "pro")
-        check("dashboard: agent count shown", t.item(0, 4).text() == "2")
+        cards = dlg.sections["claude"].cards
+        main = dlg.card("claude", "")
+        check("dashboard: main login card with who and plan",
+              len(cards) == 1 and main.who.full_text() == "me@example.com"
+              and main.plan.text() == "pro" and not main.badge.isHidden())
+        check("dashboard: agent count shown", main.agents.text() == "2 agents")
         check("dashboard: grok's plan comes from its usage reading",
-              dlg.sections["grok"].table.item(0, 2).text() == "SuperGrok")
+              dlg.card("grok", "").plan.text() == "SuperGrok")
         dlg.select("claude", "")
         check("dashboard: the main login is not signed in from here",
               not dlg.sections["claude"].buttons["login"].isEnabled())
         check("dashboard: gemini says one login per Windows user",
-              dlg.sections["gemini"].table is None
+              dlg.sections["gemini"].actions is None
+              and len(dlg.sections["gemini"].cards) == 1
               and "one Google login" in dlg.sections["gemini"].note.text())
         check("dashboard: sign in is off for a signed-in login",
               not dlg.sections["claude"].buttons["login"].isEnabled())
@@ -830,7 +881,7 @@ def test_accounts_dialog():
             time.sleep(0.01)
         check("dashboard: add makes the account and opens its sign-in",
               acc is not None and reg.find("claude", acc.id) is not None
-              and logins == [acc.id] and t.rowCount() == 2)
+              and logins == [acc.id] and len(cards) == 2)
         check("dashboard: the new account is not signed in yet",
               dlg.sections["claude"].buttons["login"].isEnabled())
         b = dlg.sections["claude"].buttons
@@ -843,6 +894,13 @@ def test_accounts_dialog():
         check("dashboard: the main login hides rename, forget and sign in",
               b["rename"].isHidden() and b["forget"].isHidden()
               and b["login"].isHidden() and not b["move"].isHidden())
+        from PySide6.QtTest import QTest
+        QTest.mouseClick(dlg.card("claude", acc.id), Qt.MouseButton.LeftButton)
+        check("dashboard: a click on a card selects that account",
+              dlg._selected("claude").id == acc.id
+              and dlg.card("claude", acc.id).property("selected")
+              and not dlg.card("claude", "").property("selected")
+              and "Work" in dlg.sections["claude"].target.full_text())
         dlg.select("claude", acc.id)
         # long enough to need shortening in any font
         long_name = " ".join(["Production coding account (Shared)"] * 4)
@@ -865,14 +923,15 @@ def test_accounts_dialog():
               target.textFormat() == Qt.TextFormat.PlainText
               and "<b>Work</b>" in target.full_text()
               and "&lt;b&gt;Work" in target.toolTip()
-              and "&lt;b&gt;Work" in t.item(1, 0).toolTip())
+              and "&lt;b&gt;Work" in dlg.card("claude", acc.id)
+              .name.toolTip())
         dlg.registry.rename("claude", acc.id, "Work")
         dlg._fill_tables()
         app.processEvents()
         check("dashboard: a short name is not shortened when there is room",
               target.text() == target.full_text())
         check("dashboard: the signed-in email shows in full on hover",
-              "me@example.com" in t.item(0, 1).toolTip())
+              "me@example.com" in main.who.toolTip())
 
         dlg._pick_agents = lambda a, rows: [(w, ag) for w, ag, _n in rows
                                             if not ag.is_busy()]
@@ -2432,3 +2491,75 @@ def test_review_codex_sandbox_per_login():
                 os.environ.pop(var, None)
             else:
                 os.environ[var] = value
+
+
+def test_accounts_dialog_starts_from_the_pill_reading():
+    """Accounts and integrations shows the pills' reading of a login and
+    asks the network only for the logins no pill reads, so opening it right
+    after a pill's poll no longer gets "asked too often". Refresh reads
+    them all, and a failed read keeps the pill's number."""
+    import time
+    from PySide6.QtWidgets import QApplication
+    from app import accounts
+    from app.claude_usage import Limit, Usage
+    from app.widgets.accounts_dialog import AccountsDialog
+
+    app = QApplication.instance() or QApplication([])
+    _clear_registry()
+    try:
+        reg = accounts.Registry.load()
+        work = reg.add("claude", "Work")
+        pill = Usage(limits=(Limit("five_hour", "x", "5h", 12.0, None),
+                             Limit("seven_day", "x", "7d", 40.0, None)))
+        fetched = []
+        flips = []
+
+        def usage(acc):
+            fetched.append((acc.provider, acc.id))
+            if acc.provider == "claude" and acc.is_main:
+                return Usage(error="http 429")
+            return Usage(limits=(Limit("five_hour", "x", "5h", 3.0, None),))
+
+        def wait(dlg):
+            deadline = time.monotonic() + 10
+            while ((dlg._status_job is not None or dlg._usage_job is not None)
+                   and time.monotonic() < deadline):
+                app.processEvents()
+                time.sleep(0.01)
+
+        dlg = AccountsDialog(
+            lambda p: [], lambda *a: "", lambda acc: "", registry=reg,
+            status_reader=lambda acc: accounts.Status(True, who="me"),
+            usage_reader=usage, detected=lambda k: True,
+            known_reading=lambda p, a: pill if (p, a) == ("claude", "")
+            else None, usage_left=lambda: False,
+            set_usage_left=flips.append)
+        dlg._message = lambda *a, **k: None
+        wait(dlg)
+        main = dlg.card("claude", "")
+        check("accounts usage: the pill's login is not read again on open",
+              ("claude", "") not in fetched and ("claude", work.id) in fetched)
+        check("accounts usage: its card shows the pill's windows",
+              [m.used for m in main.meters] == [12.0, 40.0]
+              and main.usage_note.isHidden())
+        check("accounts usage: another login shows its own reading",
+              [m.used for m in dlg.card("claude", work.id).meters] == [3.0])
+        fetched.clear()
+        dlg.refresh(force=True)
+        wait(dlg)
+        check("accounts usage: Refresh reads the pill's login too",
+              ("claude", "") in fetched)
+        check("accounts usage: a failed read keeps the pill's number",
+              [m.used for m in main.meters] == [12.0, 40.0])
+        dlg.usage_left_box.setChecked(True)
+        check("accounts usage: the dialog's switch flips the app's",
+              flips == [True] and all(m.show_left for m in main.meters)
+              and main.meters[0].shown_pct() == 88.0)
+        dlg.show_usage_left(False)
+        check("accounts usage: a flip elsewhere reaches every meter",
+              not dlg.usage_left_box.isChecked() and flips == [True]
+              and not any(m.show_left for m in main.meters))
+        dlg.close()
+        app.processEvents()
+    finally:
+        _clear_registry()

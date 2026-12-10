@@ -2,8 +2,9 @@
 is installed and signed in, and the extra logins of each (app/accounts.py).
 
 Opened from Options > Agents. Per provider it lists the main login and the
-accounts added here, with who each is signed in as, its plan and its usage,
-read off the GUI thread. The user can:
+accounts added here, each as a card: who it is signed in as, its plan, how
+many agents run on it, and a meter per usage window
+(widgets/usage_meter.py), read off the GUI thread. The user can:
 
 * Add account: a new folder (accounts.Registry.add), then a console window
   with that CLI's own sign-in, which the user drives. AI Hive never sees or
@@ -24,19 +25,34 @@ read off the GUI thread. The user can:
 * When an agent runs out of usage (app/account_fallback.py): move it to
   another login with room by itself (on by default; off, AI Hive offers the
   move instead), move it back once its own login's limit resets (off), and
-  retry a review that ran out of usage on another login (on). `options()` -> {key: bool} and `set_option(key,
-  on)` are the window's (MainWindow.account_options / set_account_option).
+  retry a review that ran out of usage on another login (on). `options()`
+  -> {key: bool} and `set_option(key, on)` are the window's
+  (MainWindow.account_options / set_account_option).
+* Show usage left: the same switch as Options > Show usage left, both
+  ways. `usage_left()` reads it and `set_usage_left(on)` flips it for the
+  whole app; the window calls `show_usage_left(on)` when it flips
+  elsewhere, so the meters and the pills always say the same thing.
+* Token usage: the providers' token history and its API-price value
+  (widgets/usage_history_dialog.py), from each section's header for that
+  provider or from the bottom row for all of them.
 
-Gemini (agy) keeps one Google login per Windows user, so its section only
-says whether agy is signed in.
+Gemini (agy) keeps one Google login per Windows user, so its section has
+one card, and no actions.
 
-Layout: each provider is a panel (#AccountsSection) with Add account in its
-header. The other buttons act on the selected row, so the row under the
-table names that account and shows only the buttons that apply to it
-(`_sync_buttons` hides the rest: a provider with only its main login shows
-none). A disabled button the user can't act on read as a broken feature.
-Usage turns yellow from WARN_PCT and red from FULL_PCT, so a nearly spent
-login stands out before an agent hits it.
+Layout: each provider is a panel (#AccountsSection) whose header carries
+the provider's icon and its name in its pill ink, the same colour as its
+meters, with Add account at the right. A click on a card selects it; the
+other buttons act on the selected card, so the row under the cards names
+that account and shows only the buttons that apply to it (`_sync_buttons`
+hides the rest: a provider with only its main login shows none). A
+disabled button the user can't act on read as a broken feature.
+
+USAGE READINGS. The top bar's pills already poll the login each one shows.
+The dialog starts from those readings (`known_reading(provider, account
+id)`) and only asks the network for the logins no pill reads: a second
+read of the same login seconds after the pill's was what the usage
+endpoints answered with "asked too often" (http 429). Refresh reads every
+login again, and a login whose read fails keeps the pill's reading.
 
 The dialog asks the window for everything about agents through three
 callables, so tests drive it without a MainWindow: `agents(provider)` ->
@@ -52,21 +68,18 @@ import html
 import re
 
 from PySide6.QtCore import QEvent, QTimer, Qt
-from PySide6.QtGui import QColor, QFont, QPalette
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog,
-                               QDialogButtonBox,
-                               QFrame, QHBoxLayout, QHeaderView, QInputDialog,
+from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox,
+                               QFrame, QHBoxLayout, QInputDialog,
                                QLabel, QListWidget, QListWidgetItem,
                                QMessageBox, QPushButton, QScrollArea,
-                               QSizePolicy, QStyledItemDelegate, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout, QWidget)
+                               QSizePolicy, QVBoxLayout, QWidget)
 
-from .. import accounts, providers
+from .. import accounts, providers, token_usage
 from ..ui_theme import Palette
 from .self_update_dialog import Job
+from .usage_meter import FULL_PCT, WARN_PCT, UsageMeter, provider_ink
 from ..perf_sections import perf_section
 
-COLUMNS = ("Account", "Signed in as", "Plan", "Usage", "Agents", "New agents")
 # (key, text, tooltip) of the account fallback switches
 FALLBACK_OPTIONS = (
     ("account_auto_move", "Move an agent that runs out of usage to "
@@ -90,17 +103,13 @@ FALLBACK_OPTIONS = (
      "offers it, else the strongest it offers, at the same effort. The "
      "review output says which account and model reviewed."),
 )
-COL_USAGE, COL_AGENTS, COL_ACTIVE = 3, 4, 5
-# usage at or above these percents reads yellow, then red
-WARN_PCT, FULL_PCT = 75, 90
-# the widest the Account, Plan and Usage columns grow, so a long name,
-# plan or four usage windows leave room for the login (each elides, full
-# text on hover)
-COL_CAP_PX = {0: 180, 2: 160, COL_USAGE: 180}
 _PCT = re.compile(r"(\d+(?:\.\d+)?)%")
 # how often an open dialog looks for a login that a sign-in console finished
 LOGIN_POLL_MS = 2000
 CHECKING = "checking..."
+USAGE_LEFT_TIP = ("The same switch as Options > Show usage left: every "
+                  "meter here and every usage pill counts down what "
+                  "remains instead of counting up what you used.")
 
 
 def provider_name(key: str) -> str:
@@ -123,9 +132,49 @@ def usage_peak(text: str):
     return max(found) if found else None
 
 
+def usage_state(peak) -> str:
+    """'full', 'warn' or '' for a used percent (None: no number)."""
+    if peak is None:
+        return ""
+    if peak >= FULL_PCT:
+        return "full"
+    if peak >= WARN_PCT:
+        return "warn"
+    return ""
+
+
+def limits_of(reading) -> tuple:
+    """The windows of a usage reading that carry a number."""
+    limits = getattr(reading, "limits", ()) or ()
+    return tuple(lim for lim in limits
+                 if isinstance(getattr(lim, "percent", None), (int, float)))
+
+
+def provider_icon_label(key: str, parent, px: int = 18) -> QLabel:
+    """The provider's mark (widgets/kind_icons.py) as a label, or an empty
+    one for a provider with none."""
+    from .kind_icons import kind_icon
+    label = QLabel(parent)
+    label.setObjectName("AccountsIcon")
+    try:
+        icon = kind_icon(key)
+    except ValueError:
+        icon = None
+    if icon is not None and not icon.isNull():
+        label.setPixmap(icon.pixmap(px, px))
+    label.setFixedSize(px, px)
+    return label
+
+
+def _repolish(widget) -> None:
+    style = widget.style()
+    style.unpolish(widget)
+    style.polish(widget)
+
+
 class _ElidedLabel(QLabel):
     """Plain text that shortens to the width it gets, the whole text on
-    hover. The row under a table names the selected account: a long name
+    hover. The row under the cards names the selected account: a long name
     widened the panel and pushed the buttons out of the window (the scroll
     area has no horizontal bar), and a name like <b>x</b> rendered as
     markup."""
@@ -169,16 +218,116 @@ class _ElidedLabel(QLabel):
             max(0, self.contentsRect().width())))
 
 
-class _KeepColorDelegate(QStyledItemDelegate):
-    """A selected row keeps each cell's own text color. Qt paints selected
-    text in the selection color, which hid a red usage on the row that is
-    selected by default."""
+class AccountCard(QFrame):
+    """One login: name, Default badge, plan, agent count, who it is signed
+    in as, and a meter per usage window (or why there is no number). A
+    click selects it."""
 
-    def initStyleOption(self, option, index):
-        super().initStyleOption(option, index)
-        fg = index.data(Qt.ItemDataRole.ForegroundRole)
-        if fg is not None:
-            option.palette.setBrush(QPalette.ColorRole.HighlightedText, fg)
+    def __init__(self, key: str, on_click=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("AccountCard")
+        self.setProperty("selected", False)
+        self.key = key
+        self.account = None
+        self._on_click = on_click
+        if on_click is not None:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 8, 12, 10)
+        lay.setSpacing(4)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.name = _ElidedLabel(self)
+        self.name.setObjectName("AccountName")
+        head.addWidget(self.name)
+        self.badge = QLabel("Default", self)
+        self.badge.setObjectName("AccountBadge")
+        self.badge.setToolTip("New Agent starts this provider's agents on "
+                              "this account.")
+        head.addWidget(self.badge)
+        head.addStretch(1)
+        self.plan = QLabel(self)
+        self.plan.setObjectName("AccountPlan")
+        self.plan.setTextFormat(Qt.TextFormat.PlainText)
+        head.addWidget(self.plan)
+        self.agents = QLabel(self)
+        self.agents.setObjectName("AccountAgents")
+        head.addWidget(self.agents)
+        lay.addLayout(head)
+        self.who = _ElidedLabel(self)
+        self.who.setObjectName("AccountWho")
+        self.who.setProperty("state", "")
+        lay.addWidget(self.who)
+        self.usage_note = QLabel(self)
+        self.usage_note.setObjectName("AccountUsageNote")
+        self.usage_note.setWordWrap(True)
+        self.usage_note.setTextFormat(Qt.TextFormat.PlainText)
+        lay.addWidget(self.usage_note)
+        self._meter_box = QVBoxLayout()
+        self._meter_box.setContentsMargins(0, 4, 0, 0)
+        self._meter_box.setSpacing(6)
+        lay.addLayout(self._meter_box)
+        self.meters: list[UsageMeter] = []
+
+    def mousePressEvent(self, event) -> None:
+        if (self._on_click is not None
+                and event.button() == Qt.MouseButton.LeftButton):
+            self._on_click()
+        super().mousePressEvent(event)
+
+    def set_selected(self, on: bool) -> None:
+        if bool(self.property("selected")) != bool(on):
+            self.setProperty("selected", bool(on))
+            _repolish(self)
+
+    def fill(self, acc, label: str, who: str, who_tip: str, missing: bool,
+             plan: str, agents: int | None, is_default: bool,
+             limits: tuple, note: str, show_left: bool) -> None:
+        self.account = acc
+        self.name.set_full_text(label)
+        self.name.setToolTip(plain_tip(
+            f"{label}\nFolder: {acc.home}" if acc is not None and acc.home
+            else label))
+        self.badge.setVisible(is_default)
+        self.plan.setText(plan)
+        self.plan.setToolTip(plain_tip(plan))
+        self.plan.setVisible(bool(plan))
+        if agents is None:
+            self.agents.hide()
+        else:
+            self.agents.show()
+            self.agents.setText("1 agent" if agents == 1
+                                else f"{agents} agents")
+            self.agents.setProperty("none", agents == 0)
+            _repolish(self.agents)
+        self.who.set_full_text(who)
+        if who != CHECKING:
+            self.who.setToolTip(plain_tip(who_tip or who))
+        state = "checking" if who == CHECKING else (
+            "missing" if missing else "")
+        if self.who.property("state") != state:
+            self.who.setProperty("state", state)
+            _repolish(self.who)
+        self.usage_note.setText(note)
+        self.usage_note.setVisible(bool(note))
+        self.usage_note.setProperty("checking", note == CHECKING)
+        _repolish(self.usage_note)
+        # one meter per window, reused while the count holds
+        while len(self.meters) > len(limits):
+            meter = self.meters.pop()
+            self._meter_box.removeWidget(meter)
+            meter.deleteLater()
+        while len(self.meters) < len(limits):
+            meter = UsageMeter(self.key, self)
+            self.meters.append(meter)
+            self._meter_box.addWidget(meter)
+        for meter, limit in zip(self.meters, limits):
+            meter.set_limit(limit)
+            meter.set_show_left(show_left)
+
+    def set_show_left(self, on: bool) -> None:
+        for meter in self.meters:
+            meter.set_show_left(on)
 
 
 class _Section:
@@ -186,16 +335,21 @@ class _Section:
 
     def __init__(self, key: str):
         self.key = key
+        self.panel: QFrame | None = None
+        self.icon: QLabel | None = None
         self.title: QLabel | None = None
         self.chip: QLabel | None = None
-        self.table: QTableWidget | None = None
-        self.status: QLabel | None = None
+        self.history: QPushButton | None = None
+        self.list: QVBoxLayout | None = None     # the cards' layout
+        self.cards: list[AccountCard] = []
+        self.status: QLabel | None = None        # Gemini's one login
         self.note: QLabel | None = None
-        # the row under the table: which account the buttons act on
+        # the row under the cards: which account the buttons act on
         self.actions: QWidget | None = None
         self.target: QLabel | None = None
         self.buttons: dict = {}
-        self.rows: list = []            # accounts.Account per table row
+        self.rows: list = []            # accounts.Account per card
+        self.selected_id: str | None = None
 
 
 class AccountsDialog(QDialog):
@@ -203,12 +357,13 @@ class AccountsDialog(QDialog):
     def __init__(self, agents, switch, login, parent=None, registry=None,
                  status_reader=None, usage_reader=None, detected=None,
                  on_login=None, options=None, set_option=None,
-                 on_change=None):
+                 on_change=None, usage_left=None, set_usage_left=None,
+                 known_reading=None, history_reader=None):
         super().__init__(parent)
         self.setObjectName("AccountsDialog")
         self.setWindowTitle("Accounts and integrations")
         self.setMinimumSize(760, 520)
-        self.resize(840, 820)
+        self.resize(860, 860)
         screen = ((parent.screen() if parent is not None else None)
                   or self.screen())
         if screen is not None:
@@ -231,12 +386,20 @@ class AccountsDialog(QDialog):
         self._read_status = status_reader or accounts.status
         self._read_usage = usage_reader or accounts.fetch_usage
         self._detected = detected or providers.detected
+        # the pills' latest reading of a login, or None (USAGE READINGS)
+        self._known_reading = known_reading
+        self._history_reader = history_reader
+        self._set_usage_left = set_usage_left
+        self.show_left = bool(usage_left()) if usage_left is not None \
+            else False
         self._installed: dict = {}
-        # (provider, account id) -> accounts.Status / usage text
+        # (provider, account id) -> accounts.Status / usage text / reading
         self.statuses: dict = {}
         self.usages: dict = {}
+        self.readings: dict = {}
         self._status_job = None
         self._usage_job = None
+        self._history = None
         self.sections: dict[str, _Section] = {}
 
         lay = QVBoxLayout(self)
@@ -271,13 +434,29 @@ class AccountsDialog(QDialog):
         scroll.setWidget(body)
         lay.addWidget(scroll, 1)
 
+        bottom = QHBoxLayout()
+        self.usage_left_box = QCheckBox("Show usage left", self)
+        self.usage_left_box.setObjectName("AccountsUsageLeft")
+        self.usage_left_box.setToolTip(USAGE_LEFT_TIP)
+        self.usage_left_box.setChecked(self.show_left)
+        self.usage_left_box.toggled.connect(self._usage_left_toggled)
+        bottom.addWidget(self.usage_left_box)
+        bottom.addStretch(1)
+        self.history_btn = QPushButton("Token usage...", self)
+        self.history_btn.setToolTip(
+            "Tokens your agents used per day, model and effort, and what "
+            "they would cost at API prices, from the CLIs' own transcripts.")
+        self.history_btn.setAutoDefault(False)
+        self.history_btn.clicked.connect(lambda: self.open_history(None))
+        bottom.addWidget(self.history_btn)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
         self.refresh_btn = buttons.addButton(
             "Refresh", QDialogButtonBox.ButtonRole.ActionRole)
         self.refresh_btn.setToolTip("Read every login and its usage again")
-        self.refresh_btn.clicked.connect(self.refresh)
+        self.refresh_btn.clicked.connect(lambda: self.refresh(force=True))
         buttons.rejected.connect(self.reject)
-        lay.addWidget(buttons)
+        bottom.addWidget(buttons)
+        lay.addLayout(bottom)
 
         self._login_seen: dict = {}
         # (provider, account id) -> plan named by its usage reading, for a
@@ -320,8 +499,11 @@ class AccountsDialog(QDialog):
         sec = _Section(key)
         self.sections[key] = sec
         panel, box = self._panel(parent)
+        sec.panel = panel
         head = QHBoxLayout()
         head.setSpacing(8)
+        sec.icon = provider_icon_label(key, panel)
+        head.addWidget(sec.icon)
         sec.title = QLabel(provider_name(key), panel)
         sec.title.setObjectName("AccountsProvider")
         head.addWidget(sec.title)
@@ -329,12 +511,26 @@ class AccountsDialog(QDialog):
         sec.chip.setObjectName("AccountsChip")
         head.addWidget(sec.chip)
         head.addStretch(1)
+        if key in token_usage.PROVIDERS:
+            sec.history = QPushButton("Token usage...", panel)
+            sec.history.setObjectName("AccountsHistory")
+            sec.history.setAutoDefault(False)
+            sec.history.setToolTip(
+                f"Tokens your {provider_name(key)} agents used per day, "
+                f"model and effort, and what they would cost at API prices.")
+            sec.history.clicked.connect(
+                lambda _c=False, k=key: self.open_history(k))
+            head.addWidget(sec.history)
         box.addLayout(head)
+        self._paint_title(sec)
+        sec.list = QVBoxLayout()
+        sec.list.setSpacing(8)
+        box.addLayout(sec.list)
         if key not in accounts.SWITCHABLE:
-            sec.status = QLabel(panel)
-            sec.status.setObjectName("AccountsStatus")
-            sec.status.setWordWrap(True)
-            box.addWidget(sec.status)
+            card = AccountCard(key, None, panel)
+            sec.cards.append(card)
+            sec.list.addWidget(card)
+            sec.status = card.who
             sec.note = QLabel(
                 "agy keeps one Google login per Windows user, so AI Hive "
                 "can't hold a second one for it. To use another Google "
@@ -344,37 +540,10 @@ class AccountsDialog(QDialog):
             sec.note.setWordWrap(True)
             box.addWidget(sec.note)
             return
-        table = QTableWidget(0, len(COLUMNS), panel)
-        table.setObjectName("AccountsTable")
-        table.setHorizontalHeaderLabels(list(COLUMNS))
-        table.horizontalHeaderItem(COL_ACTIVE).setToolTip(
-            "The account New Agent starts this provider's agents on.")
-        table.verticalHeader().setVisible(False)
-        table.verticalHeader().setDefaultSectionSize(30)
-        table.setShowGrid(False)
-        table.setWordWrap(False)
-        # an email squeezed by a wide Usage column keeps both its ends
-        table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
-        table.setItemDelegate(_KeepColorDelegate(table))
-        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        head_view = table.horizontalHeader()
-        head_view.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft
-                                      | Qt.AlignmentFlag.AlignVCenter)
-        head_view.setHighlightSections(False)
-        head_view.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        head_view.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        # sized in _fill_tables, capped so they leave room for the login
-        for col in COL_CAP_PX:
-            head_view.setSectionResizeMode(
-                col, QHeaderView.ResizeMode.Interactive)
-        table.itemSelectionChanged.connect(lambda k=key: self._sync_buttons(k))
-        sec.table = table
-        box.addWidget(table)
 
         add = QPushButton("Add account...", panel)
         add.setObjectName("AccountsAdd")
+        add.setAutoDefault(False)
         add.setToolTip("A new login for this provider, in a folder of its "
                        "own. A console window opens for you to sign in.")
         add.clicked.connect(lambda _c=False, k=key: self._action(k, "add"))
@@ -411,109 +580,85 @@ class AccountsDialog(QDialog):
         row.addStretch(1)
         box.addWidget(sec.actions)
 
+    @staticmethod
+    def _paint_title(sec: _Section) -> None:
+        """The provider's name in its pill ink: the section, its meters and
+        its pill read as one provider."""
+        sec.title.setStyleSheet(f"color: {provider_ink(sec.key)};")
+
+    def _card_texts(self, key: str, acc) -> tuple:
+        """(who, who tooltip, missing login, plan, usage note, limits)."""
+        st = self.statuses.get((key, acc.id))
+        reading = self.readings.get((key, acc.id))
+        limits = limits_of(reading)
+        if st is None:
+            return CHECKING, "", False, "", "", limits
+        if st.signed_in:
+            who = st.who or "signed in"
+            plan = st.plan or self.usage_plans.get((key, acc.id), "")
+        else:
+            who, plan = st.note or "not signed in", ""
+        tip = "\n".join(t for t in dict.fromkeys((who, st.note)) if t)
+        usage = self.usages.get((key, acc.id), CHECKING if st.signed_in
+                                else "")
+        note = "" if limits else usage
+        if note and note != CHECKING and not limits:
+            note = f"Usage: {note}"
+        return who, tip, not st.signed_in, plan, note, limits
+
     def _fill_tables(self) -> None:
-        """Rows from the registry, with whatever status and usage is known."""
+        """Cards from the registry, with whatever status and usage is
+        known."""
         for key, sec in self.sections.items():
             installed = self._is_installed(key)
             # installed is the normal case: only a missing CLI gets a chip
             sec.chip.setText("" if installed else "not installed")
             sec.chip.setVisible(not installed)
-            if sec.table is None:
+            self._paint_title(sec)
+            if key not in accounts.SWITCHABLE:
                 self._fill_gemini(sec)
                 continue
             selected = self._selected(key)
             sec.rows = self.registry.accounts(key)
-            table = sec.table
-            table.setRowCount(len(sec.rows))
+            while len(sec.cards) > len(sec.rows):
+                card = sec.cards.pop()
+                sec.list.removeWidget(card)
+                card.deleteLater()
+            while len(sec.cards) < len(sec.rows):
+                i = len(sec.cards)
+                card = AccountCard(key, lambda k=key, i=i: self._click(k, i),
+                                   sec.panel)
+                sec.cards.append(card)
+                sec.list.addWidget(card)
             active = self.registry.active(key)
             counts = self._agent_counts(key)
-            for r, acc in enumerate(sec.rows):
-                st = self.statuses.get((key, acc.id))
-                if st is None:
-                    who, plan = CHECKING, ""
-                elif st.signed_in:
-                    who = st.who or "signed in"
-                    plan = st.plan or self.usage_plans.get((key, acc.id), "")
-                else:
-                    who, plan = st.note or "not signed in", ""
-                usage = self.usages.get((key, acc.id), CHECKING
-                                        if st is None or st.signed_in else "")
-                cells = (acc.label, who, plan, usage,
-                         str(counts.get(acc.id, 0)),
-                         "Default" if acc.id == active else "")
-                for c, text in enumerate(cells):
-                    item = QTableWidgetItem(text)
-                    if c == 0:
-                        item.setToolTip(plain_tip(
-                            f"{acc.label}\nFolder: {acc.home}"
-                            if acc.home else acc.label))
-                    elif c == 1 and text != CHECKING:
-                        # the full login (it may be elided) and any note
-                        note = st.note if st is not None else ""
-                        item.setToolTip(plain_tip("\n".join(
-                            t for t in dict.fromkeys((text, note)) if t)))
-                    elif c in (2, COL_USAGE) and text != CHECKING:
-                        item.setToolTip(plain_tip(text))
-                    self._style_cell(item, c, text, st)
-                    table.setItem(r, c, item)
-            for col, cap in COL_CAP_PX.items():
-                table.resizeColumnToContents(col)
-                table.setColumnWidth(col, min(table.columnWidth(col), cap))
-            table.setFixedHeight(table.horizontalHeader().height()
-                                 + table.rowHeight(0) * max(1, len(sec.rows))
-                                 + 2 * table.frameWidth() + 2)
-            index = next((i for i, a in enumerate(sec.rows)
-                          if selected is not None and a.id == selected.id), 0)
-            table.selectRow(index)
-            self._sync_buttons(key)
-
-    @staticmethod
-    def _style_cell(item, col: int, text: str, st) -> None:
-        """Color carries the state: a reading still pending is faint, a
-        login that is missing or a usage nearly spent is yellow or red, the
-        default account is bold."""
-        color = None
-        if text == CHECKING:
-            color = Palette.TEXT_FAINT
-            font = item.font()
-            font.setItalic(True)
-            item.setFont(font)
-        elif col == 1 and st is not None and not st.signed_in:
-            color = Palette.YELLOW
-        elif col == COL_USAGE:
-            peak = usage_peak(text)
-            if peak is None and text:
-                color = Palette.TEXT_DIM        # why there is no number
-            elif peak is not None and peak >= FULL_PCT:
-                color = Palette.RED
-            elif peak is not None and peak >= WARN_PCT:
-                color = Palette.YELLOW
-        elif col == COL_AGENTS:
-            item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if text == "0":
-                color = Palette.TEXT_FAINT
-        elif col == COL_ACTIVE and text:
-            # bold text color: the gold accent read at 2.4:1 on the light
-            # skin's selected row
-            color = Palette.TEXT
-            font = item.font()
-            font.setWeight(QFont.Weight.DemiBold)
-            item.setFont(font)
-        if color:
-            item.setForeground(QColor(color))
+            for card, acc in zip(sec.cards, sec.rows):
+                who, tip, missing, plan, note, limits = self._card_texts(
+                    key, acc)
+                card.fill(acc, acc.label, who, tip, missing, plan,
+                          counts.get(acc.id, 0), acc.id == active, limits,
+                          note, self.show_left)
+            keep = selected.id if selected is not None else None
+            if keep is None or not any(a.id == keep for a in sec.rows):
+                keep = sec.rows[0].id if sec.rows else None
+            self._set_selected(key, keep)
 
     def _fill_gemini(self, sec: _Section) -> None:
+        acc = accounts.main_account(sec.key)
         st = self.statuses.get((sec.key, ""))
+        reading = self.readings.get((sec.key, ""))
+        limits = limits_of(reading)
         usage = self.usages.get((sec.key, ""), "")
         if st is None:
             text = CHECKING
         elif st.signed_in:
-            text = "Signed in."
+            text = "Signed in"
         else:
-            text = (st.note or "Not signed in") + "."
-        if usage:
-            text += f" Usage: {usage}."
-        sec.status.setText(text)
+            text = st.note or "Not signed in"
+        note = "" if limits or not usage else f"Usage: {usage}"
+        sec.cards[0].fill(acc, "Main", text, "", st is not None
+                          and not st.signed_in, "", None, False, limits,
+                          note, self.show_left)
 
     def _is_installed(self, key: str) -> bool:
         """`providers.detected`, asked once per Refresh (a PATH walk)."""
@@ -531,13 +676,21 @@ class AccountsDialog(QDialog):
 
     def _selected(self, key: str):
         sec = self.sections.get(key)
-        if sec is None or sec.table is None:
+        if sec is None or key not in accounts.SWITCHABLE:
             return None
-        rows = sec.table.selectionModel().selectedRows() \
-            if sec.table.selectionModel() else []
-        if not rows or rows[0].row() >= len(sec.rows):
-            return None
-        return sec.rows[rows[0].row()]
+        return next((a for a in sec.rows if a.id == sec.selected_id), None)
+
+    def _click(self, key: str, index: int) -> None:
+        sec = self.sections[key]
+        if index < len(sec.rows):
+            self._set_selected(key, sec.rows[index].id)
+
+    def _set_selected(self, key: str, account_id) -> None:
+        sec = self.sections[key]
+        sec.selected_id = account_id
+        for card, acc in zip(sec.cards, sec.rows):
+            card.set_selected(acc.id == account_id)
+        self._sync_buttons(key)
 
     def reload_registry(self) -> None:
         """accounts.json changed outside the dialog (a usage pill's
@@ -548,12 +701,21 @@ class AccountsDialog(QDialog):
 
     def select(self, key: str, account_id: str) -> None:
         sec = self.sections[key]
-        for i, acc in enumerate(sec.rows):
-            if acc.id == account_id:
-                sec.table.selectRow(i)
+        if any(acc.id == account_id for acc in sec.rows):
+            self._set_selected(key, account_id)
+
+    def card(self, key: str, account_id: str):
+        """The card of one login, or None."""
+        sec = self.sections[key]
+        if key not in accounts.SWITCHABLE:
+            return sec.cards[0] if account_id == "" else None
+        return next((c for c, a in zip(sec.cards, sec.rows)
+                     if a.id == account_id), None)
 
     def _sync_buttons(self, key: str) -> None:
         sec = self.sections[key]
+        if sec.actions is None:
+            return
         acc = self._selected(key)
         st = self.statuses.get((key, acc.id)) if acc is not None else None
         installed = self._is_installed(key)
@@ -587,6 +749,47 @@ class AccountsDialog(QDialog):
         sec.target.set_full_text(f"Selected: {acc.label}"
                                  if acc is not None else "")
         sec.actions.setVisible(shown)
+
+    # --------------------------------------------------- show usage left
+
+    def _usage_left_toggled(self, on: bool) -> None:
+        self.show_usage_left(on)
+        if self._set_usage_left is not None:
+            self._set_usage_left(bool(on))
+
+    def show_usage_left(self, on: bool) -> None:
+        """The switch flipped, here or in Options: every meter follows."""
+        self.show_left = bool(on)
+        if self.usage_left_box.isChecked() != self.show_left:
+            self.usage_left_box.blockSignals(True)
+            self.usage_left_box.setChecked(self.show_left)
+            self.usage_left_box.blockSignals(False)
+        for sec in self.sections.values():
+            for card in sec.cards:
+                card.set_show_left(self.show_left)
+
+    # ------------------------------------------------------ token usage
+
+    def open_history(self, provider: str | None) -> None:
+        """The token history, for one provider or (None) all of them. One
+        window at a time: a second click shows that provider in it."""
+        from .usage_history_dialog import UsageHistoryDialog
+        dlg = self._history
+        if dlg is not None:
+            try:
+                dlg.set_provider(provider)
+                dlg.show()
+                dlg.raise_()
+                dlg.activateWindow()
+                return
+            except RuntimeError:        # closed: WA_DeleteOnClose freed it
+                self._history = None
+        dlg = UsageHistoryDialog(provider, self,
+                                 reader=self._history_reader)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.destroyed.connect(lambda *_a: setattr(self, "_history", None))
+        self._history = dlg
+        dlg.show()
 
     # ------------------------------------------------------------ actions
 
@@ -727,9 +930,20 @@ class AccountsDialog(QDialog):
 
     # ------------------------------------------------------------ reading
 
-    def refresh(self) -> None:
+    def _known(self, key: str, acc_id: str):
+        """The pills' reading of a login, when it has a number."""
+        if self._known_reading is None:
+            return None
+        try:
+            reading = self._known_reading(key, acc_id)
+        except Exception:  # noqa: BLE001 - a pill's state is a hint only
+            return None
+        return reading if limits_of(reading) else None
+
+    def refresh(self, force: bool = False) -> None:
         """Read every login (fast, files) and then every usage (network),
-        both off the GUI thread."""
+        both off the GUI thread. `force` (the Refresh button) reads the
+        logins a pill already reads as well."""
         self._installed.clear()
         self._gen += 1
         gen = self._gen
@@ -745,10 +959,11 @@ class AccountsDialog(QDialog):
             return ({(key, acc.id): read_status(acc) for key, acc in targets},
                     seen)
         job = Job(statuses, self, name="ai-hive-accounts-status")
-        job.finished.connect(lambda r, g=gen: self._on_statuses(r, g))
+        job.finished.connect(
+            lambda r, g=gen, f=force: self._on_statuses(r, g, f))
         self._status_job = job.start()
 
-    def _on_statuses(self, result, gen=None) -> None:
+    def _on_statuses(self, result, gen=None, force: bool = False) -> None:
         if gen is not None and gen != self._gen:
             return
         self._status_job = None
@@ -761,25 +976,42 @@ class AccountsDialog(QDialog):
             st = self.statuses.get((key, acc_id))
             if st is not None and not st.signed_in:
                 self.usages.pop((key, acc_id), None)
+                self.readings.pop((key, acc_id), None)
         if isinstance(seen, dict):
             self._login_seen = seen
         self._fill_tables()
-        self._read_usages(gen)
+        self._read_usages(gen, force)
 
-    def _read_usages(self, gen=None) -> None:
-        targets = [(key, acc) for key in self.sections
-                   for acc in self.registry.accounts(key)
-                   if (st := self.statuses.get((key, acc.id))) is not None
-                   and st.signed_in]
+    def _read_usages(self, gen=None, force: bool = False) -> None:
+        signed = [(key, acc) for key in self.sections
+                  for acc in self.registry.accounts(key)
+                  if (st := self.statuses.get((key, acc.id))) is not None
+                  and st.signed_in]
+        known = {(key, acc.id): r for key, acc in signed
+                 if (r := self._known(key, acc.id)) is not None}
+        # the pills' readings show at once; only the rest go out
+        if known:
+            self._on_usages({k: (accounts.usage_text(r),
+                                 str(getattr(r, "plan", "") or ""), r)
+                             for k, r in known.items()}, None)
+        targets = [(key, acc) for key, acc in signed
+                   if force or (key, acc.id) not in known]
         read_usage = self._read_usage
 
         def usages():
             out = {}
             for key, acc in targets:
                 reading = read_usage(acc)
+                fallback = known.get((key, acc.id))
+                if not limits_of(reading) and fallback is not None:
+                    reading = fallback   # the pill's number beats an error
                 out[(key, acc.id)] = (accounts.usage_text(reading),
-                                      str(getattr(reading, "plan", "") or ""))
+                                      str(getattr(reading, "plan", "") or ""),
+                                      reading)
             return out
+        if not targets:
+            self._usage_job = None
+            return
         job = Job(usages, self, name="ai-hive-accounts-usage")
         job.finished.connect(lambda r, g=gen: self._on_usages(r, g))
         self._usage_job = job.start()
@@ -787,10 +1019,14 @@ class AccountsDialog(QDialog):
     def _on_usages(self, result, gen=None) -> None:
         if gen is not None and gen != self._gen:
             return
-        self._usage_job = None
+        if gen is not None:
+            self._usage_job = None
         if isinstance(result, dict):
-            for k, (text, plan) in result.items():
+            for k, value in result.items():
+                text, plan = value[0], value[1]
+                reading = value[2] if len(value) > 2 else None
                 self.usages[k] = text
+                self.readings[k] = reading
                 if plan:
                     self.usage_plans[k] = plan
         self._fill_tables()
@@ -807,8 +1043,8 @@ class AccountsDialog(QDialog):
             self._poll.stop()
 
     def changeEvent(self, event) -> None:
-        """A theme switch while the dialog is open: the cells' state colors
-        are brushes taken from the old Palette, so paint them again."""
+        """A theme switch while the dialog is open: the titles and meters
+        take their colours from the old Palette, so paint them again."""
         super().changeEvent(event)
         if event.type() == QEvent.Type.StyleChange and getattr(
                 self, "sections", None) and getattr(self, "_poll", None):

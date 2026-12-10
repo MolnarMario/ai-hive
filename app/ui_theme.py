@@ -390,6 +390,25 @@ def usage_pill_ink(provider: str) -> str | None:
     return (PROVIDER_INK_ON_LIGHT if light else PROVIDER_INK).get(provider)
 
 
+# The token usage chart's fills (widgets/usage_history_dialog.py). The pill
+# inks above are text colours, too light for a filled mark, so each charted
+# provider gets a fill of its own hue: Claude's vendor terracotta and a
+# steel blue for Codex (its pill ink is a near-white, which reads as gray
+# on a bar). Each pair was run through the categorical palette checks
+# (lightness band, chroma floor, colour-blind separation, contrast) against
+# the dark and the vellum chart surfaces, and passes all of them.
+USAGE_CHART_FILL: dict[str, str] = {"claude": "#d97757", "openai": "#6f9ad6"}
+USAGE_CHART_FILL_ON_LIGHT: dict[str, str] = {"claude": "#b5573a",
+                                             "openai": "#3f6fb5"}
+
+
+def usage_chart_fill(provider: str) -> str:
+    """A provider's fill in the token usage chart (by providers.py key)."""
+    light = bool(getattr(ACTIVE_THEME, "light", False))
+    table = USAGE_CHART_FILL_ON_LIGHT if light else USAGE_CHART_FILL
+    return table.get(provider) or Palette.ACCENT_GOLD
+
+
 def apply_theme(theme_id: str) -> Theme:
     """Make `theme_id` the active skin: rewrite Palette / ANSI_16 / fonts in
     place. Returns the Theme. Unknown id falls back to the default."""
@@ -1311,9 +1330,10 @@ QComboBox:disabled {{
 }}
 
 /* ------------------------------------------- accounts dialog --- */
-/* Each provider is a panel like the reviewers dialog's. The selected row
-   is a quiet accent tint, not the bright selection blue: one row is always
-   selected, and a full-strength bar on every table read as an alarm. */
+/* Each provider is a panel like the reviewers dialog's. The selected card
+   is a quiet accent tint, not the bright selection blue: one card is
+   always selected, and a full-strength fill on every section read as an
+   alarm. */
 QLabel#AccountsIntro {{ color: {p.TEXT_DIM}; }}
 QScrollArea#AccountsScroll, QWidget#AccountsBody {{ background: transparent; }}
 QFrame#AccountsSection {{
@@ -1329,20 +1349,70 @@ QLabel#AccountsStatus {{ color: {p.TEXT}; }}
 QLabel#AccountsNote {{ color: {p.TEXT_DIM}; font-size: 12px; }}
 QLabel#AccountsTarget {{ color: {p.TEXT_DIM}; padding-right: 4px; }}
 QPushButton#AccountsAdd {{ padding: 3px 12px; }}
-QTableWidget#AccountsTable {{
+/* one card per login; the selected one (the card the buttons act on) gets
+   the accent edge the selected table row had */
+QFrame#AccountCard {{
+    background: {p.BG_PANEL}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 6px;
+}}
+QFrame#AccountCard:hover {{ border-color: {p.BORDER}; }}
+QFrame#AccountCard[selected="true"] {{
+    background: {p.BG_ACTIVE}; border: 1px solid {p.ACCENT_GOLD_DIM};
+}}
+QLabel#AccountName {{ font-weight: 600; color: {p.TEXT}; }}
+QLabel#AccountBadge {{
+    color: {p.TEXT}; border: 1px solid {p.ACCENT_GOLD_DIM}; border-radius: 8px;
+    padding: 0px 7px; font-size: 11px; font-weight: 600;
+}}
+QLabel#AccountPlan {{
+    color: {p.TEXT_DIM}; border: 1px solid {p.BORDER_SOFT}; border-radius: 8px;
+    padding: 0px 7px; font-size: 11px;
+}}
+QLabel#AccountAgents {{ color: {p.TEXT_DIM}; font-size: 12px; }}
+QLabel#AccountAgents[none="true"] {{ color: {p.TEXT_FAINT}; }}
+QLabel#AccountWho {{ color: {p.TEXT_DIM}; }}
+QLabel#AccountWho[state="missing"] {{ color: {p.YELLOW}; }}
+QLabel#AccountWho[state="checking"] {{ color: {p.TEXT_FAINT}; font-style: italic; }}
+QLabel#AccountUsageNote {{ color: {p.TEXT_DIM}; font-size: 12px; }}
+QLabel#AccountUsageNote[checking="true"] {{ color: {p.TEXT_FAINT}; font-style: italic; }}
+QPushButton#AccountsHistory {{ padding: 3px 12px; }}
+
+/* -------------------------------------------- token usage dialog --- */
+QScrollArea#UsageScroll, QWidget#UsageBody {{ background: transparent; }}
+QLabel#UsageTitle {{ font-size: 18px; font-weight: 600; color: {p.TEXT}; }}
+QLabel#UsageSpan, QLabel#UsageNote {{ color: {p.TEXT_DIM}; font-size: 12px; }}
+QLabel#UsageCaption {{ color: {p.TEXT_DIM}; font-size: 11px; font-weight: 600; }}
+QLabel#UsageCost {{ font-size: 28px; font-weight: 600; color: {p.TEXT}; }}
+QLabel#UsageSectionTitle {{ font-weight: 600; color: {p.TEXT}; }}
+QLabel#UsageShareName, QLabel#UsageShareValue {{ color: {p.TEXT}; }}
+QFrame#UsageTiles {{
+    background: {p.BG_PANEL}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 6px;
+}}
+QFrame#UsageTile {{ border: none; border-right: 1px solid {p.BORDER_SOFT}; }}
+QFrame#UsageTile[last="true"] {{ border-right: none; }}
+QLabel#UsageTileTitle {{ color: {p.TEXT_DIM}; font-size: 11px; }}
+QLabel#UsageTileValue {{ color: {p.TEXT}; font-size: 18px; font-weight: 600; }}
+QLabel#UsageTileSub {{ color: {p.TEXT_DIM}; font-size: 11px; }}
+QPushButton#UsageSegment {{
+    padding: 3px 10px; border-radius: 0px; border: 1px solid {p.BORDER_SOFT};
+    background: {p.BG_PANEL}; color: {p.TEXT_DIM};
+}}
+QPushButton#UsageSegment[edge="first"] {{
+    border-top-left-radius: 4px; border-bottom-left-radius: 4px;
+}}
+QPushButton#UsageSegment[edge="last"] {{
+    border-top-right-radius: 4px; border-bottom-right-radius: 4px;
+}}
+QPushButton#UsageSegment:checked {{
+    background: {p.BG_ACTIVE}; color: {p.TEXT}; border-color: {p.ACCENT_GOLD_DIM};
+}}
+QTableWidget#UsageBreakdown {{
     background: {p.BG_PANEL}; color: {p.TEXT}; border: 1px solid {p.BORDER_SOFT};
     border-radius: 4px; outline: 0;
-    selection-background-color: {p.BG_ACTIVE}; selection-color: {p.TEXT};
 }}
-QTableWidget#AccountsTable::item {{ padding: 0px 8px; border: none; }}
-/* the fill alone is 1.1:1 to 1.3:1 against the other rows: an accent edge
-   above and below marks which account the buttons act on */
-QTableWidget#AccountsTable::item:selected {{
-    background: {p.BG_ACTIVE};
-    border-top: 1px solid {p.ACCENT_GOLD_DIM};
-    border-bottom: 1px solid {p.ACCENT_GOLD_DIM};
-}}
-QTableWidget#AccountsTable QHeaderView::section {{
+QTableWidget#UsageBreakdown::item {{ padding: 0px 8px; border: none; }}
+QTableWidget#UsageBreakdown QHeaderView::section {{
     background: {p.BG_PANEL}; color: {p.TEXT_DIM}; border: none;
     border-bottom: 1px solid {p.BORDER_SOFT}; padding: 4px 8px;
     font-size: 11px; font-weight: 600;
