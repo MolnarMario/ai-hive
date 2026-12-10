@@ -776,6 +776,11 @@ def test_usage_meter_windows_and_pace():
     check("meter: left with the switch on", meter.shown_pct() == 70)
     meter.resize(520, 48)
     meter.grab()      # paints without raising
+    meter.set_limit(Limit("five_hour", "x", "5h", 30, now - 10))
+    check("meter: a window that reset since is marked, with no pace",
+          meter.expired() and meter.pace() is None
+          and "has reset since" in meter.tip())
+    meter.grab()
     meter.set_limit(MuseLimit(14, None, "weekly", as_of=now - 60))
     check("meter: a carried weekly number says it is the last known",
           meter.last_known and "last known" in meter.tip())
@@ -2561,6 +2566,13 @@ def test_accounts_dialog_starts_from_the_pill_reading():
               [m.used for m in main.meters] == [12.0, 40.0]
               and "Last read" in main.usage_note.text())
         now = time.time()
+        newer = Usage(limits=(Limit("five_hour", "x", "5h", 20.0, None),),
+                      fetched_at=time.time() + 1)
+        dlg.readings[("claude", "")] = newer
+        dlg.refresh(force=True)
+        wait(dlg)
+        check("accounts usage: a failed read keeps the newest number",
+              [m.used for m in main.meters] == [20.0])
         check("accounts usage: an old pill reading is read again",
               AccountsDialog.is_fresh(pill, now)
               and not AccountsDialog.is_fresh(
@@ -2571,7 +2583,7 @@ def test_accounts_dialog_starts_from_the_pill_reading():
         dlg.usage_left_box.setChecked(True)
         check("accounts usage: the dialog's switch flips the app's",
               flips == [True] and all(m.show_left for m in main.meters)
-              and main.meters[0].shown_pct() == 88.0)
+              and main.meters[0].shown_pct() == 80.0)
         dlg.show_usage_left(False)
         check("accounts usage: a flip elsewhere reaches every meter",
               not dlg.usage_left_box.isChecked() and flips == [True]

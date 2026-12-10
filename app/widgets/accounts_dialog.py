@@ -645,11 +645,15 @@ class AccountsDialog(QDialog):
             note = f"Usage: {note}"
         stale = self.stale_at.get((key, acc.id))
         if limits and stale:
-            ago = countdown(time.time() - stale)
-            note = (f"Last read {ago} ago" if ago != "now" else
-                    "Last read just now") + (
-                "; reading it again failed. Refresh to try again.")
+            note = self._stale_note(stale)
         return who, tip, not st.signed_in, plan, note, limits
+
+    @staticmethod
+    def _stale_note(at: float) -> str:
+        ago = countdown(time.time() - at)
+        return (f"Last read {ago} ago" if ago not in ("now", "<1m") else
+                "Last read just now") + (
+            "; reading it again failed. Refresh to try again.")
 
     def _fill_tables(self) -> None:
         """Cards from the registry, with whatever status and usage is
@@ -703,6 +707,8 @@ class AccountsDialog(QDialog):
         else:
             text = st.note or "Not signed in"
         note = "" if limits or not usage else f"Usage: {usage}"
+        if limits and self.stale_at.get((sec.key, "")):
+            note = self._stale_note(self.stale_at[(sec.key, "")])
         sec.cards[0].fill(acc, "Main", text, "", st is not None
                           and not st.signed_in, "", None, False, limits,
                           note, self.show_left)
@@ -1062,6 +1068,16 @@ class AccountsDialog(QDialog):
                   and st.signed_in]
         known = {(key, acc.id): r for key, acc in signed
                  if (r := self._known(key, acc.id)) is not None}
+        # what a failed read falls back to: the newest number shown yet,
+        # the pill's or an earlier read of this dialog's
+        newest = {}
+        for key, acc in signed:
+            k = (key, acc.id)
+            options = [r for r in (known.get(k), self.readings.get(k))
+                       if limits_of(r)]
+            if options:
+                newest[k] = max(options, key=lambda r: getattr(
+                    r, "fetched_at", 0.0) or 0.0)
         fresh = {k for k, r in known.items() if self.is_fresh(r)}
         # the pills' fresh readings show at once; only the rest go out
         if fresh:
@@ -1076,7 +1092,7 @@ class AccountsDialog(QDialog):
             out = {}
             for key, acc in targets:
                 reading = read_usage(acc)
-                fallback = known.get((key, acc.id))
+                fallback = newest.get((key, acc.id))
                 stale = 0.0
                 if not limits_of(reading) and fallback is not None:
                     reading = fallback   # the pill's number beats an error

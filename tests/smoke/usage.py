@@ -2917,12 +2917,20 @@ def test_token_history_reads_claude_and_codex():
             "type": "token_count", "info": {
                 "total_token_usage": dict(zip(keys, total)),
                 "last_token_usage": dict(zip(keys, last))}}}
-    _write_jsonl(codex_dir / "2026" / "r.jsonl", [
+    rollout = [
         {"timestamp": stamp, "type": "turn_context",
          "payload": {"model": "gpt-6.2-sol", "effort": "medium"}},
         count((1000, 400, 100, 30), (1000, 400, 100, 30)),
         count((1000, 400, 100, 30), (1000, 400, 100, 30)),   # repeated
         count((3000, 1400, 150, 30), (2000, 1000, 50, 0)),
+    ]
+    _write_jsonl(codex_dir / "2026" / "r.jsonl", rollout)
+    # a rollout that copies the events it was forked from, then goes on
+    _write_jsonl(codex_dir / "2026" / "fork.jsonl", rollout + [
+        {"timestamp": "2099-01-01T00:00:00Z", "type": "turn_context",
+         "payload": {"model": "gpt-6.2-sol", "effort": "medium"}},
+        dict(count((3100, 1400, 160, 30), (100, 0, 10, 0)),
+             timestamp="2099-01-01T00:00:00Z"),
     ])
     hist = tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
                            codex_dirs=(str(codex_dir),))
@@ -2945,7 +2953,8 @@ def test_token_history_reads_claude_and_codex():
     check("tokens: a record before the period is left out",
           hist.total("claude").turns == 2)
     gpt = hist.by("model", "openai").get(("openai", "gpt-6.2-sol"))
-    check("tokens: Codex steps its running totals, repeats add nothing",
+    check("tokens: Codex steps its running totals, repeats add nothing, "
+          "a fork's copies count once, a future stamp not at all",
           gpt is not None and gpt.turns == 2 and gpt.input == 1600
           and gpt.cache_read == 1400 and gpt.output == 150)
     want = (1600 * 2 + 1400 * 0.10 + 150 * 10) / 1e6
@@ -2971,7 +2980,17 @@ def test_token_history_reads_claude_and_codex():
     check("tokens: model ids lose their date and context suffix",
           tu.price_key("claude-haiku-4-5-20251001") == "claude-haiku-4-5"
           and tu.price_key("claude-opus-5-5[1m]") == "claude-opus-5-5"
-          and tu.price_key("openai/gpt-6.2-sol") == "gpt-6.2-sol")
+          and tu.price_key("openai/gpt-6.2-sol") == "gpt-6.2-sol"
+          and tu.price_key("gpt-5.4-2026-03-05") == "gpt-5.4")
+    bad = tmp / "bad" / "b.jsonl"
+    _write_jsonl(bad, [{"type": "assistant", "timestamp": stamp,
+                        "requestId": ["x"], "message": {
+                            "id": {"no": 1}, "model": "claude-opus-5-5",
+                            "usage": usage}}] * 2)
+    odd = tu.read_history(30, now=now, claude_dir=str(tmp / "bad"),
+                          codex_dirs=())
+    check("tokens: a record with odd ids neither raises nor merges",
+          odd.total().turns == 2)
     check("tokens: number formats",
           tu.format_tokens(48_000_000_000) == "48B"
           and tu.format_tokens(1_270_000_000) == "1.27B"
@@ -3047,6 +3066,30 @@ def test_token_usage_window():
         app.processEvents()
         time.sleep(0.01)
     check("usage window: then shows the new period", dlg.cost.text() == "$2.50*")
+    calls = []
+
+    def counted(days, now=None):
+        calls.append(days)
+        time.sleep(0.2)
+        return reader(days, now)
+    dlg._reader = counted
+    dlg.load(force=True)
+    dlg.set_days(30)
+    dlg.set_days(90)
+    check("usage window: a period picked again while it reads is read once",
+          calls.count(90) <= 1)
+    while dlg._job is not None and time.monotonic() < deadline + 20:
+        app.processEvents()
+        time.sleep(0.01)
+    hist = tu.History(days=["2026-12-09"])
+    hist.cells[("2026-12-09", "claude", "claude-haiku-4-5", "")] = tu.Cell(
+        input=1, cost=1.0, turns=1)
+    hist.cells[("2026-12-09", "claude", "claude-haiku-4-5-20251001",
+                "")] = tu.Cell(input=2, cost=2.0, turns=1)
+    dlg.histories[dlg.days] = hist
+    dlg.set_breakdown("model")
+    check("usage window: a dated id and its bare id are one row",
+          dlg.table.rowCount() == 1 and dlg.table.item(0, 1).text() == "$3.00")
     chart = DailyChart()
     chart.mode = "cost"
     ticks = DailyChart.ticks(0.004)

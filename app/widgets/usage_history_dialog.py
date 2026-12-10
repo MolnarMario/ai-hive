@@ -352,6 +352,9 @@ class UsageHistoryDialog(QDialog):
         self.breakdown = "model"
         self.histories: dict = {}      # days -> History
         self._job = None
+        # days -> the read under way for that period (its number): a
+        # period picked again while it reads waits for that read
+        self._pending: dict = {}
         self._gen = 0
 
         outer = QVBoxLayout(self)
@@ -560,6 +563,9 @@ class UsageHistoryDialog(QDialog):
         self.days = int(days)
         self.period_pick.set_value(self.days)
         if self.days in self.histories:
+            # another period may still be reading: this one is not
+            self._job = None
+            self.refresh_btn.setEnabled(True)
             self._render()
         else:
             self.load()
@@ -580,19 +586,29 @@ class UsageHistoryDialog(QDialog):
     def load(self, force: bool = False) -> None:
         if force:
             self.histories.clear()
-        self._gen += 1
-        gen, days, reader, now = self._gen, self.days, self._reader, \
-            self._clock()
+            self._pending.clear()     # a read started earlier is outdated
+        days = self.days
         self.status.setText("Reading transcripts...")
         self.refresh_btn.setEnabled(False)
+        if days in self._pending:
+            self._job = self._pending[days]
+            return
+        self._gen += 1
+        gen, reader, now = self._gen, self._reader, self._clock()
         job = Job(lambda: reader(days, now=now), self,
                   name="ai-hive-token-usage")
         job.finished.connect(lambda r, g=gen, d=days: self._loaded(r, g, d))
+        self._pending[days] = gen
         self._job = job.start()
 
     def _loaded(self, result, gen: int, days: int) -> None:
-        if gen != self._gen:
-            return
+        if self._pending.get(days) != gen:
+            return                    # a Refresh started over since
+        del self._pending[days]
+        if days != self.days:
+            if isinstance(result, token_usage.History):
+                self.histories[days] = result
+            return                    # kept for when that period is picked
         self._job = None
         self.refresh_btn.setEnabled(True)
         if isinstance(result, token_usage.History):
@@ -708,6 +724,13 @@ class UsageHistoryDialog(QDialog):
             return [(None, day, merged[day])
                     for day in sorted(merged, reverse=True)
                     if merged[day].tokens]
+        if self.breakdown == "model":
+            # one row per name shown: a dated id and its bare id are one
+            merged = {}
+            for (p, name), cell in groups.items():
+                merged.setdefault((p, token_usage.model_name(name)),
+                                  token_usage.Cell()).add(cell)
+            groups = merged
         rows = [(p, name, cell) for (p, name), cell in groups.items()]
         if self.breakdown == "effort":
             rank = {e: i for i, e in enumerate(EFFORT_ORDER)}

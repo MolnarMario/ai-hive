@@ -180,7 +180,14 @@ class UsageMeter(QWidget):
         """The number on the meter: used, or left with the switch on."""
         return 100.0 - self.used if self.show_left else self.used
 
+    def expired(self) -> bool:
+        """The window reset after this reading: its number is the old
+        window's, until a new reading comes."""
+        return bool(self.resets_at) and self.resets_at <= self._clock()
+
     def pace(self) -> float | None:
+        if self.expired():
+            return None
         return pace_pct(self.resets_at, self.window_s, self._clock())
 
     def reset_text(self) -> str:
@@ -192,7 +199,11 @@ class UsageMeter(QWidget):
         lines = [f"{self.name}: {self.used:.0f}% used, "
                  f"{100 - self.used:.0f}% left"
                  + (" (last known)" if self.last_known else "")]
-        if self.resets_at:
+        if self.expired():
+            lines.append("This window has reset since it was read: the "
+                         "number is the old window's. Refresh reads it "
+                         "again.")
+        elif self.resets_at:
             when = datetime.fromtimestamp(self.resets_at).strftime(
                 "%a %H:%M")
             lines.append(f"Resets in {self.reset_text()}, {when}")
@@ -236,7 +247,7 @@ class UsageMeter(QWidget):
         big.setPixelSize(21)
         big.setWeight(QFont.Weight.DemiBold)
         p.setFont(big)
-        p.setPen(text)
+        p.setPen(dim if self.expired() else text)
         number = f"{self.shown_pct():.0f}%"
         p.drawText(QRectF(0, 17, self.LABEL_W, 29),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
@@ -258,7 +269,9 @@ class UsageMeter(QWidget):
 
         frac = self.shown_pct() / 100.0
         ink = QColor(state_color(self.used) or provider_ink(self.provider))
-        ink.setAlphaF(0.42 if not light else 0.32)
+        # an old window's number fades: it is no longer what is left
+        ink.setAlphaF((0.42 if not light else 0.32)
+                      * (0.45 if self.expired() else 1.0))
         if frac > 0:
             p.save()
             p.setClipPath(track)
@@ -284,7 +297,8 @@ class UsageMeter(QWidget):
         reset = self.reset_text()
         if reset:
             p.setFont(small)
-            label = f"resets {reset}" if reset != "now" else "resets now"
+            label = ("reset since, Refresh" if self.expired()
+                     else f"resets {reset}")
             fm = p.fontMetrics()
             w = fm.horizontalAdvance(label) + 14
             chip = QRectF(bar.right() - w - 5, bar.y() + 4, w,

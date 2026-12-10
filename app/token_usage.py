@@ -99,7 +99,8 @@ PRICES: dict[str, tuple[float, float, float, float, float]] = {
 # the providers this history can read, in display order
 PROVIDERS = ("claude", "openai")
 
-_DATE_SUFFIX = re.compile(r"-\d{8}$")
+# Anthropic's '-20251001' and OpenAI's '-2026-03-05' snapshot suffixes
+_DATE_SUFFIX = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
 _CONTEXT_SUFFIX = re.compile(r"\[[^\]]*\]$")
 
 
@@ -166,6 +167,11 @@ def _cell(model: str, uncached: int, write_5m: int, write_1h: int,
     return cell
 
 
+def _text(value) -> str:
+    """An id field as a string; anything else (a list, an object) as ""."""
+    return value if isinstance(value, str) else ""
+
+
 def _int(value) -> int:
     return value if isinstance(value, int) and value > 0 else 0
 
@@ -183,7 +189,7 @@ def _day(stamp) -> str:
     return when.strftime("%Y-%m-%d")
 
 
-# (day, model, effort) -> Cell, one file's worth
+# what a reader returns: {reply or step key: ((day, model, effort), Cell)}
 FileRows = dict
 
 
@@ -199,7 +205,7 @@ def read_claude_file(path: str) -> dict:
     except OSError:
         return {}
     with fh:
-        for line in fh:
+        for number, line in enumerate(fh):
             if '"usage"' not in line or '"assistant"' not in line:
                 continue     # cheap prefilter before the JSON parse
             try:
@@ -216,8 +222,10 @@ def read_claude_file(path: str) -> dict:
             if (not isinstance(model, str) or not model
                     or model.startswith("<") or not isinstance(usage, dict)):
                 continue     # the <synthetic> model of a local message
-            key = (msg.get("id") or rec.get("uuid") or "",
-                   rec.get("requestId") or "")
+            key = (_text(msg.get("id")) or _text(rec.get("uuid")),
+                   _text(rec.get("requestId")))
+            if not key[0]:
+                key = ("", f"{path}:{number}")   # no id: its own reply
             replies[key] = (_day(rec.get("timestamp")), model,
                             str(rec.get("effort") or ""), usage)
     out: dict = {}
@@ -247,9 +255,12 @@ _TOTAL_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens",
                "reasoning_output_tokens")
 
 
-def read_codex_file(path: str) -> FileRows:
-    """Rows of one Codex rollout file. Never raises on a bad line."""
-    rows: FileRows = {}
+def read_codex_file(path: str) -> dict:
+    """The usage steps of one Codex rollout file: {(stamp, running
+    totals): ((day, model, effort), Cell)}, keyed like Claude's replies so
+    a rollout that copies another's events counts them once. Never raises
+    on a bad line."""
+    rows: dict = {}
     model = effort = ""
     prev = None
     try:
@@ -304,7 +315,8 @@ def read_codex_file(path: str) -> FileRows:
             inp, cached, out, reasoning = step
             cached = min(cached, inp)
             cell = _cell(model, inp - cached, 0, 0, cached, out, reasoning)
-            rows.setdefault((day, model, effort), Cell()).add(cell)
+            rows[(str(rec.get("timestamp") or ""), now)] = (
+                (day, model, effort), cell)
     return rows
 
 
@@ -431,12 +443,15 @@ def read_history(days: int, providers=PROVIDERS, now: float | None = None,
         sources.append(("openai", codex_dirs if codex_dirs is not None
                         else codex_roots(), read_codex_file))
     seen_dirs: set = set()
-    # Claude reply keys already counted: a fork repeats its parent's
-    seen_replies: set = set()
+    # reply and step keys already counted: a fork repeats its parent's
+    seen: set = set()
+    period = set(hist.days)
 
     def add(prov, row, cell):
         day, model, effort = row
-        if day >= first:
+        # only the dates plotted: a stamp from tomorrow (a clock fixed
+        # since) or a malformed one would count in the totals only
+        if day in period:
             hist.cells.setdefault((day, prov, model, effort),
                                   Cell()).add(cell)
     for prov, roots, reader in sources:
@@ -450,14 +465,9 @@ def read_history(days: int, providers=PROVIDERS, now: float | None = None,
             seen_dirs.add(real)
             for path in _files(root, since):
                 hist.files += 1
-                found = _read_cached(path, reader)
-                if reader is read_claude_file:
-                    for key, (row, cell) in found.items():
-                        if key not in seen_replies:
-                            seen_replies.add(key)
-                            add(prov, row, cell)
-                else:
-                    for row, cell in found.items():
+                for key, (row, cell) in _read_cached(path, reader).items():
+                    if (prov, key) not in seen:
+                        seen.add((prov, key))
                         add(prov, row, cell)
     hist.read_s = time.monotonic() - started
     return hist
