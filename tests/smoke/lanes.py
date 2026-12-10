@@ -7691,6 +7691,7 @@ def test_lane_prompt():
               and ("anything added to it" in text) == allowed
               and f"with plain {base} in a repo with no origin" in text
               and rules in text and "Once the review is clean" in text
+              and "not the reviewer or the rules above" in text
               and "whatever reviewer it names" in text, text)
 
     doc = " ".join((Path(__file__).resolve().parents[2] / "docs" / "agents"

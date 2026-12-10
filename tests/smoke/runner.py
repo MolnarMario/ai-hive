@@ -211,4 +211,4 @@ def test_sandbox_profile():
               and var not in os.environ)
         where = os.path.normcase(str(resolve()))
         check(f"sandbox: what {var} names resolves inside the sandbox",
-              where.startswith(home), where)
+              where.startswith(home + os.sep), where)

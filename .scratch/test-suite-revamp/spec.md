@@ -136,7 +136,9 @@ behavior they meant has moved elsewhere.
 6. Lint with pyflakes, installed into your scratch directory and never into
    the shared `.venv` (lanes share it):
    `python -m pip install --target <scratch>/pylib pyflakes`, then
-   `PYTHONPATH=<scratch>/pylib .venv\Scripts\python.exe -m pyflakes tests/`.
+   `PYTHONPATH=<scratch>/pylib .venv/Scripts/python.exe -m pyflakes tests/`
+   in Git Bash, or in PowerShell `$env:PYTHONPATH = "<scratch>/pylib"`
+   and then `.venv\Scripts\python.exe -m pyflakes tests/`.
    Your files must have no new findings. `local variable 'app' is assigned to
    but never used` is the QApplication idiom, so ignore it.
 7. Finish with `--quick` twice (it should be green both times, so you aren't
@@ -172,7 +174,9 @@ behavior they meant has moved elsewhere.
 
 To see which app branches a test alone reaches, install `coverage` into your
 scratch `pylib`, start `coverage.Coverage(branch=True,
-include=[".../app/*", ".../main.py"])` before importing `smoke_test`, and call
+include=[".../app/*", ".../main.py"])` before importing `smoke_test`, call
+`harness._guard_real_ai_launches()` once (`smoke_test.main()` does, and
+`_run_one` alone would let a test start a real AI CLI), and call
 `cov.switch_context(test.__name__)` around `smoke_test._run_one(test)` for
 each test from `smoke_test.collect()` in your module. Arcs that only one
 context reaches are that test's unique coverage. Use this to decide what to
