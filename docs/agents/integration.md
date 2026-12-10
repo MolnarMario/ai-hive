@@ -109,8 +109,11 @@ every other lane in the batch waits.
    If every command a Codex reviewer runs fails with `setup refresh had
    errors`, the npm Codex CLI's sandbox setup hit a file an open Codex app
    session holds: tell the user, who can close that session or pick a
-   Claude reviewer. A reply where a reviewer says it couldn't read the
-   diff is not a clean review.
+   Claude reviewer. If they fail with `failed to launch setup helper:
+   1223`, Codex's sandbox was never set up for the login the review ran
+   on: `aihive-review` reports that review as not finished and prints the
+   one-time setup the user runs. A reply where a reviewer says it
+   couldn't read the diff is not a clean review.
 5. Act on the findings by the review rules in your lane instructions.
    They are written in one place, `coordination.REVIEW_RULES`, and
    nothing in this file changes them. After each fix commit, rerun the

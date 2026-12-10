@@ -15,6 +15,10 @@ em dashes: this text is shown in the app.
 - The usage of an AI you have no agent of, in any workspace, and no lane
   reviewer on, is checked every 30 minutes instead of every 6. Its pill is
   still read at launch, and retried every 6 minutes until it reads.
+- Reviews on a Codex login whose sandbox was never set up (each extra
+  login needs it once) run on the agent's own login instead, and the
+  review says how to set that login up. Before, every command the
+  reviewer tried failed and the review still counted.
 
 ## 0.76.1
 
