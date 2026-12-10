@@ -166,7 +166,10 @@ class ReviewerRow(QWidget):
         self.provider.blockSignals(True)
         self.provider.setCurrentIndex(self.provider.findData(r["provider"]))
         self.provider.blockSignals(False)
-        self._fill(r["provider"], r["model"], r["effort"])
+        # a row added without a model (Add reviewer) starts on one the
+        # login has; clean() would fill in the default, greyed or not
+        named = isinstance(value, dict) and bool(value.get("model"))
+        self._fill(r["provider"], r["model"] if named else "", r["effort"])
 
     def value(self) -> dict:
         return {"provider": self.provider.currentData(),

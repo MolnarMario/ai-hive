@@ -3061,6 +3061,13 @@ def test_plan_gated_model_choices():
           "has, not the greyed default",
           other.model.currentData() == "gpt-6-luna",
           other.model.currentData())
+    lone.editors["lane"]._add_default()
+    added = lone.editors["lane"].rows[-1]
+    check("plan choices: Add reviewer starts the new row on a model the "
+          "login has",
+          added.value()["provider"] == "claude"
+          and added.model.currentData() == "claude-opus-5-5",
+          added.value())
     lone.deleteLater()
     row.provider.setCurrentIndex(row.provider.findData("claude"))
     fable = box.findData("claude-fable-5-2")
