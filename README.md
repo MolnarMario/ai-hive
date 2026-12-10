@@ -137,6 +137,10 @@ switching projects never pauses anything.
 
 - **Usage pills** in the top bar for Claude's 5-hour and 7-day windows,
   Gemini, Codex, Grok and Muse, with the reset time. They turn red at 85%.
+  Every pill is read at launch, with no agent needed. An AI with no agent
+  in any workspace, and no lane reviewer on it, is checked again every
+  30 minutes, to catch use
+  elsewhere (a terminal, the browser).
   Options > Compact usage pills shrinks each one to its percent, window
   and countdown, for a small screen.
 - **More than one account per AI.** Options > Accounts and integrations
@@ -519,7 +523,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6350 checks drive the real app headlessly with real child processes, in up
+6377 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

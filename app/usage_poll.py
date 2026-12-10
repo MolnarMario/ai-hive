@@ -11,6 +11,12 @@ is no other way to put a polled number on the bar.
 
 THE CADENCE (the user's rules, identical for every provider):
 
+* `UNUSED_POLL_MS` (30 min) while no workspace has an agent of that provider
+  at all and no laned agent's `aihive-review` runs one of its reviewers.
+  Nothing in AI Hive can move the number then, only use elsewhere (a
+  terminal, the browser, image generation, another machine), so the check is
+  the least that keeps the pill honest. The first poll still runs at launch,
+  and until one poll has read a number, failures retry at the idle rate.
 * `IDLE_POLL_MS` (6 min) while no agent of that provider has worked in the
   last `ACTIVE_GRACE_S`. AI Hive's own agents are then not moving the number,
   but the browser, the official apps or another machine still can, so it
@@ -86,6 +92,7 @@ from .perf_sections import perf_section
 POLL_MS = 90_000
 URGENT_POLL_MS = 30_000
 IDLE_POLL_MS = 360_000
+UNUSED_POLL_MS = 30 * 60_000
 URGENT_PCT = 90.0
 EXHAUSTED_PCT = 100.0
 
@@ -152,8 +159,11 @@ def limits_of(reading) -> tuple:
     return (one,) if one is not None else ()
 
 
-def cadence_ms(limits: Iterable, active: bool) -> int:
-    """The poll gap a situation asks for, before any 429 backoff."""
+def cadence_ms(limits: Iterable, active: bool, used: bool = True) -> int:
+    """The poll gap a situation asks for, before any 429 backoff. `used` is
+    whether any workspace has an agent of this provider at all."""
+    if not used and not active:
+        return UNUSED_POLL_MS
     if not active:
         return IDLE_POLL_MS
     percents = [l.percent for l in limits]
@@ -224,11 +234,14 @@ class UsagePoller(QObject):
                  pills: Callable[[], Sequence],
                  active: Callable[[], bool],
                  wanted: Callable[[], bool],
-                 parent=None, clock: Callable[[], float] = time.time):
+                 parent=None, clock: Callable[[], float] = time.time,
+                 used: Callable[[], bool] | None = None):
         super().__init__(parent)
         self.source = source
         self._pills = pills
         self._active = active
+        # does any workspace have an agent of this provider? None: always yes
+        self._used = used
         self._wanted = wanted
         self._clock = clock
         self._running = False
@@ -277,7 +290,11 @@ class UsagePoller(QObject):
 
     def cadence_ms(self) -> int:
         """The cadence the situation asks for right now, no backoff."""
-        return cadence_ms(limits_of(self._reading), self._active())
+        # nothing read yet this run: a pill must not sit on "can't read"
+        # for half an hour after a slow start
+        used = (self._used is None or self._reading is None
+                or bool(self._used()))
+        return cadence_ms(limits_of(self._reading), self._active(), used)
 
     def interval_ms(self) -> int:
         """The gap to the next ordinary poll: the cadence times any backoff."""
@@ -541,6 +558,17 @@ class UsagePoller(QObject):
         s = stale_after_s(self.cadence_ms())
         for pill in self._pills():
             pill.set_stale_after(s)
+
+
+def provider_used(agents: Iterable, providers: Sequence[str],
+                  reviewing: Iterable[str] = ()) -> bool:
+    """True if any workspace has an agent of these providers, running or
+    not, or `reviewing` (the providers some laned agent's reviewers run on,
+    `WorkspaceManager.review_providers`) holds one. False drops the poll to
+    `UNUSED_POLL_MS`."""
+    if any(p in providers for p in reviewing):
+        return True
+    return any(agent.spec.provider in providers for agent in agents)
 
 
 def provider_active(agents: Iterable, providers: Sequence[str],

@@ -47,6 +47,22 @@ the user reran by hand is never nudged again. A failure that is not a
 limit (not installed, not signed in) leaves no note: waiting would not
 fix it.
 
+CODEX'S SANDBOX. On Windows, Codex's read-only sandbox is set up once per
+CODEX_HOME, with an elevated helper (a UAC prompt), and records it in
+<home>/.sandbox/setup_marker.json (CODEX_SANDBOX_MARKER), when that
+home's config.toml picks it (`[windows] sandbox = "elevated"`; another
+mode writes no marker and needs none). An extra login's folder starts
+without the marker, and a reviewer run there from an agent can't
+answer the prompt: every command it tries fails ("Failed to create
+unified exec process: ... setup helper: 1223") and it still exits 0
+(measured, codex 0.174.0, the day reviews first followed the picked
+login). So a picked login whose folder lacks the marker while the
+agent's own has it reviews on the agent's own login instead and says how
+to set it up (`_sandbox_unset`), the account retry passes such a login
+over, a picked login whose sandbox failed anyway is rerun on the agent's
+own, and a reviewer that never got a shell (`sandbox_failed`) did not
+finish: no receipt, whatever its exit code.
+
 A review that runs to the end leaves a receipt in the worktree's own git
 folder (write_receipt, aihive-review.json): the commit it saw (its tree)
 and the base commit. AI Hive checks each "Task done" flag against those
@@ -107,6 +123,17 @@ LIMIT_RE = re.compile(
     r"|you['\u2019]re\s+out\s+of\s+usage\s+credits"
     r"|usage\s+limit\s+(?:reached|exceeded)"
     r"|(?:5|five)-hour\s+limit\s+reached)", re.I | re.M)
+
+# A Codex reviewer whose sandbox could not start (CODEX'S SANDBOX): what
+# Codex prints for each command it could not start, its " exited -1 in
+# 0ms:" status line and then the error, both at their first column. A
+# diff that quotes it (this file's does) has a "+" in front, and a file a
+# reviewer prints has its command's own status line above it.
+SANDBOX_FAIL_RE = re.compile(
+    r"^ exited -1 in 0ms:\r?\nFailed to create unified exec process:"
+    r"[^\n]*?(?:setup helper|sandbox setup)", re.I | re.M)
+# where Codex records that its Windows sandbox is set up, under CODEX_HOME
+CODEX_SANDBOX_MARKER = os.path.join(".sandbox", "setup_marker.json")
 
 # Who can review. Gemini (agy) and Grok have headless modes too, but no
 # read-only review AI Hive has verified, so they are not offered.
@@ -810,6 +837,58 @@ def _login_env(r: dict, logins: dict):
     return _account_env(row, ACCOUNT_VARS[r["provider"]])
 
 
+def _codex_home(env) -> str:
+    """The CODEX_HOME `env` gives Codex, else its default folder."""
+    home = next((v for k, v in env.items()
+                 if k.upper() == "CODEX_HOME" and v.strip()), "")
+    return home.strip() or os.path.join(os.path.expanduser("~"), ".codex")
+
+
+def _is_own_codex(env) -> bool:
+    """Whether `env` runs Codex on the runner's own login folder."""
+    return env is None or _norm(_codex_home(env)) == _norm(
+        _codex_home(os.environ))
+
+
+def _elevated_sandbox(home: str) -> bool:
+    """Whether the Codex login in `home` is on the elevated Windows
+    sandbox, the one that needs the one-time setup (CODEX'S SANDBOX)."""
+    try:
+        import tomllib
+        with open(os.path.join(home, "config.toml"), "rb") as f:
+            windows = tomllib.load(f).get("windows")
+    except (ImportError, OSError, ValueError):
+        return False
+    return isinstance(windows, dict) and windows.get("sandbox") == "elevated"
+
+
+def _sandbox_unset(provider: str, env) -> str:
+    """The folder of a Codex login (`env`) on the elevated Windows sandbox
+    that was never set up, while the runner's own login's was, else ""
+    (CODEX'S SANDBOX). Without the marker on the own login either, moving
+    the review there would not help."""
+    if os.name != "nt" or provider != "openai" or _is_own_codex(env):
+        return ""
+    own, there = _codex_home(os.environ), _codex_home(env)
+    if (_elevated_sandbox(there)
+            and os.path.isfile(os.path.join(own, CODEX_SANDBOX_MARKER))
+            and not os.path.isfile(os.path.join(there, CODEX_SANDBOX_MARKER))):
+        return there
+    return ""
+
+
+def sandbox_failed(r: dict, text: str) -> bool:
+    """Whether Codex reviewer `r` never got a shell, so it never read the
+    changes, whatever its exit code (CODEX'S SANDBOX)."""
+    return r["provider"] == "openai" and bool(SANDBOX_FAIL_RE.search(text))
+
+
+def _sandbox_hint(label: str, home: str) -> str:
+    return (f"To review on {label}, set it up once: in your own terminal "
+            f"run codex with CODEX_HOME set to {home} and approve its "
+            f"sandbox setup.")
+
+
 def _account_env(row: dict, var: str) -> dict:
     env = _child_env()
     for k in list(env):
@@ -867,15 +946,23 @@ def _retry_on_accounts(r: dict, base: str, program: str, out: dict,
             return
         if _is_current(row, var, ran_env):
             continue
+        env = _account_env(row, var)
+        if _sandbox_unset(r["provider"], env):
+            notes.append(f"[{REVIEW_COMMAND}: on the account {row['label']}:"
+                         f" passed over, Codex's sandbox was never set up "
+                         f"there]")
+            continue
         r2 = _fallback_reviewer(r, row)
         got = {"code": None, "text": ""}
-        _run_one(r2, base, program, got, procs, env=_account_env(row, var))
+        _run_one(r2, base, program, got, procs, env=env)
         where = (f"on the account {row['label']}"
                  + ("" if r2["model"] == r["model"]
                     else f" with {model_label(r2['provider'], r2['model'])}"
                     f" ({r2['effort']}), the strongest model it offers"))
-        if got["code"] != 0:
+        if got["code"] != 0 or sandbox_failed(r2, got["text"]):
             why = ("out of usage too" if hit_limit(got["text"])
+                   else "Codex's sandbox could not start"
+                   if sandbox_failed(r2, got["text"])
                    else f"failed (exit {got['code']})")
             notes.append(f"[{REVIEW_COMMAND}: {where}: {why}]")
             continue
@@ -962,7 +1049,19 @@ def main(args=None) -> int:
         else:
             env = _login_env(r, picked)
             run = r
-            if env is not None:
+            unset = _sandbox_unset(r["provider"], env)
+            if unset:
+                # it would only fail on every command: the agent's own login
+                who = picked[r["provider"]]["label"]
+                out["note"] = (
+                    f"[{REVIEW_COMMAND}: Codex's sandbox was never set up "
+                    f"for the account {who}, so this ran on this agent's "
+                    f"own login. {_sandbox_hint(who, unset)}]")
+                env = None
+            elif env is not None:
+                if not (r["provider"] == "openai" and _is_own_codex(env)):
+                    # a sandbox failure there reruns on the own login
+                    out["login"] = picked[r["provider"]]
                 # the picked login's plan may not offer this model
                 run = _fallback_reviewer(r, picked[r["provider"]])
                 if run["model"] != r["model"]:
@@ -972,6 +1071,8 @@ def main(args=None) -> int:
                         f"{model_label(r['provider'], r['model'])}, so this "
                         f"ran with {model_label(run['provider'], run['model'])}"
                         f" ({run['effort']}), the strongest model it offers]")
+            # the account retry skips the login this really ran on
+            out["ran_env"] = env
             t = threading.Thread(target=_run_one,
                                  args=(run, base, program, out, procs),
                                  kwargs={"env": env} if env is not None
@@ -982,6 +1083,27 @@ def main(args=None) -> int:
         results.append((r, out))
     try:
         _wait(threads)
+        # a picked login whose sandbox failed anyway: the agent's own login
+        reruns = []
+        for r, out in results:
+            row = out.pop("login", None)
+            if row and sandbox_failed(r, out["text"]):
+                print(f"{REVIEW_COMMAND}: {name(r)} could not start Codex's "
+                      f"sandbox on the account {row['label']}; running it "
+                      f"on this agent's own login.", flush=True)
+                home = _codex_home(row["env"])
+                out["note"] = (f"[{REVIEW_COMMAND}: Codex's sandbox could "
+                               f"not start on the account {row['label']}, "
+                               f"so this ran on this agent's own login. "
+                               f"{_sandbox_hint(row['label'], home)}]")
+                out["ran_env"] = None
+                t = threading.Thread(
+                    target=_run_one,
+                    args=(r, base, _program(r["provider"], programs), out,
+                          procs), daemon=True)
+                t.start()
+                reruns.append(t)
+        _wait(reruns)
         # a reviewer out of usage tries the other logins, when allowed
         retries = []
         for r, out in results:
@@ -995,7 +1117,7 @@ def main(args=None) -> int:
                 t = threading.Thread(
                     target=_retry_on_accounts,
                     args=(r, base, _program(r["provider"], programs), out,
-                          procs, rows, _login_env(r, picked)), daemon=True)
+                          procs, rows, out.get("ran_env")), daemon=True)
                 t.start()
                 retries.append(t)
         _wait(retries)
@@ -1006,16 +1128,18 @@ def main(args=None) -> int:
         print(f"\n{REVIEW_COMMAND}: interrupted; every reviewer was "
               f"stopped and no review counts.", flush=True)
         return 130
-    failed, limited = [], []
+    failed, limited, no_shell = [], [], []
     for i, (r, out) in enumerate(results, 1):
         print(f"\n===== Reviewer {i} of {len(rs)}: {name(r)} "
               f"(exit {out['code']}) =====", flush=True)
         if out.get("note"):
             print(out["note"], flush=True)
         print(out["text"].rstrip(), flush=True)
-        if out["code"] != 0:
+        if out["code"] != 0 or sandbox_failed(r, out["text"]):
             failed.append(name(r))
-            if hit_limit(out["text"]):
+            if sandbox_failed(r, out["text"]):
+                no_shell.append(name(r))
+            elif hit_limit(out["text"]):
                 limited.append((r, name(r), out["text"]))
     print()
     # only when a limit is all that stopped the review: a reviewer that is
@@ -1037,12 +1161,22 @@ def main(args=None) -> int:
                   f"user, and run {prompt_command(base)} again once the "
                   f"limit has reset.")
         return 1
-    if failed:
+    if no_shell:
+        print(f"{REVIEW_COMMAND}: {', '.join(no_shell)} could not start "
+              f"Codex's sandbox, so it never read the changes (its own "
+              f"verdict above does not count). Codex's Windows sandbox "
+              f"needs a one-time setup for each login, approved in a UAC "
+              f"prompt from the user's own terminal. Do not count this "
+              f"review as done: tell the user, then run {REVIEW_COMMAND} "
+              f"again once they have set it up.")
+    others = [n for n in failed if n not in no_shell]
+    if others:
         print(f"{REVIEW_COMMAND}: these reviewers did not finish: "
-              f"{', '.join(failed)}. Their output is above (out of usage, "
+              f"{', '.join(others)}. Their output is above (out of usage, "
               f"not signed in or not installed, say). Do not count their "
               f"review as done: tell the user, who can pick other reviewers "
               f"for you, then run {REVIEW_COMMAND} again.")
+    if failed:
         return 1
     print(f"{REVIEW_COMMAND}: every reviewer finished.")
     if before and write_receipt(os.getcwd(), base, state=before):

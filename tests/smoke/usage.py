@@ -402,8 +402,9 @@ def test_plan_usage():
     hot = cu.Usage(limits=(limit("five_hour", 95.0, now + 600),),
                    fetched_at=now, plan="pro")
     win._on_usage_ready(hot)
-    check("plan-usage: nearly spent but nobody working polls at the idle rate",
-          claude_poll.interval_ms() == up.IDLE_POLL_MS,
+    check("plan-usage: nearly spent but no Claude agent anywhere polls at "
+          "the unused rate",
+          claude_poll.interval_ms() == up.UNUSED_POLL_MS,
           claude_poll.interval_ms())
 
     ws_hot = win.manager.create_workspace("usage-hot", str(tmp))
@@ -413,8 +414,13 @@ def test_plan_usage():
     agent_hot.spec.provider = "gemini"
     agent_hot._busy = True            # what _mark_busy sets on an output burst
     check("plan-usage: a Gemini agent working does not speed Claude's poll up",
-          claude_poll.interval_ms() == up.IDLE_POLL_MS)
+          claude_poll.interval_ms() == up.UNUSED_POLL_MS)
     agent_hot.spec.provider = "claude"
+    agent_hot._busy = False
+    check("plan-usage: an idle Claude agent in a workspace means the idle rate",
+          claude_poll.interval_ms() == up.IDLE_POLL_MS,
+          claude_poll.interval_ms())
+    agent_hot._busy = True
     check("plan-usage: nearly spent + a Claude agent working polls at 30 s",
           claude_poll.interval_ms() == up.URGENT_POLL_MS,
           claude_poll.interval_ms())
@@ -972,6 +978,12 @@ def test_usage_poll_policy():
           == (90_000, 30_000, 360_000, 90.0))
     check("usage-poll: no agent working means the idle rate, whatever the %",
           up.cadence_ms([L(99)], active=False) == up.IDLE_POLL_MS)
+    check("usage-poll: no agent of the provider in any workspace polls "
+          "every 30 min",
+          up.UNUSED_POLL_MS == 30 * 60_000
+          and up.cadence_ms([L(99)], active=False, used=False)
+          == up.UNUSED_POLL_MS
+          and up.cadence_ms([L(50)], active=True, used=False) == up.POLL_MS)
     check("usage-poll: working below 90% polls every 90 s",
           up.cadence_ms([L(50)], active=True) == up.POLL_MS)
     check("usage-poll: working at 90% or more polls every 30 s",
@@ -1006,6 +1018,14 @@ def test_usage_poll_policy():
     check("usage-poll: work older than the grace does not",
           not up.provider_active(
               [A("openai", worked_ago=up.ACTIVE_GRACE_S + 5)], ("openai",)))
+
+    check("usage-poll: any agent of the provider, idle or stopped, is use",
+          up.provider_used([A("grok")], ("grok",))
+          and not up.provider_used([A("claude"), A("muse")], ("grok",))
+          and not up.provider_used([], ("grok",)))
+    check("usage-poll: a provider some lane's reviewers run on is use too",
+          up.provider_used([A("claude")], ("openai",), {"openai"})
+          and not up.provider_used([A("claude")], ("openai",), {"claude"}))
 
     # --- a poller on a fake clock, driven without threads or network ---
     clock = [time.time()]
@@ -1089,6 +1109,38 @@ def test_usage_poll_policy():
           gap() == up.POLL_MS // 1000, gap())
     check("usage-poll: ...and the pill's stale_after follows it",
           pill._stale_after == up.stale_after_s(up.POLL_MS))
+
+    # no agent of the provider anywhere: 30 min, until one is added
+    used = [False]
+    active[0] = False
+    lone_pill = CodexUsageBadge()
+    lone = up.UsagePoller(
+        up.UsageSource(name="u", fetch=lambda: None,
+                       agent_providers=("openai",),
+                       tracker_keys=("codex_five_hour",)),
+        pills=lambda: [lone_pill], active=lambda: active[0],
+        wanted=lambda: True, clock=lambda: clock[0], used=lambda: used[0])
+    lone._running = True
+
+    def lgap():
+        return round(lone.next_poll_at() - clock[0])
+    check("usage-poll: with nothing read yet, an unused provider still "
+          "retries at the idle rate",
+          lone.cadence_ms() == up.IDLE_POLL_MS, lone.cadence_ms())
+    lone.deliver(good())
+    check("usage-poll: a provider no workspace uses polls every 30 min",
+          lgap() == up.UNUSED_POLL_MS // 1000
+          and lone_pill._stale_after == up.stale_after_s(up.UNUSED_POLL_MS),
+          lgap())
+    lone.tick()
+    for _ in range(7):              # ticks 20 s apart in life; under the
+        clock[0] += 60              # wake gap here, so no sleep is seen
+        lone.tick()
+    used[0] = True
+    lone.tick()
+    check("usage-poll: adding an agent makes a 420 s old reading due now",
+          lgap() <= 0, lgap())
+    lone.stop()
 
     # waking from sleep
     poller.tick()
@@ -1209,9 +1261,35 @@ def test_usage_poll_policy():
         check(f"usage-poll: the {key} pill is fed by a shared poller",
               poller is not None and key in pills
               and isinstance(win.top_bar._usage_pills[key], UsagePillBadge))
-    check("usage-poll: Gemini and GPT get the same idle cadence as Claude",
+    check("usage-poll: with no agents anywhere and nothing read yet, every "
+          "provider polls at the idle rate",
           {p.cadence_ms() for p in win._usage_pollers.values()}
           == {up.IDLE_POLL_MS})
+    for p in win._usage_pollers.values():
+        p._reading = object()       # read once: only `used` decides now
+    check("usage-poll: with no agents anywhere, every provider polls at the "
+          "unused rate once read",
+          {p.cadence_ms() for p in win._usage_pollers.values()}
+          == {up.UNUSED_POLL_MS})
+    rws = win.manager.create_workspace("usage-review", str(tmp))
+    from app.process_worker import AgentKind as _AK, build_spec as _bs
+    laned = win.manager.add_terminal(
+        rws.id, _bs(_AK.CMD, "Laned", cwd=str(tmp)), autostart=False)
+    laned.spec.provider = "claude"
+    check("usage-poll: a laneless agent's reviewers run nothing",
+          win.manager.review_providers() == set(),
+          win.manager.review_providers())
+    laned.spec.lane = {"branch": "hive/x"}
+    check("usage-poll: a laned agent's default GPT reviewer keeps the GPT "
+          "pills off the unused rate",
+          win.manager.review_providers() == {"openai"}
+          and win._usage_pollers["codex"].cadence_ms() == up.IDLE_POLL_MS
+          and win._usage_pollers["grok"].cadence_ms() == up.UNUSED_POLL_MS,
+          win.manager.review_providers())
+    laned.spec.lane = {}            # never a real lane to retire
+    win.manager.remove_workspace(rws.id)
+    for p in win._usage_pollers.values():
+        p._reading = None
     check("usage-poll: GPT pills follow OpenAI agents, Gemini follow Gemini, "
           "Grok follows Grok",
           win.usage_poller("codex").source.agent_providers == ("openai",)
@@ -2085,10 +2163,66 @@ def test_grok_usage_reads_plan_allowance():
           and lite.limit.percent == 8.0
           and lite.secondary_limit is None
           and lite.products == (("Grok Build", 8.0),), lite)
+    # the server leaves the percent out until the first use in a period:
+    # the real payload of a fresh SuperGrok Lite week (2026-12-09)
+    fresh = {
+        "config": {
+            "currentPeriod": {
+                "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                "start": week_start,
+                "end": week_end,
+            },
+            "isUnifiedBillingUser": True,
+            "prepaidBalance": {"val": 0},
+            "additionalUsageLimit": {"state": "STATE_NONE",
+                                     "spent": {"val": 0}},
+            "billingPeriodStart": week_start,
+            "billingPeriodEnd": week_end,
+        }
+    }
+    unused = gk.parse_billing(fresh, monthly_empty, plan="SuperGrok Lite",
+                              now=now)
+    check("grok usage: a running week with no percent yet reads as 0%",
+          unused.ok and unused.limit is not None
+          and unused.limit.percent == 0.0 and unused.limit.kind == "weekly"
+          and unused.limit.resets_at == gk._timestamp(week_end)
+          and unused.limit.window_seconds == 6 * 86400 + 86400
+          and unused.secondary_limit is None, unused)
     blank = gk.parse_billing(omitted, monthly_empty, now=now)
-    check("grok usage: an omitted percent is not invented as zero",
+    check("grok usage: an omitted percent in an ended period is not "
+          "invented as zero",
           not blank.ok and blank.error == "no-limits"
           and blank.limit is None, blank)
+    import copy as _copy
+    not_unified = _copy.deepcopy(fresh)
+    not_unified["config"]["isUnifiedBillingUser"] = False
+    no_period = _copy.deepcopy(fresh)
+    del no_period["config"]["currentPeriod"]
+    future = _copy.deepcopy(fresh)
+    future["config"]["currentPeriod"]["start"] = _iso(now + 3600)
+    check("grok usage: no percent and no running unified period stays unread",
+          all(gk.parse_billing(c, monthly_empty, now=now).error == "no-limits"
+              for c in (not_unified, no_period, future)))
+    check("grok usage: a failed monthly request never turns into an "
+          "unused week",
+          gk.parse_billing(fresh, {}, now=now,
+                           monthly_failed=True).error == "no-limits")
+    dates_in_billing = _copy.deepcopy(fresh)
+    del dates_in_billing["config"]["currentPeriod"]["start"]
+    del dates_in_billing["config"]["currentPeriod"]["end"]
+    fallback = gk.parse_billing(dates_in_billing, monthly_empty, now=now)
+    check("grok usage: an unused week takes its dates from the billing "
+          "period when the period has none",
+          fallback.ok and fallback.limit.percent == 0.0
+          and fallback.limit.resets_at == gk._timestamp(week_end), fallback)
+    skewed = _copy.deepcopy(fresh)
+    skewed["config"]["currentPeriod"]["start"] = _iso(now + 120)
+    check("grok usage: a week that started 2 min ahead of a slow local "
+          "clock still reads as 0%",
+          gk.parse_billing(skewed, monthly_empty, now=now).ok)
+    check("grok usage: a monthly allowance still beats an unused week",
+          gk.parse_billing(fresh, monthly_real, now=now).limit.kind
+          == "monthly")
     both = gk.parse_billing(weekly, monthly_real, now=now)
     check("grok usage: a monthly allowance and pay-as-you-go are the second "
           "window, and the cap wins",

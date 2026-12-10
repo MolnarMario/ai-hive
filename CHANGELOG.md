@@ -8,6 +8,18 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.76.2
+
+- A Grok week you have not used yet shows 0% with its reset time,
+  instead of an unread pill.
+- The usage of an AI you have no agent of, in any workspace, and no lane
+  reviewer on, is checked every 30 minutes instead of every 6. Its pill is
+  still read at launch, and retried every 6 minutes until it reads.
+- Reviews on a Codex login whose sandbox was never set up (each extra
+  login needs it once) run on the agent's own login instead, and the
+  review says how to set that login up. Before, every command the
+  reviewer tried failed and the review still counted.
+
 ## 0.76.1
 
 - Picking another login on a usage pill now moves everything that reads
