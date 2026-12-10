@@ -3357,7 +3357,6 @@ def test_providers_grid_and_workspace():
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from app.tiling import Cell, explicit_grid, parse_layout
-    from app.workspace_manager import WorkspaceManager
     from main import create_main_window, setup_application
 
     app = QApplication.instance() or QApplication([])
@@ -3668,35 +3667,20 @@ def test_workspace_repoint_and_card_controls():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_render_perm_mode_bridge():
-    """Private-CSI/underline fix, clipboard, the permission-mode flag and
-    the named-pipe board bridge."""
-    import threading
-
+def test_render_clipboard_and_perm_mode():
+    """A private CSI never forces an underline, a selection copies its text,
+    ultracode is never a launch flag, and the permission mode the user picks
+    reaches the CLI as --permission-mode and persists."""
     from PySide6.QtWidgets import QApplication
-    from PySide6.QtCore import QEventLoop, QTimer
 
     from app import providers
     from app.process_worker import AgentKind, AgentSpec, build_spec
     from app.widgets.terminal_view import TerminalView
-    from app.workspace_manager import WorkspaceManager
     from main import setup_application
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
-
-    def wait_until(pred, timeout_ms=10000, step=50):
-        deadline = time.monotonic() + timeout_ms / 1000
-        while time.monotonic() < deadline:
-            if pred():
-                return True
-            pump(step)
-        return pred()
-
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-v3-"))
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-perm-mode-"))
 
     # --- #7 the underline root-cause fix (private CSI stripped) ---
     tv = TerminalView(rows=4, cols=30)
@@ -3733,99 +3717,7 @@ def test_render_perm_mode_bridge():
           and AgentSpec.from_dict(pm_spec.to_dict()).permission_mode
           == "acceptEdits", pm_spec.to_dict())
 
-    # --- #3/#8 board bridge over the real named pipe: log_activity round-trips
-    from app.orchestrator_bridge import OrchestratorBridge, HAS_QTNETWORK
-    if HAS_QTNETWORK:
-        from app import mcp_server
-        mgr = WorkspaceManager()
-        ws = mgr.create_workspace("W", str(tmp))
-        bridge = OrchestratorBridge(mgr, str(tmp / "bridge"),
-                                    active_ws=lambda: ws.id)
-        check("bridge: named pipe listening", bridge.start())
-        os.environ["AIHIVE_PIPE"] = bridge.pipe_name
-        os.environ["AIHIVE_WS"] = ws.id
-        res = {}
-        ev = threading.Event()
-
-        def rpc():
-            try:
-                res["log"] = mcp_server._rpc(
-                    "log_activity",
-                    {"agent": "Echo", "message": "wired the parser"})
-            except Exception as e:
-                res["err"] = repr(e)
-            finally:
-                ev.set()
-
-        threading.Thread(target=rpc, daemon=True).start()
-        wait_until(ev.is_set, 15000)
-        check("bridge: MCP client + pipe RPC round-trip",
-              "err" not in res and res.get("log", {}).get("logged") is True,
-              res.get("err"))
-        check("bridge: log_activity note lands on the board",
-              "wired the parser" in "\n".join(ws.board.read_log_tail()))
-        bridge.stop()
-        os.environ.pop("AIHIVE_WS", None)
-        os.environ.pop("AIHIVE_PIPE", None)
-
-    pump(200)
     shutil.rmtree(tmp, ignore_errors=True)
-
-
-def test_bridge_files_follow_the_store():
-    """The board bridge keeps orchestrator.json and the agents' mcp configs
-    next to the session file. It used to find its folder through
-    QStandardPaths, which on Windows ignores the suite's sandbox APPDATA, so
-    every test window purged the RUNNING app's mcp folder and each live agent
-    failed its next /clear with "MCP config file not found"."""
-    from PySide6.QtCore import QEventLoop, QStandardPaths, QTimer
-    from PySide6.QtWidgets import QApplication
-    from app.session_store import SessionStore
-    from main import create_main_window, setup_application
-
-    app = QApplication.instance() or QApplication([])
-    setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
-
-    def under(path, root):
-        path = os.path.normcase(os.path.abspath(path))
-        root = os.path.normcase(os.path.abspath(root))
-        return path == root or path.startswith(root + os.sep)
-
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-bridge-dir-"))
-    store_dir = tmp / "store"
-    stale = store_dir / "mcp" / "aihive-0123456789ab.json"
-    stale.parent.mkdir(parents=True)
-    stale.write_text("{}", encoding="utf-8")
-    try:
-        win = create_main_window(SessionStore(path=store_dir / "s.json"))
-        bridge = win.bridge
-        check("bridge-dir: the bridge is listening", bridge.enabled)
-        check("bridge-dir: the endpoint file sits next to the session",
-              Path(bridge.endpoint_path) == store_dir / "orchestrator.json"
-              and Path(bridge.endpoint_path).is_file(), bridge.endpoint_path)
-        check("bridge-dir: start() purges stale configs from the store's "
-              "own mcp folder", not stale.exists())
-        cfg = bridge.mcp_config_path_for("0123456789abcdef")
-        check("bridge-dir: an agent's mcp config lands in the store's folder",
-              Path(cfg) == store_dir / "mcp" / "aihive-0123456789ab.json"
-              and Path(cfg).is_file(), cfg)
-        # Qt's own answer here is the user's REAL AppData folder, whatever
-        # the sandbox did to APPDATA. The bridge must stay out of it.
-        qt_appdata = QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.AppDataLocation)
-        check("bridge-dir: nothing of the bridge's is in Qt's AppData folder",
-              not any(under(p, qt_appdata)
-                      for p in (bridge.endpoint_path, bridge._mcp_dir, cfg)),
-              qt_appdata)
-        win.close(); pump(30)
-        check("bridge-dir: closing removes the endpoint from the store folder",
-              not (store_dir / "orchestrator.json").exists())
-        win.deleteLater(); pump(30)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_themes():

@@ -772,7 +772,6 @@ def test_cli_auto_update():
     from app.cli_update import Status
     from app.session_store import SessionStore
     from app.widgets.main_window import TopBar
-    from app.workspace_manager import SESSION_VERSION
     from main import create_main_window
 
     app = QApplication.instance() or QApplication([])
@@ -985,7 +984,6 @@ def test_cli_auto_update():
     # --- 9. serial: two multi-hundred-MB installers never overlap ----------
     runner = _FakeCli(versions=("2.1.224 (Claude Code)",), available="2.1.224")
     outs = cli_update.run_gate([claude, agy], runner)
-    seen = [a[0] for a in runner.argvs() if a[0] != "tasklist"]
     first_agy = next(i for i, a in enumerate(runner.argvs())
                      if "agy.exe" in a[0])
     claude_after = [i for i, a in enumerate(runner.argvs())
@@ -1163,10 +1161,10 @@ def test_cli_auto_update():
     # whose binary this feature is notionally rewriting.
     from app.process_worker import AgentKind, build_spec
     ws = again.manager.create_workspace("CliUpdate", str(tmp))
-    gemini_agent = again.manager.add_terminal(
+    again.manager.add_terminal(
         ws.id, build_spec(AgentKind.GEMINI, "G1", cwd=str(tmp)),
         autostart=False)
-    claude_agent = again.manager.add_terminal(
+    again.manager.add_terminal(
         ws.id, build_spec(AgentKind.CLAUDE, "C1", cwd=str(tmp)),
         autostart=False)
     started = []
@@ -1249,7 +1247,7 @@ def test_cli_auto_update():
     # the CLI updated itself a minute later, and no surface afterwards could
     # say so. A self-updating target that we failed to check is a non event;
     # the same status on a package managed one is a genuinely missed update.
-    from app.widgets.update_splash import LINGER_CLOSE_MS, subtitle_for
+    from app.widgets.update_splash import subtitle_for
 
     native_claude = cli_update.Target(
         key="claude", label="Claude Code", exe=r"C:\fake\claude.exe",

@@ -2903,7 +2903,7 @@ def test_limit_menu_quoted_in_prose():
         a._screen_tail = "I shipped it.\n" + text + "\n  ? for shortcuts\n"
         a._scrape_limit()
         check(f"limit-menu: {what} does not latch", not a.is_limit_blocked())
-        check(f"limit-menu: ...and does not read as the menu on screen",
+        check("limit-menu: ...and does not read as the menu on screen",
               not a.limit_menu_visible())
         a.dispose()
     check("limit-menu: every real rendering still reads as the menu",

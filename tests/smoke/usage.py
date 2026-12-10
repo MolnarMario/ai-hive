@@ -1030,7 +1030,6 @@ def test_usage_poll_policy():
     # --- a poller on a fake clock, driven without threads or network ---
     clock = [time.time()]
     active = [False]
-    fetched = []
 
     def make(fetch=lambda: None):
         pill = CodexUsageBadge()
@@ -1528,7 +1527,7 @@ def test_usage_pill_never_truncates():
     repair work even when the measurement is the thing that is wrong.
     """
     from PySide6.QtCore import QTimer, QEventLoop
-    from PySide6.QtGui import QFont, QFontMetrics, QPainter
+    from PySide6.QtGui import QFont, QFontMetrics
     from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
     from app import claude_usage
     from app.widgets.ornaments import PlanUsageBadge
@@ -2439,7 +2438,6 @@ def test_grok_expired_token_is_renewed_hourly():
     again at most once an hour. A plain fetch() never launches anything."""
     import json as _json
     from app import grok_usage as gk
-    from app import usage_poll as up
     from app.widgets.main_window import usage_sources
     from app.widgets.grok_usage_badge import GrokUsageBadge
 
@@ -2695,7 +2693,7 @@ def test_usage_pills_compact():
 
     b = PlanUsageBadge(window="five_hour")
     b.set_usage(cu.Usage(limits=(climit,), fetched_at=now))
-    full_w, full_text = b.width(), b._text
+    full_w = b.width()
     b.set_compact(True)
     check("usage-compact: the line is window + countdown, percent in the ring",
           b._text == "5h 18m" and b._c_num == "34"

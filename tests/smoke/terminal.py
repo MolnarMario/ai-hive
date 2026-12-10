@@ -6055,7 +6055,7 @@ def test_header_tray_carries_the_card_actions():
     A line-console card keeps it, having no Ctrl+C."""
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import AgentStatus, TerminalAgent
+    from app.terminal_agent import TerminalAgent
     from app.process_worker import AgentKind, build_spec
     from app.widgets.terminal_card import TerminalCard, _CardHeader
 
@@ -7463,7 +7463,6 @@ def test_font_change_veil():
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
-    from app import ui_theme
     from app.process_worker import AgentKind, build_spec
     from app.pty_worker import HAS_CONPTY
     from app.session_store import SessionStore

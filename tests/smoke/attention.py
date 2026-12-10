@@ -1594,7 +1594,7 @@ def test_event_log():
     at agents through AgentSpec.uid, and the window's links reveal the card."""
     import json as _json
     import time as _time
-    from PySide6.QtCore import QEventLoop, QPoint, QRect, QTimer
+    from PySide6.QtCore import QEventLoop, QRect, QTimer
     from PySide6.QtWidgets import QApplication
     from app import event_log as el
     from app.event_hub import EventHub

@@ -1114,7 +1114,6 @@ def test_lanes_window():
     runs in the workspace folder, and with the switch off an existing lane
     still repairs and retires."""
     from PySide6.QtWidgets import QApplication, QDialog
-    from app import coordination, lanes
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from app.widgets.main_window import AddTerminalDialog
@@ -2764,7 +2763,6 @@ def _service_rig(tmp: Path, names=("Agent A", "Agent B")):
     """A WorkspaceManager on a real repo with laned (stubbed) agents and a
     running LaneService, without a window: (work, mgr, ws, ops, svc,
     agents)."""
-    from app import lanes
     from app.lane_ops import LaneOps
     from app.lane_service import LaneService
     from app.process_worker import AgentKind, build_spec
@@ -2949,7 +2947,6 @@ def test_lane_overlap_rounds():
     from PySide6.QtWidgets import QApplication
     from app import lane_service as svc_mod
     from app.lane_service import LaneService
-    from app import session_hook
 
     QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-rounds-"))
@@ -3057,7 +3054,7 @@ def test_lane_switch_off_sticks():
               after.get("enabled") is False, after)
 
         # a lanes.json nobody refreshed is off, whatever it says
-        ra, rb = Path(a.spec.lane["root"]), Path(b.spec.lane["root"])
+        ra = Path(a.spec.lane["root"])
         stale = {"version": 1, "enabled": True, "ts": time.time() - 120,
                  "lanes": {}, "files": {"a.txt": [
                      {"uid": b.spec.uid, "agent": b.spec.name,
@@ -5580,7 +5577,7 @@ def test_task_done_waits_for_the_user():
     not, and puts no notice on the flagged card: the user decides when
     there is enough to ship."""
     from PySide6.QtWidgets import QApplication
-    from app import coordination, lanes, session_hook
+    from app import lanes, session_hook
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from main import create_main_window

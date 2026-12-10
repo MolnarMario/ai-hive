@@ -128,7 +128,7 @@ def test_persistence_resume():
                            pty=True), autostart=False)
     auto.auto_created = True
     auto.autostart_on_restore = True   # was meant to be running
-    manual = win3.manager.add_terminal(
+    win3.manager.add_terminal(
         ws3.id, build_spec(AgentKind.CMD, "Manual", cwd=str(tmp)), autostart=False)
     dumped = {t["name"]: t["running"]
               for t in win3.manager.to_session_dict()["workspaces"][0]["terminals"]}
@@ -192,8 +192,8 @@ def test_persistence_resume():
     from app.workspace_manager import WorkspaceManager
     mgr5 = WorkspaceManager()
     ws5 = mgr5.create_workspace("WS5", str(tmp))
-    good = mgr5.add_terminal(ws5.id, build_spec(AgentKind.CMD, "Good", cwd=str(tmp)),
-                             autostart=False)
+    mgr5.add_terminal(ws5.id, build_spec(AgentKind.CMD, "Good", cwd=str(tmp)),
+                      autostart=False)
     bad = mgr5.add_terminal(ws5.id, build_spec(AgentKind.CMD, "Bad", cwd=str(tmp)),
                             autostart=False)
     saved_assignment = bad.assignment
@@ -2026,7 +2026,6 @@ def test_wake_and_resume_all():
     stopped pty card is never a dead black screen — it shows a wake banner
     and starts on the first keystroke. (The regression: a user switching to a
     non-active workspace found an unlabeled black terminal that ate input.)"""
-    import json as _json  # noqa: F401
     import time
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication

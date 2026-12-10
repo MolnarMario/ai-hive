@@ -1798,7 +1798,7 @@ def test_sidebar_file_tree():
     import os
     import tempfile
     from PySide6.QtWidgets import QApplication
-    from app.widgets.sidebar import Sidebar, TreeEntryRow
+    from app.widgets.sidebar import Sidebar
     QApplication.instance() or QApplication([])
 
     root = tempfile.mkdtemp(prefix="aihive_tree_")
@@ -1822,7 +1822,6 @@ def test_sidebar_file_tree():
     sb._ws_widgets["w1"].tree_btn.clicked.emit()      # open
     check("tree: toggle opens the file tree", "w1" in sb._expanded_files)
     check("tree: open emits filesToggled (persist trigger)", toggled == [1])
-    names = {r.name.text() or r._full for r in sb._file_rows.values()}
     check("tree: top-level entries are listed (dirs + files)",
           any(r.is_dir and r._full == "pkg" for r in sb._file_rows.values())
           and any(not r.is_dir and r._full == "readme.md"
@@ -2161,7 +2160,7 @@ def test_workspace_click_focuses_lead_agent():
     """A click on a workspace row opens it with keyboard focus in its top-left
     agent, or in the maximized one while a card is soloed, so typing needs no
     second click. A double-click still renames: the rename box keeps focus."""
-    from PySide6.QtCore import QEventLoop, QPoint, Qt, QTimer
+    from PySide6.QtCore import QEventLoop, Qt, QTimer
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
     from app.session_store import SessionStore
