@@ -19,4 +19,8 @@ This ticket owns these files. No other ticket edits them.
 
 ## Answer
 
+Baseline (before edits): `tests/smoke/sessions.py` 5917 lines, 47 tests, 627 checks, `-m sessions` 9 s, all green.
+
+Progress: claimed and baselined only. Verdict table not written yet; no test edited.
+
 ## Comments
