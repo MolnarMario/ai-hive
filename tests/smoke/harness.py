@@ -208,6 +208,15 @@ def check(name, cond, detail=""):
 
 
 
+def pump(ms):
+    """Run the Qt event loop for `ms` milliseconds: timers fire, queued
+    signals arrive, deferred deletes happen."""
+    from PySide6.QtCore import QEventLoop, QTimer
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
 def resume_list_loaded(dlg, timeout_s=10.0):
     """Pump events until a New Agent dialog's resume list has arrived. The
     dialog reads it on a worker thread, so a test that reads the picker

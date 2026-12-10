@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check
+from .harness import SCRATCH_CWD, check, pump
 
 
 def _project(folder) -> str:
@@ -687,16 +687,13 @@ def test_bridge_files_follow_the_store():
     QStandardPaths, which on Windows ignores the suite's sandbox APPDATA, so
     every test window purged the RUNNING app's mcp folder and each live agent
     failed its next /clear with "MCP config file not found"."""
-    from PySide6.QtCore import QEventLoop, QStandardPaths, QTimer
+    from PySide6.QtCore import QStandardPaths
     from PySide6.QtWidgets import QApplication
     from app.session_store import SessionStore
     from main import create_main_window, setup_application
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def under(path, root):
         path = os.path.normcase(os.path.abspath(path))

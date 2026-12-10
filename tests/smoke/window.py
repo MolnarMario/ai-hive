@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import ROOT, SCRATCH_CWD, SHOTS, check, outside_git
+from .harness import ROOT, SCRATCH_CWD, SHOTS, check, outside_git, pump
 
 
 def test_ai_title_summary():
@@ -137,7 +137,6 @@ def test_live_model_effort():
     the MODE is written back, because it is the flag that reopens the agent in
     the same mode."""
     import json as _json
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import providers, transcripts
     from app.terminal_agent import TerminalAgent
@@ -145,9 +144,6 @@ def test_live_model_effort():
     from app.widgets.terminal_card import TerminalCard
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     # --- model id normalization ---
     cases = [("claude-opus-5", "Opus 5"),
@@ -941,7 +937,6 @@ def test_narrow_header_drops_words_not_letters():
     Qt squeezes anything: the summary to its clipboard, then the integrator's
     role word, the model chip's mode and effort, the badge's " of 1M", and
     the lane counts down to the icon."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import ui_theme
     from app.terminal_agent import TerminalAgent
@@ -951,9 +946,6 @@ def test_narrow_header_drops_words_not_letters():
     app = QApplication.instance() or QApplication([])
     was_qss = app.styleSheet()
     app.setStyleSheet(ui_theme.build_qss())
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Agent 10", cwd=SCRATCH_CWD,
                                  model="opus", effort="high"))
@@ -1051,7 +1043,6 @@ def test_repo_activity_cache():
     in the background (prefetch, or a click on a stale copy), a failed
     refresh keeps the last good list, and a folder change drops it."""
     import inspect
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     import main as main_mod
@@ -1061,9 +1052,6 @@ def test_repo_activity_cache():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def wait_idle(win):
         for _ in range(100):
@@ -1171,7 +1159,6 @@ def test_repo_connect():
     user can't read is refused, the folder untouched), runs git init when
     the folder is no repository, adds origin, and the header turns back
     into Open repo."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication, QDialog
 
     from app import repo_activity
@@ -1181,9 +1168,6 @@ def test_repo_connect():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def git(*args):
         subprocess.run(["git", *args], capture_output=True, check=True,
@@ -1411,7 +1395,7 @@ def test_perf_stall_probe():
     import re
     from types import SimpleNamespace
 
-    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
     import main as main_mod
@@ -1422,9 +1406,6 @@ def test_perf_stall_probe():
     from main import create_main_window
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-perf-"))
     log = tmp / "s.log"
@@ -1565,7 +1546,7 @@ def test_perf_hang_stack():
     import threading
     from types import SimpleNamespace
 
-    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
     from app import perf_audit
@@ -1573,9 +1554,6 @@ def test_perf_hang_stack():
     from main import create_main_window
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     # the fold, on a dump shaped like faulthandler's own
     root = r"C:\hive"
@@ -1806,7 +1784,7 @@ def test_perf_sections():
     import threading
     from types import SimpleNamespace
 
-    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
     from app import perf_audit
@@ -1920,8 +1898,6 @@ def test_perf_sections():
         check("perf sections: nothing counts after disarm", ps.take() == {})
 
         # end to end: a real probe, a real timer, a slow section
-        def pump(ms):
-            loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
         lines = []
         probe = perf_audit.StallProbe(SimpleNamespace(audit=lines.append),
                                       lambda v: "")
@@ -2226,7 +2202,7 @@ def test_no_em_dashes_in_visible_text():
 # ------------------------------------------------------------ application ---
 
 def test_app():
-    from PySide6.QtCore import QEventLoop, Qt, QTimer
+    from PySide6.QtCore import Qt
     from PySide6.QtCore import QProcess
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
@@ -2239,11 +2215,6 @@ def test_app():
     app = QApplication.instance() or QApplication([])
     setup_application(app)
     check("app: stylesheet applied", "TerminalCard" in app.styleSheet())
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     def wait_until(pred, timeout_ms=10000, step=50):
         deadline = time.monotonic() + timeout_ms / 1000
@@ -3350,7 +3321,6 @@ def test_providers_grid_and_workspace():
     """Provider argv building, explicit grids, per-workspace numbering, stats,
     folder changes and shared-board awareness, the last through the real
     widgets. (Was test_v2_features; check names keep their "v2" prefix.)"""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app import providers, ui_theme
@@ -3361,9 +3331,6 @@ def test_providers_grid_and_workspace():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-v2-"))
     proj_a, proj_b = tmp / "a", tmp / "b"
@@ -3584,7 +3551,6 @@ def test_workspace_repoint_and_card_controls():
     a line-mode card keeps its own font through a global font change; the
     Activity button follows the workspace it is open on; and the model's
     set_layout drives the page."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app import ui_theme
@@ -3595,9 +3561,6 @@ def test_workspace_repoint_and_card_controls():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-v2fix-"))
     pa, pb = tmp / "a", tmp / "b"
@@ -4338,7 +4301,6 @@ def test_hook_feed_pipe_and_submit_guards():
       #4 the 350 ms task-submit Enter is generation-guarded so a restart in the
          window can't fire a stray CR into a fresh TUI;
       #5 a scrolled-back terminal view stays anchored after history saturates."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import session_hook
     from app.process_worker import AgentKind, build_spec
@@ -4351,9 +4313,6 @@ def test_hook_feed_pipe_and_submit_guards():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def stub_worker():
         writes = []
@@ -4467,16 +4426,12 @@ def test_task_submit_waits_for_echo():
     until Claude has drawn the text, never sooner than TASK_SUBMIT_MS, with
     TASK_ECHO_TIMEOUT_MS as the fallback. Reproduced live 6/6 before the fix,
     0/6 after."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import terminal_agent as ta
     from app.process_worker import AgentKind, build_spec
     from app.terminal_agent import TerminalAgent
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def agent(kind=AgentKind.CLAUDE):
         writes = []
@@ -4868,10 +4823,6 @@ def test_scheduled_send():
     # ...and the whole thing runs on its OWN timer. Every check above drives
     # _tick_schedules by hand, which proves the logic but not the feature: this
     # one queues a message, touches nothing, and waits for it to arrive.
-    from PySide6.QtCore import QEventLoop, QTimer
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     live = seated("Live")
     live.schedule_message("wake up and work", _time.time() + 0.2)
@@ -5168,7 +5119,6 @@ def test_scheduled_send_delivery_rules():
     box. A message is sent only once its Enter is written: a failed body
     write or a restart before the Enter keeps it."""
     import time as _time
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import scheduled_send as ss
     from app import terminal_agent as ta
@@ -5179,9 +5129,6 @@ def test_scheduled_send_delivery_rules():
     from main import create_main_window
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     floor = ta.TASK_SUBMIT_MS + 100
     box = "\x1b[2J\x1b[H❯\xa0"
@@ -5992,7 +5939,6 @@ def test_keep_awake():
     Modern Standby laptop on battery, and released when the switch goes off
     or the window closes. The Windows calls are stubbed for the window part,
     so the suite never holds the test machine awake."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import keep_awake
     from app.session_store import SessionStore
@@ -6000,9 +5946,6 @@ def test_keep_awake():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     # -- the policy -----------------------------------------------------------
     check("keep-awake: off holds nothing, whatever the machine",
@@ -6451,7 +6394,7 @@ def test_fullscreen_f11():
     the terminals. F11 again puts everything back where it was, and the
     Options panel's Fullscreen switch does the same as F11 and follows it.
     Ctrl+T adds a terminal even while a terminal has focus."""
-    from PySide6.QtCore import QEvent, QEventLoop, QPoint, Qt, QTimer
+    from PySide6.QtCore import QEvent, QPoint, Qt
     from PySide6.QtGui import QKeyEvent, QShortcut
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
@@ -6464,9 +6407,6 @@ def test_fullscreen_f11():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     class Cursor:          # the offscreen platform has no real pointer
         at = QPoint(0, 0)
@@ -6682,7 +6622,7 @@ def test_fullscreen_from_maximized_skips_restore_size():
     window its maximized rect as the restore rect, and leaving fullscreen
     by any path hands the real one back. A normal window lends nothing.
     The placement calls themselves only act on the Windows platform."""
-    from PySide6.QtCore import QEventLoop, Qt, QTimer
+    from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
@@ -6692,9 +6632,6 @@ def test_fullscreen_from_maximized_skips_restore_size():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     calls = []
     real = fullscreen._hold_restore_rect, fullscreen._put_restore_rect
@@ -6746,7 +6683,7 @@ def test_fullscreen_squares_window_edges():
     showed around it. Entering fullscreen squares the edges and leaving it
     by any path, from maximized or normal, hands them back to Windows
     after the window has its state again."""
-    from PySide6.QtCore import QEventLoop, Qt, QTimer
+    from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
@@ -6756,9 +6693,6 @@ def test_fullscreen_squares_window_edges():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     calls = []
     real = fullscreen._square_edges
@@ -6846,7 +6780,7 @@ def test_ctrl_tab_cycles_agents():
     to the first after the last. Ctrl+Shift+Tab cycles workspaces top to
     bottom. A focused terminal lets both through, a maximized agent hands
     the maximize on, and Options > Help lists every window shortcut."""
-    from PySide6.QtCore import QEvent, QEventLoop, Qt, QTimer
+    from PySide6.QtCore import QEvent, Qt
     from PySide6.QtGui import QKeyEvent, QShortcut
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -6859,9 +6793,6 @@ def test_ctrl_tab_cycles_agents():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     ctrl = Qt.KeyboardModifier.ControlModifier
     shift = Qt.KeyboardModifier.ShiftModifier
@@ -7011,7 +6942,6 @@ def test_new_agent_spawns_at_card_size():
     conversation resumed from the New Agent dialog wrapped its whole dump
     at 100 columns. _on_terminal_added now lays the page out and flushes the
     card's size before add_terminal starts the agent."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app import pty_worker
@@ -7022,9 +6952,6 @@ def test_new_agent_spawns_at_card_size():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     # the size each worker is spawned at; nothing is launched
     spawned = {}

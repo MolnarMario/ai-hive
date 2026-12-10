@@ -6,7 +6,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check, resume_list_loaded
+from .harness import SCRATCH_CWD, check, pump, resume_list_loaded
 
 
 def test_session_migration():
@@ -56,7 +56,6 @@ def test_persistence_resume():
     before pinning still resumes on reopen (--continue): the regression
     behind the lost-agent bug."""
     import json as _json
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
@@ -65,9 +64,6 @@ def test_persistence_resume():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-persist-"))
     sp = tmp / "s.json"
@@ -272,7 +268,6 @@ def test_restore_missing_folders():
     record whose path was never set still defaults to ~."""
     import json as _json
     import time
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app import terminal_agent
@@ -282,9 +277,6 @@ def test_restore_missing_folders():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-missing-"))
     proj = tmp / "drive" / "proj"          # its parent stays, it goes
@@ -2027,7 +2019,6 @@ def test_wake_and_resume_all():
     and starts on the first keystroke. (The regression: a user switching to a
     non-active workspace found an unlabeled black terminal that ate input.)"""
     import time
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
@@ -2039,9 +2030,6 @@ def test_wake_and_resume_all():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def wait_until(pred, timeout_ms=15000, step=50):
         deadline = time.monotonic() + timeout_ms / 1000
@@ -2201,14 +2189,10 @@ def test_screen_snapshots():
 
     # -- the card paints it, and the banner gets out of the way ------------
     if HAS_CONPTY:
-        from PySide6.QtCore import QEventLoop, QTimer
         from PySide6.QtWidgets import QApplication
 
         from app.widgets.terminal_card import TerminalCard
         QApplication.instance() or QApplication([])
-
-        def pump(ms):
-            loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
         def wait_until(pred, timeout_ms=4000, step=50):
             deadline = time.monotonic() + timeout_ms / 1000
@@ -2504,14 +2488,11 @@ def test_boot_veil():
     agent.dispose()
 
     # -- the widget --------------------------------------------------------
-    from PySide6.QtCore import QAbstractAnimation, QEventLoop, Qt, QTimer
+    from PySide6.QtCore import QAbstractAnimation, Qt
     from PySide6.QtWidgets import QApplication
 
     from app.widgets.ornaments import BootVeil
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     from PySide6.QtWidgets import QWidget
     host = QWidget()          # a real parent, so raise_() is a stacking op
@@ -2760,15 +2741,11 @@ def test_boot_veil_lifts_for_trust_dialog():
     from app.pty_worker import HAS_CONPTY
     if not HAS_CONPTY:
         return
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.terminal_agent import AgentStatus
     from app.widgets.terminal_card import TerminalCard
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     booting = TerminalAgent(build_spec(AgentKind.CLAUDE, "Boot",
                                        cwd=SCRATCH_CWD, pty=True))
@@ -2812,7 +2789,6 @@ def test_autostart_skips_discarded_replay():
     import pathlib
     import time
 
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app import screen_snapshot
@@ -2825,9 +2801,6 @@ def test_autostart_skips_discarded_replay():
     if not HAS_CONPTY:
         return
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     home = pathlib.Path(tempfile.mkdtemp(prefix="aihive-autostart-"))
     store = SessionStore(path=home / "session.json")
@@ -2963,7 +2936,6 @@ def test_autostart_skips_agents_closed_during_settle():
     and no workspace owned. Only agents still in their workspace start."""
     import pathlib
 
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import WorkerState
@@ -2974,9 +2946,6 @@ def test_autostart_skips_agents_closed_during_settle():
     if not HAS_CONPTY:
         return
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     home = pathlib.Path(tempfile.mkdtemp(prefix="aihive-autostart-close-"))
     store = SessionStore(path=home / "session.json")
@@ -3043,7 +3012,6 @@ def test_launch_starts_active_workspace_first():
     import pathlib
     import time
 
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import WorkerState
@@ -3055,9 +3023,6 @@ def test_launch_starts_active_workspace_first():
     if not HAS_CONPTY:
         return
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def wait_for(pred, timeout_s=5.0):
         deadline = time.monotonic() + timeout_s
@@ -3187,7 +3152,6 @@ def test_launch_queue_edges():
     import pathlib
     import time
 
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import WorkerState
@@ -3198,9 +3162,6 @@ def test_launch_queue_edges():
     if not HAS_CONPTY:
         return
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     def wait_for(pred, timeout_s=5.0):
         deadline = time.monotonic() + timeout_s
@@ -3324,7 +3285,6 @@ def test_restart_veil():
     says "restarting", and stays through STOPPING, the exit and IDLE until
     the new child's prompt is live. A restart that never gets a new child
     hands the card back to the wake banner instead of covering it."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
@@ -3334,9 +3294,6 @@ def test_restart_veil():
     if not HAS_CONPTY:
         return
     from app.widgets.terminal_card import TerminalCard
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     agent = TerminalAgent(build_spec(
         AgentKind.POWERSHELL, "Restart", cwd=SCRATCH_CWD, pty=True))
@@ -3397,7 +3354,6 @@ def test_held_start_veil():
     worktree took, which read as an error. A start that is held but coming
     shows the boot loader for the whole wait. A hold that stays (a lane that
     could not be restored) still shows the banner."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
@@ -3407,9 +3363,6 @@ def test_held_start_veil():
     if not HAS_CONPTY:
         return
     from app.widgets.terminal_card import TerminalCard
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     agent = TerminalAgent(build_spec(
         AgentKind.POWERSHELL, "Held", cwd=SCRATCH_CWD, pty=True))
@@ -4450,7 +4403,6 @@ def test_sleep_idle_agents():
     the agent, its save record and its card, and the Options switches."""
     import time
 
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
@@ -4461,9 +4413,6 @@ def test_sleep_idle_agents():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     # -- the agent's own rules ---------------------------------------------
     mgr = WorkspaceManager()
@@ -5426,7 +5375,7 @@ def test_scheduled_message_wakes_sleeping_agent():
     go MISSED before the boot finished."""
     import time
 
-    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.session_store import SessionStore
@@ -5436,9 +5385,6 @@ def test_scheduled_message_wakes_sleeping_agent():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-sched-wake-"))
     win = create_main_window(SessionStore(path=tmp / "s.json"))
@@ -5526,7 +5472,6 @@ def test_sleep_at_launch():
     no recorded activity, and it resumes as it always did."""
     import time
 
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app.session_store import SessionStore
@@ -5534,9 +5479,6 @@ def test_sleep_at_launch():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-sleeplaunch-"))
     win = create_main_window(SessionStore(path=tmp / "s.json"))

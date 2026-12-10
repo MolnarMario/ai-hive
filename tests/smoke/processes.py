@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check, skip
+from .harness import SCRATCH_CWD, check, pump, skip
 
 
 def _fake_job_ids(n):
@@ -656,7 +656,6 @@ def test_bg_shell_live_ui():
     card is signal-driven (bg_shell_changed), the sidebar AgentRow is polled
     (refresh() reads is_bg_shell_busy() directly) -- this exercises both
     paths end to end."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent
     from app.process_worker import AgentKind, build_spec
@@ -664,9 +663,6 @@ def test_bg_shell_live_ui():
     from app.widgets.sidebar import AgentRow
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Shelled", cwd=SCRATCH_CWD))
     card = TerminalCard(a)
@@ -1898,7 +1894,6 @@ def test_gemini_runs_only_on_agy():
 
 def test_pty():
     """ConPTY backend through the real card + TerminalView widget."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     import ctypes
@@ -1915,11 +1910,6 @@ def test_pty():
         return
 
     app = QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     def wait_until(pred, timeout_ms=15000, step=50):
         deadline = time.monotonic() + timeout_ms / 1000
@@ -2071,7 +2061,6 @@ def test_pty_width_at_launch():
     import shutil
     import tempfile
 
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
     from app import pty_worker
@@ -2086,11 +2075,6 @@ def test_pty_width_at_launch():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-ptywidth-"))
     store = SessionStore(path=tmp / "session.json")

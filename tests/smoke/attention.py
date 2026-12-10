@@ -6,7 +6,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check
+from .harness import SCRATCH_CWD, check, pump
 
 
 def test_agent_waiting():
@@ -1594,7 +1594,7 @@ def test_event_log():
     at agents through AgentSpec.uid, and the window's links reveal the card."""
     import json as _json
     import time as _time
-    from PySide6.QtCore import QEventLoop, QRect, QTimer
+    from PySide6.QtCore import QRect
     from PySide6.QtWidgets import QApplication
     from app import event_log as el
     from app.event_hub import EventHub
@@ -1604,11 +1604,6 @@ def test_event_log():
     from app.workspace_manager import WorkspaceManager
 
     app = QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     # --- a stable agent identity ---
     a = build_spec(AgentKind.CLAUDE, "Agent 1")
@@ -1933,7 +1928,6 @@ def test_chime_sound_menu_second_click_closes():
 def test_jump_to_waiting_agent():
     """Ctrl+Shift+J focuses the next waiting agent across workspaces,
     then the one after, wrapping to the first. Nobody waiting: no move."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtGui import QShortcut
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind, build_spec
@@ -1942,9 +1936,6 @@ def test_jump_to_waiting_agent():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-jump-waiting-"))
     win = create_main_window(SessionStore(path=tmp / "session.json"))

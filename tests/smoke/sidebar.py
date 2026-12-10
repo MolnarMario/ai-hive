@@ -6,7 +6,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check, resume_list_loaded
+from .harness import SCRATCH_CWD, check, pump, resume_list_loaded
 
 
 # ---------------------------------------------------------------- tiling ----
@@ -376,15 +376,12 @@ def test_working_pulses_share_one_phase():
     but the breath they paint comes from one shared clock. Two pulses started
     0.4 s apart (one workspace starts working later than another) must still
     be at the same point of the breath."""
-    from PySide6.QtCore import QEventLoop, QObject, QTimer
+    from PySide6.QtCore import QObject
     from PySide6.QtWidgets import QApplication
 
     from app.widgets import ornaments
 
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     period = ornaments.PULSE_PERIOD_S
     check("pulse: the breath runs 0 -> 1 -> 0 over one period",
@@ -413,7 +410,7 @@ def test_collapsed_sidebar_rail():
     sidebar order, coloured like each row's count badge. A click opens that
     workspace, and the rail shows exactly while the sidebar is at width 0,
     including after a restart with the sidebar saved collapsed."""
-    from PySide6.QtCore import QAbstractAnimation, QEventLoop, QPoint, Qt, QTimer
+    from PySide6.QtCore import QAbstractAnimation, QPoint, Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
@@ -423,9 +420,6 @@ def test_collapsed_sidebar_rail():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     sb = Sidebar()
     rail = WorkspaceRail()
@@ -1179,7 +1173,7 @@ def test_restore_builds_rows_once():
     come after the last card is added (in a window shown before adoption,
     every card on a hidden page has its laid-out size when adoption ends),
     and a workspace added later still gets its row and its layout at once."""
-    from PySide6.QtCore import QEventLoop, Qt, QTimer
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
@@ -1191,9 +1185,6 @@ def test_restore_builds_rows_once():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-batch-"))
     src = WorkspaceManager()
@@ -1951,17 +1942,11 @@ def test_sidebar_header_fit():
     row looked off centre). On a wide rail the gaps grow; on the narrowest
     the count gives way before the WORKSPACES title clips. The sync button
     is the cloud, its arrows turning while a sync runs."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import ui_theme
     from app.widgets.header_icons import CloudSyncButton
     from app.widgets.sidebar import SIDEBAR_WIDTH, Sidebar
     QApplication.instance() or QApplication([])
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     sb = Sidebar()
     # the theme's title font and letter spacing, on this widget only
@@ -2059,7 +2044,6 @@ def test_sidebar_header_fit():
 def test_reveal_agent():
     """_reveal_agent (shared by the map + the dropdown) switches to the agent's
     workspace and finds its terminal card."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app.session_store import SessionStore
     from app.process_worker import AgentKind, build_spec
@@ -2067,11 +2051,6 @@ def test_reveal_agent():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-reveal-"))
     store = SessionStore(path=tmp / "session.json")
@@ -2102,7 +2081,6 @@ def test_new_agent_autofocus():
     focus lands in its terminal, so the user can start typing without an
     extra click. Uses pty=True (the same TerminalView path Claude agents use)
     since that's the case the feature targets."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication, QDialog
     from app.session_store import SessionStore
     from app.process_worker import AgentKind, build_spec
@@ -2111,11 +2089,6 @@ def test_new_agent_autofocus():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-autofocus-"))
     store = SessionStore(path=tmp / "session.json")
@@ -2160,7 +2133,7 @@ def test_workspace_click_focuses_lead_agent():
     """A click on a workspace row opens it with keyboard focus in its top-left
     agent, or in the maximized one while a card is soloed, so typing needs no
     second click. A double-click still renames: the rename box keeps focus."""
-    from PySide6.QtCore import QEventLoop, Qt, QTimer
+    from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
     from app.session_store import SessionStore
@@ -2169,11 +2142,6 @@ def test_workspace_click_focuses_lead_agent():
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-wsfocus-"))
     store = SessionStore(path=tmp / "session.json")
@@ -2250,7 +2218,6 @@ def test_new_agent_count():
     starts at 1 with minus disabled, caps at the workspace's free slots, is
     pinned to 1 while a past conversation is being resumed (two agents on one
     transcript destroy it), and Enter still means OK, not a step."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication, QDialog
     from app.session_store import SessionStore
     from app.process_worker import AgentKind, build_spec
@@ -2317,11 +2284,6 @@ def test_new_agent_count():
     full.deleteLater()
 
     # the window opens every requested agent, revealing the first
-    def pump(ms):
-        loop = QEventLoop()
-        QTimer.singleShot(ms, loop.quit)
-        loop.exec()
-
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-count-"))
     store = SessionStore(path=tmp / "session.json")
     win = create_main_window(store)

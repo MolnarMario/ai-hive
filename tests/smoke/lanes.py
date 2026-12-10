@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-from .harness import check, outside_git, resume_list_loaded
+from .harness import check, outside_git, pump, resume_list_loaded
 
 _NO_WINDOW = 0x08000000
 
@@ -5932,13 +5932,8 @@ def test_ship_lanes_from_integrator_chip():
         # text left in the integrator's input box is replaced, not typed
         # beside: the card Backspaces it away, and the request goes in once
         # Claude has drawn the box empty
-        from PySide6.QtCore import QEventLoop, QTimer
         from app.widgets import terminal_view as tv
 
-        def pump(ms):
-            loop = QEventLoop()
-            QTimer.singleShot(ms, loop.quit)
-            loop.exec()
         settle = tv.EMPTY_SETTLE_MS + 150
         # the lane service's own polls would put the real, unflagged lanes
         # back while this part runs the event loop
