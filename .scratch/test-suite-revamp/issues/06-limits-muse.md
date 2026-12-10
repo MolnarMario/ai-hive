@@ -1,6 +1,6 @@
 # Revamp tests: limits and muse
 
-Status: ready-for-agent
+Status: claimed
 
 Spec: `../spec.md`. Read it first.
 
