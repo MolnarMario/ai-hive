@@ -2867,9 +2867,13 @@ def test_codex_model_picker():
         {"slug": "gpt-5.6-luna", "display_name": "GPT-5.6-Luna",
          "visibility": "list", "priority": 3}]})
     asked = []
+    import threading
+    # held until the first draw is checked: the real ask takes a moment
+    release = threading.Event()
 
     def fake_run(program, env):
         asked.append(env.get("CODEX_HOME"))
+        release.wait(5)
         return go
 
     with tempfile.TemporaryDirectory() as folder, patch.dict(
@@ -2886,6 +2890,7 @@ def test_codex_model_picker():
                   and combo.model().item(
                       combo.findText("GPT-6.2-Sol")).isEnabled())
             combo.setCurrentIndex(combo.findText("GPT-6-Luna"))
+            release.set()
             end = time.monotonic() + 5
             while dlg._codex_checking and time.monotonic() < end:
                 app.processEvents()
