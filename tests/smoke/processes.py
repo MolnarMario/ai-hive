@@ -2342,7 +2342,6 @@ def test_new_agent_type_list_icons():
     black-or-white marks follow the skin's text ink, and the dialog puts
     them on its items."""
     from PySide6.QtCore import QByteArray
-    from PySide6.QtGui import QColor
     from PySide6.QtSvg import QSvgRenderer
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind
@@ -2359,9 +2358,11 @@ def test_new_agent_type_list_icons():
         check(f"type icons: {kind.value} has a valid drawing",
               bool(svg) and QSvgRenderer(QByteArray(svg.encode())).isValid())
         img = kind_icons.kind_icon(kind).pixmap(24, 24).toImage()
-        inked = sum(1 for x in range(24) for y in range(24)
-                    if QColor(img.pixel(x, y)).alpha() > 0)
-        check(f"type icons: {kind.value} draws at 24px", inked > 30, inked)
+        total = img.width() * img.height()
+        inked = sum(1 for x in range(img.width()) for y in range(img.height())
+                    if img.pixelColor(x, y).alpha() > 0)
+        check(f"type icons: {kind.value} draws at 24px",
+              30 < inked < total, (inked, total))
     for kind in (AgentKind.OPENAI, AgentKind.GROK, AgentKind.TERMINAL):
         check(f"type icons: {kind.value} follows the skin's ink",
               "#123456" in kind_icons.kind_svg(kind, "#123456")

@@ -103,13 +103,16 @@ def _cmd(ink: str) -> str:
             "<path d='m6.5 9 3 3-3 3'/><path d='M11 15h5.5'/></g>")
 
 
-# two interlocking halves, the blue one turned about the centre for yellow
+# two interlocking halves, the blue one turned about the centre for yellow.
+# The yellow half's darker gold edge keeps it from fading into a light skin's
+# pale list background
 _PY_HALF = ("M11.6 2.5C8.6 2.5 7 3.5 7 5.5V8h5v1H5.5C3.5 9 2.5 10.5 2.5 "
             "12.5S3.5 16 5.5 16H7v-2.5C7 12 8 11 9.5 11h5C16 11 17 10 17 "
             "8.5v-3c0-2-1.8-3-5.4-3z")
 _PYTHON = (
     f"<path fill='#3776AB' d='{_PY_HALF}'/>"
-    f"<path fill='#FFD43B' transform='rotate(180 12 12)' d='{_PY_HALF}'/>"
+    f"<path fill='#FFD43B' stroke='#B08A00' stroke-width='1' "
+    f"transform='rotate(180 12 12)' d='{_PY_HALF}'/>"
     "<circle cx='9.6' cy='5.2' r='1' fill='#FFFFFF'/>"
     "<circle cx='14.4' cy='18.8' r='1' fill='#FFFFFF'/>")
 
