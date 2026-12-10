@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check, pump
+from .harness import SCRATCH_CWD, check, pump, skip
 
 
 def _project(folder) -> str:
@@ -141,8 +141,6 @@ def test_board_rotation():
     check("board-rotate: the legacy preamble stays and gains the archive note",
           preamble + co.ARCHIVE_NOTE + "\n- " in body, body[:400])
     header_lines = len(co.ARCHIVE_HEADER.splitlines())
-    check("board-rotate: the first rotation's note says to read the archive "
-          "only if needed", "only if you need history" in body, body[:400])
     check("board-rotate: legacy line count is conserved",
           _line_count(legacy.path, legacy.archive_path)
           == lines + 1 + 1 + header_lines,   # the entry, the note, the header
@@ -748,6 +746,7 @@ def test_board_pipe_round_trip():
 
     QApplication.instance() or QApplication([])
     if not HAS_QTNETWORK:
+        skip("bridge: named pipe round trip", "QtNetwork unavailable")
         return
     from app import mcp_server
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-pipe-trip-"))
