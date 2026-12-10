@@ -382,7 +382,10 @@ Lanes are for git projects where several agents change code at once.
    its auto-reviewer when you set `approvals_reviewer = "auto_review"`).
    A Muse lane's rules are an `AGENTS.md` at the lane's root that git
    ignores in that lane only, and the Muse card starts with
-   `--trust-workspace` so Muse reads it. So a Muse agent can't have a lane
+   `--trust-workspace` so Muse reads it. That file makes Muse skip a
+   `CLAUDE.md` beside it, so AI Hive copies the lane's `CLAUDE.md` into it
+   (only that file: no `@` imports, no `.claude/CLAUDE.md`). A Muse
+   agent can't have a lane
    in a repository that tracks its own `AGENTS.md` or in a workspace below
    the repository's top folder, and never shares one.
 4. When you want to ship, click the integrator's chip and choose **Ship
@@ -523,7 +526,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6377 checks drive the real app headlessly with real child processes, in up
+6387 checks drive the real app headlessly with real child processes, in up
 to six worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

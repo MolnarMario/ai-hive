@@ -8,6 +8,12 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.76.3
+
+- A Muse agent in its own lane now follows the project's CLAUDE.md too.
+  Muse reads only the lane rules file AI Hive writes, so AI Hive copies
+  the project rules into it, fresh each time it writes the file.
+
 ## 0.76.2
 
 - A Grok week you have not used yet shows 0% with its reset time,

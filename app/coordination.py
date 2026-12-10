@@ -14,7 +14,8 @@ system-prompt flag, but it loads the AGENTS.md of every `--add-dir` folder
 (write_gemini_rules). A laned Grok agent's (grok_lane_text) goes in grok's
 `--rules`. A laned Muse agent's (muse_lane_text) is the AGENTS.md at its
 lane's root, which git ignores in that lane only (write_muse_rules): muse
-has no other channel.
+has no other channel. That file makes muse ignore a CLAUDE.md beside it,
+so write_muse_rules copies the lane's CLAUDE.md into it.
 
 The board stays small. Every agent reads it before substantial work, so its
 size is paid in tokens on every task: an unrotated board reached ~80 KB. Each
@@ -96,6 +97,9 @@ GEMINI_RULES_FILENAME = "AGENTS.md"
 # and the first line that marks it as AI Hive's
 MUSE_RULES_FILENAME = "AGENTS.md"
 MUSE_RULES_MARK = "<!-- AI Hive lane rules. AI Hive writes this file. -->"
+# a project's own rules file muse ignores when an AGENTS.md is beside it,
+# so write_muse_rules copies it into the file it writes
+MUSE_PROJECT_RULES_FILENAME = "CLAUDE.md"
 TASK_CELL_MAX = 80      # a pasted multi-paragraph task stays one short cell
 ROSTER_BEGIN = "<!-- AIHIVE:ROSTER:BEGIN -->"
 ROSTER_END = "<!-- AIHIVE:ROSTER:END -->"
@@ -457,7 +461,9 @@ def muse_lane_text(workspace_name: str, agent_name: str, board_path: str,
     1.4.25). So the text is that file, at the lane's root
     (write_muse_rules), and the card launches with --trust-workspace. It
     starts with MUSE_RULES_MARK, which is how AI Hive knows the file is
-    its own to rewrite or remove."""
+    its own to rewrite or remove. That AGENTS.md makes muse ignore a
+    CLAUDE.md beside it, so write_muse_rules copies the lane's CLAUDE.md
+    into the file below this text."""
     if not (lane and lane.get("root") and lane.get("branch")):
         return ""
     nl = chr(10)
@@ -475,13 +481,56 @@ def muse_lane_text(workspace_name: str, agent_name: str, board_path: str,
             "to work around it." + nl)
 
 
+def _with_muse_project_rules(text: str, project: str) -> str:
+    """`text` with a lane's CLAUDE.md copied below it, for write_muse_rules.
+
+    muse loads the AGENTS.md at a workspace root instead of a CLAUDE.md
+    beside it (it only warns that the CLAUDE.md is ignored), so a lane
+    whose project rules live in CLAUDE.md would lose them all to the
+    lane file. Both apply: the lane rules govern working in the lane,
+    the project rules the project itself."""
+    nl = chr(10)
+    head = text if text.endswith(nl) else text + nl
+    return (head + f"{nl}## Project rules from "
+            f"{MUSE_PROJECT_RULES_FILENAME}{nl}{nl}muse loads this "
+            f"{MUSE_RULES_FILENAME} instead of the lane's "
+            f"{MUSE_PROJECT_RULES_FILENAME} beside it, so AI Hive copies "
+            f"that file here, below, and refreshes the copy every time "
+            f"it writes this file. Follow it like the rules above; don't "
+            f"edit the copy.{nl}{nl}" + project.rstrip(nl) + nl)
+
+
+def _read_project_rules(path: str) -> str | None:
+    """A lane's CLAUDE.md as text, None when there is none. It decodes as
+    Windows editors save it: UTF-8 with or without a BOM, UTF-16 with
+    one, and a stray byte of another code page (a cp1252 smart quote)
+    becomes U+FFFD, not a lane without its rules. Raises OSError when the
+    file can't be read at all (locked, a folder)."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return None
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("utf-8-sig", errors="replace")
+
+
 def write_muse_rules(lane_root: str, text: str) -> str:
     """Write a laned Muse agent's rules as the AGENTS.md at its lane's
     root, hidden from git in that lane only (lanes.hide_in_lane). Returns
     "" on success, else why not, for the audit. Empty `text` removes the
     file AI Hive wrote, and only that one.
 
-    Never over the repo's own file: a tracked AGENTS.md would put the rules
+    A CLAUDE.md at the lane's root is copied into the file below the
+    lane rules (_with_muse_project_rules), read fresh on every call so
+    a merge that changes it is carried at the next write
+    (_read_project_rules decodes what Windows editors save); one that
+    cannot be read at all fails the write, never a lane-only file. Never over
+    the repo's own file: a tracked AGENTS.md would put the rules
     in the lane's diff (and a merge of the base would fight them), and an
     untracked one without MUSE_RULES_MARK is somebody's notes. A Muse
     agent there gets no lane."""
@@ -512,6 +561,14 @@ def write_muse_rules(lane_root: str, text: str) -> str:
     if not ours:
         return (f"the lane has an {MUSE_RULES_FILENAME} AI Hive did not "
                 f"write")
+    try:
+        project = _read_project_rules(
+            os.path.join(lane_root, MUSE_PROJECT_RULES_FILENAME))
+    except OSError:
+        return (f"{MUSE_PROJECT_RULES_FILENAME} in the lane could not "
+                f"be read")
+    if project is not None:
+        text = _with_muse_project_rules(text, project)
     if not lanes.hide_in_lane(lane_root, "/" + MUSE_RULES_FILENAME):
         return f"git could not be told to ignore {MUSE_RULES_FILENAME}"
     # the repo's own .gitignore outranks the excludes file, and a
