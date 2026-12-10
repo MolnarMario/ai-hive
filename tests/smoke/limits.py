@@ -1725,7 +1725,7 @@ def test_startup_limit_recovery():
     # load-bearing rather than incidental: CLAUDE is in PTY_ONLY_KINDS, so
     # `build_spec` forces pty=True -- including inside `AgentSpec.from_dict`,
     # which is what makes a session record that has LOST its pty field (see
-    # the degraded-save fallback in test_v3_features) still restore as a real
+    # the degraded-save fallback in test_render_perm_mode_bridge) still restore as a real
     # terminal instead of a line-mode card that this feature would skip.
     from app.process_worker import AgentSpec as _Spec
     check("startup-recovery: a claude agent is pty even when asked not to be",

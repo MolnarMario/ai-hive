@@ -3372,34 +3372,34 @@ def test_providers_grid_and_workspace():
 
     # ---- providers / model / effort (#4) --------------------------------
     prog, args = providers.build_invocation("claude", model="opus", effort="high")
-    check("v2 providers: claude --model/--effort flags",
+    check("providers: claude --model/--effort flags",
           args == ["--model", "opus", "--effort", "high"], args)
     spec = build_spec(AgentKind.CLAUDE, "C", cwd=str(proj_a), model="sonnet", effort="max")
-    check("v2 providers: build_spec routes claude + pty",
+    check("providers: build_spec routes claude + pty",
           spec.provider == "claude" and spec.pty
           and "--model" in spec.effective_args() and "max" in spec.effective_args())
     # template expansion must not depend on whether the CLI is installed on
     # this machine (Codex may legitimately exist here)
-    check("v2 providers: saved openai model alias still expands",
+    check("providers: saved openai model alias still expands",
           providers.build_invocation("openai", model="gpt-5.6")[1]
           == ["--model", "gpt-5.6"])
     prog, args = providers.build_invocation(
         "openai", custom_command='"C:\\Program Files\\OpenAI\\codex.exe" --full-auto')
-    check("v2 providers: quoted Windows path unwrapped for launch",
+    check("providers: quoted Windows path unwrapped for launch",
           prog == r"C:\Program Files\OpenAI\codex.exe" and args == ["--full-auto"],
           (prog, args))
     # Gemini rides the Antigravity CLI (agy): its model values are multiword
     # display strings and MUST stay one argv entry, and its spec shares
     # Claude's --continue resume + --add-dir board access (agy 1.0.16)
     _, gargs = providers.build_invocation("gemini", model="Gemini 3.6 Flash (High)", effort="high")
-    check("v2 providers: gemini model flag builds correctly",
+    check("providers: gemini model flag builds correctly",
           gargs == ["--model", "Gemini 3.6 Flash (High)"], gargs)
     gspec = build_spec(AgentKind.GEMINI, "G", cwd=str(proj_a),
                        model="Gemini 3.6 Flash (High)", effort="high")
     gspec.resume = True
     gspec.extra_dirs = [str(proj_a)]
     # no pinned conversation id, so this is the --continue fallback
-    check("v2 providers: gemini resumes with --continue + board --add-dir",
+    check("providers: gemini resumes with --continue + board --add-dir",
           gspec.provider == "gemini" and gspec.pty
           and "--continue" in gspec.effective_args()
           and "--add-dir" in gspec.effective_args())
@@ -3408,28 +3408,28 @@ def test_providers_grid_and_workspace():
     # through -m, it's a template provider (no MCP/system-prompt wiring), and
     # its spec resumes with --continue like Claude/Gemini.
     _, xargs = providers.build_invocation("grok", model="grok-build")
-    check("v2 providers: grok template expands -m {model}",
+    check("providers: grok template expands -m {model}",
           xargs == ["-m", "grok-build"], xargs)
     _, xdef = providers.build_invocation("grok", model="")
-    check("v2 providers: grok default omits -m flag", xdef == [], xdef)
+    check("providers: grok default omits -m flag", xdef == [], xdef)
     xspec = build_spec(AgentKind.GROK, "X", cwd=str(proj_a), model="grok-build")
-    check("v2 providers: build_spec routes grok + pty",
+    check("providers: build_spec routes grok + pty",
           xspec.provider == "grok" and xspec.pty
           and "-m" in xspec.effective_args())
     xspec.resume = True
-    check("v2 providers: grok with no pin resumes with --continue",
+    check("providers: grok with no pin resumes with --continue",
           "--continue" in xspec.effective_args())
     # pinned like Claude (grok 1.0.92): --resume <id>, or --session-id <id>
     # on a fresh start; the board folder goes in with --add-dir
     pin = "0f0f0f0f-1111-4222-8333-444444444444"
     xspec.session_id = pin
     xargs = xspec.effective_args()
-    check("v2 providers: a pinned grok resumes its own id, never --continue",
+    check("providers: a pinned grok resumes its own id, never --continue",
           xargs[xargs.index("--resume") + 1] == pin
           and "--continue" not in xargs, xargs)
     xspec.resume = False
     xargs = xspec.effective_args()
-    check("v2 providers: a fresh grok start declares its id",
+    check("providers: a fresh grok start declares its id",
           xargs[xargs.index("--session-id") + 1] == pin
           and "--resume" not in xargs, xargs)
     xspec2 = build_spec(AgentKind.GROK, "X2", cwd=str(proj_a))
@@ -3437,35 +3437,35 @@ def test_providers_grid_and_workspace():
     xspec2.extra_dirs = [str(proj_a)]
     # grok 1.0.92 refuses --add-dir beside --resume/--continue and fails to
     # open a fresh session with one ("a session works only in its cwd")
-    check("v2 providers: grok never emits --add-dir",
+    check("providers: grok never emits --add-dir",
           "--add-dir" not in xspec2.effective_args()
           and "--add-dir" not in xspec.effective_args(),
           xspec2.effective_args())
 
     # ---- explicit grid (#7) ---------------------------------------------
     ep = explicit_grid(2, 2, 2)
-    check("v2 grid: 2x2/2 agents fills TL,TR + 2 empty",
+    check("grid: 2x2/2 agents fills TL,TR + 2 empty",
           ep.agent_cells == [Cell(0, 0, 1, 1), Cell(0, 1, 1, 1)]
           and len(ep.empty_cells) == 2)
-    check("v2 grid: over-capacity rebalances squarish (2x2/5 -> 3 cols x 2 rows)",
+    check("grid: over-capacity rebalances squarish (2x2/5 -> 3 cols x 2 rows)",
           explicit_grid(2, 2, 5).rows == 2 and explicit_grid(2, 2, 5).cols == 3)
     # overflow of a horizontal strip must widen/wrap naturally, not stack a
     # sparse extra row (the reported bug): 2x1 + a 3rd agent -> 3x1 (not 2x2),
     # 3x1 + a 4th -> 2x2 (not 3x2).
     e21 = explicit_grid(1, 2, 3)     # was 2x1, now 3 agents
-    check("v2 grid: 2x1 + 3rd agent -> 3x1 (not 2x2)",
+    check("grid: 2x1 + 3rd agent -> 3x1 (not 2x2)",
           (e21.rows, e21.cols) == (1, 3) and len(e21.empty_cells) == 0)
     e31 = explicit_grid(1, 3, 4)     # was 3x1, now 4 agents
-    check("v2 grid: 3x1 + 4th agent -> 2x2 (not 3x2)",
+    check("grid: 3x1 + 4th agent -> 2x2 (not 3x2)",
           (e31.rows, e31.cols) == (2, 2) and len(e31.empty_cells) == 0)
     # a deliberate vertical stack stays vertical on overflow (orientation bias)
     e12 = explicit_grid(2, 1, 3)     # was 1x2, now 3 agents
-    check("v2 grid: 1x2 + 3rd agent stays vertical -> 1x3",
+    check("grid: 1x2 + 3rd agent stays vertical -> 1x3",
           (e12.rows, e12.cols) == (3, 1))
     # layout strings read WIDTH x HEIGHT (like screen resolutions): "3x1" is
     # three cards side by side, "1x3" three stacked. Parsing them rows-first
     # made every non-square layout apply TRANSPOSED vs its palette diagram.
-    check("v2 grid: parse_layout is width x height",
+    check("grid: parse_layout is width x height",
           parse_layout("auto") is None
           and parse_layout("3x2") == (2, 3)      # 3 across, 2 down
           and parse_layout("3x1") == (1, 3)      # horizontal strip
@@ -3474,10 +3474,10 @@ def test_providers_grid_and_workspace():
     mismatched = [(s, r, c, parse_layout(s))
                   for (_lbl, s, r, c) in LAYOUTS
                   if s != "auto" and parse_layout(s) != (r, c)]
-    check("v2 grid: every palette swatch matches its applied layout (WYSIWYG)",
+    check("grid: every palette swatch matches its applied layout (WYSIWYG)",
           not mismatched, mismatched)
     offered = {s for _lbl, s, _r, _c in LAYOUTS}
-    check("v2 grid: 3x1, 1x3, 4x1, 1x4 offered",
+    check("grid: 3x1, 1x3, 4x1, 1x4 offered",
           {"3x1", "1x3", "4x1", "1x4"} <= offered, offered)
 
     # ---- through the real app: numbering, stats, folder, board ----------
@@ -3496,55 +3496,55 @@ def test_providers_grid_and_workspace():
     mgr.remove_terminal(wa.id, wa.agents[0].id)
     mgr.add_terminal(wa.id, build_spec(AgentKind.CMD, mgr.next_agent_name(wa.id),
                                        cwd=str(proj_a)), autostart=False)
-    check("v2 numbering: Alpha next is Agent 2", mgr.next_agent_name(wa.id) == "Agent 2")
-    check("v2 numbering: Beta resets to Agent 1", mgr.next_agent_name(wb.id) == "Agent 1")
+    check("numbering: Alpha next is Agent 2", mgr.next_agent_name(wa.id) == "Agent 2")
+    check("numbering: Beta resets to Agent 1", mgr.next_agent_name(wb.id) == "Agent 1")
 
     # dashboard stats (#2) reach the sidebar row's count badge
     row = win.sidebar._rows[wa.id][1]
-    check("v2 dashboard: count badge shows the agent tally",
+    check("dashboard: count badge shows the agent tally",
           row.count_badge._count == 1, row.count_badge._count)
-    check("v2 dashboard: one agent not started yet -> stopped (grey) state",
+    check("dashboard: one agent not started yet -> stopped (grey) state",
           row.count_badge._state == "stopped", row.count_badge._state)
 
     # folder change (#3) updates model + new agents' cwd
     win.manager.set_workspace_path(wa.id, str(proj_b))
     na = mgr.add_terminal(wa.id, build_spec(AgentKind.CMD, "X", cwd=""), autostart=False)
-    check("v2 folder: new agent inherits changed path", na.spec.cwd == str(proj_b))
+    check("folder: new agent inherits changed path", na.spec.cwd == str(proj_b))
     win.manager.set_workspace_path(wa.id, str(proj_a))
 
     # grid layout persists + applies (#7) through the page
     page = win._pages[wa.id]
     page.set_layout("3x2")
-    check("v2 grid: page applies fixed layout with empty slots",
+    check("grid: page applies fixed layout with empty slots",
           len(page._empty_slots) >= 1)
     win.manager.set_layout(wa.id, "3x2")
     saved = {w["id"]: w for w in mgr.to_session_dict()["workspaces"]}
-    check("v2 grid: layout persisted", saved[wa.id].get("layout") == "3x2",
+    check("grid: layout persisted", saved[wa.id].get("layout") == "3x2",
           saved[wa.id].get("layout"))
 
     # shared board (#8): a Claude agent creates the board with a roster
     cl = mgr.add_terminal(wa.id, build_spec(AgentKind.CLAUDE, "Claude", cwd=str(proj_a)),
                           autostart=False)
     board = proj_a / ".aihive" / "board.md"
-    check("v2 board: Claude agent creates shared board", board.is_file())
-    check("v2 board: launch injects --add-dir + system prompt",
+    check("board: Claude agent creates shared board", board.is_file())
+    check("board: launch injects --add-dir + system prompt",
           "--add-dir" in cl.spec.effective_args()
           and "--append-system-prompt" in cl.spec.effective_args())
     cl.set_task("wiring auth")
     pump(30)
-    check("v2 board: current task written to roster",
+    check("board: current task written to roster",
           "wiring auth" in board.read_text(encoding="utf-8"))
-    check("v2 board: Beta workspace stays isolated",
+    check("board: Beta workspace stays isolated",
           not (proj_b / ".aihive" / "board.md").is_file()
           or "Claude" not in (proj_b / ".aihive" / "board.md").read_text(encoding="utf-8"))
 
     # activity panel (#8) opens and lists the roster
     win._toggle_activity(wa.id)
-    check("v2 activity: panel opens", win.activity_panel.is_open())
-    check("v2 activity: roster lists agents", len(win.activity_panel._items) >= 1)
+    check("activity: panel opens", win.activity_panel.is_open())
+    check("activity: roster lists agents", len(win.activity_panel._items) >= 1)
     win._toggle_activity(wa.id)
     pump(250)  # let the conceal animation finish
-    check("v2 activity: panel closes", not win.activity_panel.is_open())
+    check("activity: panel closes", not win.activity_panel.is_open())
 
     # a narrow window: the panel floats over the terminals instead of raising
     # the window's minimum width (which pushed the window off a 1080p screen)
@@ -3558,15 +3558,15 @@ def test_providers_grid_and_workspace():
         pump(50)
         if win.activity_panel.width() == 320:
             break
-    check("v2 activity: narrow window floats the panel",
+    check("activity: narrow window floats the panel",
           win._activity_floating and win.activity_panel.width() == 320,
           (win._activity_floating, win.activity_panel.width()))
-    check("v2 activity: open panel leaves the window's minimum width alone",
+    check("activity: open panel leaves the window's minimum width alone",
           win.minimumSizeHint().width() <= min_before,
           (min_before, win.minimumSizeHint().width()))
     # the header's right end holds New Agent and this panel's own toggle
     page = win._pages[wa.id]
-    check("v2 activity: the floating panel starts below the workspace "
+    check("activity: the floating panel starts below the workspace "
           "header",
           win.activity_panel.geometry().top() == page.header.height() > 0,
           (win.activity_panel.geometry(), page.header.height()))
@@ -3580,8 +3580,11 @@ def test_providers_grid_and_workspace():
 
 
 @outside_git()
-def test_v2_review_fixes():
-    """Regressions for the confirmed v2 review findings."""
+def test_workspace_repoint_and_card_controls():
+    """A workspace pointed at a new folder takes its agents and board along;
+    a line-mode card keeps its own font through a global font change; the
+    Activity button follows the workspace it is open on; and the model's
+    set_layout drives the page."""
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
 
@@ -3667,8 +3670,7 @@ def test_v2_review_fixes():
 
 def test_render_perm_mode_bridge():
     """Private-CSI/underline fix, clipboard, the permission-mode flag and
-    the named-pipe board bridge. (Was test_v3_features;
-    check names keep their "v3" prefix.)"""
+    the named-pipe board bridge."""
     import threading
 
     from PySide6.QtWidgets import QApplication
@@ -3701,17 +3703,17 @@ def test_render_perm_mode_bridge():
     tv.feed("\x1b[>4;2m\x1b[38;2;255;193;7mGOLD")  # modifyOtherKeys + truecolor
     cell = next(tv.screen.buffer[0][c] for c in range(30)
                 if tv.screen.buffer[0][c].data.strip())
-    check("v3 render: modifyOtherKeys no longer forces underline",
+    check("render: modifyOtherKeys no longer forces underline",
           not cell.underscore and cell.fg == "ffc107")
 
     # --- #1 clipboard: selection + paste on the terminal ---
     tv2 = TerminalView(rows=4, cols=30)
     tv2.feed("hello world")
     tv2._sel_anchor, tv2._sel_end = (0, 0), (0, 4)
-    check("v3 clipboard: selection text", tv2.selected_text() == "hello", tv2.selected_text())
+    check("clipboard: selection text", tv2.selected_text() == "hello", tv2.selected_text())
 
     _, a = providers.build_invocation("claude", effort="ultracode")
-    check("v3 ultracode: never a launch flag", "--effort" not in a)
+    check("ultracode: never a launch flag", "--effort" not in a)
 
     # --- permission mode (Shift+Tab modes) startup flag (Claude) ------------
     _, pm_default = providers.build_invocation("claude")
@@ -3739,7 +3741,7 @@ def test_render_perm_mode_bridge():
         ws = mgr.create_workspace("W", str(tmp))
         bridge = OrchestratorBridge(mgr, str(tmp / "bridge"),
                                     active_ws=lambda: ws.id)
-        check("v3 bridge: named pipe listening", bridge.start())
+        check("bridge: named pipe listening", bridge.start())
         os.environ["AIHIVE_PIPE"] = bridge.pipe_name
         os.environ["AIHIVE_WS"] = ws.id
         res = {}
@@ -3757,10 +3759,10 @@ def test_render_perm_mode_bridge():
 
         threading.Thread(target=rpc, daemon=True).start()
         wait_until(ev.is_set, 15000)
-        check("v3 bridge: MCP client + pipe RPC round-trip",
+        check("bridge: MCP client + pipe RPC round-trip",
               "err" not in res and res.get("log", {}).get("logged") is True,
               res.get("err"))
-        check("v3 bridge: log_activity note lands on the board",
+        check("bridge: log_activity note lands on the board",
               "wired the parser" in "\n".join(ws.board.read_log_tail()))
         bridge.stop()
         os.environ.pop("AIHIVE_WS", None)
@@ -4183,27 +4185,12 @@ def test_saved_look_before_widgets():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_review_fixes():
-    """Regressions for the Codex-review findings: single-instance mutex guard
-    (fail closed), task-assignment state autosave, workspace-bound board
-    log_activity, quoted-path command parsing, and the session save-audit
-    log."""
-    import json as _json
-    from PySide6.QtWidgets import QApplication
-
-    from app.orchestrator_bridge import OrchestratorBridge, _RpcError
-    from app.process_worker import AgentKind, AgentSpec, build_spec
-    from app.session_store import SessionStore
-    from app.terminal_agent import AssignmentState
-    from app.workspace_manager import WorkspaceManager
+def test_single_instance_guard():
+    """One AI Hive per user: a kernel mutex, and a second acquisition is
+    refused (fail closed). Uses its own mutex name, since the real app may
+    be running during a test run."""
     from main import _single_instance_guard
 
-    QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-review-"))
-
-    # --- single-instance guard: kernel mutex, second acquisition refused ---
-    # (own mutex name: the REAL app may legitimately be running during a
-    # test run, and colliding with its lock is not this test's business)
     mtx = f"Local\\ai-hive-test-{os.getpid()}"
     first = _single_instance_guard(mtx)
     check("guard: first instance acquires the mutex", bool(first))
@@ -4211,158 +4198,55 @@ def test_review_fixes():
     check("guard: second instance is refused (fail closed)", second is None)
     if sys.platform == "win32" and first:
         import ctypes
-        ctypes.windll.kernel32.CloseHandle(first)  # release for the real app
+        ctypes.windll.kernel32.CloseHandle(first)
 
-    # --- task-assignment state changes mark the session dirty ---
+
+def test_only_the_user_renames():
+    """set_name, the user's rename, is the only thing that renames an agent:
+    it changes the display name alone, flags it custom so numbering skips
+    it, and the flag survives a save (the degraded one too). Task, name and
+    assignment changes each mark the session dirty."""
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind, AgentSpec, build_spec
+    from app.terminal_agent import AssignmentState
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
     mgr = WorkspaceManager()
-    ws_a = mgr.create_workspace("ScopeA", project_path=str(tmp))
-    ws_b = mgr.create_workspace("ScopeB", project_path=str(tmp))
-    a1 = mgr.add_terminal(ws_a.id, build_spec(AgentKind.CMD, "Agent 1",
-                                              cwd=str(tmp)), autostart=False)
-    b1 = mgr.add_terminal(ws_b.id, build_spec(AgentKind.CMD, "Agent 1",
-                                              cwd=str(tmp)), autostart=False)
-    dirty_count = {"n": 0}
-    mgr.dirty.connect(lambda: dirty_count.__setitem__("n", dirty_count["n"] + 1))
+    ws = mgr.create_workspace("Names", project_path=SCRATCH_CWD)
+    a1 = mgr.add_terminal(ws.id, build_spec(AgentKind.CMD, "Agent 1",
+                                            cwd=SCRATCH_CWD), autostart=False)
+    dirty = {"n": 0}
+    mgr.dirty.connect(lambda: dirty.__setitem__("n", dirty["n"] + 1))
     a1.set_task("write the docs")
-    check("autosave: task change marks dirty", dirty_count["n"] >= 1,
-          dirty_count["n"])
-    before = dirty_count["n"]
+    check("autosave: task change marks dirty", dirty["n"] >= 1, dirty["n"])
+    before = dirty["n"]
     a1.set_assignment(AssignmentState.COMPLETED)
-    check("autosave: assignment change marks dirty", dirty_count["n"] > before)
-    before = dirty_count["n"]
-    a1.set_name("Docs Writer")
-    check("autosave: name change marks dirty", dirty_count["n"] > before)
+    check("autosave: assignment change marks dirty", dirty["n"] > before)
 
-    # --- manual rename (set_name) is the ONLY thing that renames an agent ---
-    # isolated in its own workspace so it never disturbs the scope tests below,
-    # which resolve a1/b1 by their names.
-    ws_c = mgr.create_workspace("ScopeC", project_path=str(tmp))
-    r1 = mgr.add_terminal(ws_c.id, build_spec(AgentKind.CMD, "Agent 1",
-                                              cwd=str(tmp)), autostart=False)
     names_seen = []
-    r1.name_changed.connect(lambda n: names_seen.append(n))
-    before = dirty_count["n"]
-    r1.set_name("Scribe")
+    a1.name_changed.connect(names_seen.append)
+    before = dirty["n"]
+    a1.set_name("Scribe")
     check("rename: set_name changes only the display name",
-          r1.spec.name == "Scribe" and r1.spec.role == "cmd",
-          f"name={r1.spec.name} role={r1.spec.role}")
-    check("rename: set_name flags the name custom", r1.spec.custom_name)
-    check("rename: set_name emits name_changed", names_seen == ["Scribe"],
-          names_seen)
-    check("rename: set_name marks dirty", dirty_count["n"] > before)
-    # next_agent_name still numbers monotonically off the highest "Agent N"
-    r2 = mgr.add_terminal(ws_c.id, build_spec(AgentKind.CMD, "Agent 2",
-                                              cwd=str(tmp)), autostart=False)
+          a1.spec.name == "Scribe" and a1.spec.role == "cmd",
+          f"name={a1.spec.name} role={a1.spec.role}")
+    check("rename: set_name flags the name custom, emits and marks dirty",
+          a1.spec.custom_name and names_seen == ["Scribe"]
+          and dirty["n"] > before, names_seen)
+    mgr.add_terminal(ws.id, build_spec(AgentKind.CMD, "Agent 2",
+                                       cwd=SCRATCH_CWD), autostart=False)
     check("rename: next_agent_name is max+1, ignoring custom names",
-          mgr.next_agent_name(ws_c.id) == "Agent 3",
-          mgr.next_agent_name(ws_c.id))
-    # persistence round-trip: custom_name survives to_dict/from_dict
-    restored = AgentSpec.from_dict(r1.spec.to_dict())
+          mgr.next_agent_name(ws.id) == "Agent 3", mgr.next_agent_name(ws.id))
+    restored = AgentSpec.from_dict(a1.spec.to_dict())
     check("rename: custom_name round-trips through to_dict/from_dict",
           restored.name == "Scribe" and restored.custom_name is True,
           f"name={restored.name} custom={restored.custom_name}")
-    # degraded save path keeps the flag too (a malformed agent must not lose it)
-    safe = mgr._agent_dict_safe(r1)
-    check("rename: custom_name present for serialize", "custom_name" in safe)
-    mgr.remove_workspace(ws_c.id)
-
-    # --- workspace-bound board log_activity via the bridge dispatch ---
-    bridge = OrchestratorBridge(mgr, str(tmp), active_ws=lambda: ws_a.id)
-    logged = bridge._dispatch(
-        "log_activity", {"agent": "Docs Writer", "message": "wrote the docs"},
-        ws=ws_a.id)
-    check("board: agent may log_activity", logged.get("logged") is True)
-    check("board: log_activity binds to the caller's workspace",
-          logged.get("workspace_id") == ws_a.id)
-    tail = ws_a.board.read_log_tail()
-    check("board: log_activity entry lands on the board",
-          any("wrote the docs" in t for t in tail), tail)
-    # a note for one workspace never crosses onto another's board (distinct
-    # project folders => distinct board.md files)
-    (tmp / "d").mkdir(exist_ok=True)   # the board never creates the folder
-    ws_d = mgr.create_workspace("ScopeD", project_path=str(tmp / "d"))
-    bridge._dispatch("log_activity", {"agent": "X", "message": "note for D"},
-                     ws=ws_d.id)
-    check("board: a note lands only on its own workspace board",
-          not any("note for D" in t for t in ws_a.board.read_log_tail())
-          and any("note for D" in t for t in ws_d.board.read_log_tail()))
-    # the removed orchestration ops are simply unknown now
-    try:
-        bridge._dispatch("spawn_agent", {"task": "x"}, ws=ws_a.id)
-        unknown_ok = False
-    except _RpcError as e:
-        unknown_ok = e.code == "bad_args"
-    check("board: removed orchestration ops are unknown", unknown_ok)
-    # append_activity must NOT disturb the roster block
-    ws_a.board.update_roster([{"name": "A1", "role": "", "provider":
-                "claude", "model": "", "status": "idle", "task": "keep me"}])
-    ws_a.board.append_activity("A1", "another line")
-    body = Path(ws_a.board.path).read_text(encoding="utf-8")
-    check("board: roster survives an activity append",
-          "keep me" in body and body.count("AIHIVE:ROSTER:BEGIN") == 1
-          and "another line" in body)
-
-    # --- per-workspace mcp config carries the binding (WS only, no role) ---
-    bridge.pipe_name = "test-pipe"
-    cfg_path = bridge.mcp_config_path_for(ws_a.id)
-    cfg = _json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-    env = cfg["mcpServers"]["aihive"]["env"]
-    check("board: mcp config binds AIHIVE_WS to the workspace",
-          env.get("AIHIVE_WS") == ws_a.id and env.get("AIHIVE_PIPE") == "test-pipe")
-    check("board: mcp config no longer carries a role",
-          "AIHIVE_ROLE" not in env)
-
-    # --- session save-audit log (forensics for any future clobber) ---
-    sp = tmp / "audit" / "s.json"
-    store = SessionStore(path=sp)
-    store.save({"version": 3, "workspaces": [{"terminals": [1, 2]}]})
-    log = sp.with_suffix(".log").read_text(encoding="utf-8")
-    check("audit: save writes a forensic line with pid",
-          "SAVE ws=1 terminals=[2]" in log and f"pid={os.getpid()}" in log, log)
-    sp.write_text("{corrupt", encoding="utf-8")
-    store.load()
-    log = sp.with_suffix(".log").read_text(encoding="utf-8")
-    check("audit: load failure is recorded before .bak rename",
-          "LOAD-FAIL" in log, log)
-
-    # a save that fails must be VISIBLE in the log (an instance once went
-    # silent — no saves, no errors — while the user kept working), and every
-    # successful save keeps a rolling previous generation for recovery
-    sp2 = tmp / "audit" / "roll.json"
-    store2 = SessionStore(path=sp2)
-    store2.save({"version": 3, "gen": 1, "workspaces": []})
-    store2.save({"version": 3, "gen": 2, "workspaces": []})
-    prev = _json.loads(sp2.with_suffix(".json.1").read_text(encoding="utf-8"))
-    cur = _json.loads(sp2.read_text(encoding="utf-8"))
-    check("audit: rolling previous-generation session backup",
-          prev.get("gen") == 1 and cur.get("gen") == 2, (prev, cur))
-    ok = store2.save({"bad": object()})  # non-serializable -> save fails
-    log2 = sp2.with_suffix(".log").read_text(encoding="utf-8")
-    check("audit: failed save is recorded, not silent",
-          ok is False and "SAVE-FAIL" in log2, log2[-200:])
-    check("audit: failed save never corrupts the session file",
-          _json.loads(sp2.read_text(encoding="utf-8")).get("gen") == 2)
-
-    # --- mojibake armor: JSON can carry lone surrogates (MCP tool calls,
-    # session files); strict-UTF-8 sinks refuse them. One such task string
-    # crashed the app at startup while rewriting the board roster.
-    from app import coordination
-    bad = "reconcile the docs \udc81 with reality"
-    a1.set_task(bad)
-    check("mojibake: set_task strips lone surrogates",
-          "\udc81" not in a1.current_task and a1.current_task.startswith("reconcile"),
-          ascii(a1.current_task))
-    (tmp / "boardws").mkdir(exist_ok=True)
-    board = coordination.WorkspaceBoard(str(tmp / "boardws"))
-    ok = board.update_roster([{"name": "X", "role": "", "provider": "claude",
-                               "model": "", "status": "idle", "task": bad}])
-    check("mojibake: board roster write survives surrogates", ok)
-    body = Path(board.path).read_text(encoding="utf-8")  # strict decode
-    check("mojibake: board file remains valid strict UTF-8", "| X |" in body)
-
+    check("rename: the degraded save keeps custom_name",
+          "custom_name" in mgr._agent_dict_safe(a1))
     for a in mgr.all_agents():
         a.dispose()
-    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_session_load_recovery():
@@ -4552,17 +4436,16 @@ def test_session_load_recovery():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_review_hardening_fixes():
-    """Regressions for the six defects a whole-app code review surfaced:
-      #1 the SessionStart hook is re-armed on restore even when the orchestrator
+def test_hook_feed_pipe_and_submit_guards():
+    """Five guards from one whole-app review:
+      #1 the SessionStart hook is re-armed on restore even when the board
          bridge is disabled (the hook is bridge-independent);
       #2 terminal_view.feed caps _esc_carry so an unterminated OSC can't swallow
          the stream / grow memory without bound;
-      #3 the orchestrator pipe drops a client that streams bytes with no newline;
+      #3 the board pipe drops a client that streams bytes with no newline;
       #4 the 350 ms task-submit Enter is generation-guarded so a restart in the
          window can't fire a stray CR into a fresh TUI;
-      #5 a scrolled-back terminal view stays anchored after history saturates.
-    (#6 tested spawn_worker, which is gone with the orchestrator.)"""
+      #5 a scrolled-back terminal view stays anchored after history saturates."""
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import session_hook

@@ -601,3 +601,81 @@ def test_board_never_creates_the_project_folder():
     check("board-missing: an existing .aihive is reused where the project "
           "folder denies creating entries", reused is True)
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_log_activity_is_scoped_to_the_workspace():
+    """log_activity, the only agent-to-GUI operation, lands on the caller's
+    own workspace board and never another's; the removed orchestration ops
+    are unknown; an activity line never disturbs the roster; and each
+    workspace's mcp config binds AIHIVE_WS. Lone surrogates (JSON from an
+    MCP call can carry them) are stripped from a task, and the roster write
+    stays strict UTF-8: one such task crashed the app at startup."""
+    import json
+    from PySide6.QtWidgets import QApplication
+
+    from app import coordination
+    from app.orchestrator_bridge import OrchestratorBridge, _RpcError
+    from app.process_worker import AgentKind, build_spec
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-board-scope-"))
+    (tmp / "a").mkdir()
+    (tmp / "d").mkdir()       # the board never creates the folder
+    mgr = WorkspaceManager()
+    ws_a = mgr.create_workspace("ScopeA", project_path=str(tmp / "a"))
+    ws_d = mgr.create_workspace("ScopeD", project_path=str(tmp / "d"))
+    bridge = OrchestratorBridge(mgr, str(tmp), active_ws=lambda: ws_a.id)
+    logged = bridge._dispatch(
+        "log_activity", {"agent": "Docs Writer", "message": "wrote the docs"},
+        ws=ws_a.id)
+    check("board: log_activity binds to the caller's workspace",
+          logged.get("logged") is True
+          and logged.get("workspace_id") == ws_a.id, logged)
+    check("board: log_activity entry lands on the board",
+          any("wrote the docs" in t for t in ws_a.board.read_log_tail()))
+    bridge._dispatch("log_activity", {"agent": "X", "message": "note for D"},
+                     ws=ws_d.id)
+    check("board: a note lands only on its own workspace board",
+          not any("note for D" in t for t in ws_a.board.read_log_tail())
+          and any("note for D" in t for t in ws_d.board.read_log_tail()))
+    try:
+        bridge._dispatch("spawn_agent", {"task": "x"}, ws=ws_a.id)
+        unknown_ok = False
+    except _RpcError as e:
+        unknown_ok = e.code == "bad_args"
+    check("board: removed orchestration ops are unknown", unknown_ok)
+
+    ws_a.board.update_roster([{"name": "A1", "role": "", "provider":
+                               "claude", "model": "", "status": "idle",
+                               "task": "keep me"}])
+    ws_a.board.append_activity("A1", "another line")
+    body = Path(ws_a.board.path).read_text(encoding="utf-8")
+    check("board: roster survives an activity append",
+          "keep me" in body and body.count("AIHIVE:ROSTER:BEGIN") == 1
+          and "another line" in body)
+
+    bridge.pipe_name = "test-pipe"
+    cfg = json.loads(Path(bridge.mcp_config_path_for(ws_a.id)).read_text(
+        encoding="utf-8"))
+    env = cfg["mcpServers"]["aihive"]["env"]
+    check("board: mcp config binds AIHIVE_WS to the workspace",
+          env.get("AIHIVE_WS") == ws_a.id
+          and env.get("AIHIVE_PIPE") == "test-pipe", env)
+
+    bad = "reconcile the docs \udc81 with reality"
+    a1 = mgr.add_terminal(ws_a.id, build_spec(AgentKind.CMD, "Agent 1",
+                                              cwd=str(tmp)), autostart=False)
+    a1.set_task(bad)
+    check("mojibake: set_task strips lone surrogates",
+          "\udc81" not in a1.current_task
+          and a1.current_task.startswith("reconcile"), ascii(a1.current_task))
+    board = coordination.WorkspaceBoard(str(tmp / "d"))
+    ok = board.update_roster([{"name": "X", "role": "", "provider": "claude",
+                               "model": "", "status": "idle", "task": bad}])
+    body = Path(board.path).read_text(encoding="utf-8")   # strict decode
+    check("mojibake: the roster write survives surrogates, strict UTF-8",
+          ok and "| X |" in body)
+    for a in mgr.all_agents():
+        a.dispose()
+    shutil.rmtree(tmp, ignore_errors=True)

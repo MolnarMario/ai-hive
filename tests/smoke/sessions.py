@@ -51,8 +51,10 @@ def test_session_migration():
 
 
 def test_persistence_resume():
-    """Agents survive an abrupt kill (immediate save) and running Claude agents
-    resume on reopen (--continue) — the regression behind the lost-agent bug."""
+    """Agents survive an abrupt kill (immediate save), a BOM never makes a
+    valid session look corrupt, and a running agent from a session saved
+    before pinning still resumes on reopen (--continue): the regression
+    behind the lost-agent bug."""
     import json as _json
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
@@ -3791,8 +3793,8 @@ def _recording(agent, seen: dict, notices: list):
 
 
 def test_grok_one_resume_per_folder():
-    """Grok has no per-card pin: `--continue` opens the folder's most recent
-    conversation. Two restored Grok cards in one folder both got it, and two
+    """A Grok card saved before pinning (test_grok_cards_are_pinned) resumes
+    with `--continue`, which opens the folder's most recent conversation. Two restored Grok cards in one folder both got it, and two
     agents on one conversation once truncated a Claude transcript (review
     finding #10). Only the first to start resumes."""
     from PySide6.QtWidgets import QApplication
@@ -5932,3 +5934,43 @@ def test_grok_pin_follows_the_live_session():
           "back", a.spec.session_id == moved, a.spec.session_id)
     active.unlink()
     _grok_forget_caches()
+
+
+def test_session_save_audit():
+    """Every save writes a forensic line with its pid, a failed load is
+    logged before the .bak rename, each save keeps the previous generation
+    as session.json.1, and a save that fails says so in the log and leaves
+    the file as it was. An instance once went silent (no saves, no errors)
+    while the user kept working."""
+    import json
+
+    from app.session_store import SessionStore
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-save-audit-"))
+    sp = tmp / "s.json"
+    store = SessionStore(path=sp)
+    store.save({"version": 3, "workspaces": [{"terminals": [1, 2]}]})
+    log = sp.with_suffix(".log").read_text(encoding="utf-8")
+    check("audit: save writes a forensic line with pid",
+          "SAVE ws=1 terminals=[2]" in log and f"pid={os.getpid()}" in log, log)
+    sp.write_text("{corrupt", encoding="utf-8")
+    store.load()
+    log = sp.with_suffix(".log").read_text(encoding="utf-8")
+    check("audit: load failure is recorded before .bak rename",
+          "LOAD-FAIL" in log, log)
+
+    sp2 = tmp / "roll.json"
+    store2 = SessionStore(path=sp2)
+    store2.save({"version": 3, "gen": 1, "workspaces": []})
+    store2.save({"version": 3, "gen": 2, "workspaces": []})
+    prev = json.loads(sp2.with_suffix(".json.1").read_text(encoding="utf-8"))
+    cur = json.loads(sp2.read_text(encoding="utf-8"))
+    check("audit: rolling previous-generation session backup",
+          prev.get("gen") == 1 and cur.get("gen") == 2, (prev, cur))
+    ok = store2.save({"bad": object()})  # non-serializable -> save fails
+    log2 = sp2.with_suffix(".log").read_text(encoding="utf-8")
+    check("audit: failed save is recorded, not silent",
+          ok is False and "SAVE-FAIL" in log2, log2[-200:])
+    check("audit: failed save never corrupts the session file",
+          json.loads(sp2.read_text(encoding="utf-8")).get("gen") == 2)
+    shutil.rmtree(tmp, ignore_errors=True)
