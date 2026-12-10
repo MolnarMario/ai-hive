@@ -2741,8 +2741,12 @@ def test_app():
         out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
                              capture_output=True, text=True).stdout
         return str(pid) in out
+    # Windows ends a closed job's processes asynchronously, so a fixed beat
+    # here failed under load (1 run in 5 at 8 workers). `ping -t` never
+    # ends by itself, so one the job missed still outlives the wait.
     check("shutdown: the zombie's grandchildren died with it (job tree kill)",
-          grandkids and not any(pid_alive(pid) for pid in grandkids),
+          grandkids and wait_until(
+              lambda: not any(pid_alive(pid) for pid in grandkids), 5000),
           grandkids)
     check("shutdown: session persisted",
           (tmp / "session.json").exists()
