@@ -5179,6 +5179,27 @@ def test_fast_feed_matches_pyte():
           filled > 20, filled)
 
 
+def test_render_replay_conhost_uses_card_parser():
+    """tools/render_replay.py --conhost compares conhost with the card's
+    own screen (docs/agents/terminal-rendering.md), so it feeds through the
+    card's parser, _FastStream, not stock pyte.Stream: a bug in the fast
+    CSI or C0 shortcuts would otherwise never show up in the comparison."""
+    import ast
+
+    from .harness import ROOT
+
+    tree = ast.parse((ROOT / "tools" / "render_replay.py")
+                     .read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body
+              if isinstance(n, ast.FunctionDef) and n.name == "compare_conhost")
+    called = {ast.unparse(n.func) for n in ast.walk(fn)
+              if isinstance(n, ast.Call)}
+    check("render replay: --conhost feeds through the card's _FastStream",
+          "_FastStream" in called, sorted(called))
+    check("render replay: --conhost does not feed stock pyte.Stream",
+          "pyte.Stream" not in called, sorted(called))
+
+
 def test_terminal_scrollbar():
     """The terminal scrollbar and its prompt milestones.
 
