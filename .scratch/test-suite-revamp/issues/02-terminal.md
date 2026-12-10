@@ -19,4 +19,8 @@ This ticket owns these files. No other ticket edits them.
 
 ## Answer
 
+Baseline (2026-12-10, before any edit): `tests/smoke/terminal.py` 7940 lines, 67 tests, 996 checks, `-m terminal` 10 s, all green.
+
+Progress: claimed and baselined only. The verdict table and all edits are still to do (the agent hit its usage limit).
+
 ## Comments
