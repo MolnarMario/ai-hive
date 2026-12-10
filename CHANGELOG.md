@@ -8,6 +8,12 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.79.1
+
+- Agent cards keep up with busy terminals: output is processed about
+  twice as fast, so long Claude replies and big redraws no longer freeze
+  the window for a moment.
+
 ## 0.79.0
 
 - Accounts and integrations shows each login as a card with its plan and
