@@ -30,6 +30,18 @@ def _saved_session(path, workspaces, active=None):
                            for i, terms in workspaces.items()]}
 
 
+def _wait_until(pred, timeout_ms=4000, step=50):
+    """Pump events until pred() holds or the timeout ends; pred()'s last
+    answer."""
+    import time
+    deadline = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        pump(step)
+    return pred()
+
+
 def test_session_migration():
     """A pre-v2 line-mode shell agent upgrades to interactive on load, and a
     current file's explicit line-mode shell stays line mode."""
@@ -2156,7 +2168,6 @@ def test_wake_and_resume_all():
     stopped pty card is never a dead black screen — it shows a wake banner
     and starts on the first keystroke. (The regression: a user switching to a
     non-active workspace found an unlabeled black terminal that ate input.)"""
-    import time
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
@@ -2169,29 +2180,12 @@ def test_wake_and_resume_all():
     app = QApplication.instance() or QApplication([])
     setup_application(app)
 
-    def wait_until(pred, timeout_ms=15000, step=50):
-        deadline = time.monotonic() + timeout_ms / 1000
-        while time.monotonic() < deadline:
-            if pred():
-                return True
-            pump(step)
-        return pred()
-
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-wake-"))
-    term = {"role": "", "cwd": str(tmp), "user_program": "", "user_args": [],
-            "pty": False, "provider": "", "model": "", "effort": "",
-            "custom_command": "", "font_px": 0, "is_orchestrator": False,
-            "task": "", "assignment": "idle", "auto_created": False}
     store = SessionStore(path=tmp / "s.json")
-    store.save({"version": 3, "active": "wa", "workspaces": [
-        {"id": "wa", "name": "Front", "project_path": str(tmp),
-         "layout": "auto", "terminals": [
-             {**term, "kind": "cmd", "name": "Stopped", "running": False}]},
-        {"id": "wb", "name": "Back", "project_path": str(tmp),
-         "layout": "auto", "terminals": [
-             {**term, "kind": "cmd", "name": "BgRunner", "running": True},
-             {**term, "kind": "claude", "name": "Coder", "provider": "claude",
-              "pty": True, "running": False}]}]})
+    store.save(_saved_session(tmp, {
+        "Front": [_saved_agent("cmd", "Stopped", tmp, pty=False)],
+        "Back": [_saved_agent("cmd", "BgRunner", tmp, pty=False, running=True),
+                 _saved_agent("claude", "Coder", tmp)]}))
 
     win = create_main_window(store)
     win.show(); pump(150)
@@ -2202,11 +2196,11 @@ def test_wake_and_resume_all():
     coder = next(a for a in back.agents if a.spec.name == "Coder")
     stopped = front.agents[0]
 
-    check("wake: a restored LEGACY unpinned Claude carries one-shot --continue",
+    check("wake: a restored unpinned Claude carries one-shot --continue",
           coder.spec.resume and "--continue" in coder.spec.effective_args())
     win.autostart_active_workspace()
     check("wake: running agent in a NON-active workspace autostarts",
-          wait_until(lambda: bg.is_running()))
+          _wait_until(lambda: bg.is_running(), 15000))
     pump(300)
     check("wake: stopped agents stay stopped (no side-effect runs)",
           not stopped.is_running() and not coder.is_running())
@@ -2222,7 +2216,7 @@ def test_wake_and_resume_all():
               card.overlay.isVisible())
         card._on_key_input("x")  # the first keystroke wakes the terminal
         check("wake: keystroke starts the session",
-              wait_until(lambda: ag.is_running()))
+              _wait_until(lambda: ag.is_running(), 15000))
         pump(200)
         check("wake: banner hides once running", not card.overlay.isVisible())
         card.detach()
@@ -2230,23 +2224,17 @@ def test_wake_and_resume_all():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_screen_snapshots():
-    """A card left STOPPED reopens showing the conversation it had at close,
-    not a black rectangle with a banner over it. (The regression: a reopened
-    hive read as a wall of dead terminals, because "restore as it was" only
-    ever restored the process state, never the screen.)
-
-    The snapshot is keyed on (cwd, pinned conversation) because agent ids are
-    minted fresh on every load, and it lives in its own file, never in
-    session.json."""
+def test_screen_snapshot_store():
+    """A stopped card's last screen is kept on disk, keyed on (cwd, pinned
+    conversation) because agent ids are minted fresh on every load, in a
+    file of its own, never in session.json. It round-trips byte for byte,
+    keeps the tail when capped, degrades to empty when unreadable, is pruned
+    when no agent claims it, and seeds a restored agent once; a deliberate
+    restart drops it."""
     import pathlib
-    import shutil
-    import tempfile
-    import time
 
     from app import screen_snapshot
     from app.process_worker import AgentKind, build_spec
-    from app.pty_worker import HAS_CONPTY
     from app.terminal_agent import TerminalAgent
 
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="aihive-screens-"))
@@ -2324,243 +2312,251 @@ def test_screen_snapshots():
     check("screens: a deliberate restart drops the restored screen",
           agent.pty_replay() == "")
     agent.dispose()
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # -- the card paints it, and the banner gets out of the way ------------
-    if HAS_CONPTY:
-        from PySide6.QtWidgets import QApplication
 
-        from app.widgets.terminal_card import TerminalCard
-        QApplication.instance() or QApplication([])
+def test_restored_screen_on_card():
+    """A card over a restored screen paints it at its settled size, once,
+    under a slim footer. An agent that starts before any settled size gets a
+    clean terminal instead of a mangled fragment, a keystroke wake keeps the
+    conversation, a wake that resumes drops it (the resume reprints it), and
+    an empty stopped card keeps the centred wake banner."""
+    import pathlib
 
-        def wait_until(pred, timeout_ms=4000, step=50):
-            deadline = time.monotonic() + timeout_ms / 1000
-            while time.monotonic() < deadline:
-                if pred():
-                    return True
-                pump(step)
-            return pred()
+    from PySide6.QtWidgets import QApplication
 
-        seeded = TerminalAgent(build_spec(
-            AgentKind.POWERSHELL, "Seeded", cwd=str(tmp), pty=True))
-        seeded.seed_pty_replay("the previous conversation\r\n")
-        card = TerminalCard(seeded)
-        card.resize(640, 400); card.show(); pump(150)
-        # the tiling grid resizes the card AFTER it is built, and pyte drops
-        # lines off the TOP when it shrinks: without the one-shot re-render,
-        # a short restored screen is gone before the user ever sees it
-        check("screens: the restored card paints its conversation",
-              "the previous conversation" in card.terminal.screen_text())
-        check("screens: the re-render is one-shot (a retile cannot repeat it)",
-              card._pending_replay == "")
-        check("screens: the banner still says the terminal is not live",
-              card.overlay.isVisible())
-        check("screens: ...as a slim footer, not a box over the conversation",
-              card._overlay_compact
-              and card.overlay.height() < 40
-              and card.overlay.y() > card.terminal.height() // 2)
-        card.detach(); seeded.dispose(); pump(150)
+    from app.process_worker import AgentKind, build_spec
+    from app.pty_worker import HAS_CONPTY
+    from app.terminal_agent import TerminalAgent
 
-        # An AUTOSTARTED agent is already running long before the first
-        # settled size arrives: the launch starts agents synchronously right
-        # after show(), while TerminalView debounces its resize by 120ms. So
-        # gating the re-render on "not running" skipped exactly the cards that
-        # needed it, and every restored-and-resumed card came back showing a
-        # mangled narrow fragment in the top-left of a full-width terminal.
-        from app.process_worker import WorkerState
-        line = "R" * 60
-        waking = TerminalAgent(build_spec(
-            AgentKind.POWERSHELL, "Waking", cwd=str(tmp), pty=True))
-        waking.seed_pty_replay(line + "\r\n")
-        card3 = TerminalCard(waking)
-        waking.worker.state = WorkerState.RUNNING  # the launch autostart...
-        card3.terminal.screen.reset()              # ...before any settled size
-        card3._rerender_restored()
-        check("screens: an autostarted card still re-renders its restored "
-              "screen at the settled size",
-              line in card3.terminal.screen_text())
-        card3.detach(); waking.dispose(); pump(50)
+    if not HAS_CONPTY:
+        return
+    from app.widgets.terminal_card import TerminalCard
+    QApplication.instance() or QApplication([])
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="aihive-screens-card-"))
 
-        # ...but once the child has actually drawn, the screen is its own and
-        # a stale re-feed would fight it
-        live = TerminalAgent(build_spec(
-            AgentKind.POWERSHELL, "Live", cwd=str(tmp), pty=True))
-        live.seed_pty_replay(line + "\r\n")
-        card4 = TerminalCard(live)
-        live._pty_buffer.append("output from the child\r\n")
-        card4.terminal.screen.reset()
-        card4._rerender_restored()
-        check("screens: ...but never over a child that has since written",
-              line not in card4.terminal.screen_text())
-        card4.detach(); live.dispose(); pump(50)
+    seeded = TerminalAgent(build_spec(
+        AgentKind.POWERSHELL, "Seeded", cwd=str(tmp), pty=True))
+    seeded.seed_pty_replay("the previous conversation\r\n")
+    card = TerminalCard(seeded)
+    card.resize(640, 400); card.show(); pump(150)
+    # the tiling grid resizes the card AFTER it is built, and pyte drops
+    # lines off the TOP when it shrinks: without the one-shot re-render,
+    # a short restored screen is gone before the user ever sees it
+    check("screens: the restored card paints its conversation",
+          "the previous conversation" in card.terminal.screen_text())
+    check("screens: the re-render is one-shot (a retile cannot repeat it)",
+          card._pending_replay == "")
+    check("screens: the banner still says the terminal is not live",
+          card.overlay.isVisible())
+    check("screens: ...as a slim footer, not a box over the conversation",
+          card._overlay_compact
+          and card.overlay.height() < 40
+          and card.overlay.y() > card.terminal.height() // 2)
+    card.detach(); seeded.dispose(); pump(150)
 
-        # A card whose agent STARTS before it ever got a real size drops the
-        # restored screen entirely. The launch autostart runs synchronously
-        # right after show(), ahead of TerminalView's 120ms resize debounce,
-        # and recover_blocked_at_startup's starts land a moment later as
-        # resumes, which drop it anyway — so this is EVERY agent that comes
-        # back running,
-        # and leaving the seed there parked each of their cards on a mangled
-        # narrow fragment until the TUI finished booting. An empty terminal
-        # that fills in a few seconds is the pre-snapshot behavior; the whole
-        # point of the feature is the card that stays STOPPED.
-        from app.terminal_agent import AgentStatus
-        launching = TerminalAgent(build_spec(
-            AgentKind.POWERSHELL, "Launching", cwd=str(tmp), pty=True))
-        launching.seed_pty_replay("OLD-CONVERSATION\r\n")
-        card5 = TerminalCard(launching)
-        check("screens: a restored card starts out showing its conversation",
-              "OLD-CONVERSATION" in card5.terminal.screen_text())
-        card5._on_status(AgentStatus.STARTING)  # the launch autostart
-        check("screens: an agent starting before the first settled size gets "
-              "a clean terminal, not a mangled fragment",
-              "OLD-CONVERSATION" not in card5.terminal.screen_text())
-        check("screens: ...and the seed is dropped on the AGENT too, so a "
-              "retile cannot replay it under the child",
-              launching.pty_replay() == "")
-        card5.detach(); launching.dispose(); pump(50)
+    # An AUTOSTARTED agent is already running long before the first
+    # settled size arrives: the launch starts agents synchronously right
+    # after show(), while TerminalView debounces its resize by 120ms. So
+    # gating the re-render on "not running" skipped exactly the cards that
+    # needed it, and every restored-and-resumed card came back showing a
+    # mangled narrow fragment in the top-left of a full-width terminal.
+    from app.process_worker import WorkerState
+    line = "R" * 60
+    waking = TerminalAgent(build_spec(
+        AgentKind.POWERSHELL, "Waking", cwd=str(tmp), pty=True))
+    waking.seed_pty_replay(line + "\r\n")
+    card3 = TerminalCard(waking)
+    waking.worker.state = WorkerState.RUNNING  # the launch autostart...
+    card3.terminal.screen.reset()              # ...before any settled size
+    card3._rerender_restored()
+    check("screens: an autostarted card still re-renders its restored "
+          "screen at the settled size",
+          line in card3.terminal.screen_text())
+    card3.detach(); waking.dispose(); pump(50)
 
-        # ...but a card WOKEN by a keystroke has long since re-rendered at its
-        # real size, and its conversation must still be there to scroll up out
-        # of the way, exactly as a real terminal's would
-        woken = TerminalAgent(build_spec(
-            AgentKind.POWERSHELL, "Woken", cwd=str(tmp), pty=True))
-        woken.seed_pty_replay("KEPT-CONVERSATION\r\n")
-        card6 = TerminalCard(woken)
-        card6.resize(640, 400); card6.show(); pump(150)  # settles, re-renders
-        check("screens: a settled restored card has consumed its replay",
-              card6._pending_replay == "")
-        card6._on_status(AgentStatus.STARTING)  # the waking keystroke
-        check("screens: waking a stopped card KEEPS the conversation on screen",
-              "KEPT-CONVERSATION" in card6.terminal.screen_text()
-              and "KEPT-CONVERSATION" in woken.pty_replay())
-        card6.detach(); woken.dispose(); pump(50)
+    # ...but once the child has actually drawn, the screen is its own and
+    # a stale re-feed would fight it
+    live = TerminalAgent(build_spec(
+        AgentKind.POWERSHELL, "Live", cwd=str(tmp), pty=True))
+    live.seed_pty_replay(line + "\r\n")
+    card4 = TerminalCard(live)
+    live._pty_buffer.append("output from the child\r\n")
+    card4.terminal.screen.reset()
+    card4._rerender_restored()
+    check("screens: ...but never over a child that has since written",
+          line not in card4.terminal.screen_text())
+    card4.detach(); live.dispose(); pump(50)
 
-        # ...unless that wake RESUMES a conversation, which reprints the whole
-        # thing itself. Then the snapshot below is a duplicate, hard-wrapped
-        # for the width the card had in the PREVIOUS session -- the half-width
-        # scrollback bug arriving by the one door the launch autostart (which
-        # drops the seed outright) does not cover.
-        resumed = TerminalAgent(build_spec(
-            AgentKind.POWERSHELL, "Resumed", cwd=str(tmp), pty=True))
-        resumed.seed_pty_replay("LAST-SESSION-WIDTH\r\n")
-        card7 = TerminalCard(resumed)
-        card7.resize(640, 400); card7.show(); pump(150)
-        check("screens: precondition - the resumed card settled on the seed",
-              "LAST-SESSION-WIDTH" in card7.terminal.screen_text()
-              and card7._pending_replay == "")
-        resumed.spec.resume = "sess-abc"        # this launch reopens a chat
-        card7._on_status(AgentStatus.STARTING)
-        check("screens: a wake that RESUMES drops the stale-width snapshot "
-              "instead of stacking it above the reprint",
-              "LAST-SESSION-WIDTH" not in card7.terminal.screen_text()
-              and resumed.pty_replay() == "")
-        card7.detach(); resumed.dispose(); pump(50)
+    # A card whose agent STARTS before it ever got a real size drops the
+    # restored screen entirely. The launch autostart runs synchronously
+    # right after show(), ahead of TerminalView's 120ms resize debounce,
+    # and recover_blocked_at_startup's starts land a moment later as
+    # resumes, which drop it anyway — so this is EVERY agent that comes
+    # back running,
+    # and leaving the seed there parked each of their cards on a mangled
+    # narrow fragment until the TUI finished booting. An empty terminal
+    # that fills in a few seconds is the pre-snapshot behavior; the whole
+    # point of the feature is the card that stays STOPPED.
+    from app.terminal_agent import AgentStatus
+    launching = TerminalAgent(build_spec(
+        AgentKind.POWERSHELL, "Launching", cwd=str(tmp), pty=True))
+    launching.seed_pty_replay("OLD-CONVERSATION\r\n")
+    card5 = TerminalCard(launching)
+    check("screens: a restored card starts out showing its conversation",
+          "OLD-CONVERSATION" in card5.terminal.screen_text())
+    card5._on_status(AgentStatus.STARTING)  # the launch autostart
+    check("screens: an agent starting before the first settled size gets "
+          "a clean terminal, not a mangled fragment",
+          "OLD-CONVERSATION" not in card5.terminal.screen_text())
+    check("screens: ...and the seed is dropped on the AGENT too, so a "
+          "retile cannot replay it under the child",
+          launching.pty_replay() == "")
+    card5.detach(); launching.dispose(); pump(50)
 
-        # an agent with NOTHING to show keeps the original centred banner:
-        # that card really is a dead black screen and must say so
-        blank = TerminalAgent(build_spec(
-            AgentKind.POWERSHELL, "Blank", cwd=str(tmp), pty=True))
-        card2 = TerminalCard(blank)
-        card2.resize(640, 400); card2.show(); pump(150)
-        check("screens: an empty stopped card keeps the centred wake banner",
-              card2.overlay.isVisible() and not card2._overlay_compact
-              and "press any key to start" in card2.overlay.text())
-        card2.detach(); blank.dispose(); pump(150)
+    # ...but a card WOKEN by a keystroke has long since re-rendered at its
+    # real size, and its conversation must still be there to scroll up out
+    # of the way, exactly as a real terminal's would
+    woken = TerminalAgent(build_spec(
+        AgentKind.POWERSHELL, "Woken", cwd=str(tmp), pty=True))
+    woken.seed_pty_replay("KEPT-CONVERSATION\r\n")
+    card6 = TerminalCard(woken)
+    card6.resize(640, 400); card6.show(); pump(150)  # settles, re-renders
+    check("screens: a settled restored card has consumed its replay",
+          card6._pending_replay == "")
+    card6._on_status(AgentStatus.STARTING)  # the waking keystroke
+    check("screens: waking a stopped card KEEPS the conversation on screen",
+          "KEPT-CONVERSATION" in card6.terminal.screen_text()
+          and "KEPT-CONVERSATION" in woken.pty_replay())
+    card6.detach(); woken.dispose(); pump(50)
 
-    # -- the whole round-trip, through the real window -------------------
-    # This is the user-visible regression: close the app with a card left
-    # stopped, reopen, and the conversation is on the card. The pieces above
-    # all passed while the feature was still broken end to end.
-    if HAS_CONPTY:
-        from app.session_store import SessionStore
-        from main import create_main_window
+    # ...unless that wake RESUMES a conversation, which reprints the whole
+    # thing itself. Then the snapshot below is a duplicate, hard-wrapped
+    # for the width the card had in the PREVIOUS session -- the half-width
+    # scrollback bug arriving by the one door the launch autostart (which
+    # drops the seed outright) does not cover.
+    resumed = TerminalAgent(build_spec(
+        AgentKind.POWERSHELL, "Resumed", cwd=str(tmp), pty=True))
+    resumed.seed_pty_replay("LAST-SESSION-WIDTH\r\n")
+    card7 = TerminalCard(resumed)
+    card7.resize(640, 400); card7.show(); pump(150)
+    check("screens: precondition - the resumed card settled on the seed",
+          "LAST-SESSION-WIDTH" in card7.terminal.screen_text()
+          and card7._pending_replay == "")
+    resumed.spec.resume = "sess-abc"        # this launch reopens a chat
+    card7._on_status(AgentStatus.STARTING)
+    check("screens: a wake that RESUMES drops the stale-width snapshot "
+          "instead of stacking it above the reprint",
+          "LAST-SESSION-WIDTH" not in card7.terminal.screen_text()
+          and resumed.pty_replay() == "")
+    card7.detach(); resumed.dispose(); pump(50)
 
-        home = pathlib.Path(tempfile.mkdtemp(prefix="aihive-screen-e2e-"))
-        store = SessionStore(path=home / "session.json")
-        term = {"role": "", "cwd": str(home), "user_program": "",
-                "user_args": [], "pty": True, "provider": "", "model": "",
-                "effort": "", "custom_command": "", "font_px": 0,
-                "is_orchestrator": False, "task": "", "assignment": "idle",
-                "auto_created": False, "session_id": "screen-e2e-1"}
-        store.save({"version": 3, "active": "w1", "workspaces": [
-            {"id": "w1", "name": "Solo", "project_path": str(home),
-             "layout": "auto", "terminals": [
-                 {**term, "kind": "powershell", "name": "Keeper",
-                  "running": False}]}]})
+    # an agent with NOTHING to show keeps the original centred banner:
+    # that card really is a dead black screen and must say so
+    blank = TerminalAgent(build_spec(
+        AgentKind.POWERSHELL, "Blank", cwd=str(tmp), pty=True))
+    card2 = TerminalCard(blank)
+    card2.resize(640, 400); card2.show(); pump(150)
+    check("screens: an empty stopped card keeps the centred wake banner",
+          card2.overlay.isVisible() and not card2._overlay_compact
+          and "press any key to start" in card2.overlay.text())
+    card2.detach(); blank.dispose(); pump(150)
+    shutil.rmtree(tmp, ignore_errors=True)
 
-        win = create_main_window(store)
-        win.show(); pump(200)
-        agent = win.manager.workspaces[0].agents[0]
-        # stand in for a conversation the agent had before the app closed
-        agent.seed_pty_replay("\r\n" * 4 + "MARKER-FROM-LAST-SESSION\r\n")
-        win.close(); pump(300)
 
-        snap = screen_snapshot.load(str(home), str(home), "screen-e2e-1")
-        check("screens: closing the app writes the card's screen to disk",
-              "MARKER-FROM-LAST-SESSION" in snap)
-        check("screens: the screen is a file of its own, not session.json",
-              "MARKER-FROM-LAST-SESSION" not in
-              (home / "session.json").read_text(encoding="utf-8"))
+def test_screen_snapshot_round_trip():
+    """Close the app with a card left stopped and reopen it: the
+    conversation is on the card under a slim footer, not a wall of dead
+    terminals, and the screen lives in its own file, not session.json. An
+    agent that was running comes back to a clean terminal its child fills,
+    never a fragment of the last session's screen. The pieces all passed
+    while this round trip was still broken."""
+    import pathlib
 
-        win2 = create_main_window(store)
-        win2.show(); pump(300)
-        agent2 = win2.manager.workspaces[0].agents[0]
-        check("screens: reopening seeds the restored agent from disk",
-              "MARKER-FROM-LAST-SESSION" in agent2.pty_replay())
-        check("screens: ...and it is still NOT running (restored as left)",
-              not agent2.is_running())
-        card3 = win2._pages[win2.manager.workspaces[0].id].cards[0]
-        check("screens: ...and the reopened CARD shows the conversation",
-              wait_until(lambda: "MARKER-FROM-LAST-SESSION"
-                         in card3.terminal.screen_text(), 4000),
-              card3.terminal.screen_text()[-200:])
-        check("screens: ...under a slim footer, not a wall of dead terminals",
-              card3.overlay.isVisible() and card3._overlay_compact)
-        win2.close(); pump(300)
+    from PySide6.QtWidgets import QApplication
 
-        # ...and the OTHER half of the round-trip, which is the launch the
-        # user actually looks at: an agent that was RUNNING comes back to a
-        # CLEAN terminal that its child fills in a few seconds, never a
-        # fragment of last night's screen. autostart_active_workspace() runs
-        # synchronously right after show(), ahead of TerminalView's 120ms
-        # resize debounce, so the restored screen never gets a settled size
-        # and pyte cannot reflow what was drawn at the pre-layout width.
-        store.save({"version": 3, "active": "w1", "workspaces": [
-            {"id": "w1", "name": "Solo", "project_path": str(home),
-             "layout": "auto", "terminals": [
-                 {**term, "kind": "powershell", "name": "Runner",
-                  "running": True}]}]})
-        win3 = create_main_window(store)
-        runner = win3.manager.workspaces[0].agents[0]
-        check("screens: a restored RUNNING agent is seeded like any other",
-              "MARKER-FROM-LAST-SESSION" in runner.pty_replay())
-        run_card = win3._pages[win3.manager.workspaces[0].id].cards[0]
-        check("screens: ...and its card starts out showing that screen",
-              "MARKER-FROM-LAST-SESSION" in run_card.terminal.screen_text())
-        # main.py's exact order: show(), then autostart, with no turn of the
-        # event loop in between. Pumping here instead would let the resize
-        # settle first and test the WAKE path by accident.
-        win3.show(); win3.autostart_active_workspace(); pump(600)
-        check("screens: ...but the launch autostart hands it a clean terminal",
-              "MARKER-FROM-LAST-SESSION"
-              not in run_card.terminal.screen_text(),
-              run_card.terminal.screen_text()[:160])
-        check("screens: ...and drops the stale seed off the agent as well",
-              "MARKER-FROM-LAST-SESSION" not in runner.pty_replay())
-        win3.close(); pump(300)
-        shutil.rmtree(home, ignore_errors=True)
+    from app import screen_snapshot
+    from app.pty_worker import HAS_CONPTY
+    from app.session_store import SessionStore
+    from main import create_main_window
 
-    # -- a corrupted restored screen degrades, it never crashes the app --
-    # The regression: a wide CJK character's leading cell later overwritten
-    # (e.g. by an absolute-column cursor jump, common in TUI mockups) orphans
-    # pyte's own zero-width stub cell (data=""). pyte's `display` property
-    # then does wcwidth(char[0]) on that empty string and raises IndexError
-    # (the card's screen now has a `display` that joins cell text instead).
-    # screen_text() is called from TerminalCard.__init__ -> _on_status ->
-    # _refresh_overlay for EVERY restored card, so one corrupted .vt snapshot
-    # (app/screen_snapshot.py) crashed the whole app on startup, before the
-    # window was ever shown -- and silently, since the launch shortcut runs
-    # pythonw.exe with no console to print the traceback.
+    if not HAS_CONPTY:
+        return
+    QApplication.instance() or QApplication([])
+
+    home = pathlib.Path(tempfile.mkdtemp(prefix="aihive-screen-e2e-"))
+    store = SessionStore(path=home / "session.json")
+    store.save(_saved_session(home, {"Solo": [_saved_agent(
+        "powershell", "Keeper", home, session_id="screen-e2e-1")]}))
+
+    win = create_main_window(store)
+    win.show(); pump(200)
+    agent = win.manager.workspaces[0].agents[0]
+    # stand in for a conversation the agent had before the app closed
+    agent.seed_pty_replay("\r\n" * 4 + "MARKER-FROM-LAST-SESSION\r\n")
+    win.close(); pump(300)
+
+    snap = screen_snapshot.load(str(home), str(home), "screen-e2e-1")
+    check("screens: closing the app writes the card's screen to disk",
+          "MARKER-FROM-LAST-SESSION" in snap)
+    check("screens: the screen is a file of its own, not session.json",
+          "MARKER-FROM-LAST-SESSION" not in
+          (home / "session.json").read_text(encoding="utf-8"))
+
+    win2 = create_main_window(store)
+    win2.show(); pump(300)
+    agent2 = win2.manager.workspaces[0].agents[0]
+    check("screens: reopening seeds the restored agent from disk",
+          "MARKER-FROM-LAST-SESSION" in agent2.pty_replay())
+    check("screens: ...and it is still NOT running (restored as left)",
+          not agent2.is_running())
+    card3 = win2._pages[win2.manager.workspaces[0].id].cards[0]
+    check("screens: ...and the reopened CARD shows the conversation",
+          _wait_until(lambda: "MARKER-FROM-LAST-SESSION"
+                     in card3.terminal.screen_text(), 4000),
+          card3.terminal.screen_text()[-200:])
+    check("screens: ...under a slim footer, not a wall of dead terminals",
+          card3.overlay.isVisible() and card3._overlay_compact)
+    win2.close(); pump(300)
+
+    # ...and the OTHER half of the round-trip, which is the launch the
+    # user actually looks at: an agent that was RUNNING comes back to a
+    # CLEAN terminal that its child fills in a few seconds, never a
+    # fragment of last night's screen. autostart_active_workspace() runs
+    # synchronously right after show(), ahead of TerminalView's 120ms
+    # resize debounce, so the restored screen never gets a settled size
+    # and pyte cannot reflow what was drawn at the pre-layout width.
+    store.save(_saved_session(home, {"Solo": [_saved_agent(
+        "powershell", "Runner", home, running=True,
+        session_id="screen-e2e-1")]}))
+    win3 = create_main_window(store)
+    runner = win3.manager.workspaces[0].agents[0]
+    check("screens: a restored RUNNING agent is seeded like any other",
+          "MARKER-FROM-LAST-SESSION" in runner.pty_replay())
+    run_card = win3._pages[win3.manager.workspaces[0].id].cards[0]
+    check("screens: ...and its card starts out showing that screen",
+          "MARKER-FROM-LAST-SESSION" in run_card.terminal.screen_text())
+    # main.py's exact order: show(), then autostart, with no turn of the
+    # event loop in between. Pumping here instead would let the resize
+    # settle first and test the WAKE path by accident.
+    win3.show(); win3.autostart_active_workspace(); pump(600)
+    check("screens: ...but the launch autostart hands it a clean terminal",
+          "MARKER-FROM-LAST-SESSION"
+          not in run_card.terminal.screen_text(),
+          run_card.terminal.screen_text()[:160])
+    check("screens: ...and drops the stale seed off the agent as well",
+          "MARKER-FROM-LAST-SESSION" not in runner.pty_replay())
+    win3.close(); pump(300)
+    shutil.rmtree(home, ignore_errors=True)
+
+
+def test_corrupt_screen_reads():
+    """A corrupted terminal buffer still reads as text and never raises. A
+    wide character whose leading cell is later overwritten leaves pyte an
+    empty stub cell, and pyte's own `display` raised IndexError on it. Every
+    restored card reads its screen while it is built, so one corrupted .vt
+    snapshot crashed the app at startup, silently under pythonw."""
+
     from PySide6.QtWidgets import QApplication
 
     from app.widgets.terminal_view import TerminalView
@@ -2574,8 +2570,6 @@ def test_screen_snapshots():
     check("screens: a corrupted pyte buffer still reads in screen_text() "
           "instead of crashing the app",
           isinstance(text, str) and text.startswith("YX"), repr(text)[:80])
-
-    shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_boot_veil():
@@ -2942,27 +2936,21 @@ def test_autostart_skips_discarded_replay():
 
     home = pathlib.Path(tempfile.mkdtemp(prefix="aihive-autostart-"))
     store = SessionStore(path=home / "session.json")
-    term = {"role": "", "cwd": str(home), "user_program": "", "user_args": [],
-            "pty": True, "provider": "", "model": "", "effort": "",
-            "custom_command": "", "font_px": 0, "is_orchestrator": False,
-            "task": "", "assignment": "idle", "auto_created": False,
-            "kind": "powershell"}
     # far past REPLAY_SEED_CAP, so a full projection can't pass for the seed
     body = "".join(f"old line {i} " + "o" * 40 + "\r\n" for i in range(1500))
     names = {"w1": [("Run A", True), ("Run B", True), ("Stopped", False)],
              "w2": [("Hidden A", True), ("Hidden B", True)]}
-    workspaces = []
+    workspaces = {}
     for ws_id, agents in names.items():
         terms = []
         for name, running in agents:
             sid = "autostart-" + name.replace(" ", "-").lower()
             screen_snapshot.save(str(home), str(home), sid,
                                  f"HEAD-{sid}\r\n" + body + f"TAIL-{sid}\r\n")
-            terms.append({**term, "name": name, "running": running,
-                          "session_id": sid})
-        workspaces.append({"id": ws_id, "name": ws_id, "project_path": str(home),
-                           "layout": "auto", "terminals": terms})
-    store.save({"version": 3, "active": "w1", "workspaces": workspaces})
+            terms.append(_saved_agent("powershell", name, home,
+                                      running=running, session_id=sid))
+        workspaces[ws_id] = terms
+    store.save(_saved_session(home, workspaces))
 
     full = {}
     real_replay = tc.TerminalCard._replay_with_marks
@@ -3087,16 +3075,10 @@ def test_autostart_skips_agents_closed_during_settle():
 
     home = pathlib.Path(tempfile.mkdtemp(prefix="aihive-autostart-close-"))
     store = SessionStore(path=home / "session.json")
-    term = {"role": "", "cwd": str(home), "user_program": "", "user_args": [],
-            "pty": True, "provider": "", "model": "", "effort": "",
-            "custom_command": "", "font_px": 0, "is_orchestrator": False,
-            "task": "", "assignment": "idle", "auto_created": False,
-            "kind": "powershell", "running": True}
-    store.save({"version": 3, "active": "w1", "workspaces": [
-        {"id": "w1", "name": "w1", "project_path": str(home), "layout": "auto",
-         "terminals": [{**term, "name": "Keep"}, {**term, "name": "Closed"}]},
-        {"id": "w2", "name": "w2", "project_path": str(home), "layout": "auto",
-         "terminals": [{**term, "name": "Gone"}]}]})
+    store.save(_saved_session(home, {
+        "w1": [_saved_agent("powershell", n, home, running=True)
+               for n in ("Keep", "Closed")],
+        "w2": [_saved_agent("powershell", "Gone", home, running=True)]}))
 
     spawned = []
 
@@ -3170,18 +3152,11 @@ def test_launch_starts_active_workspace_first():
 
     home = pathlib.Path(tempfile.mkdtemp(prefix="aihive-launch-queue-"))
     store = SessionStore(path=home / "session.json")
-    term = {"role": "", "cwd": str(home), "user_program": "", "user_args": [],
-            "pty": True, "provider": "claude", "model": "", "effort": "",
-            "custom_command": "", "font_px": 0, "is_orchestrator": False,
-            "task": "", "assignment": "idle", "auto_created": False,
-            "kind": "claude", "running": True}
     layout = {"w1": ["Front"], "w2": ["Back A", "Back B", "Back C"],
               "w3": ["Other"], "w4": ["Woken"], "w5": ["Late"]}
-    store.save({"version": 3, "active": "w1", "workspaces": [
-        {"id": ws_id, "name": ws_id, "project_path": str(home),
-         "layout": "auto",
-         "terminals": [{**term, "name": n} for n in names]}
-        for ws_id, names in layout.items()]})
+    store.save(_saved_session(home, {
+        ws_id: [_saved_agent("claude", n, home, running=True) for n in names]
+        for ws_id, names in layout.items()}))
 
     spawned = []
 
@@ -3308,19 +3283,12 @@ def test_launch_queue_edges():
 
     home = pathlib.Path(tempfile.mkdtemp(prefix="aihive-launch-edges-"))
     store = SessionStore(path=home / "session.json")
-    term = {"role": "", "cwd": str(home), "user_program": "", "user_args": [],
-            "pty": True, "provider": "claude", "model": "", "effort": "",
-            "custom_command": "", "font_px": 0, "is_orchestrator": False,
-            "task": "", "assignment": "idle", "auto_created": False,
-            "kind": "claude", "running": True}
     layout = {"w1": ["Front"], "w2": ["Raise A", "Raise B"],
               "w3": ["Closed"], "w4": ["Early"], "w5": ["Lane"],
               "w6": ["Switched"], "w7": ["After"]}
-    store.save({"version": 3, "active": "w1", "workspaces": [
-        {"id": ws_id, "name": ws_id, "project_path": str(home),
-         "layout": "auto",
-         "terminals": [{**term, "name": n} for n in names]}
-        for ws_id, names in layout.items()]})
+    store.save(_saved_session(home, {
+        ws_id: [_saved_agent("claude", n, home, running=True) for n in names]
+        for ws_id, names in layout.items()}))
 
     spawned = []
 
