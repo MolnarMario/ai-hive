@@ -325,11 +325,15 @@ _FILE_CACHE: dict = {}
 _CACHE_LOCK = threading.Lock()
 
 
-def _read_cached(path: str, reader) -> FileRows:
+def _read_cached(path: str, reader) -> FileRows | None:
+    """A file's rows, from the cache while its size and mtime hold. None
+    when it could not be read (held by another process, gone, a cloud
+    file that failed mid-read): never cached, so the next scan tries
+    again."""
     try:
         st = os.stat(path)
     except OSError:
-        return {}
+        return None
     stamp = (st.st_mtime_ns, st.st_size)
     with _CACHE_LOCK:
         hit = _FILE_CACHE.get(path)
@@ -340,7 +344,7 @@ def _read_cached(path: str, reader) -> FileRows:
     except OSError:
         rows = None     # it opened, then failed (a cloud file): next scan
     if rows is None:
-        return {}       # a file another process holds is not cached empty
+        return None     # a file another process holds is not cached empty
     with _CACHE_LOCK:
         _FILE_CACHE[path] = (*stamp, rows)
     return rows
@@ -383,6 +387,7 @@ class History:
     cells: dict = field(default_factory=dict)
     read_s: float = 0.0
     files: int = 0
+    unreadable: int = 0     # files that could not be read: totals are partial
 
     def total(self, provider: str | None = None) -> Cell:
         out = Cell()
@@ -473,7 +478,11 @@ def read_history(days: int, providers=PROVIDERS, now: float | None = None,
             for path in _files(root, since):
                 hist.files += 1
                 visited.add(path)
-                for key, (row, cell) in _read_cached(path, reader).items():
+                found = _read_cached(path, reader)
+                if found is None:
+                    hist.unreadable += 1
+                    continue
+                for key, (row, cell) in found.items():
                     old = seen.get((prov, key))
                     # a copy may hold an early block of the reply: the
                     # record with the most output is the final one

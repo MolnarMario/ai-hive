@@ -452,6 +452,7 @@ class AccountsDialog(QDialog):
         lay.addWidget(intro)
 
         scroll = QScrollArea(self)
+        self._scroll = scroll
         scroll.setObjectName("AccountsScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -752,6 +753,7 @@ class AccountsDialog(QDialog):
         if 0 <= to < len(sec.cards) and to < len(sec.rows):
             self._set_selected(key, sec.rows[to].id)
             sec.cards[to].setFocus(Qt.FocusReason.TabFocusReason)
+            self._scroll.ensureWidgetVisible(sec.cards[to])
 
     def _tick(self) -> None:
         if self.stale_at:

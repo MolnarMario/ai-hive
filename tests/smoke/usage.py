@@ -2987,13 +2987,24 @@ def test_token_history_reads_claude_and_codex():
     held = str(claude)
     tu._FILE_CACHE.pop(held, None)
     check("tokens: a transcript that could not be opened is not cached",
-          tu._read_cached(held, lambda p: None) == {}
+          tu._read_cached(held, lambda p: None) is None
           and held not in tu._FILE_CACHE)
     def broken(path):
         raise OSError("the cloud file went away mid-read")
     check("tokens: a transcript failing mid-read is skipped, not cached",
-          tu._read_cached(held, broken) == {}
+          tu._read_cached(held, broken) is None
           and held not in tu._FILE_CACHE)
+    real_reader = tu.read_claude_file
+    tu.read_claude_file = broken
+    try:
+        partial = tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
+                                  codex_dirs=(str(codex_dir),))
+    finally:
+        tu.read_claude_file = real_reader
+    from app.widgets.usage_history_dialog import UsageHistoryDialog
+    check("tokens: unreadable transcripts make the totals say partial",
+          partial.unreadable >= 1 and partial.total("openai").turns == 2
+          and "partial" in UsageHistoryDialog._read_text(partial))
     tu._read_cached(held, tu.read_claude_file)
     check("tokens: a transcript gone from disk leaves the cache",
           gone not in tu._FILE_CACHE and str(claude) in tu._FILE_CACHE)

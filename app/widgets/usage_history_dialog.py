@@ -603,6 +603,8 @@ class UsageHistoryDialog(QDialog):
         job.finished.connect(lambda r, g=gen, d=days: self._loaded(r, g, d))
         self._pending[days] = gen
         self._job = job.start()
+        if getattr(self, "chart", None) is not None:
+            self._render()      # the loading state, not old or empty figures
 
     def _loaded(self, result, gen: int, days: int) -> None:
         if self._pending.get(days) != gen:
@@ -624,7 +626,12 @@ class UsageHistoryDialog(QDialog):
 
     @staticmethod
     def _read_text(hist) -> str:
-        return f"Read {hist.files} transcript files in {hist.read_s:.1f} s."
+        text = f"Read {hist.files} transcript files in {hist.read_s:.1f} s."
+        if hist.unreadable:
+            text += (f" {hist.unreadable} could not be read (another "
+                     f"program may hold them), so the totals are partial. "
+                     f"Refresh tries them again.")
+        return text
 
     # ------------------------------------------------------------ drawing
 
