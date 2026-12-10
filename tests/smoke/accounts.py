@@ -2284,13 +2284,15 @@ def test_review_codex_sandbox_per_login():
     own, plus = tmp / "own", tmp / "plus"
     for home in (own, plus):
         (home / ".sandbox").mkdir(parents=True)
+        (home / "config.toml").write_text('[windows]\nsandbox = "elevated"\n')
     (own / reviewers.CODEX_SANDBOX_MARKER).write_text("{}")
     login = {"openai": {"id": "p", "label": "Plus",
                         "env": {"CODEX_HOME": str(plus)}, "unset": []}}
     path = str(tmp / "reviewers" / "u1.json")
     reviewers.write_file(path, [{"provider": "openai", "model": "gpt-6.2-sol",
                                  "effort": "high"}], logins=login)
-    fail = ("exec\nFailed to create unified exec process: "
+    fail = ("exec\npowershell.exe -Command 'git diff' in C:\\x\n"
+            " exited -1 in 0ms:\nFailed to create unified exec process: "
             "orchestrator_helper_launch_canceled: ShellExecuteExW failed to "
             "launch setup helper: 1223\ncodex\nI could not inspect the diff.")
     runs, answers = [], {}
@@ -2322,7 +2324,18 @@ def test_review_codex_sandbox_per_login():
               not reviewers.sandbox_failed(
                   r, '+    "Failed to create unified exec process: '
                      'x setup helper: 1223"')
-              and not reviewers.sandbox_failed({"provider": "claude"}, fail))
+              and not reviewers.sandbox_failed({"provider": "claude"}, fail)
+              and not reviewers.sandbox_failed(
+                  r, "exec\ntype err.log in C:\\x\n succeeded in 9ms:\n"
+                     "Failed to create unified exec process: "
+                     "x setup helper: 1223"), fail)
+
+        (plus / "config.toml").write_text('[windows]\nsandbox = "unelevated"\n')
+        code, _text = review()
+        check("review sandbox: a login on another sandbox mode needs no "
+              "marker and reviews on itself",
+              code == 0 and runs == [str(plus)], runs)
+        (plus / "config.toml").write_text('[windows]\nsandbox = "elevated"\n')
 
         code, text = review()
         check("review sandbox: a picked login never set up reviews on the "
@@ -2347,12 +2360,27 @@ def test_review_codex_sandbox_per_login():
               (runs, text[-500:]))
 
         answers[""] = (0, fail)
+        login["openai"]["env"] = {"CODEX_HOME": str(own)}
+        reviewers.write_file(path, [{"provider": "openai",
+                                     "model": "gpt-6.2-sol",
+                                     "effort": "high"}], logins=login)
+        answers[str(own)] = (0, fail)
+        code, text = review()
+        check("review sandbox: a picked login that is the agent's own is "
+              "not rerun on itself",
+              code == 1 and runs == [str(own)]
+              and "running it on" not in text, (runs, text[-500:]))
+        login["openai"]["env"] = {"CODEX_HOME": str(plus)}
+        reviewers.write_file(path, [{"provider": "openai",
+                                     "model": "gpt-6.2-sol",
+                                     "effort": "high"}], logins=login)
         code, text = review()
         check("review sandbox: a reviewer that never got a shell did not "
               "finish, though it exited 0",
               code == 1 and "could not start Codex's sandbox" in text
               and "every reviewer finished" not in text
-              and "recorded this review" not in text, text[-600:])
+              and "recorded this review" not in text
+              and "pick other reviewers" not in text, text[-600:])
         answers.clear()
 
         # the usage-limit retry passes a login with no sandbox over
@@ -2375,6 +2403,21 @@ def test_review_codex_sandbox_per_login():
               "sandbox over",
               code == 0 and runs == ["", str(work)]
               and "passed over" in text, (runs, text[-500:]))
+
+        # moved off the picked login, then out of usage on the own one:
+        # the retry knows where it really ran
+        rows["openai"].insert(0, {"id": "o", "label": "Own",
+                                  "env": {"CODEX_HOME": str(own)},
+                                  "unset": []})
+        reviewers.write_file(path, [{"provider": "openai",
+                                     "model": "gpt-6.2-sol",
+                                     "effort": "high"}], accounts=rows,
+                             logins=login)
+        code, text = review()
+        check("review sandbox: a review moved to the own login retries on "
+              "the others, not the own one again",
+              code == 0 and runs == ["", str(work)]
+              and "on the account Own" not in text, (runs, text[-500:]))
     finally:
         reviewers._run_one, reviewers._program = saved[0], saved[1]
         for var, value in ((reviewers.REVIEWERS_ENV, saved[2]),

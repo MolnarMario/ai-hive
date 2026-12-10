@@ -49,8 +49,10 @@ fix it.
 
 CODEX'S SANDBOX. On Windows, Codex's read-only sandbox is set up once per
 CODEX_HOME, with an elevated helper (a UAC prompt), and records it in
-<home>/.sandbox/setup_marker.json (CODEX_SANDBOX_MARKER). An extra login's
-folder starts without it, and a reviewer run there from an agent can't
+<home>/.sandbox/setup_marker.json (CODEX_SANDBOX_MARKER), when that
+home's config.toml picks it (`[windows] sandbox = "elevated"`; another
+mode writes no marker and needs none). An extra login's folder starts
+without the marker, and a reviewer run there from an agent can't
 answer the prompt: every command it tries fails ("Failed to create
 unified exec process: ... setup helper: 1223") and it still exits 0
 (measured, codex 0.174.0, the day reviews first followed the picked
@@ -122,12 +124,14 @@ LIMIT_RE = re.compile(
     r"|usage\s+limit\s+(?:reached|exceeded)"
     r"|(?:5|five)-hour\s+limit\s+reached)", re.I | re.M)
 
-# A Codex reviewer whose sandbox could not start (CODEX'S SANDBOX): the
-# line Codex prints for each command it could not run, at its first column,
-# so a diff or a file that quotes it (this one does) can't match.
+# A Codex reviewer whose sandbox could not start (CODEX'S SANDBOX): what
+# Codex prints for each command it could not start, its " exited -1 in
+# 0ms:" status line and then the error, both at their first column. A
+# diff that quotes it (this file's does) has a "+" in front, and a file a
+# reviewer prints has its command's own status line above it.
 SANDBOX_FAIL_RE = re.compile(
-    r"^Failed to create unified exec process:[^\n]*?"
-    r"(?:setup helper|sandbox setup)", re.I | re.M)
+    r"^ exited -1 in 0ms:\r?\nFailed to create unified exec process:"
+    r"[^\n]*?(?:setup helper|sandbox setup)", re.I | re.M)
 # where Codex records that its Windows sandbox is set up, under CODEX_HOME
 CODEX_SANDBOX_MARKER = os.path.join(".sandbox", "setup_marker.json")
 
@@ -840,17 +844,34 @@ def _codex_home(env) -> str:
     return home.strip() or os.path.join(os.path.expanduser("~"), ".codex")
 
 
+def _is_own_codex(env) -> bool:
+    """Whether `env` runs Codex on the runner's own login folder."""
+    return env is None or _norm(_codex_home(env)) == _norm(
+        _codex_home(os.environ))
+
+
+def _elevated_sandbox(home: str) -> bool:
+    """Whether the Codex login in `home` is on the elevated Windows
+    sandbox, the one that needs the one-time setup (CODEX'S SANDBOX)."""
+    try:
+        import tomllib
+        with open(os.path.join(home, "config.toml"), "rb") as f:
+            windows = tomllib.load(f).get("windows")
+    except (ImportError, OSError, ValueError):
+        return False
+    return isinstance(windows, dict) and windows.get("sandbox") == "elevated"
+
+
 def _sandbox_unset(provider: str, env) -> str:
-    """The folder of a Codex login (`env`) whose Windows sandbox was never
-    set up while the runner's own login's was, else "" (CODEX'S SANDBOX).
-    Without the marker on the own login either, Codex is not on the
-    elevated sandbox here and a missing one says nothing."""
-    if os.name != "nt" or provider != "openai" or env is None:
+    """The folder of a Codex login (`env`) on the elevated Windows sandbox
+    that was never set up, while the runner's own login's was, else ""
+    (CODEX'S SANDBOX). Without the marker on the own login either, moving
+    the review there would not help."""
+    if os.name != "nt" or provider != "openai" or _is_own_codex(env):
         return ""
     own, there = _codex_home(os.environ), _codex_home(env)
-    if _norm(own) == _norm(there):
-        return ""
-    if (os.path.isfile(os.path.join(own, CODEX_SANDBOX_MARKER))
+    if (_elevated_sandbox(there)
+            and os.path.isfile(os.path.join(own, CODEX_SANDBOX_MARKER))
             and not os.path.isfile(os.path.join(there, CODEX_SANDBOX_MARKER))):
         return there
     return ""
@@ -1038,7 +1059,9 @@ def main(args=None) -> int:
                     f"own login. {_sandbox_hint(who, unset)}]")
                 env = None
             elif env is not None:
-                out["login"] = picked[r["provider"]]
+                if not (r["provider"] == "openai" and _is_own_codex(env)):
+                    # a sandbox failure there reruns on the own login
+                    out["login"] = picked[r["provider"]]
                 # the picked login's plan may not offer this model
                 run = _fallback_reviewer(r, picked[r["provider"]])
                 if run["model"] != r["model"]:
@@ -1048,6 +1071,8 @@ def main(args=None) -> int:
                         f"{model_label(r['provider'], r['model'])}, so this "
                         f"ran with {model_label(run['provider'], run['model'])}"
                         f" ({run['effort']}), the strongest model it offers]")
+            # the account retry skips the login this really ran on
+            out["ran_env"] = env
             t = threading.Thread(target=_run_one,
                                  args=(run, base, program, out, procs),
                                  kwargs={"env": env} if env is not None
@@ -1071,6 +1096,7 @@ def main(args=None) -> int:
                                f"not start on the account {row['label']}, "
                                f"so this ran on this agent's own login. "
                                f"{_sandbox_hint(row['label'], home)}]")
+                out["ran_env"] = None
                 t = threading.Thread(
                     target=_run_one,
                     args=(r, base, _program(r["provider"], programs), out,
@@ -1091,7 +1117,7 @@ def main(args=None) -> int:
                 t = threading.Thread(
                     target=_retry_on_accounts,
                     args=(r, base, _program(r["provider"], programs), out,
-                          procs, rows, _login_env(r, picked)), daemon=True)
+                          procs, rows, out.get("ran_env")), daemon=True)
                 t.start()
                 retries.append(t)
         _wait(retries)
@@ -1140,13 +1166,17 @@ def main(args=None) -> int:
               f"Codex's sandbox, so it never read the changes (its own "
               f"verdict above does not count). Codex's Windows sandbox "
               f"needs a one-time setup for each login, approved in a UAC "
-              f"prompt from the user's own terminal.")
-    if failed:
+              f"prompt from the user's own terminal. Do not count this "
+              f"review as done: tell the user, then run {REVIEW_COMMAND} "
+              f"again once they have set it up.")
+    others = [n for n in failed if n not in no_shell]
+    if others:
         print(f"{REVIEW_COMMAND}: these reviewers did not finish: "
-              f"{', '.join(failed)}. Their output is above (out of usage, "
+              f"{', '.join(others)}. Their output is above (out of usage, "
               f"not signed in or not installed, say). Do not count their "
               f"review as done: tell the user, who can pick other reviewers "
               f"for you, then run {REVIEW_COMMAND} again.")
+    if failed:
         return 1
     print(f"{REVIEW_COMMAND}: every reviewer finished.")
     if before and write_receipt(os.getcwd(), base, state=before):
