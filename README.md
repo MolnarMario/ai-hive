@@ -339,7 +339,8 @@ Install AI Hive (https://github.com/MolnarMario/ai-hive) on this Windows machine
    a project folder. You can also paste a GitHub URL to clone it, or type a
    path that doesn't exist yet to create it.
 2. **Add agents.** Press **Ctrl+T** (or **+ New Agent** in the workspace
-   header), pick **Claude Code**, choose model,
+   header), pick **Claude Code** (each type in the list shows its
+   provider's icon), choose model,
    effort and mode, set **Count** to 3 and click Create. To pick up an older
    conversation instead, choose it in the **Conversation** list.
 3. **Give each one a task** by typing into its card. Watch the sidebar

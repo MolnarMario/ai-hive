@@ -77,6 +77,7 @@ from .ornaments import (DropDownComboBox, LogoRoundel,
                         PageBorder, PlanUsageBadge, RefreshGlyphButton,
                         ToggleSwitch, close_on_anchor_press)
 from .header_icons import PlusButton, SidebarToggleButton
+from .kind_icons import kind_icon
 from . import options_panel as op
 from .options_panel import OptionLabel, OptionsPanel
 from .sidebar import SIDEBAR_WIDTH, Sidebar, WorkspaceRail
@@ -2310,7 +2311,8 @@ class AddTerminalDialog(QDialog):
                 self.kind_combo.insertSeparator(self.kind_combo.count())
             first = False
             for label, kind in entries:
-                self.kind_combo.addItem(label, kind)
+                # each provider's mark, so the one wanted stands out
+                self.kind_combo.addItem(kind_icon(kind), label, kind)
         self.kind_combo.setCurrentIndex(0)  # Claude by default
 
         # AI provider fields

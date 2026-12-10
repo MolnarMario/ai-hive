@@ -2336,6 +2336,53 @@ def test_piped_worker_missing_cwd_fails():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_new_agent_type_list_icons():
+    """New Agent's Type list shows each kind's provider mark beside its name,
+    so the wanted one stands out. Every listed kind has one that draws, the
+    black-or-white marks follow the skin's text ink, and the dialog puts
+    them on its items."""
+    from PySide6.QtCore import QByteArray
+    from PySide6.QtSvg import QSvgRenderer
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind
+    from app.ui_theme import Palette
+    from app.widgets import kind_icons
+    from app.widgets import main_window as mw
+    from app.widgets.main_window import AddTerminalDialog
+    from .harness import resume_list_loaded
+
+    QApplication.instance() or QApplication([])
+    listed = [kind for _g, entries in mw.KIND_GROUPS for _l, kind in entries]
+    for kind in listed:
+        svg = kind_icons.kind_svg(kind, "#123456")
+        check(f"type icons: {kind.value} has a valid drawing",
+              bool(svg) and QSvgRenderer(QByteArray(svg.encode())).isValid())
+        img = kind_icons.kind_icon(kind).pixmap(24, 24).toImage()
+        total = img.width() * img.height()
+        inked = sum(1 for x in range(img.width()) for y in range(img.height())
+                    if img.pixelColor(x, y).alpha() > 0)
+        check(f"type icons: {kind.value} draws at 24px",
+              30 < inked < total, (inked, total))
+    for kind in (AgentKind.OPENAI, AgentKind.GROK, AgentKind.TERMINAL):
+        check(f"type icons: {kind.value} follows the skin's ink",
+              "#123456" in kind_icons.kind_svg(kind, "#123456")
+              and kind_icons.kind_svg(kind, Palette.TEXT)
+              != kind_icons.kind_svg(kind, "#123456"))
+
+    dlg = AddTerminalDialog("Agent 1", cwd=SCRATCH_CWD)
+    try:
+        resume_list_loaded(dlg)
+        combo = dlg.kind_combo
+        items = [i for i in range(combo.count()) if combo.itemData(i)]
+        check("type icons: every Type entry carries its icon",
+              len(items) == len(listed)
+              and all(not combo.itemIcon(i).isNull() for i in items),
+              [combo.itemText(i) for i in items
+               if combo.itemIcon(i).isNull()])
+    finally:
+        dlg.close()
+
+
 def test_terminal_cards():
     """New Agent's Terminal and Terminal (Admin) come right after the AI
     providers and open the user's own PowerShell, profile loaded, in a
