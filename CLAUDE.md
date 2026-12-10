@@ -95,7 +95,10 @@ This file holds only the rules that protect user data or fail silently.
   Grok lane's go in one grok `--rules` argument (`coordination.grok_lane_text`).
   A Muse lane's are the `AGENTS.md` at its lane root, which git ignores in
   that lane only (`lanes.hide_in_lane`, a per-worktree `core.excludesFile`),
-  launched with `--trust-workspace` (`coordination.write_muse_rules`): never
+  launched with `--trust-workspace` (`coordination.write_muse_rules`): that
+  file makes muse ignore a `CLAUDE.md` beside it, so it carries a copy of
+  the lane's `CLAUDE.md` below the lane rules, read fresh on every write
+  (an unreadable one fails the write). Never
   over a tracked or foreign `AGENTS.md`, never for a workspace nested in
   the repo (muse reads rules at its cwd), and a Muse lane is never shared. How an agent acts on a
   review (the agent judges, the reviewer suggests) is written once, in
