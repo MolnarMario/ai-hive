@@ -672,6 +672,13 @@ def test_usage_trackers_preference():
           not any(a.isChecked() for a in bar.build_tracker_menu().actions()))
     check("usage-trackers: the legacy usage_visible mirror follows: off",
           win._session_payload()["ui"]["usage_visible"] is False)
+    # any readout counts, not only Claude's: a Gemini-only user reopening
+    # in an older AI Hive must still see usage as on
+    win._on_usage_tracker_toggled("gemini_weekly", True)
+    check("usage-trackers: the mirror is on with only a non-Claude pill on",
+          win._session_payload()["ui"]["usage_visible"] is True)
+    win._on_usage_tracker_toggled("gemini_weekly", False)
+    app.processEvents()
 
     # no Claude login hides the recovery switches, but NEVER the picker: a
     # Gemini-only user would otherwise have no control at all

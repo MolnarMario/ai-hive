@@ -1736,6 +1736,10 @@ def test_terminal_selection_edit():
     dbl(v4, 0, 3)
     check("seledit: double-click on the prompt's first word selects just it",
           v4.selected_text() == "hello", repr(v4.selected_text()))
+    # each direction has its own branch in _word_col: a step left from
+    # inside "hello" stops at its first letter, not on the glyph
+    check("seledit: a word step left from 'hello' stops at its start",
+          v4._word_col(0, 4, -1) == 2, v4._word_col(0, 4, -1))
     # from the caret on the glyph, one word step right lands on the first
     # letter of "hello" (the end cell is selected too), not past the word
     v4 = TerminalView(rows=6, cols=80)
