@@ -125,8 +125,8 @@ LOADING_DELAY_MS = 300
 LOADING_TITLE = "Checking your logins and usage..."
 LOADING_DETAIL = ("AI Hive is asking each provider's CLI who is signed in and "
                   "reading each login's latest usage. This takes a few "
-                  "seconds; each card fills in by itself as its answer "
-                  "comes back.")
+                  "seconds, and the page fills in by itself once the "
+                  "answers come back.")
 USAGE_LEFT_TIP = ("The same switch as Options > Show usage left: every "
                   "meter here and every usage pill counts down what "
                   "remains instead of counting up what you used.")
@@ -1178,7 +1178,11 @@ class AccountsDialog(QDialog):
                 if plan:
                     self.usage_plans[k] = plan
         self._fill_tables()
-        self._sync_loading()
+        # the pills' readings (gen None) land between the status read and
+        # the usage read: _read_usages syncs once it knows which comes
+        # next, or a notice already up blinks out with the reads not done
+        if gen is not None:
+            self._sync_loading()
 
     def _poll_logins(self) -> None:
         """A sign-in console finished: its account has a login file now."""

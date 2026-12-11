@@ -794,6 +794,7 @@ def test_accounts_dialog_says_it_is_loading():
     app = QApplication.instance() or QApplication([])
     _clear_registry()
     gate = threading.Event()
+    status_gate = threading.Event()
 
     def status(acc):
         return accounts.Status(True, who="me@example.com")
@@ -844,7 +845,48 @@ def test_accounts_dialog_says_it_is_loading():
               done and quick.loading.isHidden())
         quick.close()
         app.processEvents()
+
+        # a pill's fresh reading lands between the status read and the
+        # usage read of the other logins: the notice already up stays up
+        from app.claude_usage import Limit, Usage
+        pill = Usage(limits=(Limit("five_hour", "x", "5h", 12.0, None),),
+                     fetched_at=time.time())
+        gate.clear()
+
+        def slow_status(acc):
+            status_gate.wait(10)
+            return accounts.Status(True, who="me@example.com")
+
+        mixed = ad.AccountsDialog(
+            lambda p: [], lambda *a: "", lambda a: "",
+            registry=accounts.Registry.load(), status_reader=slow_status,
+            usage_reader=usage, detected=lambda k: True,
+            known_reading=lambda p, a: pill if (p, a) == ("claude", "")
+            else None)
+        blinked = []
+        real_hide = mixed.loading.hide
+
+        def hide():
+            blinked.append(1)
+            real_hide()
+        mixed.loading.hide = hide
+        mixed.show()
+        up = wait_until(lambda: not mixed.loading.isHidden())
+        blinked.clear()
+        status_gate.set()
+        wait_until(lambda: mixed._status_job is None
+                   and mixed._usage_job is not None)
+        app.processEvents()
+        check("accounts loading: a pill's reading in between keeps it up",
+              up and not blinked and not mixed.loading.isHidden())
+        gate.set()
+        check("accounts loading: ...and it goes once the usage read is done",
+              wait_until(lambda: not mixed.is_loading())
+              and mixed.loading.isHidden())
+        mixed.close()
+        app.processEvents()
     finally:
+        status_gate.set()
         gate.set()
         _clear_registry()
 
