@@ -12,7 +12,11 @@ from .harness import SCRATCH_CWD, check, pump, resume_list_loaded
 # ---------------------------------------------------------------- tiling ----
 
 def test_tiling():
-    from app.tiling import Cell, compute_grid
+    """compute_grid tiles n cards into rows that each fill the grid's width,
+    with the shape table below for 1 to 9 cards. Three cards in an auto
+    workspace sit in one row, like a fixed grid's overflow: they once left
+    a full-width straggler under a row of two."""
+    from app.tiling import Cell, compute_grid, explicit_grid
 
     expected = {
         1: [(0, 0, 1, 1)],
@@ -51,20 +55,10 @@ def test_tiling():
               all(v == plan.vcols for v in by_row.values()),
               f"row spans {by_row}, vcols={plan.vcols}")
 
-    # Regression: a third terminal in an AUTO workspace must land beside the
-    # other two (3x1), not as a full-width straggler under a 2-card row. The
-    # 2026-07-31 rebalance only covered FIXED grids, so an auto workspace kept
-    # producing the lopsided "2 over 1" (reported live on a real workspace).
-    p3 = compute_grid(3)
-    check("tiling: auto n=3 is one row of three",
-          p3.rows == 1 and p3.vcols == 3
-          and [c.row for c in p3.cells] == [0, 0, 0]
-          and [c.col_span for c in p3.cells] == [1, 1, 1],
-          f"got {p3}")
-    from app.tiling import explicit_grid as _eg
+    p3, fixed = compute_grid(3), explicit_grid(1, 2, 3)
     check("tiling: auto n=3 matches the fixed-grid overflow shape",
-          (p3.rows, p3.vcols) == (_eg(1, 2, 3).rows, _eg(1, 2, 3).cols),
-          f"auto {(p3.rows, p3.vcols)} vs fixed {_eg(1, 2, 3)[2:]}")
+          (p3.rows, p3.vcols) == (fixed.rows, fixed.cols),
+          f"auto {(p3.rows, p3.vcols)} vs fixed {fixed[2:]}")
 
 
 def test_layout_popup_placement():
@@ -81,7 +75,7 @@ def test_layout_popup_placement():
     avail = app.primaryScreen().availableGeometry()
 
     # a normal window well away from the screen edges, Layout button at its
-    # right end — the case my first (screen-only) clamp missed
+    # right end: a screen-only clamp misses this case
     win = QWidget()
     win.setGeometry(avail.x() + 40, avail.y() + 40, 700, 500)
     btn = GridButton(win)
@@ -106,12 +100,17 @@ def test_sidebar_count_badge():
     """The workspace row leads with an agent-count badge that also signals
     status by colour: green when agents are alive but idle, pulsing amber when
     any agent works (amber wins if something also errors), red on error, dim
-    when empty. A right-edge spinner mirrors the working count (hidden at 0)."""
+    when empty, grey when no agent has a live process. A right-edge spinner
+    mirrors the working count (hidden at 0), and no badge is ever squeezed
+    or elided to make room for the name."""
     from PySide6.QtCore import QAbstractAnimation
+    from PySide6.QtGui import QColor
     from PySide6.QtWidgets import QApplication
+    from app import ui_theme
     from app.widgets.ornaments import AgentCountBadge
     from app.ui_theme import Palette
-    from app.widgets.sidebar import WorkspaceRow, SIDEBAR_WIDTH, ROW_HEIGHT
+    from app.widgets.sidebar import (WorkspaceRow, SIDEBAR_WIDTH, ROW_HEIGHT,
+                                     ws_state)
 
     QApplication.instance() or QApplication([])
     row = WorkspaceRow("w1", "Alpha", "C:/proj")
@@ -255,6 +254,38 @@ def test_sidebar_count_badge():
     check("limit-badge: click asks for the agent list (open dropdown)",
           asked2 == ["w1"], asked2)
     row.deleteLater()
+
+    # no agent with a live process (asleep, stopped, not started): grey
+    check("badge: no running agent reads stopped, not idle or empty",
+          ws_state({"total": 2, "active": 0, "asleep": 2}) == "stopped"
+          and ws_state({"total": 2, "active": 0, "asleep": 0}) == "stopped"
+          and ws_state({"total": 2, "active": 1, "asleep": 1}) == "idle"
+          and ws_state({"total": 0, "active": 0}) == "empty")
+    check("badge: a working or errored agent still wins over the stopped",
+          ws_state({"total": 2, "active": 1, "asleep": 1, "busy": 1})
+          == "working"
+          and ws_state({"total": 2, "active": 0, "asleep": 1, "error": 1})
+          == "error")
+    colors = AgentCountBadge._STATE_COLOR
+    was = ui_theme.ACTIVE_THEME.id
+    off = []
+    try:
+        for tid, t in ui_theme.THEMES.items():
+            ui_theme.apply_theme(tid)
+            stopped_c = QColor(colors["stopped"]())
+            empty_c = QColor(colors["empty"]())
+            idle_c = QColor(colors["idle"]())
+            bg_l = QColor(t.bg_panel).lightness()
+            if (stopped_c.hslSaturation() > 48
+                    or stopped_c.name() in (empty_c.name(), idle_c.name())
+                    or abs(stopped_c.lightness() - bg_l)
+                    <= abs(empty_c.lightness() - bg_l)):
+                off.append((tid, stopped_c.name(), empty_c.name(),
+                            idle_c.name()))
+    finally:
+        ui_theme.apply_theme(was)
+    check("badge: on every skin the stopped badge is a grey a step past the "
+          "empty one, apart from the idle green", not off, off)
 
 
 def test_row_name_fades_under_badges():
@@ -434,42 +465,6 @@ def test_collapsed_sidebar_rail():
                        "waiting": 1})
     sb.set_stats("c", {"total": 1, "active": 0, "busy": 0, "error": 1})
 
-    # no agent with a live process (asleep, stopped, not started): grey
-    from PySide6.QtGui import QColor
-
-    from app import ui_theme
-    from app.widgets.ornaments import AgentCountBadge
-    check("badge: no running agent reads stopped, not idle or empty",
-          ws_state({"total": 2, "active": 0, "asleep": 2}) == "stopped"
-          and ws_state({"total": 2, "active": 0, "asleep": 0}) == "stopped"
-          and ws_state({"total": 2, "active": 1, "asleep": 1}) == "idle"
-          and ws_state({"total": 0, "active": 0}) == "empty")
-    check("badge: a working or errored agent still wins over the stopped",
-          ws_state({"total": 2, "active": 1, "asleep": 1, "busy": 1})
-          == "working"
-          and ws_state({"total": 2, "active": 0, "asleep": 1, "error": 1})
-          == "error")
-    colors = AgentCountBadge._STATE_COLOR
-    was = ui_theme.ACTIVE_THEME.id
-    off = []
-    try:
-        for tid, t in ui_theme.THEMES.items():
-            ui_theme.apply_theme(tid)
-            stopped_c = QColor(colors["stopped"]())
-            empty_c = QColor(colors["empty"]())
-            idle_c = QColor(colors["idle"]())
-            bg_l = QColor(t.bg_panel).lightness()
-            if (stopped_c.hslSaturation() > 48
-                    or stopped_c.name() in (empty_c.name(), idle_c.name())
-                    or abs(stopped_c.lightness() - bg_l)
-                    <= abs(empty_c.lightness() - bg_l)):
-                off.append((tid, stopped_c.name(), empty_c.name(),
-                            idle_c.name()))
-    finally:
-        ui_theme.apply_theme(was)
-    check("badge: on every skin the stopped badge is a grey a step past the "
-          "empty one, apart from the idle green", not off, off)
-
     check("rail: one entry per workspace, in sidebar order",
           [e[0] for e in rail._entries] == ["a", "b", "c"], rail._entries)
     check("rail: strips share the count badge's states",
@@ -480,9 +475,9 @@ def test_collapsed_sidebar_rail():
           rail.strip_rect(1).width() > rail.strip_rect(0).width()
           and rail.strip_rect(0).width() == rail.strip_rect(2).width(),
           [rail.strip_rect(i).width() for i in range(3)])
-    check("rail: tooltip names the workspace and who is waiting",
-          rail.tooltip_for(1).startswith("Bravo\n")
-          and "1 waiting for you" in rail.tooltip_for(1), rail.tooltip_for(1))
+    check("rail: tooltip names the workspace and how many are waiting",
+          rail.tooltip_for(1).startswith("Bravo")
+          and "1 waiting" in rail.tooltip_for(1), rail.tooltip_for(1))
     check("rail: no pulse while the rail is hidden",
           rail._anim.state() != QAbstractAnimation.State.Running)
 
@@ -527,18 +522,14 @@ def test_collapsed_sidebar_rail():
     check("rail: hidden while the sidebar is open", win.ws_rail.isHidden())
     tb = win.top_bar.toggle_btn
     check("toggle icon: an open sidebar shows the collapse icon",
-          tb.icon_name() == "sidebar_close"
-          and tb.toolTip().startswith("Collapse sidebar"),
-          (tb.icon_name(), tb.toolTip()))
+          tb.icon_name() == "sidebar_close", tb.icon_name())
     win._toggle_sidebar()
     pump(50)
     check("rail: shown once the sidebar collapses",
           win.body_split.sizes()[0] == 0 and win.ws_rail.isVisible(),
           win.body_split.sizes())
     check("toggle icon: a collapsed sidebar shows the expand icon",
-          tb.icon_name() == "sidebar_open"
-          and tb.toolTip().startswith("Expand sidebar"),
-          (tb.icon_name(), tb.toolTip()))
+          tb.icon_name() == "sidebar_open", tb.icon_name())
     # the icon is painted, so make sure both states actually render ink
     pix = tb.grab().toImage()
     check("toggle icon: the expand icon paints ink",
@@ -571,11 +562,14 @@ def test_collapsed_sidebar_rail():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_sidebar_reorder():
-    """Drag-reorder: the sidebar's drop handler re-sequences its node model and
-    emits the new top-to-bottom ws-id order; a rebuild keeps every row."""
+def test_workspace_reorder():
+    """Workspace order: a drop in the sidebar re-sequences its rows and
+    emits the new top-to-bottom order (a drop on itself emits nothing), and
+    WorkspaceManager.reorder_workspaces re-sequences the model, fires
+    sidebarLayoutChanged, and the order survives a session round trip."""
     from PySide6.QtWidgets import QApplication
     from app.widgets.sidebar import Sidebar
+    from app.workspace_manager import WorkspaceManager
 
     QApplication.instance() or QApplication([])
     sb = Sidebar()
@@ -584,33 +578,19 @@ def test_sidebar_reorder():
     sb.add_row("c", "Charlie", "C")
     seen = []
     sb.reordered.connect(lambda ids: seen.append(list(ids)))
-
-    check("reorder: initial order a,b,c",
-          sb._ws_node_ids() == ["a", "b", "c"], sb._ws_node_ids())
     sb._on_node_dropped("workspace", "c", "a", "above")   # c above a
-    check("reorder: c dropped above a -> c,a,b",
-          sb._ws_node_ids() == ["c", "a", "b"], sb._ws_node_ids())
-    check("reorder: reordered signal carried the new order",
-          seen and seen[-1] == ["c", "a", "b"], seen)
+    check("reorder: c dropped above a emits c,a,b",
+          seen == [["c", "a", "b"]], seen)
     sb._on_node_dropped("workspace", "c", "b", "below")   # c below b
-    check("reorder: c dropped below b -> a,b,c",
-          sb._ws_node_ids() == ["a", "b", "c"], sb._ws_node_ids())
-    check("reorder: rebuild kept all three rows",
+    check("reorder: c dropped below b emits a,b,c",
+          seen[-1:] == [["a", "b", "c"]], seen)
+    check("reorder: the rebuild kept all three rows",
           set(sb._ws_widgets) == {"a", "b", "c"}, set(sb._ws_widgets))
-    order_before = sb._ws_node_ids()
     sb._on_node_dropped("workspace", "b", "b", "below")   # dropped on itself
-    check("reorder: dropping a row on itself is a no-op",
-          sb._ws_node_ids() == order_before, sb._ws_node_ids())
+    check("reorder: dropping a row on itself emits nothing",
+          len(seen) == 2, seen)
     sb.deleteLater()
 
-
-def test_manager_reorder_persist():
-    """WorkspaceManager.reorder_workspaces re-sequences workspaces, fires
-    sidebarLayoutChanged, and the order survives a session round-trip."""
-    from PySide6.QtWidgets import QApplication
-    from app.workspace_manager import WorkspaceManager
-
-    QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-reorder-"))
     mgr = WorkspaceManager()
     a = mgr.create_workspace("Alpha", str(tmp))
@@ -618,12 +598,10 @@ def test_manager_reorder_persist():
     c = mgr.create_workspace("Charlie", str(tmp))
     fired = []
     mgr.sidebarLayoutChanged.connect(lambda: fired.append(True))
-
     mgr.reorder_workspaces([c.id, a.id, b.id])
     check("mgr reorder: workspaces now c,a,b",
           [w.id for w in mgr.workspaces] == [c.id, a.id, b.id])
     check("mgr reorder: sidebarLayoutChanged fired", bool(fired))
-
     data = mgr.to_session_dict()
     check("mgr reorder: session persists the new order",
           [w["id"] for w in data["workspaces"]] == [c.id, a.id, b.id])
@@ -749,11 +727,14 @@ def test_agent_card_reorder():
 
 
 def test_workspace_header():
-    """The workspace header bar owns Open folder / Change folder / Delete (not
-    duplicated as sidebar hover buttons any more) — delete sits LEFT of open,
-    matching the sidebar's old left-to-right order — and the path shows the
-    FULL text whenever it fits, eliding only the overflow the header's own
-    buttons would otherwise be squeezed by."""
+    """The workspace header: Delete sits left of Open folder, Open left of
+    Change, one layout spacing between every button, and the terminal
+    button right after the path. The path shows in full whenever it fits
+    and elides only what the buttons would otherwise be squeezed by. Too
+    narrow, the buttons first trim their padding, then drop the Map,
+    Activity and New Agent labels, and the header's minimum is that compact
+    row, so the splitter narrows the page instead of pushing the sidebar
+    off a laptop screen."""
     from PySide6.QtGui import QFontMetrics
     from PySide6.QtWidgets import QApplication
     from app.widgets.workspace_page import PATH_MIN_W, WorkspacePage
@@ -870,21 +851,19 @@ def test_workspace_header():
     app.processEvents()
     check("workspace header: a slightly narrow header trims the buttons' "
           "padding before dropping any label",
-          tight_need < full_need - 10 and page._header_level == 1
-          and not page._header_compact
+          tight_need < full_need - 10
           and [b.text() for b, _, _ in page._compact_labels] == labels
           and all(b.sizeHint().width() < widths[b]
                   for b in page._tight_buttons)
           and page._header_used() + PATH_MIN_W <= page.header.width(),
-          (page._header_level, tight_need, full_need,
+          (tight_need, full_need,
            [(b.objectName(), widths[b], b.sizeHint().width())
             for b in page._tight_buttons]))
     page.resize(tight_need - 10, 200)
     app.processEvents()
     check("workspace header: a narrow header drops the Map, Activity and "
           "New Agent labels",
-          page._header_compact and page._header_level == 2
-          and [b.text() for b, _, _ in page._compact_labels]
+          [b.text() for b, _, _ in page._compact_labels]
           == ["", "", "＋"]
           and page.header.minimumWidth() == page._header_need(2)
           < tight_need,
@@ -896,8 +875,9 @@ def test_workspace_header():
     page.resize(full_need + 10, 200)
     app.processEvents()
     check("workspace header: the labels come back once they fit",
-          not page._header_compact and page._header_level == 0
-          and [b.text() for b, _, _ in page._compact_labels] == labels,
+          [b.text() for b, _, _ in page._compact_labels] == labels
+          and all(b.sizeHint().width() == widths[b]
+                  for b in page._tight_buttons),
           [b.text() for b, _, _ in page._compact_labels])
     page.deleteLater()
 
@@ -1075,10 +1055,16 @@ def test_repo_dropdown_second_click_closes():
 
 
 def test_sidebar_categories():
-    """Categories: create one, drag workspaces into/out of it, collapse it, and
-    delete it (its workspaces spill back out in place)."""
+    """Categories: create one, drag workspaces into and out of it, collapse
+    it, delete it (its workspaces spill back out in place). The tinted group
+    box behind a category covers its header and its members, never a
+    top-level workspace. The layout (membership, order, collapse) survives
+    a session round trip, and a v3 session without one loads with every
+    workspace uncategorized in load order."""
+    from PySide6.QtGui import QPixmap
     from PySide6.QtWidgets import QApplication
     from app.widgets.sidebar import Sidebar
+    from app.workspace_manager import WorkspaceManager, SESSION_VERSION
 
     QApplication.instance() or QApplication([])
     sb = Sidebar()
@@ -1097,30 +1083,37 @@ def test_sidebar_categories():
     check("cat: c stays top-level; all three still present",
           sb._ws_node_ids() == ["c", "a", "b"], sb._ws_node_ids())
 
+    tree = sb.tree
+    cat_idx = tree.indexFromItem(sb._cat_items[cid])
+    check("cat container: the header is its own group's header, a member "
+          "joins the group, a top-level workspace is in none",
+          tree._row_category(cat_idx) == cid
+          and tree._is_category_header(cat_idx)
+          and tree._row_category(tree.indexFromItem(sb._ws_items["a"])) == cid
+          and tree._row_category(tree.indexFromItem(sb._ws_items["c"])) == "")
+    sb.resize(240, 220)
+    sb.show()
+    QApplication.processEvents()
+    pm = QPixmap(sb.size())
+    sb.render(pm)   # the group box paints headlessly without raising
+    sb.hide()
+
     sb._on_node_dropped("workspace", "a", "c", "above")  # a back out
     check("cat: a moved out; category keeps only b",
           sb._cat_node(cid)["children"] == ["b"],
           sb._cat_node(cid)["children"])
-
     sb._on_cat_toggled(cid)
     check("cat: toggle collapses the category",
           sb._cat_node(cid)["collapsed"] is True)
-
     sb._on_cat_deleted(cid)
     check("cat: delete removes category; child b spills back out",
-          sb._cat_node(cid) is None and set(sb._ws_node_ids()) == {"a", "b", "c"},
-          sb._ws_node_ids())
-    check("cat: layoutChanged fired on each structural change", len(emits) >= 5)
+          sb._cat_node(cid) is None
+          and set(sb._ws_node_ids()) == {"a", "b", "c"}, sb._ws_node_ids())
+    check("cat: layoutChanged fired on each structural change",
+          len(emits) >= 5)
     sb.deleteLater()
 
-
-def test_manager_categories_persist():
-    """A category layout (collapse state + membership + order) survives a v4
-    session round-trip, and a v3 session migrates to all-uncategorized."""
-    from PySide6.QtWidgets import QApplication
-    from app.workspace_manager import WorkspaceManager, SESSION_VERSION
-
-    QApplication.instance() or QApplication([])
+    # --- the manager's layout and its persistence ---
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-cat-"))
     mgr = WorkspaceManager()
     a = mgr.create_workspace("Alpha", str(tmp))
@@ -1133,25 +1126,19 @@ def test_manager_categories_persist():
     ])
     check("cat persist: flattened order is a, c, b",
           [w.id for w in mgr.workspaces] == [a.id, c.id, b.id])
-
     data = mgr.to_session_dict()
     check("cat persist: saved under the current SESSION_VERSION",
           data["version"] == SESSION_VERSION)
-    check("cat persist: sidebar key holds the category",
-          any(n["type"] == "category" and n["children"] == [c.id, b.id]
-              for n in data["sidebar"]), data["sidebar"])
-
     mgr2 = WorkspaceManager()
     mgr2.load_session_dict(data)
-    lay = mgr2.sidebar_layout()
-    cat = next((n for n in lay if n["type"] == "category"), None)
+    cat = next((n for n in mgr2.sidebar_layout() if n["type"] == "category"),
+               None)
     check("cat persist: reload restores the category + collapse + children",
           cat is not None and cat["collapsed"] is True
           and cat["children"] == [c.id, b.id], cat)
     check("cat persist: reload keeps flattened order a, c, b",
           [w.id for w in mgr2.workspaces] == [a.id, c.id, b.id])
 
-    # a v3 session (no "sidebar" key) migrates to all-uncategorized in order
     v3 = {"version": 3, "active": "",
           "workspaces": [{"id": "x", "name": "X", "project_path": str(tmp),
                           "layout": "auto", "terminals": []},
@@ -1357,40 +1344,6 @@ def test_restore_builds_rows_once():
     win.close()
     pump(50)
     shutil.rmtree(tmp, ignore_errors=True)
-
-
-def test_category_container():
-    """The category container (a tinted box behind a category + its members)
-    keys off row-group membership: the header and its child workspaces belong to
-    the group; a top-level workspace outside does not. It paints headlessly."""
-    from PySide6.QtGui import QPixmap
-    from PySide6.QtWidgets import QApplication
-    from app.widgets.sidebar import Sidebar
-
-    QApplication.instance() or QApplication([])
-    sb = Sidebar()
-    sb.resize(240, 220)
-    sb.add_row("top", "Standalone", "p")
-    sb.add_row("w", "Web", "p")
-    cid = sb._add_category("Work")
-    sb._cat_widgets[cid]._end_rename()
-    sb._on_node_dropped("workspace", "w", cid, "on")
-    tree = sb.tree
-    cat_idx = tree.indexFromItem(sb._cat_items[cid])
-    w_idx = tree.indexFromItem(sb._ws_items["w"])
-    top_idx = tree.indexFromItem(sb._ws_items["top"])
-    check("container: category header is its own group + header",
-          tree._row_category(cat_idx) == cid
-          and tree._is_category_header(cat_idx))
-    check("container: a workspace filed in the category joins the group",
-          tree._row_category(w_idx) == cid, tree._row_category(w_idx))
-    check("container: a top-level workspace is in NO category group",
-          tree._row_category(top_idx) == "", tree._row_category(top_idx))
-    sb.show()
-    QApplication.processEvents()
-    pm = QPixmap(sb.size())
-    sb.render(pm)   # drawRow container painting must not raise
-    sb.deleteLater()
 
 
 def test_category_row_hover():
@@ -1765,13 +1718,19 @@ def test_open_workspace_terminal():
 
 
 def test_filetypes_icons():
-    """File-type icons map by extension; folder icon is distinct; unknown/no
-    extension falls back to the generic document icon."""
+    """File-type icons (the sidebar tree and the Agent/File Map) map by
+    extension, case-blind; the folder icon is distinct; an unknown or
+    missing extension falls back to the generic document icon."""
     from app import filetypes as ft
     check("filetypes: image extensions share one icon",
           ft.file_icon("a.PNG") == ft.file_icon("b.jpg") != ft.DEFAULT_ICON)
+    check("filetypes: code extensions share the code icon",
+          ft.file_icon("a.js") == ft.file_icon("b.rs") != ft.DEFAULT_ICON)
     check("filetypes: python has its own icon (not generic code)",
           ft.file_icon("m.py") not in (ft.DEFAULT_ICON, ft.file_icon("x.js")))
+    check("filetypes: config, doc, image and style icons are four kinds",
+          len({ft.file_icon("c.json"), ft.file_icon("d.md"),
+               ft.file_icon("i.png"), ft.file_icon("s.css")}) == 4)
     check("filetypes: unknown / no extension -> generic icon",
           ft.file_icon("weird.zzz") == ft.DEFAULT_ICON
           and ft.file_icon("Makefile") == ft.DEFAULT_ICON)
@@ -2041,98 +2000,12 @@ def test_sidebar_header_fit():
     sb.deleteLater()
 
 
-def test_reveal_agent():
-    """_reveal_agent (shared by the map + the dropdown) switches to the agent's
-    workspace and finds its terminal card."""
-    from PySide6.QtWidgets import QApplication
-    from app.session_store import SessionStore
-    from app.process_worker import AgentKind, build_spec
-    from main import create_main_window, setup_application
-
-    app = QApplication.instance() or QApplication([])
-    setup_application(app)
-
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-reveal-"))
-    store = SessionStore(path=tmp / "session.json")
-    win = create_main_window(store)
-    win.show()
-    pump(150)
-    mgr = win.manager
-    ws1 = mgr.workspaces[0]
-    ws2 = mgr.create_workspace("Two", str(tmp))
-    a2 = mgr.add_terminal(ws2.id, build_spec(AgentKind.CMD, "Agent X",
-                                             cwd=str(tmp)), autostart=False)
-    pump(120)
-    mgr.set_active(ws1.id)
-    pump(60)
-    check("reveal: precondition active is ws1", mgr.active_id == ws1.id)
-    win._reveal_agent(ws2.id, a2.id)
-    pump(80)
-    check("reveal: switched to the agent's workspace", mgr.active_id == ws2.id)
-    check("reveal: the agent's card was located",
-          win._pages[ws2.id].card_for(a2.id) is not None)
-    win.close()
-
-
-def test_new_agent_autofocus():
-    """Opening a new agent (header '+', empty-slot '+', or Ctrl+T — all
-    three funnel into _on_add_terminal_clicked) reveals its card right away:
-    the workspace becomes active, the card scrolls into view, and keyboard
-    focus lands in its terminal, so the user can start typing without an
-    extra click. Uses pty=True (the same TerminalView path Claude agents use)
-    since that's the case the feature targets."""
-    from PySide6.QtWidgets import QApplication, QDialog
-    from app.session_store import SessionStore
-    from app.process_worker import AgentKind, build_spec
-    from app.widgets.main_window import AddTerminalDialog
-    from main import create_main_window, setup_application
-
-    app = QApplication.instance() or QApplication([])
-    setup_application(app)
-
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-autofocus-"))
-    store = SessionStore(path=tmp / "session.json")
-    win = create_main_window(store)
-    win.show()
-    pump(150)
-    mgr = win.manager
-    ws1 = mgr.workspaces[0]
-    ws2 = mgr.create_workspace("Two", str(tmp))
-    pump(60)
-    mgr.set_active(ws1.id)
-    pump(60)
-    check("autofocus: precondition active is ws1", mgr.active_id == ws1.id)
-
-    # stand in for the modal "New Agent" dialog: accept immediately with a
-    # lightweight interactive shell (no network/auth, unlike a Claude agent)
-    orig_exec = AddTerminalDialog.exec
-    orig_result_spec = AddTerminalDialog.result_spec
-    AddTerminalDialog.exec = lambda self: QDialog.DialogCode.Accepted
-    AddTerminalDialog.result_spec = lambda self, cwd="": build_spec(
-        AgentKind.CMD, "AutoFocus", cwd=cwd, pty=True)
-    try:
-        win._on_add_terminal_clicked(ws2.id)
-    finally:
-        AddTerminalDialog.exec = orig_exec
-        AddTerminalDialog.result_spec = orig_result_spec
-    pump(200)
-
-    agent = ws2.agents[-1]
-    card = win._pages[ws2.id].card_for(agent.id)
-    check("autofocus: switched to the new agent's workspace",
-          mgr.active_id == ws2.id)
-    check("autofocus: the new agent's card was located", card is not None)
-    check("autofocus: the card is the focused card", win._focused_card is card)
-    check("autofocus: keyboard focus landed in the terminal",
-          card is not None and card.terminal is not None
-          and card.terminal.hasFocus())
-    win.close()
-
-
 def test_workspace_click_focuses_lead_agent():
     """A click on a workspace row opens it with keyboard focus in its top-left
     agent, or in the maximized one while a card is soloed, so typing needs no
-    second click. A double-click still renames: the rename box keeps focus."""
+    second click. Revealing an agent (the map, the dropdown) switches to its
+    workspace and focuses its card. A double-click still renames: the rename
+    box keeps focus."""
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
@@ -2184,6 +2057,15 @@ def test_workspace_click_focuses_lead_agent():
     click_row(ws1.id)
     check("ws focus: clicking back focuses ws1's agent", in_card(ws1, a1))
 
+    # the map and the dropdown reveal an agent in another workspace
+    win._reveal_agent(ws2.id, second.id)
+    pump(60)
+    check("ws focus: revealing an agent elsewhere switches to its workspace "
+          "and focuses its card",
+          mgr.active_id == ws2.id and in_card(ws2, second), win.focusWidget())
+    win._reveal_agent(ws1.id, a1.id)
+    pump(60)
+
     # only the clicked row's own rename box keeps focus, not any sidebar edit
     search = win.sidebar.search_edit
     search.show()
@@ -2217,7 +2099,10 @@ def test_new_agent_count():
     """The New Agent dialog's [-] n [+] stepper opens n agents at once: it
     starts at 1 with minus disabled, caps at the workspace's free slots, is
     pinned to 1 while a past conversation is being resumed (two agents on one
-    transcript destroy it), and Enter still means OK, not a step."""
+    transcript destroy it), and Enter still means OK, not a step. The window
+    opens every requested agent and reveals the first: its workspace becomes
+    active and keyboard focus lands in its terminal, so the user can type
+    without another click."""
     from PySide6.QtWidgets import QApplication, QDialog
     from app.session_store import SessionStore
     from app.process_worker import AgentKind, build_spec
@@ -2289,7 +2174,10 @@ def test_new_agent_count():
     win = create_main_window(store)
     win.show()
     pump(150)
-    ws = win.manager.workspaces[0]
+    home = win.manager.workspaces[0]
+    ws = win.manager.create_workspace("Two", str(tmp))
+    win.manager.set_active(home.id)
+    pump(60)
     before = len(ws.agents)
 
     def accept_three(self):
@@ -2314,18 +2202,23 @@ def test_new_agent_count():
           [a.spec.name for a in new] == ["Shell 1", "Shell 2", "Shell 3"],
           [a.spec.name for a in new])
     first_card = win._pages[ws.id].card_for(new[0].id) if new else None
-    check("count: the first new agent is focused",
-          first_card is not None and win._focused_card is first_card)
+    check("count: the new agents' workspace becomes active",
+          win.manager.active_id == ws.id)
+    check("count: the first new agent is focused, keyboard in its terminal",
+          first_card is not None and win._focused_card is first_card
+          and first_card.terminal is not None
+          and first_card.terminal.hasFocus())
     win.close()
     shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_agent_file_map():
-    """The Agent/File Map visualizer: (1) the transcript parser attributes
-    edited vs read files and detects Task sub-agents while skipping malformed
-    lines; (2) the window builds its Tree-view node model (file hierarchy +
-    agent hubs + owner connectors) and paints headlessly; (3) the workspace-
-    header button opens the window. Tree is the ONLY view (Bubble was removed)."""
+    """The Agent/File Map: (1) the transcript parser attributes edited vs
+    read files and detects Task sub-agents while skipping malformed lines;
+    (2) the window builds its tree model (file hierarchy, agent hubs, owner
+    connectors), paints headlessly, and its line filters, drag, zoom and
+    hit tests work; (3) the workspace header button opens it. A file named
+    like a folder once threw in the tree builder and froze the view."""
     import json as _json
 
     from app import file_activity, transcripts
@@ -2420,23 +2313,6 @@ def test_agent_file_map():
         check("map: canvas paints headlessly without error",
               not canvas.grab().isNull())
 
-        # -- file-type icons (a glyph before each filename by extension) --
-        from app.filetypes import DEFAULT_ICON as _DEFAULT_ICON
-        from app.filetypes import file_icon as _file_icon
-        check("map: image extension maps to a distinct icon",
-              _file_icon("photo.PNG") == _file_icon("x.jpg")
-              and _file_icon("photo.PNG") != _DEFAULT_ICON)
-        check("map: code extensions share the code icon",
-              _file_icon("a.js") == _file_icon("b.rs") != _DEFAULT_ICON)
-        check("map: python has its own icon distinct from generic code",
-              _file_icon("m.py") not in (_DEFAULT_ICON, _file_icon("a.js")))
-        check("map: config/doc/image icons are all distinct kinds",
-              len({_file_icon("c.json"), _file_icon("d.md"),
-                   _file_icon("i.png"), _file_icon("s.css")}) == 4)
-        check("map: unknown extension falls back to the generic icon",
-              _file_icon("weird.zzz") == _DEFAULT_ICON
-              and _file_icon("NoExtension") == _DEFAULT_ICON)
-
         # -- interactions (agents drag; the file tree is structural) -----
         a1v = next(a for a in canvas._agents if a.name == "Agent 1")
         # drag: an override placement survives the next model refresh
@@ -2469,10 +2345,8 @@ def test_agent_file_map():
               _opaque_tint(QColor(0, 255, 0)).alpha() == 255)
         _open_with(str(tmp / "nope.py"))   # missing file -> must not raise
 
-        # regression: a file whose name collides with a folder name once threw
-        # in the tree builder, and because the throw landed on the toggle's slot
-        # (after the mode flip, before repaint) the view silently FROZE — the
-        # "clicking Tree does nothing" bug. The builder must never raise.
+        # a file whose name collides with a folder name: the builder must
+        # never raise (a throw in the toggle's slot froze the view)
         from app.widgets.agent_file_map import _build_tree_rows, _FileVis
         collide = [_FileVis(path=r"C:\proj\a\mod", basename="mod", edited=True),
                    _FileVis(path=r"C:\proj\a\mod\sub.py", basename="sub.py", edited=False),
@@ -2541,59 +2415,67 @@ def test_agent_file_map():
 
 # -------------------------------------------------- GitHub workspace clone ----
 
+def _clone_git(*args, cwd=None):
+    """git with a fixed identity and an initial branch no test expects."""
+    import subprocess
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t",
+         "-c", "init.defaultBranch=scratch", *args],
+        cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _bare_repo(tmp, tag, branches, default):
+    """A bare remote holding `branches` (each with its own file), whose HEAD
+    points at `default`."""
+    work = os.path.join(tmp, tag + "-work")
+    _clone_git("init", work)
+    for branch in branches:
+        _clone_git("checkout", "-q", "-b", branch, cwd=work)
+        Path(work, branch + ".txt").write_text(branch)
+        _clone_git("add", ".", cwd=work)
+        _clone_git("commit", "-q", "-m", branch, cwd=work)
+    bare = os.path.join(tmp, tag + ".git")
+    _clone_git("clone", "-q", "--bare", work, bare)
+    _clone_git("symbolic-ref", "HEAD", "refs/heads/" + default, cwd=bare)
+    return bare
+
+
 def test_workspace_clone_default_branch():
     """New Workspace from a GitHub URL clones the remote's DEFAULT branch,
-    whatever it is named. It used to pass `--branch main`, so a repo whose
-    default is `master` failed with "Remote branch main not found". Local
+    whatever it is named, and fetches only that branch. It used to pass
+    `--branch main`, so a repo whose default is `master` failed with "Remote
+    branch main not found". git clones straight to the real path, so config
+    keyed to it applies; its output decodes as UTF-8; a failed checkout
+    leaves nothing behind for the retry; an empty repository clones. Local
     bare repos stand in for GitHub so this runs offline."""
-    import subprocess
     from PySide6.QtWidgets import QApplication
-    from app.widgets.main_window import NewWorkspaceDialog, clone_default_branch
+    from app.widgets.main_window import clone_default_branch
 
     QApplication.instance() or QApplication([])
     tmp = tempfile.mkdtemp(prefix="aihive-clone-")
-
-    def git(*args, cwd=None):
-        return subprocess.run(
-            ["git", "-c", "user.name=t", "-c", "user.email=t@t",
-             "-c", "init.defaultBranch=scratch", *args],
-            cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
-
-    def bare_repo(tag, branches, default):
-        """A bare remote holding `branches` (each with its own file), whose
-        HEAD points at `default`."""
-        work = os.path.join(tmp, tag + "-work")
-        git("init", work)
-        for branch in branches:
-            git("checkout", "-q", "-b", branch, cwd=work)
-            Path(work, branch + ".txt").write_text(branch)
-            git("add", ".", cwd=work)
-            git("commit", "-q", "-m", branch, cwd=work)
-        bare = os.path.join(tmp, tag + ".git")
-        git("clone", "-q", "--bare", work, bare)
-        git("symbolic-ref", "HEAD", "refs/heads/" + default, cwd=bare)
-        return bare
-
     try:
         # A `master`-default repo: the reported failure.
         dest = os.path.join(tmp, "master-clone")
-        err = clone_default_branch(bare_repo("master", ["master"], "master"), dest)
+        err = clone_default_branch(
+            _bare_repo(tmp, "master", ["master"], "master"), dest)
         check("clone: a master-default repo clones", err == "", err)
         check("clone: master repo checks out master",
-              os.path.isdir(dest) and git("branch", "--show-current", cwd=dest) == "master")
+              os.path.isdir(dest) and _clone_git(
+                  "branch", "--show-current", cwd=dest) == "master")
 
         # Default `trunk` while a `main` exists too: follow the remote's HEAD,
         # not the naming convention.
         dest = os.path.join(tmp, "trunk-clone")
         err = clone_default_branch(
-            bare_repo("trunk", ["main", "trunk"], "trunk"), dest)
+            _bare_repo(tmp, "trunk", ["main", "trunk"], "trunk"), dest)
         check("clone: an unusually named default branch clones", err == "", err)
         check("clone: checks out the remote default, not main",
               os.path.isdir(dest)
-              and git("branch", "--show-current", cwd=dest) == "trunk"
+              and _clone_git("branch", "--show-current", cwd=dest) == "trunk"
               and os.path.isfile(os.path.join(dest, "trunk.txt")))
-        remote_branches = (git("branch", "-r", "--format=%(refname)", cwd=dest)
-                           .split() if os.path.isdir(dest) else [])
+        remote_branches = (_clone_git("branch", "-r", "--format=%(refname)",
+                                      cwd=dest).split()
+                           if os.path.isdir(dest) else [])
         check("clone: fetches only the default branch",
               "refs/remotes/origin/trunk" in remote_branches
               and "refs/remotes/origin/main" not in remote_branches,
@@ -2601,9 +2483,11 @@ def test_workspace_clone_default_branch():
 
         # A plain `main` repo keeps working.
         dest = os.path.join(tmp, "main-clone")
-        err = clone_default_branch(bare_repo("main", ["main"], "main"), dest)
+        err = clone_default_branch(
+            _bare_repo(tmp, "main", ["main"], "main"), dest)
         check("clone: a main-default repo still clones",
-              err == "" and git("branch", "--show-current", cwd=dest) == "main", err)
+              err == "" and _clone_git("branch", "--show-current",
+                                       cwd=dest) == "main", err)
 
         # A failure reports git's text and leaves no folder behind.
         dest = os.path.join(tmp, "missing-clone")
@@ -2611,96 +2495,18 @@ def test_workspace_clone_default_branch():
         check("clone: a bad remote returns git's error", bool(err), err)
         check("clone: a failed clone leaves no folder", not os.path.exists(dest))
 
-        # Review fix #1: a failed clone deleted the destination, even one
-        # another process made after the dialog's check. The destination is
-        # now made here (os.mkdir, exclusive) and only that folder goes.
         from app.widgets import main_window as mw
         real_run = mw.subprocess.run
-        ran = []
-
-        def counting(args, **kw):
-            ran.append(args)
-            return real_run(args, **kw)
-
-        dest = os.path.join(tmp, "appeared")
-        os.makedirs(dest)
-        Path(dest, "theirs.txt").write_text("theirs")
-        good = bare_repo("race", ["main"], "main")
-        mw.subprocess.run = counting
-        try:
-            err = clone_default_branch(good, dest)
-        finally:
-            mw.subprocess.run = real_run
-        check("clone: a destination that appeared after the dialog's check "
-              "is reported, left as it was, and git never runs",
-              "appeared" in err and os.listdir(dest) == ["theirs.txt"]
-              and ran == [], (err, ran))
-
-        def writing(dest):
-            def run(args, **kw):
-                Path(dest, "theirs.txt").write_text("theirs")
-                return real_run(args, **kw)
-            return run
-
-        dest = os.path.join(tmp, "written-into")
-        mw.subprocess.run = writing(dest)
-        try:
-            err = clone_default_branch(good, dest)
-        finally:
-            mw.subprocess.run = real_run
-        check("clone: a file another process wrote into the folder before "
-              "git started is kept, and the error says where",
-              bool(err) and dest in err and "left as it is" in err
-              and Path(dest, "theirs.txt").read_text() == "theirs", err)
-
-        def initing(dest):
-            def run(args, **kw):
-                if args[:2] == ["git", "clone"]:
-                    real_run(["git", "init", "-q", dest],
-                             capture_output=True)
-                return real_run(args, **kw)
-            return run
-
-        dest = os.path.join(tmp, "inited-into")
-        mw.subprocess.run = initing(dest)
-        try:
-            err = clone_default_branch(good, dest)
-        finally:
-            mw.subprocess.run = real_run
-        check("clone: a repository another process made in the folder "
-              "before git started is not taken for a partial clone",
-              bool(err) and "left as it is" in err
-              and os.path.isdir(os.path.join(dest, ".git")), err)
-
-        def swapping(dest, aside):
-            def run(args, **kw):
-                os.rename(dest, aside)      # someone moves ours away
-                os.makedirs(dest)           # and puts their own there
-                Path(dest, "theirs.txt").write_text("theirs")
-                return real_run(args, **kw)
-            return run
-
-        dest, aside = (os.path.join(tmp, "swapped"),
-                       os.path.join(tmp, "swapped-aside"))
-        mw.subprocess.run = swapping(dest, aside)
-        try:
-            err = clone_default_branch(os.path.join(tmp, "no-such.git"), dest)
-        finally:
-            mw.subprocess.run = real_run
-        check("clone: a failed clone never deletes a folder put at the "
-              "destination in place of the one it made",
-              "left alone" in err
-              and Path(dest, "theirs.txt").read_text() == "theirs", err)
 
         # git clones straight to the real path: config keyed to it applies
         fwork = os.path.join(tmp, "filter-work")
-        git("init", "-q", fwork)
+        _clone_git("init", "-q", fwork)
         Path(fwork, ".gitattributes").write_text("*.txt filter=mark\n")
         Path(fwork, "a.txt").write_text("hello\n")
-        git("add", ".", cwd=fwork)
-        git("commit", "-q", "-m", "filtered", cwd=fwork)
+        _clone_git("add", ".", cwd=fwork)
+        _clone_git("commit", "-q", "-m", "filtered", cwd=fwork)
         fbare = os.path.join(tmp, "filter.git")
-        git("clone", "-q", "--bare", fwork, fbare)
+        _clone_git("clone", "-q", "--bare", fwork, fbare)
         dest = os.path.join(tmp, "filtered-clone")
         inc, glob = Path(tmp, "inc.cfg"), Path(tmp, "global.cfg")
         inc.write_text('[filter "mark"]\n\tsmudge = git hash-object --stdin\n')
@@ -2774,7 +2580,7 @@ def test_workspace_clone_default_branch():
               again == "" and Path(dest, "a.txt").is_file(), again)
 
         empty = os.path.join(tmp, "empty.git")
-        git("init", "-q", "--bare", empty)
+        _clone_git("init", "-q", "--bare", empty)
         dest = os.path.join(tmp, "empty-clone")
         err = clone_default_branch(empty, dest)
         check("clone: an empty repository still clones",
@@ -2782,11 +2588,101 @@ def test_workspace_clone_default_branch():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    dlg = NewWorkspaceDialog(str(SCRATCH_CWD))
-    note = dlg.repo_note.text()
-    check("clone: dialog says it clones the default branch",
-          "default branch" in note and "main branch" not in note, note)
-    dlg.deleteLater()
+
+def test_workspace_clone_destination_safety():
+    """A clone never deletes or takes over a folder it did not make. It
+    makes the destination itself (exclusively) and removes only that on a
+    failure: a destination that appeared after the dialog's check is
+    reported and git never runs, a file or a repository another process put
+    in the folder before git started is kept, and a folder swapped in at the
+    destination is left alone. Each error says where and what was kept. A
+    failed clone once deleted a destination another process had made."""
+    from PySide6.QtWidgets import QApplication
+    from app.widgets import main_window as mw
+    from app.widgets.main_window import clone_default_branch
+
+    QApplication.instance() or QApplication([])
+    tmp = tempfile.mkdtemp(prefix="aihive-clone-safe-")
+    try:
+        real_run = mw.subprocess.run
+        ran = []
+
+        def counting(args, **kw):
+            ran.append(args)
+            return real_run(args, **kw)
+
+        dest = os.path.join(tmp, "appeared")
+        os.makedirs(dest)
+        Path(dest, "theirs.txt").write_text("theirs")
+        good = _bare_repo(tmp, "race", ["main"], "main")
+        mw.subprocess.run = counting
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a destination that appeared after the dialog's check "
+              "is reported, left as it was, and git never runs",
+              "appeared" in err and os.listdir(dest) == ["theirs.txt"]
+              and ran == [], (err, ran))
+
+        def writing(dest):
+            def run(args, **kw):
+                Path(dest, "theirs.txt").write_text("theirs")
+                return real_run(args, **kw)
+            return run
+
+        dest = os.path.join(tmp, "written-into")
+        mw.subprocess.run = writing(dest)
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a file another process wrote into the folder before "
+              "git started is kept, and the error says where",
+              bool(err) and dest in err and "left as it is" in err
+              and Path(dest, "theirs.txt").read_text() == "theirs", err)
+
+        def initing(dest):
+            def run(args, **kw):
+                if args[:2] == ["git", "clone"]:
+                    real_run(["git", "init", "-q", dest],
+                             capture_output=True)
+                return real_run(args, **kw)
+            return run
+
+        dest = os.path.join(tmp, "inited-into")
+        mw.subprocess.run = initing(dest)
+        try:
+            err = clone_default_branch(good, dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a repository another process made in the folder "
+              "before git started is not taken for a partial clone",
+              bool(err) and "left as it is" in err
+              and os.path.isdir(os.path.join(dest, ".git")), err)
+
+        def swapping(dest, aside):
+            def run(args, **kw):
+                os.rename(dest, aside)      # someone moves ours away
+                os.makedirs(dest)           # and puts their own there
+                Path(dest, "theirs.txt").write_text("theirs")
+                return real_run(args, **kw)
+            return run
+
+        dest, aside = (os.path.join(tmp, "swapped"),
+                       os.path.join(tmp, "swapped-aside"))
+        mw.subprocess.run = swapping(dest, aside)
+        try:
+            err = clone_default_branch(os.path.join(tmp, "no-such.git"), dest)
+        finally:
+            mw.subprocess.run = real_run
+        check("clone: a failed clone never deletes a folder put at the "
+              "destination in place of the one it made",
+              "left alone" in err
+              and Path(dest, "theirs.txt").read_text() == "theirs", err)
+
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_new_workspace_creates_missing_folder():

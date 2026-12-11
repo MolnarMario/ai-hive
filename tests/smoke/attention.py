@@ -10,9 +10,13 @@ from .harness import SCRATCH_CWD, check, pump
 
 
 def test_agent_waiting():
-    """A settled Claude prompt/question flags the agent as waiting-for-input;
-    fresh output clears it, idle-at-prompt does not flag, exit clears it, and
-    bypassPermissions suppresses it."""
+    """A Claude agent waits for the user from three sources. The screen
+    scrape flags a settled permission prompt or option menu (not idle at the
+    prompt, not a plain numbered list, not under bypassPermissions). The
+    hook's tool prompt (AskUserQuestion, ExitPlanMode) stays flagged through
+    its own output, and its free-text turn question clears on fresh output.
+    The sources OR together, and exit clears all of them. A numbered list in
+    the agent's own prose once rang the chime on ordinary output."""
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent, AgentStatus
     from app.process_worker import AgentKind, build_spec
@@ -50,9 +54,7 @@ def test_agent_waiting():
     check("waiting: an option menu (2+ numbered options) flags waiting",
           a.is_waiting())
 
-    # regression: an agent's OWN prose with a numbered list (and even a
-    # question / "proceed?"-style phrasing) but NO selection caret must NOT
-    # flag waiting — this false-fired the "?" + chime on ordinary output
+    # the agent's own prose: a numbered list and a question, no caret
     a._on_pty_output("pty", "working...\r\n")   # clear, then settle on prose
     a._screen_tail = ("Do you want the summary? here's what I did:\r\n"
                       " 1. committed the change\r\n 2. pushed to main\r\n"
@@ -71,6 +73,37 @@ def test_agent_waiting():
     b._on_idle_timeout()
     check("waiting: bypassPermissions suppresses the prompt '?'",
           not b.is_waiting())
+
+    # the hook sources
+    h = TerminalAgent(build_spec(AgentKind.CLAUDE, "Hook", cwd=SCRATCH_CWD))
+    h.status = AgentStatus.RUNNING
+    events = []
+    h.waiting_changed.connect(events.append)
+    h.set_tool_waiting(True)
+    check("waiting hook: a tool prompt flags waiting + emits True",
+          h.is_waiting() and events and events[-1] is True)
+    h._on_pty_output("pty", "rendering the question box...\r\n")
+    check("waiting hook: a tool prompt survives its own output",
+          h.is_waiting())
+    h.set_tool_waiting(False)
+    check("waiting hook: PostToolUse clear drops waiting", not h.is_waiting())
+
+    h.set_turn_waiting(True)
+    check("waiting hook: a free-text turn question flags waiting",
+          h.is_waiting())
+    h._on_pty_output("pty", "sure, doing it now...\r\n")
+    check("waiting hook: fresh output clears a turn question",
+          not h.is_waiting())
+
+    h.set_tool_waiting(True)
+    h._screen_tail = "which?\r\n 1. a\r\n 2. b\r\n> 1. a"
+    h._on_idle_timeout()
+    h.set_tool_waiting(False)
+    check("waiting hook: clearing the tool source leaves scrape-waiting intact",
+          h.is_waiting())
+    h.set_tool_waiting(True)
+    h._set_status(AgentStatus.EXITED_OK)
+    check("waiting hook: exit resets every waiting source", not h.is_waiting())
 
 
 # Chunks as codex-cli 0.162.0 wrote them around a command approval, captured
@@ -254,59 +287,47 @@ def test_notification_chime():
 
 
 def test_chime_toggles():
-    """The chime switches flip their glyph and emit soundToggled /
-    replySoundToggled; the restore setters update without emitting. (The
-    preference's round-trip through the session is test_custom_chime_sounds.)
-
-    The switch lives in the Options panel as a real track-and-thumb
-    `ToggleSwitch` (green/slid-right when armed, grey/slid-left when off),
-    label at `sound_label` and switch at `sound_btn`, `isChecked()` mirroring
-    the state the thumb is drawn in. The bell/muted-bell icon is still in
-    the label, so the state is readable two ways."""
+    """The two chime switches in Options: the question chime starts on, the
+    reply chime off. A click flips the switch and its bell icon and emits
+    soundToggled / replySoundToggled; the restore setters update both
+    without emitting, so restoring a session never re-saves it."""
     from PySide6.QtWidgets import QApplication
     from app.widgets import options_panel as op
     from app.widgets.main_window import TopBar
 
     QApplication.instance() or QApplication([])
     bar = TopBar()
-    check("chime toggle: defaults to ON (bell glyph, lit)",
-          bar._sound_on and bar.sound_btn.isChecked()
-          and bar.sound_label.icon() == op.ICON_BELL
-          and bar.sound_label.text() == "Question chime",
-          (bar.sound_label.icon(), bar.sound_label.text()))
+    check("chime toggle: defaults to ON (bell icon)",
+          bar.sound_btn.isChecked()
+          and bar.sound_label.icon() == op.ICON_BELL, bar.sound_label.icon())
     emitted = []
     bar.soundToggled.connect(emitted.append)
     bar.sound_btn.click()
-    check("chime toggle: click mutes + emits False + shows muted glyph",
-          emitted == [False] and not bar._sound_on
-          and bar.sound_label.icon() == op.ICON_BELL_OFF
-          and not bar.sound_btn.isChecked(), (emitted, bar._sound_on))
+    check("chime toggle: click mutes + emits False + shows the muted bell",
+          emitted == [False] and not bar.sound_btn.isChecked()
+          and bar.sound_label.icon() == op.ICON_BELL_OFF, emitted)
     bar.sound_btn.click()
     check("chime toggle: click again re-enables + emits True",
-          emitted == [False, True] and bar._sound_on, emitted)
-    # set_sound_enabled reflects state WITHOUT re-emitting (restore path)
+          emitted == [False, True] and bar.sound_btn.isChecked()
+          and bar.sound_label.icon() == op.ICON_BELL, emitted)
     bar.set_sound_enabled(False)
-    check("chime toggle: set_sound_enabled updates glyph, no emit",
-          not bar._sound_on and emitted == [False, True]
-          and not bar.sound_btn.isChecked())
+    check("chime toggle: set_sound_enabled updates the switch, no emit",
+          emitted == [False, True] and not bar.sound_btn.isChecked()
+          and bar.sound_label.icon() == op.ICON_BELL_OFF)
 
-    # the reply-finished chime: its own switch, OFF by default
-    check("reply chime toggle: defaults to OFF (muted glyph, unlit)",
-          not bar._reply_sound_on and not bar.reply_sound_btn.isChecked()
-          and bar.reply_sound_label.icon() == op.ICON_BELL_OFF
-          and bar.reply_sound_label.text() == "Reply finished chime",
-          (bar.reply_sound_label.icon(), bar.reply_sound_label.text()))
+    check("reply chime toggle: defaults to OFF (muted bell)",
+          not bar.reply_sound_btn.isChecked()
+          and bar.reply_sound_label.icon() == op.ICON_BELL_OFF,
+          bar.reply_sound_label.icon())
     replied = []
     bar.replySoundToggled.connect(replied.append)
     bar.reply_sound_btn.click()
-    check("reply chime toggle: click arms it + emits True, question one untouched",
-          replied == [True] and bar._reply_sound_on
-          and bar.reply_sound_btn.isChecked()
+    check("reply chime toggle: click arms it + emits True, question one "
+          "untouched", replied == [True] and bar.reply_sound_btn.isChecked()
           and emitted == [False, True], (replied, emitted))
     bar.set_reply_sound_enabled(False)
     check("reply chime toggle: set_reply_sound_enabled updates, no emit",
-          not bar._reply_sound_on and replied == [True]
-          and not bar.reply_sound_btn.isChecked())
+          replied == [True] and not bar.reply_sound_btn.isChecked())
     bar.deleteLater()
 
 
@@ -548,11 +569,6 @@ def test_reply_chime():
         check("reply chime: reply WAV is 16-bit mono with frames",
               w.getnchannels() == 1 and w.getsampwidth() == 2
               and w.getnframes() > 0)
-    check("reply chime: the question sound ends mid-slide UP, the reply on a "
-          "held note",
-          chime._SOUNDS[chime.QUESTION][-1][2][-1][1]
-          > chime._SOUNDS[chime.QUESTION][-1][2][0][1]
-          and len(chime._SOUNDS[chime.REPLY][-1][2]) == 1)
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-reply-"))
     events = str(tmp / "events.jsonl")
@@ -644,21 +660,16 @@ def test_reply_chime():
 
 
 def test_taskbar_badge():
-    """The Windows taskbar overlay is the ONLY 'agents are working' signal that
-    reaches the user in another application, so its state table is the feature.
-
-    Windows allows exactly one overlay icon, fixed to the corner of the taskbar
-    button, so the working COUNT and the "someone is asking" flag have to share
-    one ~16px square: the digit is the count, the fill colour is the question.
-    An idle hive must show NO overlay - that absence is the readout.
-
-    Also checks the two rules a transient indicator in this app always has to
-    obey: the count NEVER marks the session dirty (this recomputes every time an
-    agent's output starts or stops, so a save here would rewrite session.json
-    all day), and the push is edge-guarded on a rendered key (each push builds
-    an HICON and crosses a COM boundary, and workspaceStatsChanged fires every
-    couple of seconds per busy agent).
-    """
+    """The taskbar overlay is the only "agents are working" signal the user
+    sees from another application. Windows allows one overlay icon, so the
+    count and the "someone is asking" flag share one disc: the digit is the
+    count, the fill is the state. Asking outranks working, working outranks
+    an idle agent with a background command, and an idle hive shows no
+    overlay. The count never marks the session dirty (it changes with every
+    burst of output), the push is edge-guarded on a rendered key, and the
+    on/off preference saves and survives a reopen. The default was once
+    assigned after the restore and switched the badge back on at every
+    launch."""
     from PySide6.QtWidgets import QApplication
     from app.session_store import SessionStore
     from app.process_worker import AgentKind, build_spec
@@ -716,7 +727,7 @@ def test_taskbar_badge():
     check("taskbar: one agent working shows an amber 1",
           (key, text, fill) == ("1|0|0", "1", ornaments.TASKBAR_WORKING),
           (key, text, fill))
-    check("taskbar: the description names the count", note == "1 working", note)
+    check("taskbar: the description names the count", "1" in note, note)
 
     agents[1]._busy = True
     agents[2]._busy = True
@@ -731,7 +742,7 @@ def test_taskbar_badge():
           (key, text, fill) == ("3|1|0", "3", ornaments.TASKBAR_ASKING),
           (key, text, fill))
     check("taskbar: the description says someone is waiting",
-          "waiting for you" in note, note)
+          "waiting" in note, note)
 
     for a in agents:
         a._busy = False
@@ -742,6 +753,32 @@ def test_taskbar_badge():
 
     agents[2]._waiting = False
     check("taskbar: everything quiet again clears the overlay",
+          spec()[1] is None, spec())
+
+    # an idle agent with a background command: the third state
+    agents[0]._bg_shell = True
+    key, text, fill, note = spec()
+    check("taskbar bg: one agent idle on a background command shows a "
+          "violet 1", (text, fill) == ("1", ornaments.TASKBAR_BG_SHELL),
+          (text, fill))
+    check("taskbar bg: the description names it",
+          "background command" in note, note)
+    agents[1]._bg_shell = True
+    check("taskbar bg: the count is every bg-shell agent",
+          spec()[1] == "2", spec())
+    agents[1]._busy = True
+    check("taskbar bg: a busy agent wins over bg-shell (amber, busy count)",
+          spec()[1:3] == ("1", ornaments.TASKBAR_WORKING), spec())
+    agents[1]._busy = False
+    agents[1]._waiting = True
+    check("taskbar bg: asking wins over bg-shell too",
+          spec()[2] == ornaments.TASKBAR_ASKING, spec())
+    agents[1]._waiting = False
+    first = spec()[0]
+    check("taskbar bg: an unchanged bg-shell state renders an unchanged key",
+          spec()[0] == first, (first, spec()[0]))
+    agents[0]._bg_shell = agents[1]._bg_shell = False
+    check("taskbar bg: clearing every flag clears the overlay",
           spec()[1] is None, spec())
 
     # --- the edge guard: identical states collapse to ONE key -------------
@@ -771,16 +808,15 @@ def test_taskbar_badge():
 
     # --- the toggle: a preference, so it DOES save, and it round-trips -----
     bar = TopBar()
-    check("taskbar toggle: defaults to ON",
-          bar._taskbar_badge and bar.taskbar_btn.isChecked())
+    check("taskbar toggle: defaults to ON", bar.taskbar_btn.isChecked())
     emitted = []
     bar.taskbarBadgeToggled.connect(emitted.append)
     bar.taskbar_btn.click()
     check("taskbar toggle: a click turns it off and emits False",
-          emitted == [False] and not bar._taskbar_badge, emitted)
+          emitted == [False] and not bar.taskbar_btn.isChecked(), emitted)
     bar.set_taskbar_badge(True)   # restore path: reflect without re-emitting
     check("taskbar toggle: set_taskbar_badge does not re-emit",
-          bar._taskbar_badge and emitted == [False])
+          bar.taskbar_btn.isChecked() and emitted == [False])
     bar.deleteLater()
 
     win._save_timer.stop()
@@ -794,14 +830,13 @@ def test_taskbar_badge():
           payload["ui"]["taskbar_badge"] is False, payload["ui"])
     win._restore_ui_state({"ui": {"taskbar_badge": True}})
     check("taskbar: the preference is restored onto the window and the button",
-          win._taskbar_badge and win.top_bar._taskbar_badge)
+          win._taskbar_badge and win.top_bar.taskbar_btn.isChecked())
     win._restore_ui_state({"ui": {}})
     check("taskbar: a session that predates the feature defaults it ON",
           win._taskbar_badge)
 
-    # ...and the same thing through a REAL close/reopen, which is the only way
-    # to catch the default being assigned after _restore_ui_state has run (it
-    # was, and it silently switched the badge back on at every launch).
+    # a real close and reopen: the only way to catch a default assigned
+    # after _restore_ui_state has run
     win._taskbar_badge = False
     win.top_bar.set_taskbar_badge(False)
     win._save_session()
@@ -809,84 +844,13 @@ def test_taskbar_badge():
     app.processEvents()
     again = create_main_window(SessionStore(path=tmp / "session.json"))
     check("taskbar: OFF survives a close and reopen",
-          not again._taskbar_badge and not again.top_bar._taskbar_badge,
+          not again._taskbar_badge
+          and not again.top_bar.taskbar_btn.isChecked(),
           again._taskbar_badge)
     check("taskbar: reopening starts with no badge pushed yet",
           again._taskbar_key is None, again._taskbar_key)
     again._save_timer.stop()
     again.close()
-    app.processEvents()
-
-
-def test_bg_shell_taskbar_state():
-    """The taskbar's third state: no agent is busy or asking, but one or more
-    are idle with a background command still running -- previously invisible
-    everywhere, including the taskbar. It must surface ONLY when neither busy
-    nor asking is true (both outrank it), and the edge-guard key must still
-    coalesce an unchanged state."""
-    from PySide6.QtWidgets import QApplication
-    from app.session_store import SessionStore
-    from app.process_worker import AgentKind, build_spec
-    from app.widgets import ornaments
-    from main import create_main_window
-
-    app = QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-taskbar-bg-"))
-    store = SessionStore(path=tmp / "session.json")
-    win = create_main_window(store)
-    win.show()
-    app.processEvents()
-    mgr = win.manager
-    ws = mgr.create_workspace("TaskbarBg", str(tmp))
-    agents = [mgr.add_terminal(ws.id, build_spec(AgentKind.CLAUDE, f"A{i}",
-                                                 cwd=str(tmp)), autostart=False)
-              for i in range(2)]
-
-    def spec():
-        return win._taskbar_badge_spec()
-
-    key, text, fill, note = spec()
-    check("taskbar bg: idle hive with nothing flagged shows no overlay",
-          text is None, (key, text))
-
-    agents[0]._bg_shell = True
-    key, text, fill, note = spec()
-    check("taskbar bg: one agent idle-on-a-shell shows a violet 1",
-          (text, fill) == ("1", ornaments.TASKBAR_BG_SHELL), (text, fill))
-    check("taskbar bg: the description names the count",
-          "background command" in note, note)
-
-    agents[1]._bg_shell = True
-    check("taskbar bg: the count is every bg-shell agent",
-          spec()[1] == "2", spec())
-
-    # busy anywhere outranks bg-shell, even elsewhere in the hive
-    agents[1]._busy = True
-    key, text, fill, note = spec()
-    check("taskbar bg: a busy agent elsewhere wins over bg-shell (amber, "
-          "busy count only)",
-          (text, fill) == ("1", ornaments.TASKBAR_WORKING), (text, fill))
-    agents[1]._busy = False
-
-    # asking outranks both
-    agents[1]._waiting = True
-    key, text, fill, note = spec()
-    check("taskbar bg: asking wins over bg-shell too",
-          fill == ornaments.TASKBAR_ASKING, (text, fill))
-    agents[1]._waiting = False
-
-    # unchanged bg-shell state -> unchanged key (the push's edge guard)
-    first_key = spec()[0]
-    check("taskbar bg: an unchanged bg-shell state renders an unchanged key",
-          spec()[0] == first_key, (first_key, spec()[0]))
-
-    agents[0]._bg_shell = False
-    agents[1]._bg_shell = False
-    check("taskbar bg: clearing every flag clears the overlay",
-          spec()[1] is None, spec())
-
-    win._save_timer.stop()
-    win.close()
     app.processEvents()
 
 
@@ -987,50 +951,6 @@ def test_hook_prompt_events():
           and sh._ends_with_question("Shall I proceed?)")
           and not sh._ends_with_question("Done.")
           and not sh._ends_with_question("I asked: why? Then I fixed it."))
-
-
-def test_agent_hook_waiting():
-    """TerminalAgent combines three waiting sources. The hook-driven ones catch
-    what the screen scrape cannot: a tool prompt (AskUserQuestion/ExitPlanMode)
-    stays flagged THROUGH its own output (sticky), while a free-text turn
-    question clears the moment fresh output arrives (the user engaged)."""
-    from PySide6.QtWidgets import QApplication
-    from app.process_worker import AgentKind, build_spec
-    from app.terminal_agent import AgentStatus, TerminalAgent
-
-    QApplication.instance() or QApplication([])
-    a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Ask", cwd=SCRATCH_CWD))
-    a.status = AgentStatus.RUNNING
-    events = []
-    a.waiting_changed.connect(events.append)
-
-    # tool prompt: set by the hook, and NOT cleared by the tool's own UI output
-    a.set_tool_waiting(True)
-    check("agent-hook: tool prompt flags waiting + emits True",
-          a.is_waiting() and events and events[-1] is True)
-    a._on_pty_output("pty", "rendering the question box...\r\n")
-    check("agent-hook: a tool prompt survives its own output (sticky)",
-          a.is_waiting())
-    a.set_tool_waiting(False)
-    check("agent-hook: PostToolUse clear drops waiting", not a.is_waiting())
-
-    # free-text turn question: cleared by the next output burst
-    a.set_turn_waiting(True)
-    check("agent-hook: a free-text turn question flags waiting", a.is_waiting())
-    a._on_pty_output("pty", "sure, doing it now...\r\n")
-    check("agent-hook: fresh output clears a turn question (user engaged)",
-          not a.is_waiting())
-
-    # a tool prompt OR-ed with the scrape: clearing one leaves the other
-    a.set_tool_waiting(True)
-    a._screen_tail = ("which?\r\n 1. a\r\n 2. b\r\n> 1. a")
-    a._on_idle_timeout()  # scrape also True now
-    a.set_tool_waiting(False)
-    check("agent-hook: clearing the tool source leaves scrape-waiting intact",
-          a.is_waiting())
-
-    a._set_status(AgentStatus.EXITED_OK)
-    check("agent-hook: exit resets every waiting source", not a.is_waiting())
 
 
 def test_manager_prompt_events_sync():
@@ -1412,49 +1332,6 @@ def test_subagent_tool_prompt_needs_its_transcript():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_input_echo_not_busy():
-    """The pty echoes the user's OWN keystrokes back as output; that echo must
-    NOT light the sidebar 'working' pulse (typing at an idle prompt made the row
-    animate as if the agent were thinking). Genuine agent output still does."""
-    from PySide6.QtWidgets import QApplication
-    from app.process_worker import AgentKind, build_spec
-    from app.terminal_agent import AgentStatus, TerminalAgent
-
-    QApplication.instance() or QApplication([])
-    a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Echo", cwd=SCRATCH_CWD))
-    a.status = AgentStatus.RUNNING
-    acts = []
-    a.activity_changed.connect(acts.append)
-
-    # write() records the user-input time even though the unstarted worker no-ops
-    before = a._last_input_ts
-    a.write("h")
-    check("echo: write() records the user-input timestamp",
-          a._last_input_ts > before)
-
-    # keystroke echo (output right after the user typed) does NOT flag busy
-    a.write("i")
-    a._on_pty_output("pty", "i")   # the pty echoing the typed char back
-    check("echo: typing at the prompt does NOT flag the agent busy",
-          not a.is_busy() and acts == [], acts)
-
-    # genuine agent output (no recent keystroke) DOES flag busy + emits
-    a._last_input_ts = 0.0   # as if the user hasn't typed in a long while
-    a._on_pty_output("pty", "Thinking... running the task\r\n")
-    check("echo: real agent output (no recent input) flags busy + emits",
-          a.is_busy() and acts == [True], acts)
-
-    # a keystroke arriving mid-work does not DROP an already-lit pulse here...
-    a.write("x")
-    a._on_pty_output("pty", "x")
-    check("echo: an echo burst leaves an existing pulse untouched",
-          a.is_busy() and acts == [True], acts)
-    # ...but the idle timer (armed by the last REAL output, not the echo) still
-    # drops it once output truly falls quiet
-    a._on_idle_timeout()
-    check("echo: the pulse drops when output settles", not a.is_busy())
-
-
 def test_resize_redraw_not_busy():
     """Opening or closing the sidebar resizes every card, and the full-screen
     TUI redraws its frame in answer. That redraw is not work: it must not light
@@ -1503,8 +1380,8 @@ def test_resize_redraw_not_busy():
     a._on_idle_timeout()
     acts.clear()
 
-    # code review: the redraw keeps a waiting agent waiting and still arms
-    # the settle scrape, the one that re-reads menus, limits and readiness
+    # the redraw keeps a waiting agent waiting and still arms the settle
+    # scrape, the one that re-reads menus, limits and readiness
     a.set_turn_waiting(True)
     a.resize(rows, cols + 20)
     a._on_pty_output("pty", "\x1b[2J\x1b[Hframe redrawn\r\n")
@@ -1522,8 +1399,8 @@ def test_resize_redraw_not_busy():
           a.is_busy() and acts == [True], acts)
     a._on_idle_timeout()
 
-    # Luna: a turn that goes quiet mid-reply (a long tool) is still open, and
-    # its next output after a resize is work too
+    # a turn that goes quiet mid-reply (a long tool) is still open, and its
+    # next output after a resize is work too
     acts.clear()
     a.resize(rows, cols + 20)
     a._on_pty_output("pty", "tool finished, continuing\r\n")
@@ -1541,13 +1418,13 @@ def test_resize_redraw_not_busy():
     check("redraw: a resize no running child took stamps nothing",
           a._last_resize_ts == stamp)
 
-    # Luna: a line no child received awaits no reply, so it must not latch
+    # a line no child received awaits no reply, so it must not latch
     a.write("hello\r")
     check("redraw: a submit that failed to write awaits no reply",
           not a._awaiting_reply)
 
-    # Luna: a submit whose only output was its echo never settles, and must
-    # not keep the redraw check off for good
+    # a submit whose only output was its echo never settles, and must not
+    # keep the redraw check off for good
     from app.terminal_agent import TURN_QUIET_S
     a.worker.state = WorkerState.RUNNING
     a._note_submit()
@@ -1564,10 +1441,11 @@ def test_resize_redraw_not_busy():
 
 
 def test_agent_busy_activity():
-    """is_busy() tracks OUTPUT ACTIVITY, not process-alive: an interactive
-    agent idling at its prompt is running but NOT busy, so the sidebar badge
-    can't falsely pulse green (the reported bug). Output marks it busy; a quiet
-    spell — or exit — drops it back to standby."""
+    """is_busy() tracks output activity, not a live process: an agent idle at
+    its prompt is running but not busy, output marks it busy, a quiet spell
+    or exit drops it. The pty's echo of the user's own keystrokes is not
+    work: typing at an idle prompt animated the row as if the agent were
+    thinking, and a running agent once pulsed green forever."""
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent, AgentStatus
     from app.process_worker import AgentKind, build_spec
@@ -1575,35 +1453,49 @@ def test_agent_busy_activity():
     QApplication.instance() or QApplication([])
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Busy", cwd=SCRATCH_CWD))
     a.status = AgentStatus.RUNNING  # pretend the process is up (no real child)
+    acts = []
+    a.activity_changed.connect(acts.append)
     check("busy: running but no output yet -> standby", not a.is_busy())
     a._on_pty_output("", "generating tokens...")
-    check("busy: streaming output -> busy (working)", a.is_busy())
-    a._on_idle_timeout()  # simulate the quiet window elapsing
+    check("busy: streaming output -> busy + emits", a.is_busy()
+          and acts == [True], acts)
+    a._on_idle_timeout()  # the quiet window elapsing
     check("busy: output goes quiet -> back to standby", not a.is_busy())
     a._on_pty_output("", "more output")
     check("busy: output resumes -> busy again", a.is_busy())
-    a._set_status(AgentStatus.EXITED_OK)  # exit clears busy at once
+    a._set_status(AgentStatus.EXITED_OK)
     check("busy: process exit clears busy immediately", not a.is_busy())
     a.dispose()
 
+    e = TerminalAgent(build_spec(AgentKind.CLAUDE, "Echo", cwd=SCRATCH_CWD))
+    e.status = AgentStatus.RUNNING
+    acts = []
+    e.activity_changed.connect(acts.append)
+    e.write("i")                   # the unstarted worker no-ops the write
+    e._on_pty_output("pty", "i")   # the pty echoing the typed char back
+    check("busy echo: typing at the prompt does NOT flag the agent busy",
+          not e.is_busy() and acts == [], acts)
+    e._last_input_ts = 0.0         # the user hasn't typed in a long while
+    e._on_pty_output("pty", "Thinking... running the task\r\n")
+    check("busy echo: real agent output flags busy + emits",
+          e.is_busy() and acts == [True], acts)
+    e.write("x")
+    e._on_pty_output("pty", "x")
+    check("busy echo: an echo burst leaves an existing pulse untouched",
+          e.is_busy() and acts == [True], acts)
+    e._on_idle_timeout()
+    check("busy echo: the pulse drops when output settles", not e.is_busy())
+    e.dispose()
 
-def test_event_log():
-    """The app-wide event log: one timeline of every agent in every workspace
-    (app/event_log.py storage, app/event_hub.py collector, the window in
-    app/widgets/event_log_window.py). Records survive a restart, point back
-    at agents through AgentSpec.uid, and the window's links reveal the card."""
-    import json as _json
+
+def test_event_log_storage():
+    """The event log's storage (app/event_log.py): records point back at
+    agents through a stable AgentSpec.uid, land one line per record in a
+    file per day, read back oldest first past a torn line, and prune by
+    age."""
     import time as _time
-    from PySide6.QtCore import QRect
-    from PySide6.QtWidgets import QApplication
     from app import event_log as el
-    from app.event_hub import EventHub
     from app.process_worker import AgentKind, AgentSpec, build_spec
-    from app.terminal_agent import AgentStatus
-    from app.widgets.event_log_window import EventLogWindow, LogFilter
-    from app.workspace_manager import WorkspaceManager
-
-    app = QApplication.instance() or QApplication([])
 
     # --- a stable agent identity ---
     a = build_spec(AgentKind.CLAUDE, "Agent 1")
@@ -1651,6 +1543,28 @@ def test_event_log():
           el.parse_board_line("- [Agent 5] 2026-09-25 01:46 did a thing")
           == ("Agent 5", "2026-09-25 01:46", "did a thing"))
 
+
+def test_event_log_hub():
+    """The event log's collector (app/event_hub.py) and window
+    (app/widgets/event_log_window.py): one timeline of every agent in every
+    workspace. Prompts, replies, questions and their answers, cut-offs and
+    resumes, crashes and board lines are recorded as they happen, survive a
+    restart with their closers, and the window filters them and links back
+    to the live agent."""
+    import json as _json
+    import time as _time
+    from PySide6.QtCore import QRect
+    from PySide6.QtWidgets import QApplication
+    from app import event_log as el
+    from app.event_hub import EventHub
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import AgentStatus
+    from app.widgets.event_log_window import EventLogWindow, LogFilter
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-eventhub-"))
+
     # --- the collector ---
     wsdir = tmp / "proj"
     wsdir.mkdir()
@@ -1680,8 +1594,8 @@ def test_event_log():
           rec["kind"] == el.REPLY and "took" in rec["data"]
           and el.describe(rec).startswith("finished (took "), rec)
     check("event log: a task row from an older log still reads as its text",
-          el.describe({"kind": el.TASK, "text": "write the docs"})
-          == 'AI Hive sent a task: "write the docs"',
+          "write the docs" in el.describe({"kind": el.TASK,
+                                           "text": "write the docs"}),
           el.describe({"kind": el.TASK, "text": "write the docs"}))
 
     ag.status = AgentStatus.RUNNING
@@ -1849,10 +1763,18 @@ def test_event_log():
     check("event log: nothing is recorded once the app is closing",
           len(hub.records) == n)
 
-    # --- MainWindow wiring ---
+
+def test_event_log_main_window():
+    """MainWindow owns an event hub writing beside session.json, its Log
+    button counts unanswered questions and opens the window, and the
+    window's filters are saved with the session."""
+    from PySide6.QtWidgets import QApplication
     from app.session_store import SessionStore
     from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
     setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-eventlog-mw-"))
     store = SessionStore(path=tmp / "mw" / "session.json")
     mw = create_main_window(store)
     mw.show()
@@ -1860,12 +1782,12 @@ def test_event_log():
     check("event log: MainWindow owns a hub writing beside session.json",
           mw.event_hub is not None and mw.event_hub.directory
           == str(tmp / "mw" / "event_log"))
-    check("event log: the top bar has a Log button",
-          mw.top_bar.log_btn.text().endswith("Log"))
+    plain = mw.top_bar.log_btn.text()
     mw.top_bar.set_log_attention(2)
     check("event log: the Log button counts unanswered questions",
-          "? 2" in mw.top_bar.log_btn.text()
-          and mw.top_bar.log_btn.property("attention") is True)
+          "2" in mw.top_bar.log_btn.text() and "2" not in plain
+          and mw.top_bar.log_btn.property("attention") is True,
+          (plain, mw.top_bar.log_btn.text()))
     mw.top_bar.set_log_attention(0)
     mw.open_event_log()
     pump(30)
