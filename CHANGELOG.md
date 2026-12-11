@@ -8,6 +8,11 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.79.6
+
+- A card shows its agent has stopped as soon as it exits or you kill it,
+  instead of up to several seconds later.
+
 ## 0.79.5
 
 - No change you will notice in the app: the rest of AI Hive's test suite
