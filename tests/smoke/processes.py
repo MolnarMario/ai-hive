@@ -287,6 +287,69 @@ def test_pty_exit_is_reported_promptly():
         w.deleteLater()
 
 
+def test_pty_exit_watch_never_cancels_a_live_read():
+    """The exit watch cancels the pty's read only for a child that is
+    provably gone. A liveness check that raises counts as alive: the
+    cancel would end a live agent (EOF closes its Job Object). And it asks
+    the pty itself, since PtyProcess.isalive() marks the process closed
+    and its close() then leaves the pty's sockets open."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, AgentSpec
+    from app.pty_worker import PtyWorker
+
+    QApplication.instance() or QApplication([])
+
+    class FakePty:
+        def __init__(self, alive):
+            self.alive = alive
+            self.cancels = 0
+
+        def isalive(self):
+            if isinstance(self.alive, Exception):
+                raise self.alive
+            return self.alive
+
+        def cancel_io(self):
+            self.cancels += 1
+
+    class FakeProc:
+        def __init__(self, pty):
+            self.pty = pty
+            self.closed = False
+
+        def isalive(self):
+            self.closed = True   # what pywinpty's PtyProcess.isalive does
+            return self.pty.isalive()
+
+    spec = AgentSpec(kind=AgentKind.CUSTOM, name="PtyWatch",
+                     program=sys.executable, cwd=SCRATCH_CWD, pty=True)
+    w = PtyWorker(spec)
+    try:
+        w._killed = True   # no drain wait: the cancel would come at once
+        failing = FakeProc(FakePty(RuntimeError("bad handle")))
+        w._proc = failing
+        w._check_exit()
+        check("pty watch: a liveness check that raises cancels nothing",
+              failing.pty.cancels == 0, failing.pty.cancels)
+        alive = FakeProc(FakePty(True))
+        w._proc = alive
+        w._check_exit()
+        check("pty watch: a live child's read is never cancelled",
+              alive.pty.cancels == 0, alive.pty.cancels)
+        dead = FakeProc(FakePty(False))
+        w._proc = dead
+        w._check_exit()
+        check("pty watch: a dead child's read is cancelled",
+              dead.pty.cancels == 1, dead.pty.cancels)
+        check("pty watch: the check leaves the process open for close()",
+              not (failing.closed or alive.closed or dead.closed),
+              (failing.closed, alive.closed, dead.closed))
+    finally:
+        w._proc = None
+        w.dispose()
+        w.deleteLater()
+
+
 @contextlib.contextmanager
 def _bg_rig(kind, name, *, root=None, started=1000.0, images=None,
             lines=None, shells=(), parents=None):

@@ -403,11 +403,16 @@ class PtyWorker(QObject):
         proc = self._proc
         if proc is None:
             return
+        # proc.pty's own check: PtyProcess.isalive() marks the process
+        # closed, and its close() then skips the pty's sockets. A check that
+        # fails counts as alive: cancelling a live child's read ends the
+        # agent (EOF closes its Job Object), while waiting costs only the
+        # old ~5 s until EOF
         try:
-            if proc.isalive():
+            if proc.pty.isalive():
                 return
-        except (OSError, RuntimeError):
-            pass
+        except Exception:
+            return
         now = time.monotonic()
         if not self._dead_since:
             self._dead_since = now
