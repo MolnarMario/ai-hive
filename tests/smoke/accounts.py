@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
 from .harness import SCRATCH_CWD, check
@@ -522,8 +523,7 @@ def test_agent_account_saved_and_launched():
               env.get("CLAUDE_CONFIG_DIR") == acc.home)
         check("agent account: nested-session markers still stripped",
               not any(k.upper().startswith("CLAUDECODE") for k in env))
-        mgr.remove_terminal(ws.id, agent.id) if hasattr(
-            mgr, "remove_terminal") else None
+        mgr.remove_terminal(ws.id, agent.id)
     finally:
         _clear_registry()
 
@@ -569,8 +569,7 @@ def test_switch_agent_account_flow():
         spent = {"claude": 5.0, "openai": 6.0}
         check("switch: a reviewer on the agent's account ignores the main "
               "login's reading",
-              win._review_spent_for(agent, spent) == {"openai": 6.0}
-              if agent.spec.provider == "claude" else True)
+              win._review_spent_for(agent, spent) == {"openai": 6.0})
 
         # a running agent: stubs stand in for the child
         state = {"running": True}
@@ -602,6 +601,7 @@ def test_switch_agent_account_flow():
               and not stops)
         agent.stop_would_lose = lambda: ""
         card = win._card_for_agent(agent.id)
+        check("switch: the agent has a card", card is not None)
         if card is not None:
             real_draft = card.has_draft
             card.has_draft = lambda: True
@@ -623,7 +623,7 @@ def test_switch_agent_account_flow():
                   win._account_agents(agent.spec.provider)))
         win.open_accounts()
         dlg = win._accounts_dialog
-        check("switch: Accounts and integrations opens from the window",
+        check("accounts dialog: opens from the window",
               dlg is not None and dlg.isVisible())
         if dlg is not None:
             deadline = time.monotonic() + 10
@@ -633,17 +633,17 @@ def test_switch_agent_account_flow():
                 time.sleep(0.01)
             win.top_bar.set_usage_left(True)
             win.top_bar.usageLeftToggled.emit(True)
-            check("switch: Options' Show usage left moves the dialog's meters",
+            check("accounts dialog: Options' Show usage left moves its meters",
                   dlg.show_left and dlg.usage_left_box.isChecked())
             dlg.usage_left_box.setChecked(False)
-            check("switch: the dialog's Show usage left is the Options one",
+            check("accounts dialog: its Show usage left is the Options one",
                   not win._usage_left and not win.top_bar._usage_left)
             from app.claude_usage import Limit, Usage
             pill = Usage(limits=(Limit("five_hour", "x", "5h", 12.0, None),))
             poller = win._usage_pollers["claude"]
             real_reading = poller.reading
             poller.reading = lambda: pill
-            check("switch: the dialog can start from the pill's reading",
+            check("accounts dialog: it can start from the pill's reading",
                   win._pill_reading_of("claude", poller.login()) is pill
                   and win._pill_reading_of("claude", "elsewhere") is None)
             poller.reading = real_reading
@@ -694,22 +694,28 @@ def test_new_agent_account_picker():
         dlg.account_combo.setCurrentIndex(0)
         check("picker: Main leaves the main login",
               dlg.result_spec(SCRATCH_CWD).account == "")
-        codex = dlg.kind_combo.findData(AgentKind.OPENAI)
-        if codex >= 0:
-            dlg.kind_combo.setCurrentIndex(codex)
-            check("picker: hidden for a provider with no account",
-                  dlg.account_combo.isHidden()
-                  and dlg.result_spec(SCRATCH_CWD).account == "")
+        dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(
+            AgentKind.OPENAI))
+        check("picker: hidden for a provider with no account",
+              dlg.kind_combo.currentData() == AgentKind.OPENAI
+              and dlg.account_combo.isHidden()
+              and dlg.result_spec(SCRATCH_CWD).account == "")
         dlg.close()
     finally:
         _clear_registry()
 
 
-def test_accounts_dialog_usage_colors():
-    """A nearly spent login reads yellow, then red, on its meter; the rest
-    wear the provider's pill ink."""
+def test_usage_meter_windows_pace_and_colors():
+    """Every provider's window gets a name and, where its length is known,
+    a pace mark; the number follows "Show usage left". A nearly spent login
+    reads yellow, then red; the rest wear the provider's pill ink."""
+    from PySide6.QtGui import QTextDocument
     from PySide6.QtWidgets import QApplication
     from app import ui_theme
+    from app.claude_usage import Limit
+    from app.codex_usage import CodexLimit
+    from app.grok_usage import GrokLimit
+    from app.muse_usage import MuseLimit
     from app.ui_theme import Palette
     from app.widgets import accounts_dialog as ad
     from app.widgets import usage_meter as um
@@ -729,24 +735,11 @@ def test_accounts_dialog_usage_colors():
     check("usage colors: a meter wears its provider's pill ink",
           um.provider_ink("claude") == ui_theme.usage_pill_ink("claude")
           and um.provider_ink("openai") == ui_theme.usage_pill_ink("codex"))
-    from PySide6.QtGui import QTextDocument
     doc = QTextDocument()
     doc.setHtml(ad.plain_tip("<b>Work</b>" + chr(10) + "C:/Foo  Bar"))
     check("tooltips: names, line breaks and double spaces show literally",
           doc.toPlainText() == "<b>Work</b>" + chr(10) + "C:/Foo  Bar")
 
-
-def test_usage_meter_windows_and_pace():
-    """Every provider's window gets a name and, where its length is known,
-    a pace mark; the number follows "Show usage left"."""
-    from PySide6.QtWidgets import QApplication
-    from app.claude_usage import Limit
-    from app.codex_usage import CodexLimit
-    from app.grok_usage import GrokLimit
-    from app.muse_usage import MuseLimit
-    from app.widgets import usage_meter as um
-
-    QApplication.instance() or QApplication([])
     now = 1_000_000.0
     check("meter: claude's 5h window",
           um.window_meta(Limit("five_hour", "x", "5h", 1, None))
@@ -864,14 +857,13 @@ def test_accounts_dialog():
         check("dashboard: grok's plan comes from its usage reading",
               dlg.card("grok", "").plan.text() == "SuperGrok")
         dlg.select("claude", "")
-        check("dashboard: the main login is not signed in from here",
+        check("dashboard: the main login is not signed in from here "
+              "(sign in is off)",
               not dlg.sections["claude"].buttons["login"].isEnabled())
         check("dashboard: gemini says one login per Windows user",
               dlg.sections["gemini"].actions is None
               and len(dlg.sections["gemini"].cards) == 1
               and "one Google login" in dlg.sections["gemini"].note.text())
-        check("dashboard: sign in is off for a signed-in login",
-              not dlg.sections["claude"].buttons["login"].isEnabled())
         check("dashboard: an installed CLI gets no chip",
               dlg.sections["claude"].chip.isHidden())
         check("dashboard: one login and no agent elsewhere shows no actions",
@@ -982,8 +974,7 @@ def test_account_grok_live_session_in_its_own_folder():
               encoding="utf-8") as fh:
         json.dump([{"pid": 4242, "session_id": sid}], fh)
     check("grok live session: read from the account's own folder",
-          transcripts.grok_live_session(4242, home) == sid
-          or not transcripts.is_grok_session_id(sid))
+          transcripts.grok_live_session(4242, home) == sid)
     check("grok live session: the main folder knows nothing of it",
           transcripts.grok_live_session(4242) != sid)
 
@@ -1186,6 +1177,8 @@ def test_codex_usage_limit_latch():
                                        "again at 5:47 PM."))
     b._on_pty_output("pty", "\u25a0 You\u2019ve hit your us")
     b._on_pty_output("pty", "age limit. Try again at 5:47")
+    check("codex-limit: a message still arriving is not latched yet",
+          not b.is_limit_blocked())
     c = TerminalAgent(build_spec(AgentKind.OPENAI, "Cx3", cwd=SCRATCH_CWD,
                                  pty=True))
     c.worker = a.worker
@@ -1197,8 +1190,6 @@ def test_codex_usage_limit_latch():
     c._scrape_limit(settled=True)
     check("codex-limit: an old message in view that did not arrive after the "
           "submit is not latched", not c.is_limit_blocked())
-    check("codex-limit: a message still arriving is not latched yet",
-          not b.is_limit_blocked())
     b._on_pty_output("pty", "\n  PM.\n")
     check("codex-limit: ...and latches whole once it ends, read across the "
           "split", b.is_limit_blocked()
@@ -1336,6 +1327,7 @@ def test_account_fallback_offer_and_switch_back():
         check("fallback: the same cut-off is not offered twice",
               not win._offer_account_switch(ws.id, agent.id))
         card = win._card_for_agent(agent.id)
+        check("fallback: the agent has a card", card is not None)
         if card is not None:
             real_draft = card.has_draft
             card.has_draft = lambda: True
@@ -1439,54 +1431,131 @@ def test_account_fallback_offer_and_switch_back():
         win.close()
 
 
-def test_account_fallback_moves_by_itself():
-    """With Move an agent that runs out of usage on (the default), a cut-off
-    agent moves to another login with room with no dialog: the same model
-    when that login lists it, else its strongest, a notice on the card, an
-    auto=yes audit line and one carry-on line. Off, the offer comes back.
-    An explicit off in an older session stays off."""
-    import time
-    from PySide6.QtWidgets import QApplication
-    from app import accounts
-    from app.process_worker import AgentKind, build_spec
-    from app.session_store import SessionStore
-    from app.terminal_agent import AgentStatus
-    from app.widgets import main_window as mw
-    from app.widgets.account_switch_dialog import AccountSwitchDialog
-    from main import create_main_window, setup_application
+class _AutoMove:
+    """A main window with three Codex logins (Main, Work, Spare), each
+    signed in, and their usage readings stubbed: Main spent, Work with the
+    most room, Spare with some. Work lists gpt-6-luna and gpt-6-sol, Spare
+    only gpt-6-luna. Audit lines are collected in `audit`."""
 
-    app = QApplication.instance() or QApplication([])
-    setup_application(app)
-    _clear_registry()
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-acc-auto-"))
-    win = create_main_window(SessionStore(path=tmp / "s.json"))
-    saved = (mw.ACCOUNT_CONTINUE_POLL_MS, mw.ACCOUNT_AUTO_RETRY_MS)
-    mw.ACCOUNT_CONTINUE_POLL_MS = 10
-    mw.ACCOUNT_AUTO_RETRY_MS = 20
-    main_home = accounts.main_home("openai")
-    made = []
-    audit = []
-    real_audit = win._store_audit
+    def __init__(self):
+        from PySide6.QtWidgets import QApplication
+        from app import accounts
+        from app.session_store import SessionStore
+        from app.widgets import main_window as mw
+        from main import create_main_window, setup_application
 
-    def log(line):
-        audit.append(line)
-        real_audit(line)
-    win._store_audit = log
-    try:
-        check("auto move: a fresh window moves agents and retries reviews",
-              win._account_auto_move and win._review_account_fallback)
+        self.app = QApplication.instance() or QApplication([])
+        setup_application(self.app)
+        _clear_registry()
+        tmp = Path(tempfile.mkdtemp(prefix="ai-hive-acc-auto-"))
+        self.win = win = create_main_window(SessionStore(path=tmp / "s.json"))
+        self.mw = mw
+        self._saved = (mw.ACCOUNT_CONTINUE_POLL_MS, mw.ACCOUNT_AUTO_RETRY_MS)
+        mw.ACCOUNT_CONTINUE_POLL_MS = 10
+        mw.ACCOUNT_AUTO_RETRY_MS = 20
+        self.made = []
+        self.audit = []
+        real_audit = win._store_audit
+
+        def log(line):
+            self.audit.append(line)
+            real_audit(line)
+        win._store_audit = log
         reg = accounts.Registry.load()
-        acc = reg.add("openai", "Work")
-        third = reg.add("openai", "Spare")
-        for home in (main_home, acc.home, third.home):
+        self.acc = reg.add("openai", "Work")
+        self.third = reg.add("openai", "Spare")
+        for home in (accounts.main_home("openai"), self.acc.home,
+                     self.third.home):
             os.makedirs(home, exist_ok=True)
             auth = os.path.join(home, "auth.json")
             if not os.path.exists(auth):
                 Path(auth).write_text("{}")
-                made.append(auth)
-        _codex_catalog(acc.home, "gpt-6-luna", "gpt-6-sol")
-        _codex_catalog(third.home, "gpt-6-luna")
+                self.made.append(auth)
+        _codex_catalog(self.acc.home, "gpt-6-luna", "gpt-6-sol")
+        _codex_catalog(self.third.home, "gpt-6-luna")
+        self.readings = {"": _codex_usage(100, 50),
+                         self.acc.id: _codex_usage(20, 30),
+                         self.third.id: _codex_usage(60, 30)}
+        win._read_account_usage = lambda a: self.readings[a.id]
+        self.ws = win.manager.create_workspace("Auto", SCRATCH_CWD)
 
+    def close(self):
+        self.mw.ACCOUNT_CONTINUE_POLL_MS, self.mw.ACCOUNT_AUTO_RETRY_MS = \
+            self._saved
+        for path in self.made:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        _clear_registry()
+        self.win.close()
+
+    def wait_for(self, cond, secs=10):
+        deadline = time.monotonic() + secs
+        while not cond() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.01)
+        return cond()
+
+    def rig(self, name, model):
+        """A running Codex agent whose stop, restart, nudge and notices are
+        recorded in `agent.rig`."""
+        from app.process_worker import AgentKind, build_spec
+        from app.terminal_agent import AgentStatus
+        spec = build_spec(AgentKind.OPENAI, name, cwd=SCRATCH_CWD, model=model)
+        agent = self.win.manager.add_terminal(self.ws.id, spec,
+                                              autostart=False)
+        state = {"running": True}
+        agent.is_running = lambda: state["running"]
+        agent.status = AgentStatus.RUNNING
+        agent.stop_would_lose = lambda: ""
+        agent.rig = {"released": [], "nudges": [], "notices": []}
+
+        def fake_stop():
+            state["running"] = False
+            agent._set_status(AgentStatus.EXITED_OK)
+
+        def fake_release(run=False):
+            agent.rig["released"].append(run)
+            state["running"] = True
+            agent._session_started = time.time()
+            agent._set_status(AgentStatus.RUNNING)
+        agent.stop = fake_stop
+        agent.release_start = fake_release
+        agent.prompt_ready = lambda: True
+        agent.is_busy = lambda: False
+        agent.nudge = lambda text, *a, **k: (
+            agent.rig["nudges"].append(text), True)[1]
+        real_notice = agent.notice
+        agent.notice = lambda text: (agent.rig["notices"].append(text),
+                                     real_notice(text))
+        agent.spec.session_id = "019a0000-1111-2222-3333-44445555666" + \
+            str(len(self.ws.agents))
+        return agent
+
+    @staticmethod
+    def cut_off(agent, resets_in=3600):
+        agent._limit_blocked = True
+        agent._limit_resets_at = time.time() + resets_in
+        agent._limit_cut_off_at = agent._limit_at = time.time() - 60
+        agent.limit_blocked_changed.emit(True)
+
+    def no_dialog(self):
+        from app.widgets.account_switch_dialog import AccountSwitchDialog
+        return not any(isinstance(v, AccountSwitchDialog)
+                       for v in self.win._account_offers.values())
+
+
+def test_account_auto_move_options():
+    """Move an agent that runs out of usage, and Retry reviews on another
+    account, are on in a fresh window and in a session without the keys. An
+    older session's explicit offer off loads as no move and saves as such,
+    and turning the move off brings the offer back."""
+    f = _AutoMove()
+    win = f.win
+    try:
+        check("auto move: a fresh window moves agents and retries reviews",
+              win._account_auto_move and win._review_account_fallback)
         # the options as a session loads them
         win._restore_ui_state({"ui": {}})
         check("auto move: a session without the keys loads both on",
@@ -1510,62 +1579,25 @@ def test_account_fallback_moves_by_itself():
         check("auto move: turning it off brings the offer back",
               not win._account_auto_move and win._account_offer
               and win.account_options().get("account_auto_move") is False)
-        win.set_account_option("account_auto_move", True)
+    finally:
+        f.close()
 
-        readings = {"": _codex_usage(100, 50), acc.id: _codex_usage(20, 30),
-                    third.id: _codex_usage(60, 30)}
-        win._read_account_usage = lambda a: readings[a.id]
-        ws = win.manager.create_workspace("Auto", SCRATCH_CWD)
 
-        def wait_for(cond, secs=10):
-            deadline = time.monotonic() + secs
-            while not cond() and time.monotonic() < deadline:
-                app.processEvents()
-                time.sleep(0.01)
-            return cond()
+def test_account_auto_move_first_cut_off():
+    """A cut-off agent moves by itself to the login with the most room, on
+    that login's strongest model when it lacks its own, with a notice, an
+    auto=yes audit line and one carry-on line. No login with room or none
+    readable means no move; it never moves while the user types in the card;
+    one cut-off moves it at most once, a cut-off from before the move moves
+    nothing, and a new one moves it on, never back to the spent login."""
+    from app.widgets.account_switch_dialog import AccountSwitchDialog
 
-        def rig(name, model):
-            spec = build_spec(AgentKind.OPENAI, name, cwd=SCRATCH_CWD,
-                              model=model)
-            agent = win.manager.add_terminal(ws.id, spec, autostart=False)
-            state = {"running": True}
-            agent.is_running = lambda: state["running"]
-            agent.status = AgentStatus.RUNNING
-            agent.stop_would_lose = lambda: ""
-            agent.rig = {"released": [], "nudges": [], "notices": []}
-
-            def fake_stop():
-                state["running"] = False
-                agent._set_status(AgentStatus.EXITED_OK)
-
-            def fake_release(run=False):
-                agent.rig["released"].append(run)
-                state["running"] = True
-                agent._session_started = time.time()
-                agent._set_status(AgentStatus.RUNNING)
-            agent.stop = fake_stop
-            agent.release_start = fake_release
-            agent.prompt_ready = lambda: True
-            agent.is_busy = lambda: False
-            agent.nudge = lambda text, *a, **k: (
-                agent.rig["nudges"].append(text), True)[1]
-            real_notice = agent.notice
-            agent.notice = lambda text: (agent.rig["notices"].append(text),
-                                         real_notice(text))
-            agent.spec.session_id = "019a0000-1111-2222-3333-44445555666" + \
-                str(len(ws.agents))
-            return agent
-
-        def cut_off(agent, resets_in=3600):
-            agent._limit_blocked = True
-            agent._limit_resets_at = time.time() + resets_in
-            agent._limit_cut_off_at = agent._limit_at = time.time() - 60
-            agent.limit_blocked_changed.emit(True)
-
-        def no_dialog():
-            return not any(isinstance(v, AccountSwitchDialog)
-                           for v in win._account_offers.values())
-
+    f = _AutoMove()
+    win, audit, readings = f.win, f.audit, f.readings
+    ws, acc, third = f.ws, f.acc, f.third
+    app, mw, wait_for = f.app, f.mw, f.wait_for
+    rig, cut_off, no_dialog = f.rig, f.cut_off, f.no_dialog
+    try:
         # nobody has room, then nobody can be read: no move
         agent = rig("Cx", "gpt-6.2-sol")
         uid = agent.spec.uid
@@ -1596,6 +1628,7 @@ def test_account_fallback_moves_by_itself():
         readings[acc.id] = _codex_usage(20, 30)
         readings[third.id] = _codex_usage(60, 30)
         card = win._card_for_agent(agent.id)
+        check("auto move: the agent agent has a card", card is not None)
         draft = {"on": True}
         if card is not None:
             card.has_draft = lambda: draft["on"]
@@ -1682,7 +1715,20 @@ def test_account_fallback_moves_by_itself():
         check("auto move: a new cut-off moves it on to a third login, not "
               "back to the spent one",
               wait_for(lambda: agent.spec.account == third.id))
+    finally:
+        f.close()
 
+
+def test_account_auto_move_model_and_move_back():
+    """A move keeps the agent's model when the login lists it. With Move
+    back on the plan to return is kept across hops and ends when a hop lands
+    on the first login with its model; an offer confirmed without Move back
+    keeps no plan."""
+    f = _AutoMove()
+    win, readings, ws = f.win, f.readings, f.ws
+    acc, third, wait_for = f.acc, f.third, f.wait_for
+    rig, cut_off = f.rig, f.cut_off
+    try:
         # same model when that login lists it; Move back records the plan
         win._account_switch_back = True
         other = rig("Cy", "gpt-6-sol")
@@ -1727,7 +1773,22 @@ def test_account_fallback_moves_by_itself():
                                    False) == ""
               and other.spec.switch_back == {})
         win._account_switch_back = False
+    finally:
+        f.close()
 
+
+def test_account_auto_move_waits_for_the_user():
+    """A move never stops a turn still open after the cut-off, nor an agent
+    with keys typed and not sent (Codex's box shows no draft to the caret,
+    so typed keys count), and the carry-on line waits for a key not drawn
+    yet. A carry-on held by keys says so on the card."""
+    from app.process_worker import AgentKind, build_spec
+
+    f = _AutoMove()
+    win, audit, ws = f.win, f.audit, f.ws
+    acc, app, mw = f.acc, f.app, f.mw
+    wait_for, rig, cut_off = f.wait_for, f.rig, f.cut_off
+    try:
         # a line went in after the cut-off: its turn is not stopped
         sent = rig("Cs", "gpt-6-sol")
         audit.clear()
@@ -1748,6 +1809,7 @@ def test_account_fallback_moves_by_itself():
         # (Codex's has no caret-readable draft): held, with a notice
         keyed = rig("Ck", "gpt-6-sol")
         kcard = win._card_for_agent(keyed.id)
+        check("auto move: the keyed agent has a card", kcard is not None)
         if kcard is not None:
             kcard.has_draft = lambda: False
             kcard.input_box_has_text = lambda: True
@@ -1794,6 +1856,7 @@ def test_account_fallback_moves_by_itself():
         # reads as an empty box: held until it has had time to show
         echo = rig("Ce", "gpt-6-sol")
         ecard = win._card_for_agent(echo.id)
+        check("auto move: the echo agent has a card", ecard is not None)
         if ecard is not None:
             ecard.has_draft = lambda: False
             ecard.input_box_has_text = lambda: False
@@ -1823,6 +1886,7 @@ def test_account_fallback_moves_by_itself():
             ws.id, build_spec(AgentKind.CLAUDE, "Cl", cwd=SCRATCH_CWD),
             autostart=False)
         clcard = win._card_for_agent(cl.id)
+        check("auto move: the cl agent has a card", clcard is not None)
         if clcard is not None:
             clcard.has_draft = lambda: False
             clcard.input_box_has_text = lambda: False
@@ -1842,7 +1906,21 @@ def test_account_fallback_moves_by_itself():
             check("auto move: then types the carry-on line into the empty box",
                   wait_for(lambda: nudged == [mw.ACCOUNT_CONTINUE_TEXT], 3)
                   and not win._key_unechoed(cl))
+    finally:
+        f.close()
 
+
+def test_account_auto_move_skips_and_off():
+    """A stopped agent is left to the user, a cut-off past its own reset
+    stays put (a passed weekly bare clock proves nothing and still moves),
+    and with the option off the offer dialog appears and nothing moves by
+    itself."""
+    from app.widgets.account_switch_dialog import AccountSwitchDialog
+
+    f = _AutoMove()
+    win, audit, acc = f.win, f.audit, f.acc
+    wait_for, rig, cut_off = f.wait_for, f.rig, f.cut_off
+    try:
         # stopped by hand while the readings were out: not moved
         stopped = rig("Cq", "gpt-6-sol")
         stopped.is_running = lambda: False
@@ -1883,14 +1961,7 @@ def test_account_fallback_moves_by_itself():
         if dlg is not None:
             dlg.reject()
     finally:
-        mw.ACCOUNT_CONTINUE_POLL_MS, mw.ACCOUNT_AUTO_RETRY_MS = saved
-        for path in made:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
-        _clear_registry()
-        win.close()
+        f.close()
 
 
 def test_review_retries_on_another_account():
@@ -2261,6 +2332,7 @@ def test_picked_login_moves_pill_reviewers_and_models():
         dlg = AddTerminalDialog("Agent 1", cwd=SCRATCH_CWD)
         resume_list_loaded(dlg)
         codex = dlg.kind_combo.findData(AgentKind.OPENAI)
+        check("picked login: New Agent offers Codex", codex >= 0)
         if codex >= 0:
             dlg.kind_combo.setCurrentIndex(codex)
             dlg._on_kind_changed(codex)
