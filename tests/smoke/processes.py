@@ -214,6 +214,79 @@ def test_winjob_assign_failure_is_reported():
           process_worker.WinJob.assign is real_assign)
 
 
+def test_pty_exit_is_reported_promptly():
+    """A pty child that is killed, or that exits by itself, is reported
+    DEAD within moments, not after pywinpty's ~5 s wait for EOF (the card
+    showed a dead agent as running that long). A natural exit still keeps
+    its last output. Windows-only."""
+    from app.pty_worker import HAS_CONPTY
+    if sys.platform != "win32" or not HAS_CONPTY:
+        skip("pty exit prompt", "needs Windows and pywinpty")
+        return
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, AgentSpec, WorkerState
+    from app.pty_worker import PtyWorker
+
+    QApplication.instance() or QApplication([])
+
+    def wait_until(pred, timeout_ms):
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline and not pred():
+            loop = QEventLoop()
+            QTimer.singleShot(20, loop.quit)
+            loop.exec()
+        return pred()
+
+    def worker_for(code):
+        spec = AgentSpec(kind=AgentKind.CUSTOM, name="PtyExit",
+                         program=sys.executable, args=["-c", code],
+                         cwd=SCRATCH_CWD, pty=True)
+        w = PtyWorker(spec)
+        out = []
+        w.output.connect(lambda _s, text: out.append(text))
+        return w, out
+
+    # killed: the tree kill ends the child before terminate() can cut the
+    # read short, which is what left EOF to pywinpty's timeout
+    w, out = worker_for("import time; print('up', flush=True); "
+                        "time.sleep(60)")
+    try:
+        w.start()
+        check("pty exit: the child starts and prints",
+              wait_until(lambda: "up" in "".join(out), 15000),
+              (w.state, out))
+        t0 = time.monotonic()
+        w.kill()
+        dead = wait_until(lambda: w.state is WorkerState.DEAD, 10000)
+        took = time.monotonic() - t0
+        check("pty exit: a killed child reads as dead within 3 s",
+              dead and took < 3.0, (w.state, round(took, 2)))
+    finally:
+        w.dispose()
+        w.deleteLater()
+
+    # natural exit: prompt too, and its last words arrive first
+    w, out = worker_for("import time; print('up', flush=True); "
+                        "time.sleep(0.5); print('goodbye-marker', flush=True)")
+    try:
+        w.start()
+        check("pty exit: the self-ending child starts and prints",
+              wait_until(lambda: "up" in "".join(out), 15000),
+              (w.state, out))
+        t0 = time.monotonic()
+        dead = wait_until(lambda: w.state is WorkerState.DEAD, 15000)
+        took = time.monotonic() - t0
+        check("pty exit: a child that ends by itself reads as dead within "
+              "3 s of its first output",
+              dead and took < 3.0, (w.state, round(took, 2)))
+        check("pty exit: a natural exit keeps its last output",
+              "goodbye-marker" in "".join(out), out[-3:])
+    finally:
+        w.dispose()
+        w.deleteLater()
+
+
 @contextlib.contextmanager
 def _bg_rig(kind, name, *, root=None, started=1000.0, images=None,
             lines=None, shells=(), parents=None):
