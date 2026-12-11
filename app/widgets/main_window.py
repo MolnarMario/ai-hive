@@ -1178,7 +1178,7 @@ class TopBar(QFrame):
             "login per provider to switch agents between")
         self.accounts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.accounts_btn.clicked.connect(self.accountsRequested)
-        self.options_panel.add_row("Accounts and integrations",
+        self.options_panel.add_row("Accounts and Integrations",
                                    self.accounts_btn)
         # the right column: about as tall as the left with every row shown
         self.options_panel.add_column()
@@ -2429,11 +2429,11 @@ class AddTerminalDialog(QDialog):
         self._resume_label = QLabel("Conversation", self)
         form.addRow(self._resume_label, self.resume_combo)
         # which login the agent runs on (app/accounts.py): only for a
-        # provider with an account added in Accounts and integrations
+        # provider with an account added in Accounts and Integrations
         self.account_combo = QComboBox(self)
         self.account_combo.setToolTip(
             "Which of this provider's logins the agent runs on. Add and sign "
-            "in accounts under Options > Accounts and integrations.")
+            "in accounts under Options > Accounts and Integrations.")
         self._account_label = QLabel("Account", self)
         form.addRow(self._account_label, self.account_combo)
         self._account_widgets = (self._account_label, self.account_combo)
@@ -2620,7 +2620,7 @@ class AddTerminalDialog(QDialog):
 
     def _populate_accounts(self, key: str) -> bool:
         """Fill the Account picker for provider `key`, starting on the
-        account Accounts and integrations picked for new agents. True when
+        account Accounts and Integrations picked for new agents. True when
         there is a choice to show (more than the main login)."""
         self.account_combo.clear()
         registry = accounts.load()
@@ -4274,7 +4274,7 @@ class MainWindow(QMainWindow):
         # uid -> (cut-off key, reason) last said on the card and in the
         # audit: a wait outlives its entry when the readings are refreshed
         self._account_auto_said: dict = {}
-        # Options in Accounts and integrations, saved in the ui block.
+        # Options in Accounts and Integrations, saved in the ui block.
         # _account_auto_move: a cut-off agent moves by itself. Off, the
         # offer dialog asks instead, unless _account_offer (the switch of
         # the time before automatic moves, no longer shown) is off too.
@@ -5110,9 +5110,9 @@ class MainWindow(QMainWindow):
     def _follow_picked_logins(self, recheck: bool = False) -> None:
         """Move each pill and the reviewers to the login new agents start on
         (usage_poll WHICH LOGIN): on the pill menu's pick at once, and on
-        the usage tick for a pick made in Accounts and integrations. The
+        the usage tick for a pick made in Accounts and Integrations. The
         old login's reading goes with it, so nothing acts on it as the
-        new one's. `recheck` (Accounts and integrations changed or closed,
+        new one's. `recheck` (Accounts and Integrations changed or closed,
         where the user signs in) also polls again a pill its login's
         missing sign-in stopped."""
         picked = self._picked_login_ids()
@@ -10215,7 +10215,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------- accounts dialog ---
 
     def open_accounts(self) -> None:
-        """Options > Accounts and integrations (app/widgets/accounts_dialog).
+        """Options > Accounts and Integrations (app/widgets/accounts_dialog).
         One at a time: a second click brings the open one forward."""
         from .accounts_dialog import AccountsDialog
         self.top_bar.options_panel.hide()
@@ -10243,7 +10243,7 @@ class MainWindow(QMainWindow):
         dlg.show()
 
     def _set_usage_left_here(self, on: bool) -> None:
-        """Accounts and integrations flipped "Show usage left": the same
+        """Accounts and Integrations flipped "Show usage left": the same
         switch as Options, so the pills and the saved choice follow."""
         self.top_bar.set_usage_left(on)
         self.top_bar.usageLeftToggled.emit(bool(on))
@@ -10260,7 +10260,7 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_accounts_changed(self) -> None:
-        """Accounts and integrations changed something, or closed. An
+        """Accounts and Integrations changed something, or closed. An
         account added or forgotten changes where a review can be retried;
         its "Use for new agents" moves the pills and the reviewers
         together, so no limit check pairs one login's reading with the
@@ -10355,11 +10355,11 @@ class MainWindow(QMainWindow):
     def _pick_pill_account(self, key: str, account_id: str) -> None:
         """The pill menu's pick: where New Agent's Account picker starts.
         A fresh registry, never the cached one, and an open Accounts and
-        integrations re-reads it, or its next save would write its old
+        Integrations re-reads it, or its next save would write its old
         default back."""
         registry = accounts.Registry.load()
         if registry.find(key, account_id) is None:
-            # forgotten in Accounts and integrations while the menu was open
+            # forgotten in Accounts and Integrations while the menu was open
             QMessageBox.warning(self, "Not changed",
                                 "That login was removed from AI Hive.")
             return
@@ -10404,7 +10404,7 @@ class MainWindow(QMainWindow):
             return ""
         acc = accounts.find_account(agent.spec.provider, account_id)
         if acc is None:
-            return "That account is no longer in Accounts and integrations."
+            return "That account is no longer in Accounts and Integrations."
         # an agent parked on its plan limit's menu reads as waiting, and is
         # the one most worth moving off a spent login
         if agent.is_busy() or (agent.is_waiting()
@@ -10963,7 +10963,7 @@ class MainWindow(QMainWindow):
             if acc is None:
                 self._store_audit(f"SWITCH-BACK-DROP agent="
                                   f"{agent.spec.name!r} (the account is no "
-                                  f"longer in Accounts and integrations)")
+                                  f"longer in Accounts and Integrations)")
                 self.manager.set_agent_switch_back(ws.id, agent.id, {})
                 continue
             self._switch_back_next[uid] = (
@@ -11051,7 +11051,7 @@ class MainWindow(QMainWindow):
         return ""
 
     def account_options(self) -> dict:
-        """The account fallback switches, for Accounts and integrations."""
+        """The account fallback switches, for Accounts and Integrations."""
         return {"account_auto_move": self._account_auto_move,
                 "account_switch_back": self._account_switch_back,
                 "review_account_fallback": self._review_account_fallback}

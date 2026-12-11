@@ -159,7 +159,7 @@ class AgentSpec:
     reviewers: list = field(default_factory=list)
     # which login of its provider this agent runs on (app/accounts.py): an
     # account id, "" = the provider's main login. Set by New Agent and by
-    # Accounts and integrations' Move agents here. Additive in the session
+    # Accounts and Integrations' Move agents here. Additive in the session
     # file, read with a default (no version bump).
     account: str = ""
     # the login an account fallback moved this agent off, to move it back

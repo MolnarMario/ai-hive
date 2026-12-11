@@ -4,7 +4,7 @@ usage, and back again once that login's limit resets.
 Qt-free. MainWindow drives it (`_offer_account_switch`,
 `_check_switch_backs`); this module only decides.
 
-THE MOVE IS AUTOMATIC, by the user's option (Accounts and integrations:
+THE MOVE IS AUTOMATIC, by the user's option (Accounts and Integrations:
 Move an agent that runs out of usage to another account with room, on by
 default). A cut-off (the latch `TerminalAgent` sets off the screen,
 `limit_banner`) makes AI Hive read the usage of the provider's other logins
@@ -21,7 +21,7 @@ the option off, the card's agent gets an offer instead
 (`widgets/account_switch_dialog.py`) naming the login, its usage and the
 model it would run, and nothing moves until the user presses Switch. Either
 way the move is `MainWindow._switch_agent_account`, the same stop and resume
-Accounts and integrations' Move agents here does, so the agent keeps its
+Accounts and Integrations' Move agents here does, so the agent keeps its
 conversation (account folders share it, app/accounts.py) and its cwd and
 lane, and AI Hive then types the plan-limit auto-continue's one line so the
 interrupted turn goes on.
@@ -35,7 +35,7 @@ effort, Claude keeps the agent's --effort. The user can pick another model
 in the offer; the automatic move takes that first pick and says so on the
 card.
 
-SWITCHING BACK is opt-in (Accounts and integrations: Move agents back when
+SWITCHING BACK is opt-in (Accounts and Integrations: Move agents back when
 their own limit resets, off by default) and recorded on the agent at the
 moment of the switch (`AgentSpec.switch_back`), so it survives a restart of
 AI Hive. Once the original login's reset has passed, its usage reading shows

@@ -26,10 +26,10 @@ The highlights of the last few releases (0.68 to 0.73). Every change is in
 the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
 
 - **More than one account per AI.** Add a second Claude, Codex, Grok or
-  Muse login in Options > Accounts and integrations, pick it in New Agent,
+  Muse login in Options > Accounts and Integrations, pick it in New Agent,
   or move running agents onto it. Nothing gets logged out, and each agent
   keeps its own conversation.
-- **Token usage.** Accounts and integrations > Token usage reads Claude
+- **Token usage.** Accounts and Integrations > Token usage reads Claude
   Code's and Codex's own transcripts for the last 7, 30 or 90 days: a
   daily chart of cost or tokens, the tokens processed, cached and written,
   and a breakdown by model, effort or day, with what it would cost at API
@@ -149,7 +149,7 @@ switching projects never pauses anything.
   elsewhere (a terminal, the browser).
   Options > Compact usage pills shrinks each one to its percent, window
   and countdown, for a small screen.
-- **More than one account per AI.** Options > Accounts and integrations
+- **More than one account per AI.** Options > Accounts and Integrations
   shows which AI CLIs are installed and signed in, each login as a card
   with its plan and a meter per usage window, in that AI's pill colour,
   with a mark for an even pace and the time to reset. Its Show usage
@@ -168,7 +168,7 @@ switching projects never pauses anything.
   card says where it went and why. It keeps the model when that login
   offers it, else picks the strongest one it does, at the same effort. A
   review whose reviewer runs out is retried on another login too. Turn the
-  move off in Accounts and integrations to be asked first instead, and opt
+  move off in Accounts and Integrations to be asked first instead, and opt
   in to move agents back once their own limit resets.
 - **Auto-continue after a limit resets.** Claude, Codex and Gemini agents
   cut off by a spent plan limit continue by themselves when the window
@@ -538,7 +538,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6478 checks drive the real app headlessly with real child processes, in up
+6489 checks drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

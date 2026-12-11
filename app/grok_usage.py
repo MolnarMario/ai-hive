@@ -592,7 +592,7 @@ def format_limit(limit: GrokLimit, now: float | None = None,
 
 def fetch_account(home: str, timeout: float = 6.0) -> GrokUsage:
     """`fetch` for an extra account's own GROK_HOME (app/accounts.py), read
-    by Accounts and integrations. Kept apart from `fetch`, the top bar's
+    by Accounts and Integrations. Kept apart from `fetch`, the top bar's
     reading of the main login: nothing here ever starts Grok for an
     account's token. Never raises."""
     token, user_id, email, error = _credentials(home)

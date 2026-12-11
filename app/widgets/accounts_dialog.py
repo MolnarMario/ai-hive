@@ -1,4 +1,4 @@
-"""Accounts and integrations: every AI provider AI Hive runs, whether its CLI
+"""Accounts and Integrations: every AI provider AI Hive runs, whether its CLI
 is installed and signed in, and the extra logins of each (app/accounts.py).
 
 Opened from Options > Agents. Per provider it lists the main login and the
@@ -54,6 +54,12 @@ read of the same login seconds after the pill's was what the usage
 endpoints answered with "asked too often" (http 429). Refresh reads every
 login again, and a login whose read fails keeps the pill's reading.
 
+LOADING. While the logins or their usage are still being read, a notice
+under the intro (widgets/loading_notice.py) says so in words and that the
+cards fill in by themselves: "checking..." on each card alone read as a
+window with nothing in it. It waits LOADING_DELAY_MS before it shows, so a
+read that answers at once (the pills' readings) never flashes it.
+
 The dialog asks the window for everything about agents through three
 callables, so tests drive it without a MainWindow: `agents(provider)` ->
 [(ws_id, agent, workspace name)], `switch(ws_id, agent, account_id)` -> ""
@@ -77,6 +83,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox,
 
 from .. import accounts, providers, token_usage
 from ..ui_theme import Palette
+from .loading_notice import LoadingNotice
 from .self_update_dialog import Job
 from .usage_meter import (FULL_PCT, WARN_PCT, UsageMeter, countdown,
                           provider_ink)
@@ -113,6 +120,13 @@ CHECKING = "checking..."
 KNOWN_FRESH_S = 300
 # how often an open dialog moves the meters' countdowns and pace marks
 CLOCK_MS = 30_000
+# a read still under way this long gets the loading notice (LOADING)
+LOADING_DELAY_MS = 300
+LOADING_TITLE = "Checking your logins and usage..."
+LOADING_DETAIL = ("AI Hive is asking each provider's CLI who is signed in and "
+                  "reading each login's latest usage. This takes a few "
+                  "seconds, and the page fills in by itself once the "
+                  "answers come back.")
 USAGE_LEFT_TIP = ("The same switch as Options > Show usage left: every "
                   "meter here and every usage pill counts down what "
                   "remains instead of counting up what you used.")
@@ -399,7 +413,7 @@ class AccountsDialog(QDialog):
                  known_reading=None, history_reader=None):
         super().__init__(parent)
         self.setObjectName("AccountsDialog")
-        self.setWindowTitle("Accounts and integrations")
+        self.setWindowTitle("Accounts and Integrations")
         self.setMinimumSize(760, 520)
         self.resize(860, 860)
         screen = ((parent.screen() if parent is not None else None)
@@ -450,6 +464,14 @@ class AccountsDialog(QDialog):
         intro.setWordWrap(True)
         intro.setObjectName("AccountsIntro")
         lay.addWidget(intro)
+        self.loading = LoadingNotice(LOADING_TITLE, LOADING_DETAIL, self,
+                                     compact=True)
+        self.loading.hide()
+        lay.addWidget(self.loading)
+        self._loading_delay = QTimer(self)
+        self._loading_delay.setSingleShot(True)
+        self._loading_delay.setInterval(LOADING_DELAY_MS)
+        self._loading_delay.timeout.connect(self._show_loading)
 
         scroll = QScrollArea(self)
         self._scroll = scroll
@@ -1051,6 +1073,23 @@ class AccountsDialog(QDialog):
         job.finished.connect(
             lambda r, g=gen, f=force: self._on_statuses(r, g, f))
         self._status_job = job.start()
+        self._sync_loading()
+
+    def is_loading(self) -> bool:
+        """A read of the logins or of their usage is under way."""
+        return self._status_job is not None or self._usage_job is not None
+
+    def _sync_loading(self) -> None:
+        """The loading notice follows the reads (LOADING)."""
+        if not self.is_loading():
+            self._loading_delay.stop()
+            self.loading.hide()
+        elif self.loading.isHidden() and not self._loading_delay.isActive():
+            self._loading_delay.start()
+
+    def _show_loading(self) -> None:
+        if self.is_loading():
+            self.loading.show()
 
     def _on_statuses(self, result, gen=None, force: bool = False) -> None:
         if gen is not None and gen != self._gen:
@@ -1114,10 +1153,12 @@ class AccountsDialog(QDialog):
             return out
         if not targets:
             self._usage_job = None
+            self._sync_loading()
             return
         job = Job(usages, self, name="ai-hive-accounts-usage")
         job.finished.connect(lambda r, g=gen: self._on_usages(r, g))
         self._usage_job = job.start()
+        self._sync_loading()
 
     def _on_usages(self, result, gen=None) -> None:
         if gen is not None and gen != self._gen:
@@ -1137,6 +1178,11 @@ class AccountsDialog(QDialog):
                 if plan:
                     self.usage_plans[k] = plan
         self._fill_tables()
+        # the pills' readings (gen None) land between the status read and
+        # the usage read: _read_usages syncs once it knows which comes
+        # next, or a notice already up blinks out with the reads not done
+        if gen is not None:
+            self._sync_loading()
 
     def _poll_logins(self) -> None:
         """A sign-in console finished: its account has a login file now."""
@@ -1160,6 +1206,7 @@ class AccountsDialog(QDialog):
     def done(self, r: int) -> None:
         self._poll.stop()
         self._clock.stop()
+        self._loading_delay.stop()
         super().done(r)
 
 

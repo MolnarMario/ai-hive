@@ -3082,10 +3082,16 @@ def test_token_usage_window():
         return hist
 
     dlg = UsageHistoryDialog("claude", None, reader=reader, clock=lambda: now)
+    check("usage window: says it is gathering the numbers while it reads",
+          dlg.is_waiting()
+          and dlg.loading.title.text() == "Gathering your token usage..."
+          and not dlg.loading.bar.isHidden())
     deadline = time.monotonic() + 10
     while dlg._job is not None and time.monotonic() < deadline:
         app.processEvents()
         time.sleep(0.01)
+    check("usage window: the figures replace the notice once read",
+          not dlg.is_waiting())
     check("usage window: opens on the picked provider and 30 days",
           dlg.provider == "claude" and asked == [30]
           and dlg.cost.text() == "$2.00*")
@@ -3121,11 +3127,32 @@ def test_token_usage_window():
     dlg.set_days(90)
     check("usage window: a new period clears the old figures while it reads",
           dlg.cost.text() == "..." and dlg.table.rowCount() == 0
-          and "Reading" in dlg.quality.text())
+          and "Reading" in dlg.quality.text() and dlg.is_waiting())
     while dlg._job is not None and time.monotonic() < deadline + 10:
         app.processEvents()
         time.sleep(0.01)
-    check("usage window: then shows the new period", dlg.cost.text() == "$2.50*")
+    check("usage window: then shows the new period",
+          dlg.cost.text() == "$2.50*" and not dlg.is_waiting())
+
+    def broken(days, now=None):
+        raise OSError("locked")
+    dlg._reader = broken
+    dlg.load(force=True)
+    while dlg._job is not None and time.monotonic() < deadline + 15:
+        app.processEvents()
+        time.sleep(0.01)
+    check("usage window: a failed read says so instead of showing zeros",
+          dlg.is_waiting() and dlg.loading.bar.isHidden()
+          and dlg.loading.title.text() == "Could not read the transcripts"
+          and "OSError" in dlg.loading.detail.text())
+    dlg._reader = reader
+    dlg.load(force=True)
+    check("usage window: Refresh after a failure says it is reading again",
+          dlg.is_waiting() and not dlg.loading.bar.isHidden()
+          and dlg.loading.title.text() == "Gathering your token usage...")
+    while dlg._job is not None and time.monotonic() < deadline + 20:
+        app.processEvents()
+        time.sleep(0.01)
     calls = []
 
     def counted(days, now=None):
