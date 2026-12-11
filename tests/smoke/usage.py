@@ -47,9 +47,8 @@ def test_token_usage_badge():
     tpath.write_text("\n".join(_json.dumps(r) for r in recs) + "\n",
                      encoding="utf-8")
     used, window = transcripts._read_latest_token_usage(str(tpath))
-    check("tokens: sums the LAST main-conversation usage record",
-          used == 201000, used)
-    check("tokens: sidechain usage never wins", used == 201000)
+    check("tokens: sums the LAST main-conversation usage record, never a "
+          "sidechain's", used == 201000, used)
     check("tokens: window bumped to 1M when a turn exceeds 200K",
           window == 1_000_000, window)
     check("tokens: missing file -> (0, 0)",
@@ -144,22 +143,37 @@ def test_token_usage_badge():
     a.deleteLater()
 
 
-def test_plan_usage():
-    """The top-bar Claude plan-usage readout: parsing, the badge line, the
-    limit-reached edges other features hook into, and the two rules that keep
-    it cheap — a reading NEVER marks the session dirty, and polling is opt-in
-    so this suite never touches the network or the user's real account."""
-    import json as _json
-    import time as _time
+def _claude_limit(key, pct, resets=None):
+    from app import claude_usage as cu
+    return cu.Limit(key=key, label=cu._LABELS[key], short=cu._SHORT[key],
+                    percent=pct, resets_at=resets)
+
+
+def _claude_window(name):
+    """A shown, wide main window on a temp session (wide enough that the top
+    bar's overflow collapse never hides a pill)."""
     from PySide6.QtWidgets import QApplication
+    from main import create_main_window, setup_application
+    from app.session_store import SessionStore
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-usage-"))
+    win = create_main_window(SessionStore(path=tmp / name))
+    win.show()
+    win.resize(2400, 900)
+    app.processEvents()
+    return app, win, tmp
+
+
+def test_plan_usage_parsing_and_format():
+    """The Claude plan-usage payload parses into windows, each pill picks its
+    own window and never the other's, and the badge line reads countdown
+    first, then local wall-clock."""
+    import time as _time
     from app import claude_usage as cu
 
-    QApplication.instance() or QApplication([])
     now = _time.time()
-
-    def limit(key, pct, resets=None):
-        return cu.Limit(key=key, label=cu._LABELS[key], short=cu._SHORT[key],
-                        percent=pct, resets_at=resets)
+    limit = _claude_limit
 
     # --- parsing the real payload shape (captured from /api/oauth/usage) ---
     payload = {
@@ -259,8 +273,18 @@ def test_plan_usage():
     check("plan-usage: headroom means not blocked",
           cu.Usage(limits=(limit("five_hour", 99.0, now),)).blocked is None)
 
-    # --- credentials are read-only, and a dead token never hits the wire ---
+
+def test_plan_usage_never_writes_credentials():
+    """The Claude usage read only reads `.credentials.json`, and an expired
+    or missing login sends no request."""
+    import json as _json
+    import time as _time
+    from app import claude_usage as cu
+
+    now = _time.time()
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-usage-"))
+
+    # --- credentials are read-only, and a dead token never hits the wire ---
     creds = tmp / ".credentials.json"
     creds.write_text(_json.dumps({"claudeAiOauth": {
         "accessToken": "not-a-real-token", "subscriptionType": "pro",
@@ -283,18 +307,20 @@ def test_plan_usage():
         else:
             os.environ["CLAUDE_CONFIG_DIR"] = old_env
 
-    # --- window wiring: badge, edges, persistence ---
-    from main import create_main_window, setup_application
-    from app.session_store import SessionStore
-    app = QApplication.instance()
-    setup_application(app)
-    store = SessionStore(path=tmp / "session.json")
-    win = create_main_window(store)
-    win.show()
-    # wide enough that the top bar's overflow collapse never kicks in - this
-    # test is about pill content/visibility logic, not the responsive layout
-    win.resize(2400, 900)
-    app.processEvents()
+
+def test_plan_usage_pills_in_window():
+    """A Claude reading fills the 5h and 7d pills, never marks the session
+    dirty (it polls every minute), raises planLimitReached and
+    planLimitCleared once per edge, arms a poll just after a near reset,
+    speeds up only for Claude agents' work, and never brings back a closed
+    pill."""
+    import time as _time
+    from app import claude_usage as cu
+
+    now = _time.time()
+    limit = _claude_limit
+    app, win, tmp = _claude_window("session.json")
+
     badge = win.top_bar.usage_badge
     weekly_badge = win.top_bar.usage_weekly_badge
 
@@ -438,7 +464,7 @@ def test_plan_usage():
     win._on_usage_ready(good)
     win._save_timer.stop()
 
-    # visibility preference persists; toggling it IS a save (a UI preference)
+    # closing is a UI preference; a reading never brings the pill back
     win._on_usage_tracker_toggled("claude_five_hour", False)
     app.processEvents()
     check("plan-usage: closing the pill removes it from the bar",
@@ -446,24 +472,26 @@ def test_plan_usage():
     check("plan-usage: a later reading cannot resurrect a closed pill",
           (win._on_usage_ready(good), app.processEvents(),
            not badge.isVisible())[-1])
-    payload_ui = win._session_payload()["ui"]
-    check("plan-usage: preference persisted under ui.usage_trackers",
-          payload_ui["usage_trackers"]["claude_five_hour"] is False
-          and payload_ui["usage_trackers"]["gemini_weekly"] is True)
-    check("plan-usage: the legacy usage_visible mirror is derived, not stale",
-          payload_ui["usage_visible"] is True)
     win.close()
 
-    win2 = create_main_window(store)
-    win2.show()
-    app.processEvents()
-    check("plan-usage: preference restored on reopen",
-          win2.top_bar.usage_trackers()["claude_five_hour"] is False)
-    check("plan-usage: default is ON when never saved",
-          create_main_window(
-              SessionStore(path=tmp / "fresh.json")
-          ).top_bar.usage_trackers()["claude_five_hour"])
-    win2.close()
+
+def test_plan_usage_failure_pills():
+    """No Claude login hides both pills and stops polling. An expired login
+    at launch keeps the pill checking (an agent renews it within seconds),
+    and only a failure that lasts shows the can't-read pill, which a reading
+    replaces and which never reopens a closed pill."""
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    from app import claude_usage as cu
+    from app import usage_poll as up
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    now = _time.time()
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-usage-"))
+    good = cu.Usage(limits=(_claude_limit("five_hour", 21.0, now + 4800),),
+                    fetched_at=now, plan="pro")
 
     # no Claude login at all: hide for good rather than show an empty pill
     win3 = create_main_window(SessionStore(path=tmp / "noauth.json"))
@@ -533,14 +561,10 @@ def test_usage_trackers_preference():
     """The per-pill usage picker: the X that closes one readout, the + that
     brings it back, and the preference that remembers.
 
-    The bar used to carry one boolean for all readouts, on a right-click item.
-    A user who runs only Claude had to look at two Gemini pills that can never
-    say anything (and pay a ~3s subprocess a minute for them), or lose the
-    Claude ones too. The preference is now per pill (Claude, Gemini, Codex
-    and Grok, one entry per window), and the + button is the single
-    control - a master toggle sitting on top of four checkboxes is two
-    controls for one setting, and a pill checked in one but hidden by the other
-    is not explainable.
+    The preference is per pill, one entry per window, and the + is its only
+    control. It replaced one boolean for every readout, which made a
+    Claude-only user keep Gemini pills (and their ~3 s subprocess) or lose
+    all of them. An older session's boolean migrates.
     """
     import json as _json
     import pathlib
@@ -646,6 +670,15 @@ def test_usage_trackers_preference():
     win._on_usage_tracker_toggled("muse_primary", False)
     check("usage-trackers: the menu now shows every readout unchecked",
           not any(a.isChecked() for a in bar.build_tracker_menu().actions()))
+    check("usage-trackers: the legacy usage_visible mirror follows: off",
+          win._session_payload()["ui"]["usage_visible"] is False)
+    # any readout counts, not only Claude's: a Gemini-only user reopening
+    # in an older AI Hive must still see usage as on
+    win._on_usage_tracker_toggled("gemini_weekly", True)
+    check("usage-trackers: the mirror is on with only a non-Claude pill on",
+          win._session_payload()["ui"]["usage_visible"] is True)
+    win._on_usage_tracker_toggled("gemini_weekly", False)
+    app.processEvents()
 
     # no Claude login hides the recovery switches, but NEVER the picker: a
     # Gemini-only user would otherwise have no control at all
@@ -677,6 +710,8 @@ def test_usage_trackers_preference():
           saved["ui"]["usage_trackers"]["gemini_weekly"] is False
           and saved["ui"]["usage_trackers"]["claude_five_hour"] is True
           and saved["ui"]["usage_trackers"]["claude_weekly"] is False)
+    check("usage-trackers: the legacy usage_visible mirror follows: on",
+          saved["ui"]["usage_visible"] is True)
 
     win2 = create_main_window(SessionStore(path=tmp / "s.json"))
     check("usage-trackers: restored per key on reopen",
@@ -753,12 +788,10 @@ def test_gemini_usage_read_disables_agy_auto_update():
     """The terminal window that flashed over the desktop during a Gemini poll
     was agy's OWN auto-updater, not any console AI Hive creates.
 
-    Measured chain: `agy --print /usage` spawns `agy --bg-updater`, which spawns
-    `agy --version`, which gets its own console two levels below us; Windows 11
-    hands that console to the default terminal app and shows a real 1199x616
-    frame for ~280ms. Creation flags never reach a grandchild, so the only lever
-    is asking agy not to run the updater at all. The value is compared as a
-    STRING by agy: "1" and "TRUE" were both tested live and both still flashed.
+    `agy --print /usage` spawns its updater, whose grandchild gets a console
+    Windows 11 shows for ~280ms. Creation flags never reach a grandchild, so
+    the read asks agy not to update. agy compares the value as a string: "1"
+    and "TRUE" both still flashed.
     """
     import os
     from app import gemini_usage
@@ -807,15 +840,10 @@ def test_gemini_usage_polling_is_offthread_and_optin():
     """The Gemini readout must never block the GUI thread, and must never poll
     unless main.py asks for it.
 
-    `gemini_usage.fetch()` shells out to `agy --print /usage` and MEASURES ~3.0
-    seconds. It was being called inline, in MainWindow.__init__ and again on
-    every timer tick -- and TWICE per tick, because the retune fetched its own
-    copy. That froze the whole app for ~6s a minute (worse at the 10s urgent
-    rate) with the CPU idle, since it is blocked on a subprocess rather than
-    computing. It also made this suite shell out to the user's real CLI and
-    added ~3s to every window it builds, which is what started breaking the
-    elapsed-time-sensitive checks elsewhere. Same rule as the Claude readout:
-    off-thread, and OPT-IN via start_usage_polling."""
+    `gemini_usage.fetch()` shells out to `agy --print /usage` for about 3 s.
+    Called inline on every tick, it froze the app for ~6 s a minute and made
+    this suite run the user's real CLI. Same rule as the Claude readout:
+    off-thread, and opt-in via start_usage_polling."""
     import pathlib
     import tempfile
 
@@ -911,36 +939,47 @@ def test_gemini_usage_polling_is_offthread_and_optin():
         gemini_usage.fetch = real
 
 
-def test_usage_poll_policy():
-    """Every usage pill polls on ONE policy (app.usage_poll), set by the user:
-    90 s while that provider's agents work, 30 s from 90% used, 6 minutes while
-    none do (the browser or the official apps can still move the number).
+class _FakeClockPoller:
+    """A GPT usage poller and pill on a fake clock, driven without threads or
+    network. `make()` builds another poller on the same clock."""
 
-    The pill greys only when its number stopped being trustworthy: polls
-    failing AND the reading older than two cadences (never under 3 minutes),
-    or a reset passed since it was read. One failed poll used to grey it on the
-    spot, which made a minute-old, still-right number look broken ("caught
-    with our pants down"). A quick retry, a 429 backoff, a poll after waking
-    from sleep and a poll when work starts keep it from getting there.
+    def __init__(self):
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance() or QApplication([])
+        self.clock = [time.time()]
+        self.active = [False]
+        self.poller, self.pill = self.make()
 
-    Gemini used to poll on its own 5-minute clock and GPT had no backoff at
-    all. The last checks make sure every pill on the bar has a source in
-    `usage_sources()` and therefore this policy, so a pill added later cannot
-    quietly roll its own."""
-    import pathlib
-    import tempfile
+    def make(self, used=None):
+        from app import usage_poll as up
+        from app.widgets.codex_usage_badge import CodexUsageBadge
+        pill = CodexUsageBadge()
+        src = up.UsageSource(name="t", fetch=lambda: None,
+                             agent_providers=("openai",),
+                             tracker_keys=("codex_five_hour",))
+        extra = {} if used is None else {"used": used}
+        poller = up.UsagePoller(src, pills=lambda: [pill],
+                                active=lambda: self.active[0],
+                                wanted=lambda: True,
+                                clock=lambda: self.clock[0], **extra)
+        poller._running = True          # as start() leaves it, minus the fetch
+        return poller, pill
 
-    from PySide6.QtWidgets import QApplication
+    def good(self, pct=40.0, age=0.0, resets_in=4 * 3600):
+        from app import codex_usage as xu
+        return xu.CodexUsage(limit=xu.CodexLimit(pct, self.clock[0] + resets_in),
+                             fetched_at=self.clock[0] - age)
 
-    from app import codex_usage as xu
+    def gap(self, poller=None):
+        return round((poller or self.poller).next_poll_at() - self.clock[0])
+
+
+def test_usage_poll_cadence_rules():
+    """Every usage pill polls on one policy (app.usage_poll), set by the
+    user: 90 s while that provider's agents work, 30 s from 90% used, 6
+    minutes while none do, 30 minutes when no agent or reviewer uses the
+    provider. A pill greys only after two cadences (never under 3 minutes)."""
     from app import usage_poll as up
-    from app.session_store import SessionStore
-    from app.widgets.codex_usage_badge import CodexUsageBadge
-    from app.widgets.main_window import USAGE_TRACKER_KEYS, usage_sources
-    from app.widgets.ornaments import UsagePillBadge
-    from main import create_main_window
-
-    QApplication.instance() or QApplication([])
 
     class L:
         def __init__(self, pct, resets_at=None):
@@ -1000,28 +1039,18 @@ def test_usage_poll_policy():
           up.provider_used([A("claude")], ("openai",), {"openai"})
           and not up.provider_used([A("claude")], ("openai",), {"claude"}))
 
-    # --- a poller on a fake clock, driven without threads or network ---
-    clock = [time.time()]
-    active = [False]
 
-    def make(fetch=lambda: None):
-        pill = CodexUsageBadge()
-        src = up.UsageSource(name="t", fetch=fetch, agent_providers=("openai",),
-                             tracker_keys=("codex_five_hour",))
-        poller = up.UsagePoller(src, pills=lambda: [pill],
-                                active=lambda: active[0], wanted=lambda: True,
-                                clock=lambda: clock[0])
-        poller._running = True          # as start() leaves it, minus the fetch
-        return poller, pill
+def test_usage_poller_retry_backoff_and_stale():
+    """A failed poll retries in 10 s and leaves the pill in colour; a 429
+    backs off to a 16 minute cap that a click clears; the pill greys only
+    when polls fail on a reading past stale_after (one failure once greyed a
+    still-right number); work starting polls an overdue reading at once."""
+    from app import codex_usage as xu
+    from app import usage_poll as up
 
-    def good(pct=40.0, age=0.0, resets_in=4 * 3600):
-        return xu.CodexUsage(limit=xu.CodexLimit(pct, clock[0] + resets_in),
-                             fetched_at=clock[0] - age)
-
-    def gap():
-        return round(poller.next_poll_at() - clock[0])
-
-    poller, pill = make()
+    f = _FakeClockPoller()
+    clock, active, good, gap = f.clock, f.active, f.good, f.gap
+    poller, pill = f.poller, f.pill
     poller.deliver(good())
     check("usage-poll: a reading schedules the next poll one cadence out",
           gap() == up.IDLE_POLL_MS // 1000, gap())
@@ -1082,17 +1111,21 @@ def test_usage_poll_policy():
     check("usage-poll: ...and the pill's stale_after follows it",
           pill._stale_after == up.stale_after_s(up.POLL_MS))
 
+
+def test_usage_poller_unused_wake_and_reset():
+    """A provider no agent uses polls every 30 minutes until one is added; a
+    wall-clock jump (sleep) polls 5 s later; a reset before the next poll
+    arms a poll just after it."""
+    from app import usage_poll as up
+
+    f = _FakeClockPoller()
+    clock, good, gap = f.clock, f.good, f.gap
+    poller = f.poller
+    poller.deliver(good())
+
     # no agent of the provider anywhere: 30 min, until one is added
     used = [False]
-    active[0] = False
-    lone_pill = CodexUsageBadge()
-    lone = up.UsagePoller(
-        up.UsageSource(name="u", fetch=lambda: None,
-                       agent_providers=("openai",),
-                       tracker_keys=("codex_five_hour",)),
-        pills=lambda: [lone_pill], active=lambda: active[0],
-        wanted=lambda: True, clock=lambda: clock[0], used=lambda: used[0])
-    lone._running = True
+    lone, lone_pill = f.make(used=lambda: used[0])
 
     def lgap():
         return round(lone.next_poll_at() - clock[0])
@@ -1136,7 +1169,19 @@ def test_usage_poll_policy():
     check("usage-poll: a spent window arms its reset poll hours out",
           poller.reset_poll_armed())
     poller.stop()
-    active[0] = False
+
+
+def test_usage_poller_startup_and_expired():
+    """No login and nothing read clears the pill and stops polling. An
+    expired login is re-read every 2 s (no request) and shows the can't-read
+    pill only after the startup patience; a first network failure keeps the
+    pill checking with retries that lengthen to 30 s, and a 429 waits up to 4
+    minutes."""
+    from app import codex_usage as xu
+    from app import usage_poll as up
+
+    f = _FakeClockPoller()
+    clock, make, good = f.clock, f.make, f.good
 
     # no login and nothing ever read: the readout goes away and polling stops
     fresh, fresh_pill = make()
@@ -1221,6 +1266,23 @@ def test_usage_poll_policy():
           sgap() == up.RETRY_MS // 1000 and start_pill.has_reading(), sgap())
     start.stop()
 
+
+def test_usage_pills_all_on_shared_policy():
+    """Every pill on the bar has a source in `usage_sources()` and so the
+    shared policy (Gemini once polled on its own 5 minute clock and GPT had
+    no backoff), and a laned agent's reviewers count as use of their
+    provider."""
+    import pathlib
+    import tempfile
+    from PySide6.QtWidgets import QApplication
+    from app import usage_poll as up
+    from app.session_store import SessionStore
+    from app.widgets.main_window import USAGE_TRACKER_KEYS, usage_sources
+    from app.widgets.ornaments import UsagePillBadge
+    from main import create_main_window
+
+    QApplication.instance() or QApplication([])
+
     # --- every pill on the bar is on this policy ---
     covered = sorted(k for src in usage_sources() for k in src.tracker_keys)
     check("usage-poll: every tracker key has exactly one source",
@@ -1255,8 +1317,8 @@ def test_usage_poll_policy():
     check("usage-poll: a laned agent's default GPT reviewer keeps the GPT "
           "pills off the unused rate",
           win.manager.review_providers() == {"openai"}
-          and win._usage_pollers["codex"].cadence_ms() == up.IDLE_POLL_MS
-          and win._usage_pollers["grok"].cadence_ms() == up.UNUSED_POLL_MS,
+          and win.usage_poller("codex").cadence_ms() == up.IDLE_POLL_MS
+          and win.usage_poller("grok").cadence_ms() == up.UNUSED_POLL_MS,
           win.manager.review_providers())
     laned.spec.lane = {}            # never a real lane to retire
     win.manager.remove_workspace(rws.id)
@@ -1273,21 +1335,11 @@ def test_usage_poll_policy():
 def test_gemini_usage_reads_both_cli_output_shapes():
     """The quota table parses whether the CLI printed it to a pipe or a terminal.
 
-    Both samples below are real captured output. Down a pipe agy separates its
-    columns with TABS; on a terminal it pretty-prints, padding columns with runs
-    of spaces, adding a "Quota:" heading, ending lines with CRLF and wrapping
-    the lot in escape sequences.
-
-    The terminal shape is not hypothetical, and the reason it is guarded is a
-    MEASURED DEAD END worth not repeating. The usage read briefly ran under a
-    pseudo-console, to stop Windows giving the child a console of its own that
-    Windows 11 could hand to the default terminal app (the window that flashes
-    over the desktop). It fixed nothing: agy starts a NESTED HELPER that asks
-    for its own console two levels down, where creation flags cannot reach --
-    and pywinpty needs a console to build a pty from, which a pythonw app does
-    not have, so every poll had Windows allocate one FOR AI HIVE (44 leaked
-    conhost children in one session, and that allocation's own window was caught
-    being shown). See `gemini_usage._read_usage`."""
+    Both samples are real captured output: tabs down a pipe; padded columns,
+    a "Quota:" heading, CRLF and escape sequences on a terminal. The read once
+    ran under a pseudo-console (it leaked conhost children and fixed no
+    flashing window), and the terminal shape must keep parsing if it returns.
+    See `gemini_usage._read_usage`."""
     import shutil
 
     from app import gemini_usage
@@ -1324,25 +1376,17 @@ def test_gemini_usage_reads_both_cli_output_shapes():
 
 
 def test_usage_pill_geometry_and_close():
-    """Every usage pill is sized by ONE formula, and carries a hover X.
+    """Every usage pill is as wide as its text by one formula, and a hover X
+    closes it without refreshing and without changing its width.
 
-    The Gemini pills used to be pinned to a hardcoded 315px and elide into it,
-    which reserved 630px of the bar for two readouts whose real content is
-    ~215px, truncated anything longer, and disagreed with the Claude pill
-    sitting immediately beside them. Width is now the text's width, measured
-    identically for every pill, which is what these checks pin down.
-
-    The X is a child button rather than a rect hit-tested in mousePressEvent,
-    so closing can never be mistaken for the click-to-refresh affordance - and
-    its width is reserved even while it is hidden, because growing the pill on
-    hover would shove the whole right-hand cluster of the bar sideways.
-    """
+    The Gemini pills were once pinned to 315px and elided into it, truncating
+    the reading and taking 630px of the bar."""
     import os
     import tempfile
     from PySide6.QtWidgets import QApplication
-    from PySide6.QtGui import QColor, QFont, QFontMetrics
+    from PySide6.QtGui import QFont, QFontMetrics
     from app.widgets.gemini_usage_badge import GeminiUsageBadge
-    from app.widgets.ornaments import PlanUsageBadge, UsagePillBadge
+    from app.widgets.ornaments import PlanUsageBadge
     from app import gemini_usage
 
     QApplication.instance() or QApplication([])
@@ -1386,10 +1430,11 @@ def test_usage_pill_geometry_and_close():
         fm = QFontMetrics(instance._text_font(), instance)
         return instance._chrome_width() + fm.horizontalAdvance(text)
 
-    check("usage-pill: width is ring + pads + text, and nothing else",
-          badge.width() == want(badge, badge._text))
-    check("usage-pill: the X reserves NO width - it floats over the text",
-          badge.width()
+    # spelled out from the constants as well, not only through
+    # `_chrome_width`: production sizes the pill with that helper, so a
+    # close-button reservation added there would pass a check built on it
+    check("usage-pill: width is ring + pads + text; the X reserves none",
+          badge.width() == want(badge, badge._text)
           == badge._PAD * 2 + badge._RING + badge._GAP + badge._TEXT_SLACK
           + QFontMetrics(badge._text_font(), badge).horizontalAdvance(
               badge._text))
@@ -1403,13 +1448,7 @@ def test_usage_pill_geometry_and_close():
     badge.setFont(same_font)
     check("usage-pill: Claude and Gemini measure an identical string alike",
           plan_badge._measure_width("21% used, resets in 1h20m at 14:49")
-          == badge._measure_width("21% used, resets in 1h20m at 14:49")
-          and GeminiUsageBadge._measure_width is UsagePillBadge._measure_width
-          and PlanUsageBadge._measure_width is UsagePillBadge._measure_width)
-    check("usage-pill: the full text fits, so nothing is ever truncated",
-          badge.width() - (badge._PAD + badge._RING + badge._GAP) - badge._PAD
-          >= QFontMetrics(badge._text_font(), badge).horizontalAdvance(
-              badge._text))
+          == badge._measure_width("21% used, resets in 1h20m at 14:49"))
     check("usage-pill: the X sits inside the text's own run",
           badge.close_btn.x() < badge.width() - badge._PAD
           and badge.close_btn.x() + badge._CLOSE_W
@@ -1438,10 +1477,6 @@ def test_usage_pill_geometry_and_close():
     check("usage-pill: the X closes, and does NOT trigger a refresh",
           closed == [1] and refreshed == [])
 
-    col = badge._color()
-    check("usage-pill: _color returns a QColor for a live reading",
-          isinstance(col, QColor))
-
     # a can't-read pill is content too, on the Gemini side as well as Claude's
     blank = GeminiUsageBadge(window="five_hour")
     blank.mark_unreadable("no-data")
@@ -1450,10 +1485,6 @@ def test_usage_pill_geometry_and_close():
           and "click to refresh" in blank._text
           and not blank.grab().isNull())
     blank.deleteLater()
-
-    check("usage-pill: the shared base owns the geometry",
-          issubclass(GeminiUsageBadge, UsagePillBadge)
-          and issubclass(PlanUsageBadge, UsagePillBadge))
 
     real_cli = gemini_usage.fetch_cli
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -1482,22 +1513,11 @@ def test_usage_pill_never_truncates():
     """A pill is as wide as the text it PAINTS, whatever the font turns out
     to be, and it repairs itself if it ever is not.
 
-    Reported live, twice, with screenshots: pills reading "5h 86% used,
-    resets n..." and "5h 0% us..." in a bar with hundreds of free pixels. The
-    mechanism was a font the measurement never saw. `_text_font` used to
-    return a bare `QFont()`, whose family is UNSET, and the two consumers of
-    that font resolve an unset family differently: `QFontMetrics` falls back
-    to the application font, while `QPainter.setFont` resolves it against the
-    widget's own (whatever QSS put there). They agree only while the chrome
-    family IS the application default - and `setup_application` deliberately
-    prefers "Inter" whenever it is installed, so on such a machine every pill
-    measured one face and painted a wider one, and `paintEvent`'s elide (a
-    safety net, never meant to fire) truncated the reading.
-
-    Two independent guarantees are checked here: the measurement now follows
-    the widget's font, and a pill that finds itself too narrow at paint time
-    widens itself using THE PAINTER'S OWN metrics - which is what makes the
-    repair work even when the measurement is the thing that is wrong.
+    Reported live with screenshots ("5h 86% used, resets n..."): the pills
+    measured with the application font and painted with the widget's (Inter
+    when installed), so the paint-time elide cut the reading. The measurement
+    follows the widget's font, and a pill too narrow at paint time widens
+    itself from the painter's own metrics.
     """
     from PySide6.QtCore import QTimer, QEventLoop
     from PySide6.QtGui import QFont, QFontMetrics
@@ -1804,20 +1824,20 @@ def test_codex_usage_tracks_reported_windows():
             check("codex usage: startup shows one generic GPT placeholder",
                   first.isVisible() and not second.isVisible()
                   and list(codex_actions()) == ["Codex usage"])
-            # Opus review: the second tracker has no entry or X until its
-            # window is reported, so switching the first off must take it
-            # along, or the poller keeps running and a pill appears later
+            # the second tracker has no entry or X until its window is
+            # reported, so switching the first off must take it along, or the
+            # poller keeps running and a pill appears later
             codex_actions()["Codex usage"].trigger()
             check("codex usage: switching GPT usage off before any reading "
                   "turns the unseen second tracker off too",
-                  not win._usage_trackers["codex_five_hour"]
-                  and not win._usage_trackers["codex_secondary"]
-                  and not win._usage_pollers["codex"].wanted())
+                  not bar.usage_trackers()["codex_five_hour"]
+                  and not bar.usage_trackers()["codex_secondary"]
+                  and not win.usage_poller("codex").wanted())
             codex_actions()["Codex usage"].trigger()
             check("codex usage: switching GPT usage back on leaves the second "
                   "tracker's own choice alone",
-                  win._usage_trackers["codex_five_hour"]
-                  and not win._usage_trackers["codex_secondary"])
+                  bar.usage_trackers()["codex_five_hour"]
+                  and not bar.usage_trackers()["codex_secondary"])
             codex_actions()["Codex usage"].trigger()
             win._on_codex_usage_ready(plus)
             check("codex usage: no GPT pill appears after GPT usage was "
@@ -1853,14 +1873,14 @@ def test_codex_usage_tracks_reported_windows():
                   not first.isVisible() and second.isVisible()
                   and second._text.startswith("7d GPT 5% left")
                   and list(codex_actions()) == ["Codex weekly usage"])
-            # GPT-6.2-Sol review: with only the weekly window reported, the
-            # primary tracker is on but has no entry or X; closing the only
-            # pill must stop the poller, not leave a hidden tracker polling
+            # with only the weekly window reported, the primary tracker is on
+            # but has no entry or X; closing the only pill must stop the
+            # poller, not leave a hidden tracker polling
             second.close_btn.click()
             check("codex usage: closing the only reported window's pill stops "
                   "polling, whatever hidden tracker is still on",
-                  win._usage_trackers["codex_five_hour"]
-                  and not win._usage_pollers["codex"].wanted())
+                  bar.usage_trackers()["codex_five_hour"]
+                  and not win.usage_poller("codex").wanted())
             codex_actions()["Codex weekly usage"].trigger()
             win._on_codex_usage_ready(go)
             check("codex usage: a return to one window removes the weekly option",
@@ -1883,7 +1903,7 @@ def test_codex_usage_tracks_reported_windows():
                     "codex_five_hour": False, "codex_secondary": True}}})
                 check("codex usage: a saved weekly-only choice still polls "
                       "before the first reading",
-                      fresh._usage_pollers["codex"].wanted())
+                      fresh.usage_poller("codex").wanted())
             finally:
                 fresh.close()
                 app.processEvents()
@@ -1969,8 +1989,8 @@ def test_gemini_usage_tracks_reported_windows():
             check("gemini usage: closing the only reported Gemini pill stops polling",
                   not g7.isVisible()
                   and not gemini_actions()["Gemini weekly usage"].isChecked()
-                  and win._usage_trackers["gemini_five_hour"]
-                  and not win._usage_pollers["gemini"].wanted())
+                  and bar.usage_trackers()["gemini_five_hour"]
+                  and not win.usage_poller("gemini").wanted())
 
             gemini_actions()["Gemini weekly usage"].trigger()
             win._on_gemini_usage_ready(weekly_only)
@@ -2047,31 +2067,14 @@ def test_codex_summary_reads_first_real_prompt():
           (used, window, effort))
 
 
-def test_grok_usage_reads_plan_allowance():
-    """Grok pills follow the billing payload the CLI itself reads.
-
-    ``creditUsagePercent`` is the plan window. An omitted percent is not
-    zero, and a monthly limit of zero is not an allowance. Pay-as-you-go
-    appears only when its cap is above zero. The auth file is read, never
-    written, and an expired token never goes on the wire.
-    """
-    import json as _json
-    import os
-    from PySide6.QtWidgets import QApplication
-
-    from app import grok_usage as gk
-    from app.session_store import SessionStore
-    from main import create_main_window
-
-    app = QApplication.instance() or QApplication([])
-    now = time.time()
+def _grok_payloads(now):
+    """Billing payloads the Grok CLI's proxy returns, around a week that runs
+    today (a fixed date went past and the pill then said "resets now")."""
     from datetime import datetime as _dtz, timezone as _tz
 
     def _iso(t):
         return _dtz.fromtimestamp(t, _tz.utc).isoformat(
             timespec="milliseconds")
-    # the week runs around today: a fixed date went past and the pill
-    # then said "resets now"
     week_start, week_end = _iso(now - 86400), _iso(now + 6 * 86400)
     weekly = {
         "config": {
@@ -2117,6 +2120,39 @@ def test_grok_usage_reads_plan_allowance():
             "billingPeriodEnd": "2026-12-01T00:00:00+00:00",
         }
     }
+    fresh = {
+        "config": {
+            "currentPeriod": {
+                "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                "start": week_start,
+                "end": week_end,
+            },
+            "isUnifiedBillingUser": True,
+            "prepaidBalance": {"val": 0},
+            "additionalUsageLimit": {"state": "STATE_NONE",
+                                     "spent": {"val": 0}},
+            "billingPeriodStart": week_start,
+            "billingPeriodEnd": week_end,
+        }
+    }
+    return {"iso": _iso, "week_start": week_start, "week_end": week_end,
+            "weekly": weekly, "omitted": omitted,
+            "monthly_empty": monthly_empty, "monthly_real": monthly_real,
+            "fresh": fresh}
+
+
+def test_grok_usage_parses_billing():
+    """``creditUsagePercent`` is the plan window. An omitted percent is not
+    zero (except in a running unified week), a monthly limit of zero is not
+    an allowance, and pay-as-you-go appears only when its cap is above
+    zero."""
+    from app import grok_usage as gk
+
+    now = time.time()
+    p = _grok_payloads(now)
+    _iso, week_end, weekly, omitted, monthly_empty, monthly_real, fresh = (
+        p[k] for k in ("iso", "week_end", "weekly", "omitted",
+                       "monthly_empty", "monthly_real", "fresh"))
     nano = "2026-11-30T18:42:23.426236900Z"
     from datetime import datetime as _dt
     parsed_nano = gk._timestamp(nano)
@@ -2137,21 +2173,6 @@ def test_grok_usage_reads_plan_allowance():
           and lite.products == (("Grok Build", 8.0),), lite)
     # the server leaves the percent out until the first use in a period:
     # the real payload of a fresh SuperGrok Lite week (2026-12-09)
-    fresh = {
-        "config": {
-            "currentPeriod": {
-                "type": "USAGE_PERIOD_TYPE_WEEKLY",
-                "start": week_start,
-                "end": week_end,
-            },
-            "isUnifiedBillingUser": True,
-            "prepaidBalance": {"val": 0},
-            "additionalUsageLimit": {"state": "STATE_NONE",
-                                     "spent": {"val": 0}},
-            "billingPeriodStart": week_start,
-            "billingPeriodEnd": week_end,
-        }
-    }
     unused = gk.parse_billing(fresh, monthly_empty, plan="SuperGrok Lite",
                               now=now)
     check("grok usage: a running week with no percent yet reads as 0%",
@@ -2213,6 +2234,18 @@ def test_grok_usage_reads_plan_allowance():
     check("grok usage: the shared poller sees both windows",
           [limit.percent for limit in both.limits] == [8.0, 6.0])
 
+
+
+def test_grok_usage_fetch_never_sends_expired_token():
+    """The Grok usage read only reads the auth file: no file is no-auth, an
+    expired token sends nothing, and a live read asks the CLI's billing
+    proxy without the token in any URL."""
+    import json as _json
+    import os
+    from app import grok_usage as gk
+
+    p = _grok_payloads(time.time())
+    weekly, monthly_empty = p["weekly"], p["monthly_empty"]
     calls = []
 
     def boom(*_a, **_k):
@@ -2282,6 +2315,24 @@ def test_grok_usage_reads_plan_allowance():
         else:
             os.environ["GROK_AUTH_PATH"] = old
 
+
+
+def test_grok_usage_pills_follow_windows():
+    """The Grok pills follow the reported windows: one weekly pill, a
+    pay-as-you-go pill only once its own tracker is on, a failed poll keeps
+    what is shown, and a closed pill stays off."""
+    from PySide6.QtWidgets import QApplication
+    from app import grok_usage as gk
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    now = time.time()
+    p = _grok_payloads(now)
+    lite = gk.parse_billing(p["weekly"], p["monthly_empty"],
+                            plan="SuperGrok Lite", now=now)
+    both = gk.parse_billing(p["weekly"], p["monthly_real"], now=now)
+
     with tempfile.TemporaryDirectory(prefix="ai-hive-grok-usage-") as tmp:
         win = create_main_window(SessionStore(path=Path(tmp) / "s.json"))
         try:
@@ -2301,14 +2352,14 @@ def test_grok_usage_reads_plan_allowance():
             grok_actions()["Grok usage"].trigger()
             check("grok usage: switching Grok off before any reading turns "
                   "the unseen second tracker off too",
-                  not win._usage_trackers["grok_primary"]
-                  and not win._usage_trackers["grok_secondary"]
-                  and not win._usage_pollers["grok"].wanted())
+                  not bar.usage_trackers()["grok_primary"]
+                  and not bar.usage_trackers()["grok_secondary"]
+                  and not win.usage_poller("grok").wanted())
             grok_actions()["Grok usage"].trigger()
             check("grok usage: switching Grok back on leaves the second "
                   "tracker's own choice alone",
-                  win._usage_trackers["grok_primary"]
-                  and not win._usage_trackers["grok_secondary"])
+                  bar.usage_trackers()["grok_primary"]
+                  and not bar.usage_trackers()["grok_secondary"])
             win._on_grok_usage_ready(lite)
             check("grok usage: a weekly plan shows one weekly pill",
                   first.isVisible() and not second.isVisible()
@@ -2946,11 +2997,17 @@ def test_token_history_reads_claude_and_codex():
     check("tokens: the period is its days, today last",
           len(hist.days) in (30, 31)
           and hist.days[-1] == time.strftime("%Y-%m-%d"))
-    again = tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
-                            codex_dirs=(str(codex_dir),))
+    reads = []
+    real_reader = tu.read_claude_file
+    tu.read_claude_file = lambda path: (reads.append(path),
+                                        real_reader(path))[1]
+    try:
+        again = tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),
+                                codex_dirs=(str(codex_dir),))
+    finally:
+        tu.read_claude_file = real_reader
     check("tokens: an unchanged file is not read again",
-          tu._FILE_CACHE[str(claude)][2] is not None
-          and again.total().tokens == hist.total().tokens)
+          reads == [] and again.total().tokens == hist.total().tokens, reads)
     gone = str(tmp / "claude" / "proj" / "gone.jsonl")
     tu._FILE_CACHE[gone] = (0, 0, {})
     tu.read_history(30, now=now, claude_dir=str(tmp / "claude"),

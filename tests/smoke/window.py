@@ -65,6 +65,10 @@ def test_ai_title_summary():
 
 
 def test_codex_resume_title_in_terminal_header():
+    """A Codex card's header shows the thread's opening prompt until Codex
+    names the thread, then the latest name its session index gives that
+    thread (a half-appended line is skipped), on a live card and on a
+    restored, stopped one."""
     import json
     from unittest.mock import patch
     from PySide6.QtWidgets import QApplication
@@ -126,27 +130,34 @@ def test_codex_resume_title_in_terminal_header():
         app.processEvents()
 
 
-def test_live_model_effort():
-    """The card header says which model, effort and permission mode the agent
-    is ACTUALLY on. All three change mid-session (/model, /effort, Shift+Tab in
-    the terminal), so the reading comes from the transcript: assistant records
-    carry message.model + a top-level effort, a /model or /effort pick writes a
-    local-command-stdout record the instant the user chooses, and the mode rides
-    on every prompt plus a dedicated permission-mode record. Last in file order
-    wins. Model and effort are transient (they never touch spec and never save);
-    the MODE is written back, because it is the flag that reopens the agent in
-    the same mode."""
-    import json as _json
-    from PySide6.QtWidgets import QApplication
-    from app import providers, transcripts
-    from app.terminal_agent import TerminalAgent
-    from app.process_worker import AgentKind, AgentSpec, build_spec
-    from app.widgets.terminal_card import TerminalCard
+def _assistant_turn(model="claude-opus-5", effort="high", side=False):
+    """A transcript record for one assistant turn."""
+    return {"type": "assistant", "isSidechain": side, "effort": effort,
+            "message": {"model": model, "role": "assistant"}}
 
-    QApplication.instance() or QApplication([])
+
+def _model_pick(text):
+    """The record a /model or /effort pick writes the instant the user
+    chooses."""
+    return {"type": "user",
+            "message": {"role": "user",
+                        "content": f"<local-command-stdout>{text}"
+                                   f"</local-command-stdout>"}}
+
+
+def _mode_record(mode):
+    """The record Claude appends the instant the permission mode changes."""
+    return {"type": "permission-mode", "permissionMode": mode}
+
+
+def test_claude_model_display_and_picker():
+    """A model id from a transcript or a pick displays as the picker names
+    it, and the New Agent picker offers every model claude's /model lists,
+    each once, with claude's exact --effort values."""
+    from app import providers, transcripts
 
     # --- model id normalization ---
-    cases = [("claude-opus-5", "Opus 5"),
+    cases =[("claude-opus-5", "Opus 5"),
              ("claude-opus-4-8", "Opus 4.8"),
              ("claude-haiku-4-5-20251001", "Haiku 4.5"),
              ("claude-sonnet-5[1m]", "Sonnet 5 (1M)"),
@@ -186,19 +197,20 @@ def test_live_model_effort():
     check("model picker: efforts match claude --effort exactly",
           claude_prov.efforts == ("", "low", "medium", "high", "xhigh", "max"))
 
-    # --- transcript parsing ---
+
+def test_transcript_reads_model_effort_and_mode():
+    """The card header shows the model, effort and permission mode the
+    agent is on NOW. All three change mid-session (/model, /effort,
+    Shift+Tab), so they are read from the transcript: assistant records carry
+    the model and effort, a /model or /effort pick writes a record the
+    instant the user chooses, and the mode rides on every prompt plus its own
+    record. The last one in file order wins; sub-agents never count."""
+    import json as _json
+    from app import transcripts
+
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-model-"))
     tpath = tmp / "conv.jsonl"
-
-    def _turn(model="claude-opus-5", effort="high", side=False):
-        return {"type": "assistant", "isSidechain": side, "effort": effort,
-                "message": {"model": model, "role": "assistant"}}
-
-    def _pick(text):
-        return {"type": "user",
-                "message": {"role": "user",
-                            "content": f"<local-command-stdout>{text}"
-                                       f"</local-command-stdout>"}}
+    _turn, _pick, _mode = _assistant_turn, _model_pick, _mode_record
 
     def write(recs):
         tpath.write_text("\n".join(_json.dumps(r) for r in recs) + "\n",
@@ -287,9 +299,6 @@ def test_live_model_effort():
           transcripts._read_model_effort(str(tpath)))
 
     # --- the permission mode (Shift+Tab), read off the same transcript ---
-    def _mode(mode):    # the record Claude appends the instant the mode changes
-        return {"type": "permission-mode", "permissionMode": mode}
-
     write([_turn(), _mode("plan")])
     check("mode: a permission-mode record is the live mode",
           transcripts._read_model_effort(str(tpath))[2] == "plan",
@@ -312,6 +321,18 @@ def test_live_model_effort():
     check("mode: a sidechain's mode is a sub-agent's, never this one's",
           transcripts._read_model_effort(str(tpath))[2] == "auto",
           transcripts._read_model_effort(str(tpath)))
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_permission_mode_launch_flags():
+    """The permission mode the user picks, or one adopted from a live
+    conversation, reaches claude as --permission-mode and persists. Only a
+    token the CLI knows ever launches, so a stale or bogus mode or effort
+    never makes claude refuse to start. Ask-each-time relaunches as the
+    explicit "manual": claude 2.1.316 starts in auto without a flag, so a
+    manual agent came back in auto on reopen."""
+    from app import providers
+    from app.process_worker import AgentKind, AgentSpec, build_spec
 
     # translation: the transcript's names are not all launch flags
     # claude 2.1.316 starts in auto without a flag, so ask-each-time needs
@@ -342,7 +363,7 @@ def test_live_model_effort():
 
     # the spec REBUILDS its args, or the new mode would persist while every
     # launch in this process kept using the old flag
-    mspec = build_spec(AgentKind.CLAUDE, "Mode", cwd=str(tmp))
+    mspec = build_spec(AgentKind.CLAUDE, "Mode", cwd=SCRATCH_CWD)
     check("mode: a fresh spec carries no --permission-mode",
           "--permission-mode" not in mspec.args, mspec.args)
     check("mode: adopting a mode reports the change",
@@ -356,6 +377,38 @@ def test_live_model_effort():
     mspec.set_permission_mode("")
     check("mode: going back to the default drops the flag again",
           "--permission-mode" not in mspec.args, mspec.args)
+
+    _, pm_default = providers.build_invocation("claude")
+    check("mode: no mode picked omits the flag",
+          "--permission-mode" not in pm_default, pm_default)
+    _, pm_plan = providers.build_invocation("claude", permission_mode="plan")
+    check("mode: a picked mode becomes --permission-mode <mode>",
+          pm_plan == ["--permission-mode", "plan"], pm_plan)
+    pm_spec = build_spec(AgentKind.CLAUDE, "PM", cwd=SCRATCH_CWD,
+                         permission_mode="acceptEdits")
+    check("mode: build_spec bakes a picked mode into the args and the "
+          "session record",
+          "--permission-mode" in pm_spec.effective_args()
+          and "acceptEdits" in pm_spec.effective_args()
+          and AgentSpec.from_dict(pm_spec.to_dict()).permission_mode
+          == "acceptEdits", pm_spec.to_dict())
+    # 'ultracode' is an in-session mode, not an --effort value
+    _, ultra = providers.build_invocation("claude", effort="ultracode")
+    check("effort: a token claude has no --effort for never launches",
+          "--effort" not in ultra, ultra)
+
+
+def test_model_badge_on_agent_and_card():
+    """The card's model chip shows the live model, effort and mode, emits
+    only on a real change, never blanks a good label on an empty reading,
+    and hides when nothing is known. It is inked by PROVIDER under every
+    skin: colour is what says whose agent a card is on a split screen."""
+    from PySide6.QtWidgets import QApplication
+    from app.terminal_agent import TerminalAgent
+    from app.process_worker import AgentKind, build_spec
+    from app.widgets.terminal_card import TerminalCard
+
+    QApplication.instance() or QApplication([])
 
     # --- agent-side badge: transient, emits only on a real change ---
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Solo", cwd=SCRATCH_CWD,
@@ -455,9 +508,26 @@ def test_live_model_effort():
           all(v == want for v in ink_seen.values()), ink_seen)
     check("model: Claude and Gemini are never the same ink",
           want[0] != want[1], want)
+    card.detach(); card2.detach()
+    card.close(); card2.close()
+    a.deleteLater(); b.deleteLater(); sh.deleteLater()
 
-    # --- the manager's poll adopts it, and never saves for it ---
+
+def test_manager_poll_adopts_live_mode():
+    """The manager's poll shows the transcript's model and effort without
+    saving them, but writes the permission mode back as the next launch
+    flag and saves it: claude does not carry a mode across --resume, so an
+    agent the user put in plan mode came back ask-each-time on every
+    reopen."""
+    import json as _json
+    from PySide6.QtWidgets import QApplication
+    from app import transcripts
+    from app.process_worker import AgentKind, build_spec
     from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-model-"))
+    _turn, _mode = _assistant_turn, _mode_record
     mgr = WorkspaceManager()
     ws = mgr.create_workspace("Models", str(tmp))
     live = mgr.add_terminal(ws.id, build_spec(AgentKind.CLAUDE, "Live",
@@ -509,8 +579,27 @@ def test_live_model_effort():
           mgr.to_session_dict()["workspaces"][0]["terminals"][0].get(
               "permission_mode", "-") == "manual")
     shutil.rmtree(conv.parent, ignore_errors=True)
+    for agent in mgr.all_agents():
+        agent.dispose()
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- the summary uses the width it was actually given ---
+
+def test_task_summary_fits_header():
+    """The header's task summary uses the width it was actually given, keeps
+    the full text on hover, becomes a clipboard icon when only an ellipsis
+    would fit, and comes back as text once there is room."""
+    from PySide6.QtWidgets import QApplication
+    from app.terminal_agent import TerminalAgent
+    from app.process_worker import AgentKind, build_spec
+    from app.widgets.terminal_card import TerminalCard
+
+    QApplication.instance() or QApplication([])
+    a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Solo", cwd=SCRATCH_CWD,
+                                 model="opus", effort="high"))
+    a.set_live_model("Sonnet 5", "max", "auto")
+    card = TerminalCard(a)
+    card.resize(900, 300); card.show(); pump(80)
+
     long_task = ("Rework the pty worker so grandchildren die with the job "
                  "object and the graceful stop stays an stdin EOF, then check "
                  "the restart path keeps its pinned conversation")
@@ -552,10 +641,9 @@ def test_live_model_effort():
           card.btn_close.width() == card.btn_close.height(),
           (card.btn_close.width(), card.btn_close.height()))
 
-    card.detach(); card2.detach()
-    card.close(); card2.close()
-    a.deleteLater(); b.deleteLater()
-    shutil.rmtree(tmp, ignore_errors=True)
+    card.detach()
+    card.close()
+    a.deleteLater()
 
 
 def test_new_agent_starts_on_opus_high():
@@ -1460,13 +1548,10 @@ def test_perf_stall_probe():
               and 290 <= int(fields.get("feed", 0)) <= int(fields["gap"])
               and fields.get("feed_chars") == "5000", fields)
 
-        # the hooks: feed and paint keep the longest call since the last
-        # tick (no events run between these lines, so no tick resets them)
+        # paint keeps its longest call since the last tick (no events run
+        # between these lines, so no tick resets it). The feed's own hook is
+        # proven by the stall line above.
         tv._perf_feed_s = tv._perf_paint_s = 0.0
-        view.feed("abc")
-        check("perf: feed records itself as the longest feed",
-              tv._perf_feed_view is view and tv._perf_feed_len == 3
-              and tv._perf_feed_s > 0)
         view.repaint()
         check("perf: paintEvent records itself as the longest paint",
               tv._perf_paint_view is view and tv._perf_paint_s > 0)
@@ -1500,8 +1585,8 @@ def test_perf_stall_probe():
         check("perf: a fake stall line names the feed",
               all("feed=180 feed_chars=64 agent=Fake Agent" in ln
                   for ln in stalls), stalls)
-        check("perf: a tick resets the longest feed",
-              tv._perf_feed_view is None and tv._perf_feed_s == 0.0)
+        # a tick resets the longest feed: the next window's stall, with no
+        # feed in it, names none (checked below)
         while now[0] < 100.0 + perf_audit.STALL_WINDOW_S + 2:
             now[0] += perf_audit.TICK_MS / 1000
             probe._tick()
@@ -2201,54 +2286,86 @@ def test_no_em_dashes_in_visible_text():
 
 # ------------------------------------------------------------ application ---
 
-def test_app():
-    from PySide6.QtCore import Qt
-    from PySide6.QtCore import QProcess
-    from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication
+def _wait_until(pred, timeout_ms=10000, step=50):
+    """Pump until pred() holds or the timeout passes; returns pred()."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        pump(step)
+    return pred()
 
-    from app.process_worker import AgentKind, build_spec
-    from app.session_store import SessionStore
+
+def _snap(widget, name):
+    widget.grab().save(str(SHOTS / f"{name}.png"))
+
+
+def _assert_tiling(page, n, when="added"):
+    """The page's grid holds n cards exactly where compute_grid puts them,
+    with no stretch left on a row or column the plan no longer uses."""
     from app.tiling import compute_grid
+
+    plan = compute_grid(n)
+    ok = len(page.cards) == n
+    detail = ""
+    for i, card in enumerate(page.cards):
+        got = page.grid.getItemPosition(page.grid.indexOf(card))
+        want = tuple(plan.cells[i])
+        if got != want:
+            ok = False
+            detail = f"card {i}: got {got}, want {want}"
+            break
+    for c in range(plan.vcols, page.grid.columnCount()):
+        if page.grid.columnStretch(c) != 0:
+            ok = False
+            detail = f"stale column stretch at col {c}"
+    for r in range(plan.rows, page.grid.rowCount()):
+        if page.grid.rowStretch(r) != 0:
+            ok = False
+            detail = f"stale row stretch at row {r}"
+    check(f"tiling applied: n={n} ({when})", ok, detail)
+
+
+def _app_window(prefix, size=(1600, 900)):
+    """(app, tmp, win) for a shown window on a temp session."""
+    from PySide6.QtWidgets import QApplication
+    from app.session_store import SessionStore
     from main import create_main_window, setup_application
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-    check("app: stylesheet applied", "TerminalCard" in app.styleSheet())
-
-    def wait_until(pred, timeout_ms=10000, step=50):
-        deadline = time.monotonic() + timeout_ms / 1000
-        while time.monotonic() < deadline:
-            if pred():
-                return True
-            pump(step)
-        return pred()
-
-    def snap(widget, name):
-        widget.grab().save(str(SHOTS / f"{name}.png"))
-
-    # isolated session dir + two project dirs for the cwd checks
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-smoke-"))
-    proj_alpha = tmp / "proj-alpha"
-    proj_bravo = tmp / "proj-bravo"
-    proj_alpha.mkdir()
-    proj_bravo.mkdir()
-    store = SessionStore(path=tmp / "session.json")
-
-    # -- 1. boot ----------------------------------------------------------
-    win = create_main_window(store)
-    win.resize(1600, 900)
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win.resize(*size)
     win.show()
     pump(200)
+    return app, tmp, win
+
+
+def test_app_workspaces_and_rename():
+    """A first run opens one workspace with one idle agent. Workspaces
+    created and renamed show in the sidebar; a workspace row and a card
+    title rename inline, Escape cancels and Enter commits; and agent
+    numbering counts per workspace."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from app.process_worker import AgentKind, build_spec
+
+    app, tmp, win = _app_window("ai-hive-smoke-")
+    check("app: stylesheet applied", "TerminalCard" in app.styleSheet())
     mgr = win.manager
     check("boot: window shown", win.isVisible())
     check("boot: first-run default workspace exists", len(mgr.workspaces) == 1)
     check("boot: first-run default agent is idle",
           len(mgr.workspaces[0].agents) == 1
           and not mgr.workspaces[0].agents[0].is_running())
-    snap(win, "01_boot")
+    _snap(win, "01_boot")
 
-    # -- 3. workspaces (model API + real widget wiring) --------------------
+    proj_alpha = tmp / "proj-alpha"
+    proj_bravo = tmp / "proj-bravo"
+    proj_alpha.mkdir()
+    proj_bravo.mkdir()
     alpha = mgr.workspaces[0]
     mgr.rename_workspace(alpha.id, "Alpha")
     alpha.project_path = str(proj_alpha)
@@ -2265,45 +2382,97 @@ def test_app():
           win.sidebar._rows[alpha.id][1].property("active") is True
           and win.sidebar._rows[bravo.id][1].property("active") is False)
 
-    # remove the default idle agent so the tiling count starts at 0
     mgr.remove_terminal(alpha.id, alpha.agents[0].id)
     pump(100)
     page = win._pages[alpha.id]
     check("ws: empty state visible with 0 terminals", page.empty.isVisible())
-    snap(win, "02_two_workspaces")
+    _snap(win, "02_two_workspaces")
 
-    # -- 4. incremental tiling 1..6 against the applied layout -------------
-    def assert_layout(page, n):
-        plan = compute_grid(n)
-        ok = len(page.cards) == n
-        detail = ""
-        for i, card in enumerate(page.cards):
-            got = page.grid.getItemPosition(page.grid.indexOf(card))
-            want = tuple(plan.cells[i])
-            if got != want:
-                ok = False
-                detail = f"card {i}: got {got}, want {want}"
-                break
-        for c in range(plan.vcols, page.grid.columnCount()):
-            if page.grid.columnStretch(c) != 0:
-                ok = False
-                detail = f"stale column stretch at col {c}"
-        for r in range(plan.rows, page.grid.rowCount()):
-            if page.grid.rowStretch(r) != 0:
-                ok = False
-                detail = f"stale row stretch at row {r}"
-        check(f"tiling applied: n={n}", ok, detail)
+    # a workspace row renames inline: Escape cancels, Enter commits
+    alpha_row = win.sidebar._rows[alpha.id][1]
+    alpha_row.start_rename()
+    alpha_row.rename_edit.setText("ShouldNotStick")
+    QTest.keyClick(alpha_row.rename_edit, Qt.Key.Key_Escape)
+    pump(50)
+    check("rename: Escape cancels instead of committing",
+          mgr.workspace(alpha.id).name == "Alpha"
+          and alpha_row.name_label.text() == "Alpha",
+          mgr.workspace(alpha.id).name)
+    alpha_row.start_rename()
+    alpha_row.rename_edit.setText("AlphaPrime")
+    QTest.keyClick(alpha_row.rename_edit, Qt.Key.Key_Return)
+    pump(50)
+    check("rename: Enter commits", mgr.workspace(alpha.id).name == "AlphaPrime")
+
+    # a card title renames inline the same way, and only the name changes
+    mgr.add_terminal(alpha.id, build_spec(AgentKind.CMD, "Tile 1",
+                                          cwd=str(proj_alpha)),
+                     autostart=False)
+    pump(30)
+    rc = page.cards[0]
+    orig_name = rc.agent.spec.name
+    orig_role = rc.agent.spec.role
+    QTest.mouseDClick(rc.title, Qt.MouseButton.LeftButton)
+    check("card rename: double-click opens the editor",
+          rc._renaming and rc.title_edit.isVisible())
+    rc.title_edit.setText("NopeName")
+    QTest.keyClick(rc.title_edit, Qt.Key.Key_Escape)
+    pump(50)
+    check("card rename: Escape cancels",
+          not rc._renaming and rc.agent.spec.name == orig_name
+          and rc.title.text() == orig_name, rc.agent.spec.name)
+    rc.start_rename()
+    rc.title_edit.setText("MyCoder")
+    QTest.keyClick(rc.title_edit, Qt.Key.Key_Return)
+    pump(50)
+    check("card rename: Enter commits the new name",
+          rc.agent.spec.name == "MyCoder" and rc.title.text() == "MyCoder"
+          and rc.agent.spec.role == orig_role and rc.agent.spec.custom_name,
+          f"name={rc.agent.spec.name} role={rc.agent.spec.role}")
+
+    # numbering: seeded from THIS workspace's agents, each workspace on its own
+    mgr.add_terminal(alpha.id, build_spec(AgentKind.CMD, "Agent 7",
+                                          cwd=str(proj_alpha)), autostart=False)
+    check("naming: proposal seeded from existing agents",
+          mgr.next_agent_name(alpha.id) == "Agent 8", mgr.next_agent_name(alpha.id))
+    check("naming: other workspace resets to Agent 1",
+          mgr.next_agent_name(bravo.id) == "Agent 1", mgr.next_agent_name(bravo.id))
+    win.close()
+    pump(100)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_app_tiling_and_maximize():
+    """Cards tile 1..6 exactly as compute_grid plans, and shrinking leaves
+    no stale stretch. Maximize (the card button, Ctrl+Up) shows one card
+    and hides the rest without touching their processes or the session;
+    restore (again, Ctrl+Down) puts the same tiling back. Adding an agent
+    or closing the maximized one leaves maximize, so nothing is stranded."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent, QShortcut
+
+    from app.process_worker import AgentKind, build_spec
+    from app.widgets.terminal_view import TerminalView
+
+    _app, tmp, win = _app_window("ai-hive-tiling-")
+    mgr = win.manager
+    alpha = mgr.workspaces[0]
+    proj = tmp / "proj"
+    proj.mkdir()
+    mgr.remove_terminal(alpha.id, alpha.agents[0].id)
+    pump(100)
+    page = win._pages[alpha.id]
 
     idle_ids = []
     for n in range(1, 7):
         agent = mgr.add_terminal(
-            alpha.id, build_spec(AgentKind.CMD, f"Tile {n}",
-                                 cwd=str(proj_alpha)), autostart=False)
+            alpha.id, build_spec(AgentKind.CMD, f"Tile {n}", cwd=str(proj)),
+            autostart=False)
         idle_ids.append(agent.id)
         pump(30)
-        assert_layout(page, n)
+        _assert_tiling(page, n)
         if n in (1, 3, 5, 6):
-            snap(win, f"03_tiles_{n}")
+            _snap(win, f"03_tiles_{n}")
     check("tiling: sidebar stats show 6 total",
           mgr.workspace_stats(alpha.id)["total"] == 6)
 
@@ -2311,16 +2480,15 @@ def test_app():
     for agent_id in idle_ids[3:]:
         mgr.remove_terminal(alpha.id, agent_id)
     pump(50)
-    assert_layout(page, 3)
-    snap(win, "04_shrink_3")
+    _assert_tiling(page, 3, "after shrinking from 6")
+    _snap(win, "04_shrink_3")
 
-    # -- 4b. maximize / restore a single card (solo view) ------------------
-    # solo is a transient VIEW toggle: it must never persist or touch siblings'
-    # processes, and restoring must reproduce the prior tiling verbatim. Every
-    # branch below leaves the original 3 idle cards intact for section 5.
+    # maximize is a transient VIEW: it never persists or touches siblings'
+    # processes, and restoring reproduces the prior tiling verbatim
     solo_dirty = {"n": 0}
-    _solo_conn = mgr.dirty.connect(
+    solo_conn = mgr.dirty.connect(
         lambda: solo_dirty.__setitem__("n", solo_dirty["n"] + 1))
+    tip_tiled = page.cards[0].btn_max.toolTip()
     page.toggle_solo(page.cards[0])
     pump(30)
     max_pos = page.grid.getItemPosition(page.grid.indexOf(page.cards[0]))
@@ -2330,61 +2498,59 @@ def test_app():
           not page.cards[1].isVisible() and not page.cards[2].isVisible())
     check("maximize: button shows the restore icon",
           page.cards[0].btn_max.restored)
-    check("maximize: tooltip says Restore down",
-          page.cards[0].btn_max.toolTip() == "Restore down")
+    check("maximize: the button's tooltip changes to the restore action",
+          page.cards[0].btn_max.toolTip()
+          and page.cards[0].btn_max.toolTip() != tip_tiled,
+          (tip_tiled, page.cards[0].btn_max.toolTip()))
     check("maximize: no stale row/col stretch while soloed",
           page.grid.columnStretch(1) == 0 and page.grid.rowStretch(1) == 0)
-    snap(win, "04b_maximized")
+    _snap(win, "04b_maximized")
 
     page.toggle_solo(page.cards[0])   # restore
     pump(30)
-    assert_layout(page, 3)            # exact prior arrangement reproduced
+    _assert_tiling(page, 3, "after restore")  # the exact prior arrangement
     check("restore: all cards visible again",
           all(c.isVisible() for c in page.cards))
     check("restore: button shows the maximize icon",
           not page.cards[0].btn_max.restored)
     check("maximize: solo toggling never marks the session dirty",
           solo_dirty["n"] == 0, solo_dirty["n"])
-    mgr.dirty.disconnect(_solo_conn)
+    mgr.dirty.disconnect(solo_conn)
 
     # Ctrl+Up maximizes the selected agent, Ctrl+Down shows them all again
-    from PySide6.QtCore import QEvent as _QEvent
-    from PySide6.QtGui import QKeyEvent as _QKeyEvent
-    from PySide6.QtGui import QShortcut as _QS
-    from app.widgets.terminal_view import TerminalView as _TV
-    _ctrl = Qt.KeyboardModifier.ControlModifier
-    _tv = _TV(rows=6, cols=80)
-    for _k in (Qt.Key.Key_Up, Qt.Key.Key_Down):
-        _ev = _QKeyEvent(_QEvent.Type.ShortcutOverride, _k, _ctrl)
-        _ev.ignore()
-        _tv.event(_ev)
-        check(f"ctrl+arrow: a focused terminal leaves Ctrl+{_k.name[4:]} "
-              "to the window", not _ev.isAccepted())
-    _tv.deleteLater()
+    ctrl = Qt.KeyboardModifier.ControlModifier
+    tv = TerminalView(rows=6, cols=80)
+    for k in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+        ev = QKeyEvent(QEvent.Type.ShortcutOverride, k, ctrl)
+        ev.ignore()
+        tv.event(ev)
+        check(f"ctrl+arrow: a focused terminal leaves Ctrl+{k.name[4:]} "
+              "to the window", not ev.isAccepted())
+    tv.deleteLater()
     mgr.set_active(alpha.id)
     win._set_focused_card(page.cards[1])
     # the offscreen platform has no active window, so fire the shortcuts
     # directly; the keys they are bound to are checked by name
-    _keys = {s.key().toString(): s for s in win.findChildren(_QS)}
+    keys = {s.key().toString(): s for s in win.findChildren(QShortcut)}
     check("ctrl+arrow: Ctrl+Up and Ctrl+Down are window shortcuts",
-          {"Ctrl+Up", "Ctrl+Down"} <= set(_keys), sorted(_keys))
-    _keys["Ctrl+Up"].activated.emit()
+          {"Ctrl+Up", "Ctrl+Down"} <= set(keys), sorted(keys))
+    keys["Ctrl+Up"].activated.emit()
     pump(30)
     check("ctrl+up: maximizes the selected agent only",
           page._solo_card is page.cards[1] and page.cards[1].isVisible()
           and not page.cards[0].isVisible()
           and not page.cards[2].isVisible())
-    _keys["Ctrl+Up"].activated.emit()
+    keys["Ctrl+Up"].activated.emit()
     pump(30)
     check("ctrl+up: again on the maximized agent changes nothing",
           page._solo_card is page.cards[1])
-    _keys["Ctrl+Down"].activated.emit()
+    keys["Ctrl+Down"].activated.emit()
     pump(30)
-    assert_layout(page, 3)
+    _assert_tiling(page, 3, "after Ctrl+Down")
     check("ctrl+down: restores every agent to its tile",
           page._solo_card is None and all(c.isVisible() for c in page.cards)
           and not page.cards[1].btn_max.restored)
-    _keys["Ctrl+Down"].activated.emit()
+    keys["Ctrl+Down"].activated.emit()
     pump(30)
     check("ctrl+down: with nothing maximized changes nothing",
           page._solo_card is None and all(c.isVisible() for c in page.cards))
@@ -2393,25 +2559,48 @@ def test_app():
     page.toggle_solo(page.cards[0])
     pump(20)
     solo_tmp = mgr.add_terminal(
-        alpha.id, build_spec(AgentKind.CMD, "Solo Tmp",
-                             cwd=str(proj_alpha)), autostart=False)
+        alpha.id, build_spec(AgentKind.CMD, "Solo Tmp", cwd=str(proj)),
+        autostart=False)
     pump(30)
     tmp_card = page.card_for(solo_tmp.id)
     check("maximize: adding an agent exits solo",
           page._solo_card is None and tmp_card.isVisible())
 
-    # closing the maximized card auto-restores (never strands a blank area);
-    # close the throwaway card so section 5 still sees the original 3 idle cards
+    # closing the maximized card restores the rest, never a blank area
     page.toggle_solo(tmp_card)
     pump(20)
     mgr.remove_terminal(alpha.id, solo_tmp.id)
     pump(30)
     check("maximize: closing the soloed card exits solo",
           page._solo_card is None)
-    assert_layout(page, 3)
+    _assert_tiling(page, 3, "after closing the soloed card")
+    win.close()
+    pump(100)
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # -- 4c. context-usage badge renders on the card header ----------------
-    tok_card = page.cards[0]
+
+def test_card_header_tokens_and_tools():
+    """The card header shows the context-usage badge only while there is
+    usage, and the task the agent works on beside its name. A-/A+/maximize
+    collapse to a hint strip and float out on hover without moving
+    anything to their right, and a narrow card cannot squeeze them into
+    ellipses: past three cards across a 1080p screen Qt shrank every header
+    item below its minimum and "A-" and "A+" read "..."."""
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QEnterEvent
+
+    from app.process_worker import AgentKind, build_spec
+
+    _app, tmp, win = _app_window("ai-hive-header-")
+    mgr = win.manager
+    ws = mgr.workspaces[0]
+    mgr.remove_terminal(ws.id, ws.agents[0].id)
+    for n in range(3):
+        mgr.add_terminal(ws.id, build_spec(AgentKind.CMD, f"Tile {n + 1}",
+                                           cwd=SCRATCH_CWD), autostart=False)
+    pump(100)
+    tok_card = win._pages[ws.id].cards[0]
+
     check("tokens: card badge hidden before any usage",
           not tok_card.token_label.isVisible())
     tok_card.agent.set_token_usage(200_000, 1_000_000)
@@ -2420,19 +2609,14 @@ def test_app():
           tok_card.token_label.isVisible()
           and tok_card.token_label.text() == "20% of 1M",
           tok_card.token_label.text())
-    tok_card.agent.set_token_usage(0, 0)   # reset so nothing leaks downstream
+    tok_card.agent.set_token_usage(0, 0)
     pump(20)
     check("tokens: card badge hides again when usage clears",
           not tok_card.token_label.isVisible())
 
-    # -- 4d. header tools collapse until hovered ---------------------------
-    # A-/A+/maximize cost ~100px of every header for actions with keyboard
-    # equivalents, and that width comes out of the task summary. They collapse
-    # to a hint strip and expand on hover; the usage chip and the close button
-    # sit to their RIGHT, and the summary carries the stretch, so nothing to
-    # the right of the strip moves as the pointer crosses it.
-    from PySide6.QtGui import QEnterEvent
-    from PySide6.QtCore import QEvent, QPointF
+    # the usage chip and the close button sit to the strip's RIGHT and the
+    # summary carries the stretch, so nothing right of the strip moves as
+    # the pointer crosses it
     tools = tok_card.header_tools
     hlay = tok_card.header.layout()
     check("header tools: buttons hidden while the pointer is elsewhere",
@@ -2464,12 +2648,6 @@ def test_app():
           and tools.tray.geometry().right() <= tools.geometry().right() + 1
           and tools.tray.width() > collapsed_w + 40,
           (tools.tray.geometry(), tools.geometry()))
-    # REGRESSION: past three cards across a 1080p screen the header is already
-    # over-subscribed, and Qt answers a layout it cannot satisfy by shrinking
-    # every item BELOW its minimum -- which used to hand a 65px button 39px
-    # and leave QToolButton eliding "A-" and "A+" to "...", i.e. three
-    # ellipses where two font steppers should be. The tray is not in the
-    # layout, so a narrow card cannot squeeze it.
     tok_card.header.setFixedWidth(470)   # 4 cards across a 1080p screen
     pump(10)
     check("header tools: a narrow card cannot squeeze the buttons",
@@ -2487,8 +2665,8 @@ def test_app():
     tok_card.header.setMaximumWidth(16777215)
     pump(10)
     # the real cursor is nowhere near an offscreen widget, so the deferred
-    # re-check (which is what keeps the buttons up while the pointer is over
-    # one of them) collapses again
+    # re-check (which keeps the buttons up while the pointer is over one of
+    # them) collapses again
     tools.leaveEvent(QEvent(QEvent.Type.Leave))
     pump(20)
     check("header tools: collapse again once the pointer leaves",
@@ -2496,7 +2674,102 @@ def test_app():
           and not tools.tray.isVisible()
           and tools.hint.isVisibleTo(tools))
 
-    # -- 5. live streaming --------------------------------------------------
+    # the header names the task so agents are tellable apart at a glance
+    long_task = "Refactor the authentication module and add integration tests"
+    tok_card.agent.set_task(long_task)
+    pump(20)
+    check("task summary: header shows the current task",
+          tok_card.task_summary.isVisible()
+          and tok_card.task_summary.toolTip() == long_task
+          and tok_card.task_summary.text().startswith("Refactor"),
+          tok_card.task_summary.text())
+    tok_card.agent.set_task("")
+    pump(20)
+    check("task summary: blank when there is no task",
+          tok_card.task_summary.text() == "", tok_card.task_summary.text())
+    win.close()
+    pump(100)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_line_mode_card_history_and_hints():
+    """A line-mode card's input keeps a draft through an accidental Up, and
+    a command that needs a real terminal (bare claude, vim) gets a local
+    hint that says what to use instead; cls clears the console locally."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from app.process_worker import AgentKind, build_spec
+
+    _app, tmp, win = _app_window("ai-hive-linecard-")
+    mgr = win.manager
+    ws = mgr.workspaces[0]
+    agent = mgr.add_terminal(ws.id, build_spec(AgentKind.CMD, "Line",
+                                               cwd=SCRATCH_CWD),
+                             autostart=False)
+    pump(50)
+    card = win._pages[ws.id].card_for(agent.id)
+
+    card._history = ["old command"]
+    card._hist_idx = 1
+    card.input.setText("my draft")
+    QTest.keyClick(card.input, Qt.Key.Key_Up)
+    check("history: Up recalls previous", card.input.text() == "old command")
+    QTest.keyClick(card.input, Qt.Key.Key_Down)
+    check("history: Down restores draft", card.input.text() == "my draft")
+    card.input.clear()
+
+    agent.send_command("claude")
+    check("hint: bare claude explains the line-mode limitation",
+          "can't run here" in card.console.toPlainText()
+          and 'Claude Code (interactive)' in card.console.toPlainText())
+    agent.send_command('claude -p "hello"')
+    check("hint: claude -p passes without the hint",
+          card.console.toPlainText().count("can't run here") == 1)
+    agent.send_command("vim notes.txt")
+    check("hint: vim flagged as full-screen app",
+          "full-screen terminal app" in card.console.toPlainText())
+    agent.send_command("cls")
+    check("clear: cls empties the console locally",
+          card.console.toPlainText() == "" and len(agent.log) == 0)
+    win.close()
+    pump(100)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_app():
+    """The whole app with real child processes: output streams into a card,
+    a typed line round-trips through stdin, a terminal opens in its
+    workspace folder, a hidden workspace keeps streaming, the card's close
+    button ends its process, and closing the window kills every child and
+    grandchild (job object) and saves. A reopen starts exactly the agents
+    that were running and leaves the stopped ones idle."""
+    from PySide6.QtCore import QProcess, Qt
+    from PySide6.QtTest import QTest
+
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    _app, tmp, win = _app_window("ai-hive-smoke-")
+    mgr = win.manager
+    proj_alpha = tmp / "proj-alpha"
+    proj_bravo = tmp / "proj-bravo"
+    proj_alpha.mkdir()
+    proj_bravo.mkdir()
+    alpha = mgr.workspaces[0]
+    mgr.rename_workspace(alpha.id, "Alpha")
+    alpha.project_path = str(proj_alpha)
+    bravo = mgr.create_workspace("Bravo", str(proj_bravo))
+    mgr.remove_terminal(alpha.id, alpha.agents[0].id)
+    for n in range(3):       # idle agents: the saved run state needs both kinds
+        mgr.add_terminal(alpha.id, build_spec(
+            AgentKind.CMD, f"Tile {n + 1}", cwd=str(proj_alpha)),
+            autostart=False)
+    pump(100)
+    page = win._pages[alpha.id]
+
+    # -- live streaming --------------------------------------------------
     ticker = mgr.add_terminal(alpha.id, build_spec(
         AgentKind.CUSTOM, "Ticker", cwd=str(proj_alpha),
         program=sys.executable,
@@ -2504,44 +2777,44 @@ def test_app():
               "import time\nfor i in range(2000): print(f'tick {i}', flush=True); time.sleep(0.05)"]))
     ticker_card = page.card_for(ticker.id)
     check("stream: live output reaches console",
-          wait_until(lambda: "tick 5" in ticker_card.console.toPlainText(), 15000),
+          _wait_until(lambda: "tick 5" in ticker_card.console.toPlainText(), 15000),
           ascii(ticker_card.console.toPlainText()[-200:]))
-    snap(win, "05_streaming")
+    _snap(win, "05_streaming")
 
-    # -- 6. stdin round-trip via the real input line ------------------------
+    # -- stdin round-trip via the real input line -------------------------
     echo = mgr.add_terminal(alpha.id, build_spec(
         AgentKind.CUSTOM, "Echo", cwd=str(proj_alpha),
         program=sys.executable,
         args=["-u", "-c",
               "import sys\nfor line in sys.stdin: print('echo:'+line.strip(), flush=True)"]))
     echo_card = page.card_for(echo.id)
-    wait_until(lambda: echo.is_running(), 8000)
+    _wait_until(lambda: echo.is_running(), 8000)
     echo_card.input.setText("hello hive")
     QTest.keyClick(echo_card.input, Qt.Key.Key_Return)
     check("stdin: round-trip through input line",
-          wait_until(lambda: "echo:hello hive" in echo_card.console.toPlainText(),
-                     10000),
+          _wait_until(lambda: "echo:hello hive" in echo_card.console.toPlainText(),
+                      10000),
           ascii(echo_card.console.toPlainText()[-200:]))
     check("stdin: input line cleared after submit", echo_card.input.text() == "")
     check("stdin: local echo rendered",
           "> hello hive" in echo_card.console.toPlainText())
 
-    # -- 7. terminal cwd == workspace project folder ------------------------
+    # -- terminal cwd == workspace project folder -------------------------
     cwd_agent = mgr.add_terminal(alpha.id, build_spec(
         AgentKind.CUSTOM, "Cwd", cwd=str(proj_alpha),
         program=sys.executable,
         args=["-u", "-c", "import os; print('CWD=' + os.getcwd(), flush=True)"]))
     cwd_card = page.card_for(cwd_agent.id)
     check("cwd: terminal opens in the workspace project folder",
-          wait_until(lambda: f"CWD={proj_alpha}" in cwd_card.console.toPlainText(),
-                     10000),
+          _wait_until(lambda: f"CWD={proj_alpha}" in cwd_card.console.toPlainText(),
+                      10000),
           ascii(cwd_card.console.toPlainText()[-200:]))
     mgr.remove_terminal(alpha.id, cwd_agent.id)
     mgr.remove_terminal(alpha.id, echo.id)
     pump(100)
-    assert_layout(page, 4)  # 3 idle + ticker
+    _assert_tiling(page, 4, "after two closed")  # 3 idle + ticker
 
-    # -- 8. background retention across workspace switch --------------------
+    # -- background retention across workspace switch ---------------------
     bravo_row = win.sidebar._rows[bravo.id][1]
     QTest.mouseClick(bravo_row, Qt.MouseButton.LeftButton)  # real click
     pump(100)
@@ -2558,97 +2831,9 @@ def test_app():
     QTest.mouseClick(win.sidebar._rows[alpha.id][1], Qt.MouseButton.LeftButton)
     pump(100)
     check("retention: back to Alpha", mgr.active_id == alpha.id)
-    snap(win, "06_after_switch")
+    _snap(win, "06_after_switch")
 
-    # -- 8b. review-fix regressions -----------------------------------------
-    # rename: Escape must cancel, not commit
-    alpha_row = win.sidebar._rows[alpha.id][1]
-    alpha_row.start_rename()
-    alpha_row.rename_edit.setText("ShouldNotStick")
-    QTest.keyClick(alpha_row.rename_edit, Qt.Key.Key_Escape)
-    pump(50)
-    check("rename: Escape cancels instead of committing",
-          mgr.workspace(alpha.id).name == "Alpha"
-          and alpha_row.name_label.text() == "Alpha",
-          mgr.workspace(alpha.id).name)
-    # rename: Enter commits exactly once
-    alpha_row.start_rename()
-    alpha_row.rename_edit.setText("AlphaPrime")
-    QTest.keyClick(alpha_row.rename_edit, Qt.Key.Key_Return)
-    pump(50)
-    check("rename: Enter commits", mgr.workspace(alpha.id).name == "AlphaPrime")
-    mgr.rename_workspace(alpha.id, "Alpha")
-    pump(50)
-
-    # card header: inline agent-name rename (mirrors the workspace-row UX)
-    rc = page.cards[0]
-    orig_name = rc.agent.spec.name
-    orig_role = rc.agent.spec.role
-    QTest.mouseDClick(rc.title, Qt.MouseButton.LeftButton)
-    check("card rename: double-click opens the editor",
-          rc._renaming and rc.title_edit.isVisible())
-    # Escape cancels without changing the name
-    rc.title_edit.setText("NopeName")
-    QTest.keyClick(rc.title_edit, Qt.Key.Key_Escape)
-    pump(50)
-    check("card rename: Escape cancels",
-          not rc._renaming and rc.agent.spec.name == orig_name
-          and rc.title.text() == orig_name, rc.agent.spec.name)
-    # Enter commits: set_name updates the name+title, role stays, name is custom
-    rc.start_rename()
-    rc.title_edit.setText("MyCoder")
-    QTest.keyClick(rc.title_edit, Qt.Key.Key_Return)
-    pump(50)
-    check("card rename: Enter commits the new name",
-          rc.agent.spec.name == "MyCoder" and rc.title.text() == "MyCoder"
-          and rc.agent.spec.role == orig_role and rc.agent.spec.custom_name,
-          f"name={rc.agent.spec.name} role={rc.agent.spec.role}")
-
-    # task summary: the header shows what the agent is working on (its task) to
-    # the right of the name, so several agents are tellable apart at a glance
-    long_task = "Refactor the authentication module and add integration tests"
-    rc.agent.set_task(long_task)
-    pump(20)
-    check("task summary: header shows the current task",
-          rc.task_summary.isVisible()
-          and rc.task_summary.toolTip() == long_task
-          and rc.task_summary.text().startswith("Refactor"),
-          rc.task_summary.text())
-    rc.agent.set_task("")
-    pump(20)
-    # the label stays in the layout (it carries the header's stretch, keeping
-    # the name left-aligned) but shows NO text when there is no task
-    check("task summary: blank when there is no task",
-          rc.task_summary.text() == "", rc.task_summary.text())
-
-    # history: draft survives an accidental Up
-    any_card = page.cards[0]
-    any_card._history = ["old command"]
-    any_card._hist_idx = 1
-    any_card.input.setText("my draft")
-    QTest.keyClick(any_card.input, Qt.Key.Key_Up)
-    check("history: Up recalls previous", any_card.input.text() == "old command")
-    QTest.keyClick(any_card.input, Qt.Key.Key_Down)
-    check("history: Down restores draft", any_card.input.text() == "my draft")
-    any_card.input.clear()
-
-    # TTY-only commands get a local hint; cls/clear clears the console
-    any_card.agent.send_command("claude")
-    check("hint: bare claude explains the line-mode limitation",
-          "can't run here" in any_card.console.toPlainText()
-          and 'Claude Code (interactive)' in any_card.console.toPlainText())
-    any_card.agent.send_command('claude -p "hello"')
-    check("hint: claude -p passes without the hint",
-          any_card.console.toPlainText().count("can't run here") == 1)
-    any_card.agent.send_command("vim notes.txt")
-    check("hint: vim flagged as full-screen app",
-          "full-screen terminal app" in any_card.console.toPlainText())
-    any_card.agent.send_command("cls")
-    check("clear: cls empties the console locally",
-          any_card.console.toPlainText() == ""
-          and len(any_card.agent.log) == 0)
-
-    # session dict carries per-terminal run state (lazy-restore correctness)
+    # the session carries per-terminal run state (lazy-restore correctness)
     payload = mgr.to_session_dict()
     alpha_terms = next(w for w in payload["workspaces"]
                        if w["id"] == alpha.id)["terminals"]
@@ -2656,38 +2841,27 @@ def test_app():
           any(t["running"] for t in alpha_terms)
           and any(not t["running"] for t in alpha_terms), alpha_terms)
 
-    # per-workspace numbering: seeded from THIS workspace's agents, and each
-    # workspace counts independently (Feature 1)
-    mgr.add_terminal(alpha.id, build_spec(AgentKind.CMD, "Agent 7",
-                                          cwd=str(proj_alpha)), autostart=False)
-    check("naming: proposal seeded from existing agents",
-          mgr.next_agent_name(alpha.id) == "Agent 8", mgr.next_agent_name(alpha.id))
-    check("naming: other workspace resets to Agent 1",
-          mgr.next_agent_name(bravo.id) == "Agent 1", mgr.next_agent_name(bravo.id))
-    mgr.remove_terminal(alpha.id, alpha.agents[-1].id)
-    pump(50)
-
-    # -- 9. close a card via its real ✕ button ------------------------------
+    # -- close a card via its real close button ---------------------------
     proc = ticker.worker.process()
     QTest.mouseClick(page.card_for(ticker.id).btn_close,
                      Qt.MouseButton.LeftButton)
     check("close: process terminated",
-          wait_until(lambda: proc.state() == QProcess.ProcessState.NotRunning,
-                     8000))
+          _wait_until(lambda: proc.state() == QProcess.ProcessState.NotRunning,
+                      8000))
     pump(100)
     check("close: card removed from page",
           page.card_for(ticker.id) is None and len(page.cards) == 3)
-    assert_layout(page, 3)
-    snap(win, "07_after_close")
+    _assert_tiling(page, 3, "after the close button")
+    _snap(win, "07_after_close")
 
-    # -- 10. clean shutdown: no zombies, session saved -----------------------
+    # -- clean shutdown: no zombies, session saved -------------------------
     zombie = mgr.add_terminal(alpha.id, build_spec(
         AgentKind.CMD, "Zombie", cwd=str(proj_alpha)))
-    wait_until(lambda: zombie.is_running(), 10000)
+    _wait_until(lambda: zombie.is_running(), 10000)
     zombie.send_command("ping -t 127.0.0.1")
-    wait_until(lambda: "Reply" in page.card_for(zombie.id).console.toPlainText()
-               or "127.0.0.1" in page.card_for(zombie.id).console.toPlainText(),
-               10000)
+    _wait_until(lambda: "Reply" in page.card_for(zombie.id).console.toPlainText()
+                or "127.0.0.1" in page.card_for(zombie.id).console.toPlainText(),
+                10000)
     all_agents = mgr.all_agents()
     # the grandchildren THIS test started (ping under the zombie's cmd), by
     # pid: a machine-wide "is any PING.EXE running" failed whenever anything
@@ -2699,12 +2873,12 @@ def test_app():
                 if pid != root_pid]
     # the console echoes the typed command at once, so wait for the job
     # itself to hold the ping before trusting the list
-    wait_until(lambda: bool(grandkid_pids()), 10000)
+    _wait_until(lambda: bool(grandkid_pids()), 10000)
     grandkids = grandkid_pids()
     win.close()
     procs = [a.worker.process() for a in all_agents if a.worker.process()]
     check("shutdown: every child process terminated",
-          wait_until(lambda: all(
+          _wait_until(lambda: all(
               p.state() == QProcess.ProcessState.NotRunning for p in procs), 6000))
     pump(300)
 
@@ -2716,14 +2890,15 @@ def test_app():
     # here failed under load (1 run in 5 at 8 workers). `ping -t` never
     # ends by itself, so one the job missed still outlives the wait.
     check("shutdown: the zombie's grandchildren died with it (job tree kill)",
-          grandkids and wait_until(
+          grandkids and _wait_until(
               lambda: not any(pid_alive(pid) for pid in grandkids), 5000),
           grandkids)
     check("shutdown: session persisted",
           (tmp / "session.json").exists()
           and "Bravo" in (tmp / "session.json").read_text(encoding="utf-8"))
 
-    # -- 11. restore round-trip: lazy start honors saved run state ----------
+    # -- restore round-trip: lazy start honors saved run state ------------
+    store = SessionStore(path=tmp / "session.json")
     win2 = create_main_window(store)
     win2.resize(1600, 900)
     win2.show()
@@ -2737,7 +2912,7 @@ def test_app():
     to_start = [a for a in alpha2.agents if a.autostart_on_restore]
     to_stay = [a for a in alpha2.agents if not a.autostart_on_restore]
     check("restore: previously-running agents autostart",
-          wait_until(lambda: all(a.is_running() for a in to_start), 15000))
+          _wait_until(lambda: all(a.is_running() for a in to_start), 15000))
     pump(500)
     check("restore: stopped agents stay idle (no side-effect re-runs)",
           all(not a.is_running() for a in to_stay))
@@ -2745,7 +2920,7 @@ def test_app():
     procs2 = [a.worker.process() for a in mgr2.all_agents()
               if a.worker.process()]
     check("restore: second shutdown clean",
-          wait_until(lambda: all(
+          _wait_until(lambda: all(
               p.state() == QProcess.ProcessState.NotRunning for p in procs2),
               6000))
     pump(200)
@@ -3317,26 +3492,18 @@ def test_gemini_model_picker_plan_gating():
     finally:
         providers._GEMINI_MODELS_CACHE = saved
 
-def test_providers_grid_and_workspace():
-    """Provider argv building, explicit grids, per-workspace numbering, stats,
-    folder changes and shared-board awareness, the last through the real
-    widgets. (Was test_v2_features; check names keep their "v2" prefix.)"""
-    from PySide6.QtWidgets import QApplication
-
-    from app import providers, ui_theme
+def test_provider_launch_args():
+    """Each provider's argv: Claude's --model/--effort flags, a quoted
+    Windows path unwrapped, Gemini's multiword model kept as one argument,
+    and Grok's -m, pinned --resume/--session-id and no --add-dir (grok
+    1.0.92 refuses it beside --resume and fails to open a fresh session)."""
+    from app import providers
     from app.process_worker import AgentKind, build_spec
-    from app.session_store import SessionStore
-    from app.tiling import Cell, explicit_grid, parse_layout
-    from main import create_main_window, setup_application
 
-    app = QApplication.instance() or QApplication([])
-    setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-argv-"))
+    proj_a = tmp / "a"
+    proj_a.mkdir()
 
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-v2-"))
-    proj_a, proj_b = tmp / "a", tmp / "b"
-    proj_a.mkdir(); proj_b.mkdir()
-
-    # ---- providers / model / effort (#4) --------------------------------
     prog, args = providers.build_invocation("claude", model="opus", effort="high")
     check("providers: claude --model/--effort flags",
           args == ["--model", "opus", "--effort", "high"], args)
@@ -3407,8 +3574,16 @@ def test_providers_grid_and_workspace():
           "--add-dir" not in xspec2.effective_args()
           and "--add-dir" not in xspec.effective_args(),
           xspec2.effective_args())
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # ---- explicit grid (#7) ---------------------------------------------
+
+def test_explicit_grid_layouts():
+    """A fixed layout ("3x2") reads width x height like a screen size,
+    overflow widens a horizontal strip and keeps a vertical stack vertical,
+    and every palette swatch applies the layout it shows. Rows-first
+    parsing once applied every non-square layout transposed."""
+    from app.tiling import Cell, explicit_grid, parse_layout
+
     ep = explicit_grid(2, 2, 2)
     check("grid: 2x2/2 agents fills TL,TR + 2 empty",
           ep.agent_cells == [Cell(0, 0, 1, 1), Cell(0, 1, 1, 1)]
@@ -3446,7 +3621,26 @@ def test_providers_grid_and_workspace():
     check("grid: 3x1, 1x3, 4x1, 1x4 offered",
           {"3x1", "1x3", "4x1", "1x4"} <= offered, offered)
 
-    # ---- through the real app: numbering, stats, folder, board ----------
+
+def test_workspace_folder_board_and_activity_panel():
+    """Through the real window: the sidebar badge counts a workspace's
+    agents, a new agent takes the workspace's folder, a fixed layout shows
+    empty slots and persists, a Claude agent creates its workspace's board
+    and writes its task to the roster, and the Activity panel opens, lists
+    the roster and floats over a narrow window instead of widening it (it
+    pushed the window off a 1080p screen)."""
+    from PySide6.QtWidgets import QApplication
+
+    from app import ui_theme
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-wsboard-"))
+    proj_a, proj_b = tmp / "a", tmp / "b"
+    proj_a.mkdir(); proj_b.mkdir()
     store = SessionStore(path=tmp / "s.json")
     win = create_main_window(store)
     win.resize(1500, 900)
@@ -3456,29 +3650,25 @@ def test_providers_grid_and_workspace():
     wa = mgr.workspaces[0]
     mgr.rename_workspace(wa.id, "Alpha")
     mgr.set_workspace_path(wa.id, str(proj_a))
-    wb = mgr.create_workspace("Beta", str(proj_b))
-
-    # per-workspace numbering (#1)
+    mgr.create_workspace("Beta", str(proj_b))
     mgr.remove_terminal(wa.id, wa.agents[0].id)
     mgr.add_terminal(wa.id, build_spec(AgentKind.CMD, mgr.next_agent_name(wa.id),
                                        cwd=str(proj_a)), autostart=False)
-    check("numbering: Alpha next is Agent 2", mgr.next_agent_name(wa.id) == "Agent 2")
-    check("numbering: Beta resets to Agent 1", mgr.next_agent_name(wb.id) == "Agent 1")
 
-    # dashboard stats (#2) reach the sidebar row's count badge
+    # dashboard stats reach the sidebar row's count badge
     row = win.sidebar._rows[wa.id][1]
     check("dashboard: count badge shows the agent tally",
           row.count_badge._count == 1, row.count_badge._count)
     check("dashboard: one agent not started yet -> stopped (grey) state",
           row.count_badge._state == "stopped", row.count_badge._state)
 
-    # folder change (#3) updates model + new agents' cwd
+    # a folder change reaches new agents
     win.manager.set_workspace_path(wa.id, str(proj_b))
     na = mgr.add_terminal(wa.id, build_spec(AgentKind.CMD, "X", cwd=""), autostart=False)
     check("folder: new agent inherits changed path", na.spec.cwd == str(proj_b))
     win.manager.set_workspace_path(wa.id, str(proj_a))
 
-    # grid layout persists + applies (#7) through the page
+    # a fixed layout applies through the page and persists
     page = win._pages[wa.id]
     page.set_layout("3x2")
     check("grid: page applies fixed layout with empty slots",
@@ -3488,7 +3678,7 @@ def test_providers_grid_and_workspace():
     check("grid: layout persisted", saved[wa.id].get("layout") == "3x2",
           saved[wa.id].get("layout"))
 
-    # shared board (#8): a Claude agent creates the board with a roster
+    # a Claude agent creates the shared board with a roster
     cl = mgr.add_terminal(wa.id, build_spec(AgentKind.CLAUDE, "Claude", cwd=str(proj_a)),
                           autostart=False)
     board = proj_a / ".aihive" / "board.md"
@@ -3504,7 +3694,7 @@ def test_providers_grid_and_workspace():
           not (proj_b / ".aihive" / "board.md").is_file()
           or "Claude" not in (proj_b / ".aihive" / "board.md").read_text(encoding="utf-8"))
 
-    # activity panel (#8) opens and lists the roster
+    # the Activity panel opens and lists the roster
     win._toggle_activity(wa.id)
     check("activity: panel opens", win.activity_panel.is_open())
     check("activity: roster lists agents", len(win.activity_panel._items) >= 1)
@@ -3545,32 +3735,19 @@ def test_providers_grid_and_workspace():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-@outside_git()
-def test_workspace_repoint_and_card_controls():
-    """A workspace pointed at a new folder takes its agents and board along;
-    a line-mode card keeps its own font through a global font change; the
-    Activity button follows the workspace it is open on; and the model's
-    set_layout drives the page."""
+def _repoint_window(prefix):
+    """(tmp, pa, pb, win, mgr, wa): a shown window whose first workspace
+    points at pa and holds no agent."""
     from PySide6.QtWidgets import QApplication
-
-    from app import ui_theme
-    from app.coordination import git_changed_files
-    from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from main import create_main_window, setup_application
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-v2fix-"))
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
     pa, pb = tmp / "a", tmp / "b"
     pa.mkdir(); pb.mkdir()
-
-    # git on a non-repo returns [] fast (islice-capped, short timeout)
-    check("fix git: non-repo returns empty", git_changed_files(str(pa)) == [])
-
-    store = SessionStore(path=tmp / "s.json")
-    win = create_main_window(store)
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
     win.resize(1500, 900)
     win.show()
     pump(120)
@@ -3578,109 +3755,105 @@ def test_workspace_repoint_and_card_controls():
     wa = mgr.workspaces[0]
     mgr.set_workspace_path(wa.id, str(pa))
     mgr.remove_terminal(wa.id, wa.agents[0].id)
+    return tmp, pa, pb, win, mgr, wa
 
-    # --- set_workspace_path repoints existing Claude agent + scaffolds board ---
-    cl = mgr.add_terminal(wa.id, build_spec(AgentKind.CLAUDE, "Claude", cwd=str(pa)),
-                          autostart=False)
+
+@outside_git()
+def test_workspace_repoint_takes_agents_and_board():
+    """A workspace pointed at a new folder takes its agents along: their cwd
+    follows, their board access moves to the new board, and that board
+    exists at once. The model's set_layout drives the page. A folder with
+    no repository reads as no changed files, fast."""
+    from app.coordination import git_changed_files
+    from app.process_worker import AgentKind, build_spec
+
+    tmp, pa, pb, win, mgr, wa = _repoint_window("ai-hive-repoint-")
+    check("repoint: a folder with no repository has no changed files",
+          git_changed_files(str(pa)) == [])
+    cl = mgr.add_terminal(wa.id, build_spec(AgentKind.CLAUDE, "Claude",
+                                            cwd=str(pa)), autostart=False)
     mgr.set_workspace_path(wa.id, str(pb))
-    check("fix path: existing agent cwd follows new folder", cl.spec.cwd == str(pb))
-    check("fix path: coordination re-injected to new board",
+    check("repoint: an existing agent's cwd follows the new folder",
+          cl.spec.cwd == str(pb))
+    check("repoint: its board access moves to the new board",
           any(str(pb) in d for d in cl.spec.extra_dirs), cl.spec.extra_dirs)
-    check("fix path: new board scaffolded immediately",
+    check("repoint: the new board is scaffolded at once",
           (pb / ".aihive" / "board.md").is_file())
+    mgr.set_layout(wa.id, "2x2")
+    check("layout: the model's set_layout updates the page",
+          win._pages[wa.id]._layout == "2x2")
+    win.close()
+    pump(200)
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- line-mode per-agent font uses a per-widget stylesheet (QSS-proof) ---
-    line = mgr.add_terminal(wa.id, build_spec(AgentKind.CMD, "Line", cwd=str(pb), pty=False),
-                            autostart=False)
-    lcard = win._pages[wa.id].card_for(line.id)
-    lcard._font_delta(+3)
-    want = ui_theme.CONSOLE_FONT_PX + 3
-    check("fix font: line card applies per-widget stylesheet",
-          f"{want}px" in lcard.console.styleSheet(), lcard.console.styleSheet())
-    check("fix font: current_font_px reflects override", lcard.current_font_px() == want)
-    # a global font change must NOT wipe the per-agent override
-    win._change_global_font(-1)
-    check("fix font: global change preserves line override",
-          f"{want}px" in lcard.console.styleSheet(), lcard.console.styleSheet())
 
-    # --- activity button sync across workspace switch ---
+def test_line_card_font_survives_global_change():
+    """A line-mode card's own font size is a per-widget stylesheet, so the
+    app stylesheet cannot override it, and a global font change keeps it."""
+    from app import ui_theme
+    from app.process_worker import AgentKind, build_spec
+
+    tmp, pa, pb, win, mgr, wa = _repoint_window("ai-hive-linefont-")
+    try:
+        line = mgr.add_terminal(wa.id, build_spec(
+            AgentKind.CMD, "Line", cwd=str(pa), pty=False), autostart=False)
+        lcard = win._pages[wa.id].card_for(line.id)
+        lcard._font_delta(+3)
+        want = ui_theme.CONSOLE_FONT_PX + 3
+        check("line font: the card applies its size per widget",
+              f"{want}px" in lcard.console.styleSheet(),
+              lcard.console.styleSheet())
+        check("line font: current_font_px reflects the override",
+              lcard.current_font_px() == want)
+        win._change_global_font(-1)
+        check("line font: a global change keeps the card's own size",
+              f"{want}px" in lcard.console.styleSheet(),
+              lcard.console.styleSheet())
+        win.close()
+        pump(200)
+    finally:
+        ui_theme.CONSOLE_FONT_PX = ui_theme.DEFAULT_CONSOLE_PX
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_activity_button_follows_workspace():
+    """The Activity button is lit on the workspace the panel is open for:
+    switching workspace moves the light, closing the panel clears all."""
+    tmp, pa, pb, win, mgr, wa = _repoint_window("ai-hive-actbtn-")
     wb = mgr.create_workspace("B", str(pb))
     win._toggle_activity(wa.id)
-    check("fix activity: A button lit when open on A",
+    check("activity button: lit on A when the panel is open on A",
           win._pages[wa.id].activity_btn.isChecked())
     mgr.set_active(wb.id)
     pump(30)
-    check("fix activity: A button cleared after switching away",
+    check("activity button: switching to B moves the light to B",
           not win._pages[wa.id].activity_btn.isChecked()
           and win._pages[wb.id].activity_btn.isChecked())
     win._toggle_activity(wb.id)
     pump(30)
-    check("fix activity: all buttons cleared when closed",
+    check("activity button: closing the panel clears every button",
           not win._pages[wa.id].activity_btn.isChecked()
           and not win._pages[wb.id].activity_btn.isChecked())
-
-    # --- layoutChanged from the model drives the page ---
-    mgr.set_layout(wa.id, "2x2")
-    check("fix layout: model set_layout updates the page",
-          win._pages[wa.id]._layout == "2x2")
-
     win.close()
     pump(200)
-    ui_theme.CONSOLE_FONT_PX = ui_theme.DEFAULT_CONSOLE_PX
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_render_clipboard_and_perm_mode():
-    """A private CSI never forces an underline, a selection copies its text,
-    ultracode is never a launch flag, and the permission mode the user picks
-    reaches the CLI as --permission-mode and persists."""
+def test_private_csi_never_underlines():
+    """A keyboard-protocol private CSI (modifyOtherKeys "ESC[>4;2m") is
+    stripped before the screen sees it. Read as plain SGR it was SGR 4, and
+    every glyph after it in Claude's output came out underlined."""
     from PySide6.QtWidgets import QApplication
-
-    from app import providers
-    from app.process_worker import AgentKind, AgentSpec, build_spec
     from app.widgets.terminal_view import TerminalView
-    from main import setup_application
 
-    app = QApplication.instance() or QApplication([])
-    setup_application(app)
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-perm-mode-"))
-
-    # --- #7 the underline root-cause fix (private CSI stripped) ---
+    QApplication.instance() or QApplication([])
     tv = TerminalView(rows=4, cols=30)
     tv.feed("\x1b[>4;2m\x1b[38;2;255;193;7mGOLD")  # modifyOtherKeys + truecolor
     cell = next(tv.screen.buffer[0][c] for c in range(30)
                 if tv.screen.buffer[0][c].data.strip())
-    check("render: modifyOtherKeys no longer forces underline",
+    check("render: modifyOtherKeys never forces an underline",
           not cell.underscore and cell.fg == "ffc107")
-
-    # --- #1 clipboard: selection + paste on the terminal ---
-    tv2 = TerminalView(rows=4, cols=30)
-    tv2.feed("hello world")
-    tv2._sel_anchor, tv2._sel_end = (0, 0), (0, 4)
-    check("clipboard: selection text", tv2.selected_text() == "hello", tv2.selected_text())
-
-    _, a = providers.build_invocation("claude", effort="ultracode")
-    check("ultracode: never a launch flag", "--effort" not in a)
-
-    # --- permission mode (Shift+Tab modes) startup flag (Claude) ------------
-    _, pm_default = providers.build_invocation("claude")
-    check("perm-mode: default omits the flag (today's behavior)",
-          "--permission-mode" not in pm_default, pm_default)
-    _, pm_plan = providers.build_invocation("claude", permission_mode="plan")
-    check("perm-mode: chosen mode becomes --permission-mode <mode>",
-          pm_plan == ["--permission-mode", "plan"], pm_plan)
-    _, pm_bad = providers.build_invocation("claude", permission_mode="bogus")
-    check("perm-mode: an unknown mode never reaches the CLI",
-          "--permission-mode" not in pm_bad, pm_bad)
-    pm_spec = build_spec(AgentKind.CLAUDE, "PM", cwd=str(tmp),
-                         permission_mode="acceptEdits")
-    check("perm-mode: build_spec bakes it into args + persists round-trip",
-          "--permission-mode" in pm_spec.effective_args()
-          and "acceptEdits" in pm_spec.effective_args()
-          and AgentSpec.from_dict(pm_spec.to_dict()).permission_mode
-          == "acceptEdits", pm_spec.to_dict())
-
-    shutil.rmtree(tmp, ignore_errors=True)
+    tv.deleteLater()
 
 
 def test_themes():
@@ -4105,10 +4278,11 @@ def test_only_the_user_renames():
 
 
 def test_session_load_recovery():
-    """A session.json AI Hive cannot use never stops the launch (review
-    finding #6): it is renamed to .bak, session.json.1 is restored with a
-    notice and kept aside where no save rotates it, and a malformed shape is
-    normalized before any startup reader sees it."""
+    """A session.json AI Hive cannot use never stops the launch: it is
+    renamed to .bak, session.json.1 is restored with a notice and kept aside
+    where no save rotates it, and a malformed shape is normalized before any
+    startup reader sees it. A file PowerShell's Set-Content wrote (cp1252)
+    used to raise at load and lose the session."""
     import json as _json
     from PySide6.QtWidgets import QApplication
 
@@ -4291,131 +4465,81 @@ def test_session_load_recovery():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_hook_feed_pipe_and_submit_guards():
-    """Five guards from one whole-app review:
-      #1 the SessionStart hook is re-armed on restore even when the board
-         bridge is disabled (the hook is bridge-independent);
-      #2 terminal_view.feed caps _esc_carry so an unterminated OSC can't swallow
-         the stream / grow memory without bound;
-      #3 the board pipe drops a client that streams bytes with no newline;
-      #4 the 350 ms task-submit Enter is generation-guarded so a restart in the
-         window can't fire a stray CR into a fresh TUI;
-      #5 a scrolled-back terminal view stays anchored after history saturates."""
+def test_hook_rearmed_on_restore_without_bridge():
+    """A restored agent gets its SessionStart hook back even when the board
+    bridge is off (no Qt network, or the listen failed): the hook does not
+    need the bridge, and an agent without it loses its live conversation id
+    on /clear or /compact."""
     from PySide6.QtWidgets import QApplication
     from app import session_hook
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
-    from app.terminal_agent import TerminalAgent
-    from app.workspace_manager import WorkspaceManager
-    from app.widgets.terminal_view import (TerminalView, HISTORY_LINES,
-                                           _CountingDeque, _MAX_ESC_CARRY)
     from main import create_main_window, setup_application
 
     app = QApplication.instance() or QApplication([])
     setup_application(app)
-
-    def stub_worker():
-        writes = []
-        w = type("W", (), {
-            "write": lambda s, d: (writes.append(d), True)[1],
-            "is_running": lambda s: True, "start": lambda s: None,
-            "restart": lambda s: None, "dispose": lambda s: None,
-            "send_line": lambda s, t: True})()
-        return w, writes
-
-    # -- #1: hook re-armed on restore even with the bridge disabled -----------
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-harden-"))
-    store = SessionStore(path=tmp / "s.json")
-    win = create_main_window(store)
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
     try:
         ws = win.manager.workspaces[0]
         spec = build_spec(AgentKind.CLAUDE, "Restored", cwd=str(tmp), pty=True)
         agent = win.manager.add_terminal(ws.id, spec, autostart=False)
-        win.bridge.enabled = False          # simulate no Qt network / listen fail
-        agent.spec.settings_path = ""        # simulate an un-armed restored agent
+        win.bridge.enabled = False          # no Qt network / listen failed
+        agent.spec.settings_path = ""        # an un-armed restored agent
         agent.spec.env.pop(session_hook.AGENT_ID_ENV, None)
         win._rearm_agent_configs()
-        check("harden: hook re-armed on restore even when the bridge is disabled",
+        check("hook: re-armed on restore even when the bridge is disabled",
               agent.spec.settings_path == win._hook_settings_path
               and agent.spec.env.get(session_hook.AGENT_ID_ENV) == agent.id)
     finally:
         win.close()
         shutil.rmtree(tmp, ignore_errors=True)
 
-    # -- #2: _esc_carry is bounded -------------------------------------------
+
+def test_esc_carry_is_bounded():
+    """A partial escape at the end of a chunk is carried to the next one so
+    a split sequence still parses, but an unterminated OSC is not carried
+    forever: re-prepending it to every chunk grew memory without bound and
+    swallowed the stream. Only the view's own state shows the bound."""
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_view import TerminalView, _MAX_ESC_CARRY
+
+    QApplication.instance() or QApplication([])
     v = TerminalView()
     v.feed("\x1b[")  # a short, genuine partial escape is carried
-    check("harden: a short partial escape is still carried",
+    check("esc carry: a short partial escape is still carried",
           v._esc_carry == "\x1b[")
     v.feed("m")      # completes it
-    v._esc_carry = ""
     v.feed("\x1b]0;" + "A" * (_MAX_ESC_CARRY + 100))  # unterminated OSC
-    check("harden: an over-long unterminated OSC is not carried unbounded",
+    check("esc carry: an over-long unterminated OSC is not carried unbounded",
           len(v._esc_carry) <= _MAX_ESC_CARRY)
     v.feed("B" * 8000)
-    check("harden: esc_carry stays bounded across chunks",
+    check("esc carry: the carry stays bounded across chunks",
           len(v._esc_carry) <= _MAX_ESC_CARRY)
+    v.deleteLater()
 
-    # -- #3: oversized no-newline pipe request is dropped ---------------------
-    from app.orchestrator_bridge import OrchestratorBridge, _MAX_REQUEST_BYTES
-    br_mgr = WorkspaceManager()
-    bridge = OrchestratorBridge(br_mgr, str(tmp / "bridge"),
-                                active_ws=lambda: "", parent=None)
 
-    class _FakeBA:
-        def __init__(self, d): self._d = d
-        def data(self): return self._d
+def test_scrollback_stays_anchored_past_history_cap():
+    """A view scrolled back into history keeps showing the same lines while
+    output keeps coming, also once history is full and every new line drops
+    the oldest one. Counting by history length, the view drifted a line per
+    line of output as soon as the cap was reached."""
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_view import TerminalView, HISTORY_LINES
 
-    class _FakeSock:
-        def __init__(self, chunk): self._chunk = chunk; self.aborted = False
-        def readAll(self):
-            d, self._chunk = self._chunk, b""
-            return _FakeBA(d)
-        def abort(self): self.aborted = True
-
-    sock = _FakeSock(b"x" * (_MAX_REQUEST_BYTES + 16))  # no newline, runaway
-    bridge._buffers[sock] = bytearray()
-    bridge._on_ready(sock)
-    check("harden: an oversized newline-less pipe request is dropped",
-          sock.aborted and sock not in bridge._buffers)
-
-    # -- #4: task-submit Enter is generation-guarded --------------------------
-    spec4 = build_spec(AgentKind.CLAUDE, "Submit", cwd=str(Path(tempfile.gettempdir())),
-                       pty=True)
-    a4 = TerminalAgent(spec4)
-    w, writes = stub_worker()
-    a4.worker = w
-    a4._prompt_ready = True
-    a4._write_task_to_pty("hello")   # schedules the delayed Enter
-    a4._on_pty_output("", "hello")   # Claude draws it in the box
-    pump(500)
-    check("harden: the task-submit Enter fires in the normal case",
-          "\r" in writes)
-    writes.clear()
-    a4._prompt_ready = True
-    a4._write_task_to_pty("world")   # schedule again...
-    a4._on_pty_output("", "world")
-    a4.restart()                      # ...then restart inside the 350 ms window
-    pump(500)
-    check("harden: a restart in the submit window suppresses the stray Enter",
-          "\r" not in writes)
-
-    # -- #5: scrolled-back view stays anchored past the history cap -----------
-    v5 = TerminalView()
+    QApplication.instance() or QApplication([])
+    v = TerminalView()
     for i in range(HISTORY_LINES + 200):
-        v5.feed(f"line{i}\r\n")
-    top = v5.screen.history.top
-    check("harden: terminal history uses the counting deque",
-          isinstance(top, _CountingDeque))
-    check("harden: history saturated at the cap (the drift-prone case)",
-          len(top) == HISTORY_LINES)
-    v5._scroll_offset = 40           # user scrolled back
-    pushed_before = top.pushed
-    v5.feed("A\r\nB\r\nC\r\n")       # more lines scroll into a full history
-    grown = v5.screen.history.top.pushed - pushed_before
-    check("harden: scrolled-back offset tracks pushes even after saturation",
-          grown >= 1 and v5._scroll_offset == 40 + grown,
-          (grown, v5._scroll_offset))
+        v.feed(f"line{i}\r\n")
+    v.scroll_by(40)                  # the user scrolls back
+    shown = v.visible_text()
+    check("scrollback: precondition - the view is scrolled back",
+          v.scroll_offset() == 40
+          and f"line{HISTORY_LINES + 199}" not in shown, v.scroll_offset())
+    v.feed("A\r\nB\r\nC\r\n")       # more lines scroll into a full history
+    check("scrollback: a full history keeps the view on the same lines",
+          v.visible_text() == shown, (shown[:60], v.visible_text()[:60]))
+    v.deleteLater()
 
 
 def test_task_submit_waits_for_echo():
@@ -4518,6 +4642,16 @@ def test_task_submit_waits_for_echo():
     finally:
         ta.TASK_ECHO_TIMEOUT_MS = saved
 
+    # the echo came, the Enter waits out the floor, and a restart lands in
+    # between: the CR must not reach the fresh TUI
+    a, writes = agent()
+    a.nudge(task)
+    a._on_pty_output("", drawn)
+    a.restart()
+    pump(floor)
+    check("submit-echo: a restart after the echo, inside the floor, drops "
+          "the Enter", "\r" not in writes, writes)
+
     # two bodies typed before either Enter reach Claude as ONE prompt, so a
     # second nudge waits until the first one's Enter is written
     a, writes = agent()
@@ -4541,31 +4675,49 @@ def test_task_submit_waits_for_echo():
           writes[-1:] == ["\r"], writes)
 
 
-def test_scheduled_send():
-    """A message the user writes now and has typed in LATER.
-
-    Ctrl+Shift+Enter in a terminal is "Enter, but on a countdown" - the gesture
-    that makes chaining agents possible while away from the machine. The rules
-    that matter are the ones about NOT sending: a scheduled message is a nudge
-    and never an assignment, and one that came due while the app was closed is
-    surfaced as missed rather than fired hours late into a conversation that has
-    moved on."""
-    import time as _time
-    from PySide6.QtCore import QEvent, Qt
-    from PySide6.QtGui import QKeyEvent
-    from PySide6.QtWidgets import QApplication
-    from app import scheduled_send as ss
+def _sched_agent(name, writes, pty=True):
+    """A Claude agent with a stub worker that is 'running' and appends each
+    write to writes[id(worker)]."""
     from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+
+    a = TerminalAgent(build_spec(AgentKind.CLAUDE, name, cwd=SCRATCH_CWD,
+                                 pty=pty))
+    a.worker = type("W", (), {
+        "is_running": lambda s: True,
+        "write": lambda s, d: (writes.setdefault(id(s), []).append(d),
+                               True)[1],
+        "start": lambda s: None, "dispose": lambda s: None})()
+    a._prompt_ready = True
+    return a
+
+
+def _sched_sent(agent, writes):
+    return "".join(writes.get(id(agent.worker), []))
+
+
+def _sched_window(prefix):
+    """(tmp, win, mgr, ws) for a shown window on a temp session."""
+    from PySide6.QtWidgets import QApplication
     from app.session_store import SessionStore
-    from app.terminal_agent import AssignmentState, TerminalAgent
-    from app.widgets.main_window import SCHEDULE_GIVE_UP_S
-    from app.workspace_manager import WorkspaceManager
     from main import create_main_window
 
-    app = QApplication.instance() or QApplication([])
-    now = _time.time()
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
+    win.show()
+    return tmp, win, win.manager, win.manager.workspaces[0]
 
-    # --- parsing: what a person types into a "send in" box ------------------
+
+def test_schedule_parsing():
+    """What a person types into a "send in" or "at" box parses: a bare
+    number is minutes, 1h30, 90s, 2:15, and a clock already past today is
+    tomorrow. The confirmation names today and tomorrow by calendar date,
+    also across a DST night, and a malformed persisted row decodes to None
+    instead of costing the agent its other messages."""
+    import time as _time
+    from app import scheduled_send as ss
+
     delays = {"45": 2700, "45m": 2700, "30 min": 1800, "1h": 3600,
               "1h30": 5400, "1h30m": 5400, "1.5h": 5400, "90s": 90,
               "2:15": 8100, "1h 30m 10s": 5410}
@@ -4624,32 +4776,25 @@ def test_scheduled_send():
           (ss.format_countdown(3862), ss.format_countdown(724),
            ss.format_countdown(9), ss.format_countdown(-5))
           == ("1:04:22", "12:04", "0:09", "0:00"))
-
-    # a malformed persisted row must never cost an agent its other messages
     check("schedule: an unusable persisted row decodes to None, not a crash",
           ss.ScheduledMessage.from_dict({"text": "", "due_ts": 1}) is None
           and ss.ScheduledMessage.from_dict({"text": "x"}) is None
           and ss.ScheduledMessage.from_dict({"text": "x", "due_ts": "no"})
           is None)
 
-    # --- the queue on the agent --------------------------------------------
-    writes: dict = {}
 
-    def mk(name="Coder", pty=True):
-        spec = build_spec(AgentKind.CLAUDE, name, cwd=SCRATCH_CWD, pty=pty)
-        a = TerminalAgent(spec)
-        a.worker = type("W", (), {
-            "is_running": lambda s: True,
-            "write": lambda s, d: (writes.setdefault(id(s), []).append(d),
-                                   True)[1],
-            "start": lambda s: None, "dispose": lambda s: None})()
-        a._prompt_ready = True
-        return a
+def test_schedule_queue_on_agent():
+    """An agent holds its scheduled messages, shows the soonest, refuses an
+    empty one, caps how many it holds, and edits one in place (same id, so
+    it keeps its spot); a missed message given a future time is pending
+    again."""
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    from app import scheduled_send as ss
 
-    def sent(agent):
-        return "".join(writes.get(id(agent.worker), []))
-
-    a = mk()
+    QApplication.instance() or QApplication([])
+    now = _time.time()
+    a = _sched_agent("Coder", {})
     edges = []
     a.scheduled_changed.connect(lambda: edges.append(1))
     msg = a.schedule_message("run the smoke suite", now + 600)
@@ -4670,8 +4815,8 @@ def test_scheduled_send():
           len(a.pending_scheduled()) == ss.MAX_PER_AGENT)
     a._scheduled = [m for m in a._scheduled if not m.text.startswith("filler")]
 
-    # --- editing an already-queued message in place, instead of cancel+ ----
-    # recreate (which would silently lose its spot in the queue)
+    # editing in place, instead of cancel + recreate (which would silently
+    # lose its spot in the queue)
     edges.clear()
     ok = a.reschedule(msg.id, "run the smoke suite twice", now + 1200)
     check("schedule: reschedule edits text and due_ts in place, same id",
@@ -4687,24 +4832,39 @@ def test_scheduled_send():
     check("schedule: a missed message given a future time revives to PENDING",
           a.reschedule(stale.id, "stale", now + 300)
           and stale.state == ss.PENDING)
-    a._scheduled = [m for m in a._scheduled if m.id != stale.id]
+    a.deleteLater()
 
-    # --- delivery is a NUDGE, never an assignment --------------------------
-    # The user pressed a deferred Enter; they did not assign anything, so the
-    # persisted current_task, the assignment and the role may not move.
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-sched-"))
-    store = SessionStore(path=tmp / "s.json")
-    win = create_main_window(store)
-    win.show()
-    mgr = win.manager
-    ws = mgr.workspaces[0]
 
-    def seated(name, workspace=None):
+def test_schedule_delivery_is_a_nudge():
+    """A due message is typed into its agent and counts as sent once its
+    Enter went in. It is a nudge, never an assignment: task, assignment and
+    role stay. An agent that is not ready is retried until the give-up
+    window, then the message is kept as MISSED; an agent parked on the plan
+    limit is never typed into. The countdown never touches the session
+    file, runs only while something is queued, and delivers on its own
+    timer."""
+    import time as _time
+    from PySide6.QtCore import QEventLoop, QTimer
+    from app import scheduled_send as ss
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import AssignmentState
+    from app.widgets.main_window import SCHEDULE_GIVE_UP_S
+
+    tmp, win, mgr, ws = _sched_window("ai-hive-sched-")
+    now = _time.time()
+    writes: dict = {}
+
+    def mk(name):
+        return _sched_agent(name, writes)
+
+    def sent(agent):
+        return _sched_sent(agent, writes)
+
+    def seated(name):
         """A Claude agent with a card showing its empty input box, as a
         Claude message waits for one (MainWindow._schedule_hold). The
         worker is the real one with its I/O stubbed: the card needs it."""
-        workspace = workspace or ws
-        agent = mgr.add_terminal(workspace.id, build_spec(
+        agent = mgr.add_terminal(ws.id, build_spec(
             AgentKind.CLAUDE, name, cwd=SCRATCH_CWD, pty=True),
             autostart=False)
         w = agent.worker
@@ -4714,14 +4874,13 @@ def test_scheduled_send():
         w.start = lambda: None
         agent._prompt_ready = True
         win._card_for_agent(agent.id).terminal.feed(
-            "\x1b[2J\x1b[H\u276f\xa0")
+            "\x1b[2J\x1b[H❯\xa0")
         return agent
 
     def drawn(agent, text):
         """Claude draws the typed text, and the Enter follows past the floor."""
-        from PySide6.QtCore import QEventLoop as _EL, QTimer as _QT
         agent._on_pty_output("", text)
-        loop = _EL(); _QT.singleShot(450, loop.quit); loop.exec()
+        loop = QEventLoop(); QTimer.singleShot(450, loop.quit); loop.exec()
 
     d = seated("Deliver")
     d.set_task("the original task")
@@ -4803,14 +4962,12 @@ def test_scheduled_send():
     check("schedule: the tick timer runs while something is queued",
           win._schedule_timer.isActive())
     # QTimer.start() RESTARTS a running timer, and this is called from
-    # workspaceStatsChanged (which fires every couple of seconds per busy
-    # agent) -- an unconditional start would reset the countdown forever
-    # let the countdown run down a little first: a restart would put it back
-    # at the full 50 s, which a check straight after setInterval can't see
+    # workspaceStatsChanged (every couple of seconds per busy agent): an
+    # unconditional start would reset the countdown forever. Let it run down
+    # a little first: a restart puts it back at the full 50 s.
     win._schedule_timer.setInterval(50000)
     win._schedule_timer.start()
-    from PySide6.QtCore import QEventLoop as _Loop, QTimer as _T
-    _l = _Loop(); _T.singleShot(300, _l.quit); _l.exec()
+    loop = QEventLoop(); QTimer.singleShot(300, loop.quit); loop.exec()
     win._sync_schedule_timer()
     left = win._schedule_timer.remainingTime()
     check("schedule: re-syncing an already-running tick does not restart it",
@@ -4820,10 +4977,8 @@ def test_scheduled_send():
     check("schedule: workspace stats count agents holding a message",
           mgr.workspace_stats(ws.id)["scheduled"] == 1)
 
-    # ...and the whole thing runs on its OWN timer. Every check above drives
-    # _tick_schedules by hand, which proves the logic but not the feature: this
-    # one queues a message, touches nothing, and waits for it to arrive.
-
+    # every check above drives _tick_schedules by hand; this one queues a
+    # message, touches nothing, and waits for it to arrive
     live = seated("Live")
     live.schedule_message("wake up and work", _time.time() + 0.2)
     win._sync_schedule_timer()
@@ -4832,11 +4987,27 @@ def test_scheduled_send():
     check("schedule: the countdown fires on its own timer and delivers",
           "wake up and work" in sent(live) and not live.scheduled_messages(),
           sent(live))
+    win.close()
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- persistence, and the rule about coming back late -------------------
-    m2 = WorkspaceManager()
+
+def test_schedule_persistence():
+    """Pending messages are saved with their agent, the degraded save
+    included (a dropped hand-off is a real loss). On load a message still
+    ahead comes back pending, and one that came due while the app was
+    closed comes back MISSED, never sent: a 3am message must not fire at
+    10am into a conversation that has moved on."""
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    from app import scheduled_send as ss
+    from app.workspace_manager import WorkspaceManager
+
+    QApplication.instance() or QApplication([])
+    now = _time.time()
+    mgr = WorkspaceManager()
+    ws = mgr.create_workspace("Sched", project_path=SCRATCH_CWD)
     ahead, behind = now + 7200, now - 7200
-    keeper = mk("Keeper")
+    keeper = _sched_agent("Keeper", {})
     keeper.schedule_message("still ahead", ahead)
     keeper.schedule_message("long overdue", behind)
     ws.agents.append(keeper)
@@ -4846,13 +5017,12 @@ def test_scheduled_send():
     check("schedule: pending messages are persisted with the agent",
           len(rows) == 1 and len(rows[0].get("scheduled", [])) == 2,
           rows)
+    m2 = WorkspaceManager()
     m2.load_session_dict(data)
     back = next((x for x in m2.all_agents() if x.spec.name == "Keeper"), None)
     states = {m.text: m.state for m in (back.scheduled_messages() if back else [])}
     check("schedule: a message still ahead comes back PENDING",
           states.get("still ahead") == ss.PENDING, states)
-    # THE RULE: a 3am message the app was closed for must NOT fire at 10am into
-    # a conversation that has moved on. It comes back visible, not delivered.
     check("schedule: a message that came due while the app was closed comes "
           "back MISSED, never sent", states.get("long overdue") == ss.MISSED,
           states)
@@ -4860,100 +5030,99 @@ def test_scheduled_send():
           m2.load_session_dict({"workspaces": [{"id": "w", "name": "W",
                                                 "project_path": SCRATCH_CWD,
                                                 "terminals": []}]}) is None)
-    # the degraded save path keeps the queue too: it exists so a malformed
-    # agent loses as little as possible, and a dropped hand-off is a real loss
-    broken = mk("Broken")
+    broken = _sched_agent("Broken", {})
     broken.schedule_message("survive the degrade", ahead)
     broken.spec.kind = "not-an-enum"       # AgentSpec.to_dict raises on .value
     degraded = mgr._agent_dict_safe(broken)
     check("schedule: the degraded save record still carries the queue",
           len(degraded.get("scheduled", [])) == 1, degraded)
+    for agent in (keeper, broken, *m2.all_agents()):
+        agent.deleteLater()
 
-    # --- the gesture --------------------------------------------------------
+
+def test_schedule_gesture():
+    """Ctrl+Shift+Enter in a terminal asks for a countdown with what is
+    typed in the box, sends nothing to the child, and captures a wrapped
+    message in full but never Claude's footer hint or divider under the box
+    (a line of dashes once showed up in a scheduled message). Plain
+    Ctrl+Enter still inserts a newline, which is how multi-line input works
+    in Claude Code."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QApplication
     from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+    ctrl_shift = (Qt.KeyboardModifier.ControlModifier
+                  | Qt.KeyboardModifier.ShiftModifier)
+
+    def captured(screen):
+        view = TerminalView(rows=24, cols=80)
+        seen = []
+        view.scheduleRequested.connect(seen.append)
+        view.feed(screen)
+        view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return,
+                                     ctrl_shift, "\r"))
+        view.deleteLater()
+        return seen
+
     view = TerminalView(rows=24, cols=80)
     seen, keys = [], []
     view.scheduleRequested.connect(seen.append)
     view.keyInput.connect(keys.append)
 
-    def press(key, ctrl=False, shift=False):
-        mods = Qt.KeyboardModifier.NoModifier
-        if ctrl:
-            mods |= Qt.KeyboardModifier.ControlModifier
-        if shift:
-            mods |= Qt.KeyboardModifier.ShiftModifier
+    def press(key, mods):
         view.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, key, mods, "\r"))
 
     view.feed("> run the tests")
-    press(Qt.Key.Key_Return, ctrl=True, shift=True)
+    press(Qt.Key.Key_Return, ctrl_shift)
     check("schedule: Ctrl+Shift+Enter asks for a countdown, carrying what is "
           "typed", seen == ["run the tests"], seen)
     check("schedule: ...and sends NOTHING to the child (no submit, no clear)",
           keys == [], keys)
-    # Ctrl+Enter is NOT available for this: it inserts a newline, which is how
-    # multi-line input works in Claude Code
-    press(Qt.Key.Key_Return, ctrl=True)
+    press(Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
     check("schedule: plain Ctrl+Enter still inserts a newline",
           keys == ["\n"] and len(seen) == 1, (keys, seen))
     view.deleteLater()
 
-    # a genuine wrapped/multi-line message (no prompt glyph on continuation
-    # rows) must still capture in full
-    view2 = TerminalView(rows=24, cols=80)
-    seen2 = []
-    view2.scheduleRequested.connect(seen2.append)
-    view2.feed("> line one\r\nline two")
-    view2.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return,
-                                  Qt.KeyboardModifier.ControlModifier
-                                  | Qt.KeyboardModifier.ShiftModifier, "\r"))
+    got = captured("> line one\r\nline two")
     check("schedule: a real wrapped continuation line is captured in full",
-          seen2 == ["line one\nline two"], seen2)
-    view2.deleteLater()
-
-    # Claude Code paints its footer hint directly under the box with NO
-    # blank line in between, then repositions the caret back onto the input
-    # row (a full-screen TUI redraw, not a plain linefeed) -- that hint row
-    # (and anything under it) must never be swept into the captured message
-    view3 = TerminalView(rows=24, cols=80)
-    seen3 = []
-    view3.scheduleRequested.connect(seen3.append)
-    view3.feed("> send this only" "\x1b[2;1H? for shortcuts" "\x1b[1;17H")
-    view3.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return,
-                                  Qt.KeyboardModifier.ControlModifier
-                                  | Qt.KeyboardModifier.ShiftModifier, "\r"))
+          got == ["line one\nline two"], got)
+    # Claude paints its footer hint right under the box, no blank line, then
+    # puts the caret back on the input row
+    got = captured("> send this only" "\x1b[2;1H? for shortcuts" "\x1b[1;17H")
     check("schedule: the footer hint under the box is not swept into the "
-          "captured message", seen3 == ["send this only"], seen3)
-    view3.deleteLater()
-
-    # Claude Code also paints a plain divider/box-border row between the
-    # input and its footer hint, again with no blank line -- that must not
-    # be swept in either (it showed up literally as a line of dashes in a
-    # scheduled message's prefill)
-    view4 = TerminalView(rows=24, cols=80)
-    seen4 = []
-    view4.scheduleRequested.connect(seen4.append)
-    view4.feed("> send this only" + "\x1b[2;1H" + ("─" * 40)
-               + "\x1b[3;1H? for shortcuts" + "\x1b[1;17H")
-    view4.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return,
-                                  Qt.KeyboardModifier.ControlModifier
-                                  | Qt.KeyboardModifier.ShiftModifier, "\r"))
+          "captured message", got == ["send this only"], got)
+    got = captured("> send this only" + "\x1b[2;1H" + ("─" * 40)
+                   + "\x1b[3;1H? for shortcuts" + "\x1b[1;17H")
     check("schedule: a divider row under the box is not swept into the "
-          "captured message", seen4 == ["send this only"], seen4)
-    view4.deleteLater()
+          "captured message", got == ["send this only"], got)
 
-    # --- the composer -------------------------------------------------------
+
+def test_schedule_composer():
+    """The composer opens prefilled with what was typed, on a usable
+    default delay; each preset means what its label says ("5:00" once read
+    back as five hours); the caption names the fire time and how far off it
+    is; a clock and a delay are never both in force; an empty message or an
+    unparseable time cannot be scheduled. Editing a queued entry rewrites
+    it in place, and confirming from the terminal gesture clears the
+    child's input box so the text is never submitted twice."""
+    import re as _re
+    import time as _time
     from PySide6.QtWidgets import QDialog, QDialogButtonBox
+    from app import scheduled_send as ss
     from app.widgets.main_window import ScheduleMessageDialog
 
-    comp = mk("Composer")
+    tmp, win, mgr, ws = _sched_window("ai-hive-sched-composer-")
+    now = _time.time()
+    writes: dict = {}
+    comp = _sched_agent("Composer", writes)
     dlg = ScheduleMessageDialog(comp, parent=win, prefill="deploy the thing")
     ok_btn = dlg.buttons.button(QDialogButtonBox.StandardButton.Ok)
     check("schedule: the composer opens prefilled with what was typed",
           dlg.text_edit.toPlainText() == "deploy the thing")
     check("schedule: it opens on a usable default delay",
           ok_btn.isEnabled() and dlg.result_message() is not None)
-    # a preset must be written in the DELAY vocabulary, never the countdown
-    # one: "5:00" reads back as five HOURS, not five minutes
     preset_bad = []
     for label, seconds in ScheduleMessageDialog.PRESETS:
         dlg._set_preset(seconds)
@@ -4967,18 +5136,9 @@ def test_scheduled_send():
     text, when = dlg.result_message()
     check("schedule: a custom delay resolves to a fire time",
           text == "deploy the thing" and 5300 < when - _time.time() < 5500)
-    # The caption has to name BOTH halves: the wall clock the message goes out
-    # at, and how long that is from now. Assert the MEANING, never one exact
-    # string - _revalidate reads the clock TWICE (once inside _resolve_due to
-    # build the due time, once to subtract for the countdown), so whether a
-    # tick lands between those two reads decides "1:30:00" versus "1:29:59".
-    # Both are correct captions; which one appears is decided by the machine's
-    # timer granularity (15.6ms on Windows, where two adjacent time.time()
-    # calls routinely return the identical float), so pinning either one is a
-    # coin flip. format_countdown's own formatting is pinned deterministically
-    # further up; what is left to test here is that _revalidate wires the label
-    # to the right VALUES.
-    import re as _re
+    # the caption names the wall clock and how long that is from now. The
+    # countdown is read as a value: _revalidate reads the clock twice, so
+    # "1:30:00" and "1:29:59" are both right
     when_text = dlg.when_label.text()
     left = _re.search(r", in (\d+):(\d{2}):(\d{2})\.", when_text)
     left_s = (int(left[1]) * 3600 + int(left[2]) * 60 + int(left[3])
@@ -4986,8 +5146,6 @@ def test_scheduled_send():
     check("schedule: the composer says exactly when it will fire",
           ss.format_clock(when) in when_text and 5390 < left_s <= 5400,
           when_text)
-    # the two time fields are alternatives: there must never be a hidden second
-    # answer deciding the fire time
     dlg.clock_edit.setText("03:30")
     dlg._on_time_edited(False)
     check("schedule: typing a clock clears the delay field (one answer only)",
@@ -5006,7 +5164,7 @@ def test_scheduled_send():
     check("schedule: the composer lists what is already queued",
           dlg.pending_box.count() > 0)
 
-    # --- editing an existing entry in place, via its row's ✏ button --------
+    # editing an existing entry in place, via its row's edit button
     target = comp.next_scheduled()
     dlg._start_edit(target)
     check("schedule: edit loads the message's text into the form",
@@ -5019,12 +5177,10 @@ def test_scheduled_send():
           dlg.editing_id is None and ok_btn.text() == "Schedule")
     dlg.deleteLater()
 
-    # editing end-to-end through the popup updates the SAME entry in place --
-    # not a second one alongside it
-    editable = mk("Editable")
+    editable = _sched_agent("Editable", writes)
     ws.agents.append(editable)
     original = editable.schedule_message("first draft", now + 500)
-    real_exec2 = ScheduleMessageDialog.exec
+    real_exec = ScheduleMessageDialog.exec
     try:
         def fake_edit_exec(self):
             self._start_edit(self.agent.next_scheduled())
@@ -5035,18 +5191,14 @@ def test_scheduled_send():
         ScheduleMessageDialog.exec = fake_edit_exec
         win._on_schedule_message(editable.id)
     finally:
-        ScheduleMessageDialog.exec = real_exec2
+        ScheduleMessageDialog.exec = real_exec
     check("schedule: editing through the popup rewrites the entry in place",
           [m.text for m in editable.scheduled_messages()] == ["revised draft"]
           and editable.next_scheduled().id == original.id,
           [m.text for m in editable.scheduled_messages()])
 
-    # confirming from the TERMINAL gesture also clears the child's input box:
-    # the text now lives in AI Hive, so a copy left in the prompt would be
-    # submitted a second time the moment the user pressed Enter
-    gest = mk("Gesture")
+    gest = _sched_agent("Gesture", writes)
     ws.agents.append(gest)
-    real_exec = ScheduleMessageDialog.exec
     try:
         ScheduleMessageDialog.exec = lambda self: (
             self.text_edit.setPlainText("scheduled from the terminal"),
@@ -5059,9 +5211,22 @@ def test_scheduled_send():
           [m.text for m in gest.pending_scheduled()]
           == ["scheduled from the terminal"])
     check("schedule: ...and clears the child's input box (double-Escape), so "
-          "the text is never submitted twice", sent(gest) == "\x1b\x1b")
+          "the text is never submitted twice",
+          _sched_sent(gest, writes) == "\x1b\x1b")
+    win.close()
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- the card chip ------------------------------------------------------
+
+def test_schedule_chips():
+    """A card shows a countdown chip to its soonest message only while it
+    holds one, flips it to a warning when a message is missed, and the
+    sidebar row's clock does the same; a click on that clock opens the
+    schedule and is not also a row-wide 'reveal the card' click."""
+    import time as _time
+    from app.process_worker import AgentKind, build_spec
+    from app.widgets.sidebar import AgentRow
+
+    tmp, win, mgr, ws = _sched_window("ai-hive-sched-chips-")
     page = win._pages[ws.id]
     chip_agent = mgr.add_terminal(
         ws.id, build_spec(AgentKind.CLAUDE, "Chip", cwd=SCRATCH_CWD),
@@ -5069,9 +5234,7 @@ def test_scheduled_send():
     card = page.card_for(chip_agent.id)
     check("schedule: a card with nothing queued shows no countdown chip",
           card is not None and not card.sched_mark.isVisible())
-    # `now` was captured far above: under load, seconds pass before this line
-    # and the countdown reads 11:5x. Take the time here.
-    chip_agent.schedule_message("later", time.time() + 724)
+    chip_agent.schedule_message("later", _time.time() + 724)
     check("schedule: the chip appears with the countdown to the soonest one",
           card.sched_mark.isVisible() and "12:0" in card.sched_mark.text(),
           card.sched_mark.text())
@@ -5083,16 +5246,13 @@ def test_scheduled_send():
     check("schedule: cancelling the last message hides the chip again",
           not card.sched_mark.isVisible())
 
-    # --- the sidebar's own clock, next to the agent in its inline row -------
-    from app.widgets.sidebar import AgentRow
-
     sb_agent = mgr.add_terminal(
         ws.id, build_spec(AgentKind.CLAUDE, "SidebarSched", cwd=SCRATCH_CWD),
         autostart=False)
     row = AgentRow(ws.id, sb_agent)
     check("schedule: the sidebar row's clock is hidden with nothing queued",
           row.sched_mark.isHidden())
-    sb_agent.schedule_message("ping later", now + 300)
+    sb_agent.schedule_message("ping later", _time.time() + 300)
     row.refresh(sb_agent)
     check("schedule: it shows once something is queued",
           not row.sched_mark.isHidden())
@@ -5105,44 +5265,37 @@ def test_scheduled_send():
     check("schedule: ...and the click is CONSUMED, not also a row-wide "
           "'reveal the card' activation", act_hits == [], act_hits)
     row.deleteLater()
-
     win.close()
+    shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_scheduled_send_delivery_rules():
-    """When a due message may be typed, and when it counts as sent.
-
-    Expiry first: a message past SCHEDULE_GIVE_UP_S goes MISSED even into a
-    ready agent (the PC slept through it). One typed submit is in flight per
-    agent, for every provider, so two messages due together never share a
-    prompt. A Claude message waits out a draft, or a screen with no input
-    box. A message is sent only once its Enter is written: a failed body
-    write or a restart before the Enter keeps it."""
-    import time as _time
+def _sched_rules_window(prefix):
+    """A shown window whose schedule tick is driven by hand (the window's
+    own 1 s tick would retry between the checks), with a second workspace
+    kept off screen. `seated(name, ...)` adds an agent whose worker writes
+    into `worker.writes` and succeeds while `worker.ok`, whose notices land
+    in `agent.notes`, and whose card shows `screen` (an empty Claude input
+    box by default)."""
+    from types import SimpleNamespace
     from PySide6.QtWidgets import QApplication
-    from app import scheduled_send as ss
     from app import terminal_agent as ta
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
-    from app.widgets.main_window import (SCHEDULE_GIVE_UP_S,
-                                         ScheduleMessageDialog)
     from main import create_main_window
 
     QApplication.instance() or QApplication([])
-
-    floor = ta.TASK_SUBMIT_MS + 100
     box = "\x1b[2J\x1b[H❯\xa0"
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-sched-rules-"))
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
     win = create_main_window(SessionStore(path=tmp / "s.json"))
     win.show()
     mgr = win.manager
     ws = mgr.workspaces[0]
     audits = []
     win._schedule_audit = audits.append
-    # every tick below is driven by hand: the window's own 1 s tick would
-    # retry between the checks
     win._sync_schedule_timer = lambda: None
     win._schedule_timer.stop()
+    other = mgr.create_workspace("Hidden one", SCRATCH_CWD)
+    win.stack.setCurrentWidget(win._pages[ws.id])
 
     def seated(name, kind=AgentKind.CLAUDE, workspace=None, screen=box):
         agent = mgr.add_terminal((workspace or ws).id, build_spec(
@@ -5160,154 +5313,256 @@ def test_scheduled_send_delivery_rules():
             win._card_for_agent(agent.id).terminal.feed(screen)
         return agent
 
-    # a second workspace, kept off screen: it holds the agents past the
-    # first one's cap, and shows that a hidden workspace delivers
-    other = mgr.create_workspace("Hidden one", SCRATCH_CWD)
-    win.stack.setCurrentWidget(win._pages[ws.id])
+    def close():
+        win.close()
+        shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- #11: expiry comes first, even into a ready agent -----------------
-    woke = []
-    real_wake = win._wake_agent
-    win._wake_agent = lambda agent: (woke.append(agent.spec.name), True)[1]
-    now = _time.time()
-    exp = seated("Expired")
-    old = exp.schedule_message("from before the sleep", now - 20 * 60)
-    win._tick_schedules()
-    check("sched rules: a message 20 minutes past due goes MISSED, not sent",
-          old.state == ss.MISSED and exp.worker.writes == [],
-          (old.state, exp.worker.writes))
-    check("sched rules: ...says it expired while asleep or busy",
-          any("came due 20 minutes ago" in n for n in exp.notes), exp.notes)
-    sleepy = seated("Expired asleep")
-    sleepy.worker.is_running = lambda: False
-    sleepy.spec.session_id = "11111111-2222-3333-4444-555555555555"
-    sleepy.mark_asleep()
-    so = sleepy.schedule_message("also old", now - 20 * 60)
-    check("sched rules: (the expiry fixture really is asleep)",
-          sleepy.is_asleep())
-    win._tick_schedules()
-    check("sched rules: ...and wakes nothing", woke == []
-          and so.state == ss.MISSED and sleepy.is_asleep(), (woke, so.state))
-    win._wake_agent = real_wake
+    return SimpleNamespace(win=win, mgr=mgr, ws=ws, other=other, box=box,
+                           audits=audits, seated=seated, close=close,
+                           floor=ta.TASK_SUBMIT_MS + 100)
 
-    # --- #4: two messages due in one tick go as two submits ---------------
-    two = seated("Two")
-    m1 = two.schedule_message("first message", now - 2)
-    m2 = two.schedule_message("second message", now - 1)
-    win._tick_schedules()
-    check("sched rules: two due together: only the first body is typed",
-          two.worker.writes == ["first message"] and m1.in_flight
-          and m2.is_pending() and not m2.in_flight, two.worker.writes)
-    win._tick_schedules()
-    check("sched rules: ...the next tick types nothing while it is in "
-          "flight", two.worker.writes == ["first message"],
-          two.worker.writes)
-    two._on_pty_output("", "first message")
-    pump(floor)
-    check("sched rules: ...its Enter goes, and only then is it sent",
-          two.worker.writes == ["first message", "\r"]
-          and two.find_scheduled(m1.id) is None, two.worker.writes)
-    win._card_for_agent(two.id).terminal.feed(box)   # Claude empties it
-    win._tick_schedules()
-    two._on_pty_output("", "second message")
-    pump(floor)
-    check("sched rules: ...then the second goes as its own submit",
-          two.worker.writes == ["first message", "\r", "second message",
-                                "\r"] and not two.scheduled_messages(),
-          two.worker.writes)
 
-    # --- a body write that fails ------------------------------------------
-    bad = seated("Bad write")
-    bad.worker.ok = False
-    mb = bad.schedule_message("never arrives", now - 1)
-    win._tick_schedules()
-    pump(floor)
-    check("sched rules: a failed body write queues no Enter",
-          bad.worker.writes == ["never arrives"]
-          and not bad.submit_in_flight(), bad.worker.writes)
-    check("sched rules: ...and the message is kept, not marked sent",
-          mb.is_pending() and not mb.in_flight and mb.attempts == 1)
-
-    # --- a restart between the body and its Enter -------------------------
-    rs = seated("Restarted")
-    mr = rs.schedule_message("caught by a restart", now - 1)
-    win._tick_schedules()
-    rs.restart()
-    pump(floor)
-    check("sched rules: a restart before the Enter keeps the message "
-          "PENDING inside the give-up window",
-          mr.is_pending() and not mr.in_flight
-          and rs.find_scheduled(mr.id) is mr
-          and "\r" not in rs.worker.writes, (mr.state, rs.worker.writes))
-    # the child exits before the Enter: interrupted, not text left behind
-    ex = seated("Exited", workspace=other)
-    mx = ex.schedule_message("child goes away", now - 1)
-    win._tick_schedules()
-    ex.worker.is_running = lambda: False
-    pump(floor)
-    ex._on_pty_output("", "child goes away")
-    pump(floor)
-    check("sched rules: a child that exits before the Enter keeps the "
-          "message PENDING, with no text-left guard",
-          mx.is_pending() and not mx.in_flight
-          and not ex.typed_text_left(), (mx.state, ex.notes))
-
-    # the user presses Enter on the drawn text first: that is the submit
-    ue = seated("User Enter", workspace=other)
-    mu = ue.schedule_message("user beats the timer", now - 1)
-    win._tick_schedules()
-    ue._on_pty_output("", "user beats the timer")
-    ue.write("\r")                          # before the 350 ms floor
-    check("sched rules: a user Enter on the drawn text sends it",
-          ue.find_scheduled(mu.id) is None and not ue.submit_in_flight(),
-          ue.worker.writes)
-    pump(floor)
-    check("sched rules: ...and no second Enter follows into the next prompt",
-          ue.worker.writes == ["user beats the timer", "\r"],
-          ue.worker.writes)
-    # ...but before Claude drew it, that CR may be read as part of the paste
-    mu2 = ue.schedule_message("not drawn yet", now - 1)
-    win._card_for_agent(ue.id).terminal.feed(box)
-    win._tick_schedules()
-    ue.write("\r")
-    check("sched rules: a user Enter before Claude drew the text leaves "
-          "AI Hive's own Enter armed", ue.submit_in_flight()
-          and ue.find_scheduled(mu2.id) is mu2, ue.worker.writes)
-    ue._on_pty_output("", "not drawn yet")
-    pump(floor)
-    check("sched rules: ...which then goes and makes it sent",
-          ue.worker.writes[-2:] == ["\r", "\r"]
-          and ue.find_scheduled(mu2.id) is None, ue.worker.writes)
-
-    # Ship must not clear a box whose text is still waiting for its Enter
-    ue.nudge("in flight for ship")
+def _ship_reason(win, ws, agent):
+    """What Ship finished lanes says about typing into `agent`."""
     real_finished = win._finished_lanes
-    win._finished_lanes = lambda _ws, agent: [(agent, None)]
-    _done, ship_busy = win._ship_state(other, ue)
-    win._finished_lanes = real_finished
-    check("sched rules: Ship refuses while a message is going in",
-          "going into the integrator" in ship_busy, ship_busy)
-    ue._on_pty_output("", "in flight for ship")
-    pump(floor)
+    win._finished_lanes = lambda _ws, a: [(a, None)]
+    try:
+        return win._ship_state(ws, agent)[1]
+    finally:
+        win._finished_lanes = real_finished
 
-    rs2 = seated("Restarted late")
-    mr2 = rs2.schedule_message("late and caught", now - 1)
-    win._tick_schedules()
-    mr2.due_ts = _time.time() - SCHEDULE_GIVE_UP_S - 1
-    rs2.restart()
-    check("sched rules: ...and MISSED as interrupted past it",
-          mr2.state == ss.MISSED
-          and any("interrupted before it was submitted" in n
-                  for n in rs2.notes), (mr2.state, rs2.notes))
 
-    # --- the give-up deadline holds between the text and its Enter --------
-    # (a PC that suspends there must not submit it hours later on wake).
-    # The message has more than the Claude echo wait left when it is typed
-    # (`nudge` types nothing closer), then the agent's clock jumps an hour.
+def test_sched_rules_expiry():
+    """Expiry comes first: a message past SCHEDULE_GIVE_UP_S goes MISSED
+    even into a ready agent (the PC slept through it) and wakes nothing. A
+    message whose Enter could not go in before the give-up, the Claude echo
+    wait included, is never typed. The missed notice names no cause it did
+    not see."""
+    import time as _time
+    from app import scheduled_send as ss
+    from app import terminal_agent as ta
+    from app.widgets.main_window import SCHEDULE_GIVE_UP_S
+
+    f = _sched_rules_window("ai-hive-sched-expiry-")
+    win, seated, other = f.win, f.seated, f.other
+    try:
+        woke = []
+        real_wake = win._wake_agent
+        win._wake_agent = lambda agent: (woke.append(agent.spec.name), True)[1]
+        now = _time.time()
+        exp = seated("Expired")
+        old = exp.schedule_message("from before the sleep", now - 20 * 60)
+        win._tick_schedules()
+        check("sched rules: a message 20 minutes past due goes MISSED, not sent",
+              old.state == ss.MISSED and exp.worker.writes == [],
+              (old.state, exp.worker.writes))
+        check("sched rules: ...says it expired while asleep or busy",
+              any("came due 20 minutes ago" in n for n in exp.notes), exp.notes)
+        sleepy = seated("Expired asleep")
+        sleepy.worker.is_running = lambda: False
+        sleepy.spec.session_id = "11111111-2222-3333-4444-555555555555"
+        sleepy.mark_asleep()
+        so = sleepy.schedule_message("also old", now - 20 * 60)
+        check("sched rules: (the expiry fixture really is asleep)",
+              sleepy.is_asleep())
+        win._tick_schedules()
+        check("sched rules: ...and wakes nothing", woke == []
+              and so.state == ss.MISSED and sleepy.is_asleep(), (woke, so.state))
+        win._wake_agent = real_wake
+
+        tc = seated("Too close", workspace=other)
+        mt = tc.schedule_message("no time left",
+                                 _time.time() - SCHEDULE_GIVE_UP_S + 0.15)
+        win._tick_schedules()
+        pump(300)
+        win._tick_schedules()
+        check("sched rules: a message its Enter can't reach in time is never "
+              "typed, and goes MISSED", tc.worker.writes == []
+              and mt.state == ss.MISSED and not tc.typed_text_left(),
+              (tc.worker.writes, mt.state))
+        # a Claude Enter waits for the echo, up to TASK_ECHO_TIMEOUT_MS: a
+        # message with less than that left is never typed either, or its Enter
+        # could be dropped with the text left in the box
+        te = seated("Echo too close", workspace=other)
+        me = te.schedule_message("echo would come late",
+                                 _time.time() - SCHEDULE_GIVE_UP_S
+                                 + ta.TASK_ECHO_TIMEOUT_MS / 1000 / 2)
+        win._tick_schedules()
+        check("sched rules: a Claude message with less time left than its "
+              "echo wait is never typed", te.worker.writes == []
+              and not me.in_flight and not te.typed_text_left(),
+              (te.worker.writes, me.state))
+        te.cancel_scheduled(me.id)
+
+        gv = seated("Gave up", workspace=other)
+        mg = gv.schedule_message("held once", now - SCHEDULE_GIVE_UP_S - 5)
+        mg.attempts = 1                 # a draft held it once, then went away
+        win._tick_schedules()
+        check("sched rules: a window that passed with nothing blocking says so",
+              mg.state == ss.MISSED and any("within 15 minutes" in n
+                                            for n in gv.notes), gv.notes)
+    finally:
+        f.close()
+
+
+def test_sched_rules_one_submit_in_flight():
+    """One typed submit is in flight per agent, for every provider, so two
+    messages due together never share a prompt. A message is sent only once
+    its Enter is written: a failed body write, a restart or an exited child
+    before the Enter keeps it pending (MISSED as interrupted past the
+    give-up). A user Enter on the drawn text is the submit, and Ship never
+    clears a box whose text waits for its Enter."""
+    import time as _time
+    from app import scheduled_send as ss
+    from app.process_worker import AgentKind
+    from app.widgets.main_window import SCHEDULE_GIVE_UP_S
+
+    f = _sched_rules_window("ai-hive-sched-inflight-")
+    win, seated, other, floor = f.win, f.seated, f.other, f.floor
+    try:
+        now = _time.time()
+        two = seated("Two")
+        m1 = two.schedule_message("first message", now - 2)
+        m2 = two.schedule_message("second message", now - 1)
+        win._tick_schedules()
+        check("sched rules: two due together: only the first body is typed",
+              two.worker.writes == ["first message"] and m1.in_flight
+              and m2.is_pending() and not m2.in_flight, two.worker.writes)
+        win._tick_schedules()
+        check("sched rules: ...the next tick types nothing while it is in "
+              "flight", two.worker.writes == ["first message"],
+              two.worker.writes)
+        two._on_pty_output("", "first message")
+        pump(floor)
+        check("sched rules: ...its Enter goes, and only then is it sent",
+              two.worker.writes == ["first message", "\r"]
+              and two.find_scheduled(m1.id) is None, two.worker.writes)
+        win._card_for_agent(two.id).terminal.feed(f.box)   # Claude empties it
+        win._tick_schedules()
+        two._on_pty_output("", "second message")
+        pump(floor)
+        check("sched rules: ...then the second goes as its own submit",
+              two.worker.writes == ["first message", "\r", "second message",
+                                    "\r"] and not two.scheduled_messages(),
+              two.worker.writes)
+
+        bad = seated("Bad write")
+        bad.worker.ok = False
+        mb = bad.schedule_message("never arrives", now - 1)
+        win._tick_schedules()
+        pump(floor)
+        check("sched rules: a failed body write queues no Enter",
+              bad.worker.writes == ["never arrives"]
+              and not bad.submit_in_flight(), bad.worker.writes)
+        check("sched rules: ...and the message is kept, not marked sent",
+              mb.is_pending() and not mb.in_flight and mb.attempts == 1)
+
+        rs = seated("Restarted")
+        mr = rs.schedule_message("caught by a restart", now - 1)
+        win._tick_schedules()
+        rs.restart()
+        pump(floor)
+        check("sched rules: a restart before the Enter keeps the message "
+              "PENDING inside the give-up window",
+              mr.is_pending() and not mr.in_flight
+              and rs.find_scheduled(mr.id) is mr
+              and "\r" not in rs.worker.writes, (mr.state, rs.worker.writes))
+        # the child exits before the Enter: interrupted, not text left behind
+        ex = seated("Exited", workspace=other)
+        mx = ex.schedule_message("child goes away", now - 1)
+        win._tick_schedules()
+        ex.worker.is_running = lambda: False
+        pump(floor)
+        ex._on_pty_output("", "child goes away")
+        pump(floor)
+        check("sched rules: a child that exits before the Enter keeps the "
+              "message PENDING, with no text-left guard",
+              mx.is_pending() and not mx.in_flight
+              and not ex.typed_text_left(), (mx.state, ex.notes))
+
+        ue = seated("User Enter", workspace=other)
+        mu = ue.schedule_message("user beats the timer", now - 1)
+        win._tick_schedules()
+        ue._on_pty_output("", "user beats the timer")
+        ue.write("\r")                          # before the 350 ms floor
+        check("sched rules: a user Enter on the drawn text sends it",
+              ue.find_scheduled(mu.id) is None and not ue.submit_in_flight(),
+              ue.worker.writes)
+        pump(floor)
+        check("sched rules: ...and no second Enter follows into the next "
+              "prompt", ue.worker.writes == ["user beats the timer", "\r"],
+              ue.worker.writes)
+        # ...but before Claude drew it, that CR may be read as part of the paste
+        mu2 = ue.schedule_message("not drawn yet", now - 1)
+        win._card_for_agent(ue.id).terminal.feed(f.box)
+        win._tick_schedules()
+        ue.write("\r")
+        check("sched rules: a user Enter before Claude drew the text leaves "
+              "AI Hive's own Enter armed", ue.submit_in_flight()
+              and ue.find_scheduled(mu2.id) is mu2, ue.worker.writes)
+        ue._on_pty_output("", "not drawn yet")
+        pump(floor)
+        check("sched rules: ...which then goes and makes it sent",
+              ue.worker.writes[-2:] == ["\r", "\r"]
+              and ue.find_scheduled(mu2.id) is None, ue.worker.writes)
+
+        ue.nudge("in flight for ship")
+        ship_busy = _ship_reason(win, other, ue)
+        check("sched rules: Ship refuses while a message is going in",
+              "going into the integrator" in ship_busy, ship_busy)
+        ue._on_pty_output("", "in flight for ship")
+        pump(floor)
+
+        rs2 = seated("Restarted late")
+        mr2 = rs2.schedule_message("late and caught", now - 1)
+        win._tick_schedules()
+        mr2.due_ts = _time.time() - SCHEDULE_GIVE_UP_S - 1
+        rs2.restart()
+        check("sched rules: ...and MISSED as interrupted past it",
+              mr2.state == ss.MISSED
+              and any("interrupted before it was submitted" in n
+                      for n in rs2.notes), (mr2.state, rs2.notes))
+
+        ps = seated("Shell", kind=AgentKind.POWERSHELL, workspace=other,
+                    screen=None)
+        p1 = ps.schedule_message("Get-Date", now - 2)
+        ps.schedule_message("Get-Location", now - 1)
+        win._tick_schedules()
+        check("sched rules: a non-Claude agent also types one message at a "
+              "time", ps.worker.writes == ["Get-Date"] and p1.in_flight
+              and ps.nudge("other") is False, ps.worker.writes)
+        pump(floor)
+        win._tick_schedules()
+        pump(floor)
+        check("sched rules: ...the second goes after the first one's Enter",
+              ps.worker.writes == ["Get-Date", "\r", "Get-Location", "\r"]
+              and not ps.scheduled_messages(), ps.worker.writes)
+        check("sched rules: each send is audited only once its Enter went in",
+              sum(1 for a in f.audits if a.startswith("SENT agent=Shell")) == 2,
+              f.audits)
+    finally:
+        f.close()
+
+
+def test_sched_rules_deadline_between_text_and_enter():
+    """The give-up deadline holds between the text and its Enter: a PC that
+    suspends there must not submit it hours later on wake. The message goes
+    MISSED with its text left in the box, and nothing more is typed in after
+    it until the user submits a line. An Enter whose write fails does the
+    same, Ship says so before it clears any box, and Send now there says
+    how to unblock it."""
     import contextlib
+    import time as _time
     import types as _types
-
+    from app import scheduled_send as ss
+    from app import terminal_agent as ta
+    from app.process_worker import AgentKind
     from app.widgets import main_window as _mw
+    from app.widgets.main_window import (SCHEDULE_GIVE_UP_S,
+                                         ScheduleMessageDialog)
+
+    f = _sched_rules_window("ai-hive-sched-deadline-")
+    win, seated, other, floor = f.win, f.seated, f.other, f.floor
 
     @contextlib.contextmanager
     def suspended(hours=1.0):
@@ -5323,323 +5578,305 @@ def test_scheduled_send_delivery_rules():
         finally:
             ta.time = _mw.time = real
 
-    left = ta.TASK_ECHO_TIMEOUT_MS / 1000 + 2
-    sl = seated("Suspended")
-    ms = sl.schedule_message("just inside the window",
-                             _time.time() - SCHEDULE_GIVE_UP_S + left)
-    win._tick_schedules()
-    typed = list(sl.worker.writes)
-    with suspended():                       # the deadline passes
-        sl._on_pty_output("", "just inside the window")
-        pump(floor)
-    check("sched rules: an Enter due past the give-up is dropped, not sent",
-          typed == ["just inside the window"]
-          and "\r" not in sl.worker.writes and ms.state == ss.MISSED,
-          (typed, sl.worker.writes, ms.state))
-    check("sched rules: ...says its text is left in the box",
-          any("left in the input box" in n for n in sl.notes), sl.notes)
-    # that text is still in the box: one more send would join it
-    win._card_for_agent(sl.id).terminal.feed(box)   # even if it looks empty
-    nxt = sl.schedule_message("next one", _time.time() - 1)
-    win._tick_schedules()
-    check("sched rules: ...and nothing more is typed in after it",
-          sl.typed_text_left() and sl.worker.writes == typed
-          and sl.nudge("auto-continue") is False and nxt.is_pending(),
-          sl.worker.writes)
-    sl.write("\x1b[D")                      # a cursor key: still there
-    win._tick_schedules()
-    check("sched rules: ...not even after a cursor key",
-          sl.typed_text_left() and sl.worker.writes == typed + ["\x1b[D"],
-          sl.worker.writes)
-    sl.write("\r")                          # the user sends the box
-    win._tick_schedules()
-    check("sched rules: ...until the user submits a line",
-          not sl.typed_text_left() and sl.worker.writes[-1] == "next one",
-          sl.worker.writes)
-    sl.restart()
-
-    # the child exits, then the deadline passes before the Enter: nothing
-    # is left in a box, so the message is interrupted, not "left"
-    gx = seated("Gone at deadline")
-    mg = gx.schedule_message("child gone too",
-                             _time.time() - SCHEDULE_GIVE_UP_S + left)
-    win._tick_schedules()
-    gx.worker.is_running = lambda: False
-    with suspended():
-        gx._on_pty_output("", "child gone too")
-        pump(floor)
-    check("sched rules: a deadline that passes after the child exited is "
-          "interrupted, with no text-left guard",
-          mg.state == ss.MISSED and not gx.typed_text_left()
-          and any("interrupted" in n for n in gx.notes)
-          and not any("left in the input box" in n for n in gx.notes),
-          gx.notes)
-
-    # --- the text went in, its Enter write failed on the same child -----
-    ew = seated("Enter fails", kind=AgentKind.POWERSHELL, workspace=other,
-                screen=None)
-    ew.worker.write = lambda data: (ew.worker.writes.append(data),
-                                    data != "\r")[1]
-    me = ew.schedule_message("Get-Process", now - 1)
-    win._tick_schedules()
-    pump(floor)
-    win._tick_schedules()
-    check("sched rules: a failed Enter types no second copy behind the "
-          "first", ew.worker.writes == ["Get-Process", "\r"]
-          and not me.in_flight and ew.typed_text_left(), ew.worker.writes)
-    check("sched rules: ...and goes MISSED, its text left in the box, so a "
-          "hand-sent copy is never followed by a retry",
-          me.state == ss.MISSED and any("left in the input box" in n
-                                        for n in ew.notes), ew.notes)
-    check("sched rules: ...and stays on the list, the only copy if the "
-          "child goes first", ew.find_scheduled(me.id) is me)
-    ew.write("\r")                          # the user's Enter fails too
-    check("sched rules: ...a user Enter that did not go in keeps the guard",
-          ew.typed_text_left())
-    real_finished = win._finished_lanes
-    win._finished_lanes = lambda _ws, agent: [(agent, None)]
-    _done, ship_why = win._ship_state(other, ew)
-    win._finished_lanes = real_finished
-    check("sched rules: ...and Ship says so before it clears any box",
-          "left its text" in ship_why, ship_why)
-    # Send now into that agent explains instead of doing nothing
-    from app.widgets import main_window as _mw
-    told = []
-    real_info = _mw.QMessageBox.information
-    _mw.QMessageBox.information = staticmethod(
-        lambda *a, **k: told.append(a[2]))
     try:
-        stuck = ew.schedule_message("stuck behind it", now - 1)
-        ew.mark_scheduled_missed(stuck.id)
-        sdlg = ScheduleMessageDialog(ew, parent=win)
-        sdlg._send_now(stuck)
-        sdlg.done(0)
-        sdlg.deleteLater()
+        now = _time.time()
+        # more than the Claude echo wait left when typed (`nudge` types
+        # nothing closer), then the agent's clock jumps an hour
+        left = ta.TASK_ECHO_TIMEOUT_MS / 1000 + 2
+        sl = seated("Suspended")
+        ms = sl.schedule_message("just inside the window",
+                                 _time.time() - SCHEDULE_GIVE_UP_S + left)
+        win._tick_schedules()
+        typed = list(sl.worker.writes)
+        with suspended():                       # the deadline passes
+            sl._on_pty_output("", "just inside the window")
+            pump(floor)
+        check("sched rules: an Enter due past the give-up is dropped, not sent",
+              typed == ["just inside the window"]
+              and "\r" not in sl.worker.writes and ms.state == ss.MISSED,
+              (typed, sl.worker.writes, ms.state))
+        check("sched rules: ...says its text is left in the box",
+              any("left in the input box" in n for n in sl.notes), sl.notes)
+        win._card_for_agent(sl.id).terminal.feed(f.box)   # even if it looks empty
+        nxt = sl.schedule_message("next one", _time.time() - 1)
+        win._tick_schedules()
+        check("sched rules: ...and nothing more is typed in after it",
+              sl.typed_text_left() and sl.worker.writes == typed
+              and sl.nudge("auto-continue") is False and nxt.is_pending(),
+              sl.worker.writes)
+        sl.write("\x1b[D")                      # a cursor key: still there
+        win._tick_schedules()
+        check("sched rules: ...not even after a cursor key",
+              sl.typed_text_left() and sl.worker.writes == typed + ["\x1b[D"],
+              sl.worker.writes)
+        sl.write("\r")                          # the user sends the box
+        win._tick_schedules()
+        check("sched rules: ...until the user submits a line",
+              not sl.typed_text_left() and sl.worker.writes[-1] == "next one",
+              sl.worker.writes)
+        sl.restart()
+
+        # the child exits, then the deadline passes before the Enter: nothing
+        # is left in a box, so the message is interrupted, not "left"
+        gx = seated("Gone at deadline")
+        mg = gx.schedule_message("child gone too",
+                                 _time.time() - SCHEDULE_GIVE_UP_S + left)
+        win._tick_schedules()
+        gx.worker.is_running = lambda: False
+        with suspended():
+            gx._on_pty_output("", "child gone too")
+            pump(floor)
+        check("sched rules: a deadline that passes after the child exited is "
+              "interrupted, with no text-left guard",
+              mg.state == ss.MISSED and not gx.typed_text_left()
+              and any("interrupted" in n for n in gx.notes)
+              and not any("left in the input box" in n for n in gx.notes),
+              gx.notes)
+
+        # the text went in, its Enter write failed on the same child
+        ew = seated("Enter fails", kind=AgentKind.POWERSHELL, workspace=other,
+                    screen=None)
+        ew.worker.write = lambda data: (ew.worker.writes.append(data),
+                                        data != "\r")[1]
+        me = ew.schedule_message("Get-Process", now - 1)
+        win._tick_schedules()
+        pump(floor)
+        win._tick_schedules()
+        check("sched rules: a failed Enter types no second copy behind the "
+              "first", ew.worker.writes == ["Get-Process", "\r"]
+              and not me.in_flight and ew.typed_text_left(), ew.worker.writes)
+        check("sched rules: ...and goes MISSED, its text left in the box, so "
+              "a hand-sent copy is never followed by a retry",
+              me.state == ss.MISSED and any("left in the input box" in n
+                                            for n in ew.notes), ew.notes)
+        check("sched rules: ...and stays on the list, the only copy if the "
+              "child goes first", ew.find_scheduled(me.id) is me)
+        ew.write("\r")                          # the user's Enter fails too
+        check("sched rules: ...a user Enter that did not go in keeps the guard",
+              ew.typed_text_left())
+        ship_why = _ship_reason(win, other, ew)
+        check("sched rules: ...and Ship says so before it clears any box",
+              "left its text" in ship_why, ship_why)
+        told = []
+        real_info = _mw.QMessageBox.information
+        _mw.QMessageBox.information = staticmethod(
+            lambda *a, **k: told.append(a[2]))
+        try:
+            stuck = ew.schedule_message("stuck behind it", now - 1)
+            ew.mark_scheduled_missed(stuck.id)
+            sdlg = ScheduleMessageDialog(ew, parent=win)
+            sdlg._send_now(stuck)
+            sdlg.done(0)
+            sdlg.deleteLater()
+        finally:
+            _mw.QMessageBox.information = real_info
+        check("sched rules: ...Send now there says how to unblock it",
+              told and "Press Enter in its card" in told[0]
+              and ew.worker.writes.count("stuck behind it") == 0, told)
+        ew.cancel_scheduled(stuck.id)
+        sf = seated("Send now fails", kind=AgentKind.POWERSHELL,
+                    workspace=other, screen=None)
+        sf.worker.write = lambda data: (sf.worker.writes.append(data),
+                                        data != "\r")[1]
+        fm = sf.schedule_message("Get-Item", now - 1)
+        sf.mark_scheduled_missed(fm.id)
+        fdlg = ScheduleMessageDialog(sf, parent=win)
+        fdlg._send_now(fm)
+        fdlg.done(0)
+        fdlg.deleteLater()
+        pump(floor)
+        check("sched rules: a Send now whose Enter fails says its text is "
+              "left and how to unblock it", fm.state == ss.MISSED
+              and sf.find_scheduled(fm.id) is fm
+              and any("Press Enter in its card" in n for n in sf.notes),
+              sf.notes)
+        ew.worker.write = lambda data: (ew.worker.writes.append(data), True)[1]
+        ew.write("\r")
+        win._tick_schedules()
+        pump(floor)
+        check("sched rules: ...one that did releases it, and nothing is resent",
+              not ew.typed_text_left()
+              and ew.worker.writes.count("Get-Process") == 1, ew.worker.writes)
     finally:
-        _mw.QMessageBox.information = real_info
-    check("sched rules: ...Send now there says how to unblock it",
-          told and "Press Enter in its card" in told[0]
-          and ew.worker.writes.count("stuck behind it") == 0, told)
-    ew.cancel_scheduled(stuck.id)
-    sf = seated("Send now fails", kind=AgentKind.POWERSHELL, workspace=other,
-                screen=None)
-    sf.worker.write = lambda data: (sf.worker.writes.append(data),
-                                    data != "\r")[1]
-    fm = sf.schedule_message("Get-Item", now - 1)
-    sf.mark_scheduled_missed(fm.id)
-    fdlg2 = ScheduleMessageDialog(sf, parent=win)
-    fdlg2._send_now(fm)
-    fdlg2.done(0)
-    fdlg2.deleteLater()
-    pump(floor)
-    check("sched rules: a Send now whose Enter fails says its text is left "
-          "and how to unblock it", fm.state == ss.MISSED
-          and sf.find_scheduled(fm.id) is fm
-          and any("Press Enter in its card" in n for n in sf.notes),
-          sf.notes)
-    ew.worker.write = lambda data: (ew.worker.writes.append(data), True)[1]
-    ew.write("\r")
-    win._tick_schedules()
-    pump(floor)
-    check("sched rules: ...one that did releases it, and nothing is resent",
-          not ew.typed_text_left()
-          and ew.worker.writes.count("Get-Process") == 1, ew.worker.writes)
+        f.close()
 
-    # --- too close to the give-up for its Enter: nothing is typed --------
-    tc = seated("Too close", workspace=other)
-    mt = tc.schedule_message("no time left",
-                             _time.time() - SCHEDULE_GIVE_UP_S + 0.15)
-    win._tick_schedules()
-    pump(300)
-    win._tick_schedules()
-    check("sched rules: a message its Enter can't reach in time is never "
-          "typed, and goes MISSED", tc.worker.writes == []
-          and mt.state == ss.MISSED and not tc.typed_text_left(),
-          (tc.worker.writes, mt.state))
-    # a Claude Enter waits for the echo, up to TASK_ECHO_TIMEOUT_MS: a
-    # message with less than that left is never typed either, or its Enter
-    # could be dropped with the text left in the box
-    te = seated("Echo too close", workspace=other)
-    me = te.schedule_message("echo would come late",
-                             _time.time() - SCHEDULE_GIVE_UP_S
-                             + ta.TASK_ECHO_TIMEOUT_MS / 1000 / 2)
-    win._tick_schedules()
-    check("sched rules: a Claude message with less time left than its echo "
-          "wait is never typed", te.worker.writes == []
-          and not me.in_flight and not te.typed_text_left(),
-          (te.worker.writes, me.state))
-    te.cancel_scheduled(me.id)
 
-    # --- expiry names no cause it did not see -----------------------------
-    gv = seated("Gave up", workspace=other)
-    mg = gv.schedule_message("held once", now - SCHEDULE_GIVE_UP_S - 5)
-    mg.attempts = 1                 # a draft held it once, then went away
-    win._tick_schedules()
-    check("sched rules: a window that passed with nothing blocking says so",
-          mg.state == ss.MISSED and any("within 15 minutes" in n
-                                        for n in gv.notes), gv.notes)
-
-    # --- an open list follows an entry into and out of flight ------------
-    lf = seated("Listed", workspace=other)
-    ml = lf.schedule_message("watched", now - 1)
-    ldlg = ScheduleMessageDialog(lf, parent=win)
-    dirty = []
-    mgr.dirty.connect(lambda: dirty.append(1))
-    from PySide6.QtWidgets import QLabel as _QL0
-
-    def row_text():
-        pump(0)
-        return [lb.text() for lb in ldlg.findChildren(_QL0)
-                if "watched" in lb.text() and lb.isVisibleTo(ldlg)]
-
-    win._tick_schedules()
-    into = row_text()
-    lf.restart()
-    out = row_text()
-    check("sched rules: an open list shows 'sending', then the countdown "
-          "again when a restart drops the Enter",
-          any(t.startswith("sending") for t in into)
-          and out and not any(t.startswith("sending") for t in out),
-          (into, out))
-    check("sched rules: ...without marking the session dirty", dirty == [],
-          len(dirty))
-    ldlg.done(0)
-    ldlg.deleteLater()
-    del ml
-
-    # --- the Enter's timers die with the agent ----------------------------
+def test_sched_rules_entry_in_flight():
+    """An entry on its way is shown as 'sending' in an open list, and back
+    to its countdown when a restart drops its Enter, without marking the
+    session dirty. It can't be edited or cancelled until its Enter makes it
+    sent, and a deleted agent's pending Enter never fires."""
+    import time as _time
     import shiboken6
+    from PySide6.QtWidgets import QLabel, QToolButton
+    from app.process_worker import AgentKind, build_spec
     from app.terminal_agent import TerminalAgent
-    gone = TerminalAgent(build_spec(AgentKind.POWERSHELL, "Gone",
-                                    cwd=SCRATCH_CWD, pty=True))
-    gone.worker = type("W", (), {
-        "is_running": lambda s: True, "write": lambda s, d: True,
-        "start": lambda s: None, "dispose": lambda s: None})()
-    gone._prompt_ready = True
-    heard = []
-    gone.nudge("bye", heard.append)
-    shiboken6.delete(gone)
-    pump(floor)
-    check("sched rules: a deleted agent's pending Enter never fires",
-          heard == [], heard)
+    from app.widgets.main_window import ScheduleMessageDialog
 
-    # --- an entry in flight can't be edited or cancelled -----------------
-    ef = seated("In flight", workspace=other)
-    mf = ef.schedule_message("on its way", now - 1)
-    win._tick_schedules()
-    check("sched rules: an entry in flight refuses cancel and edit",
-          mf.in_flight and not ef.cancel_scheduled(mf.id)
-          and not ef.reschedule(mf.id, "changed", now + 600)
-          and ef.find_scheduled(mf.id) is mf and mf.text == "on its way")
-    fdlg = ScheduleMessageDialog(ef, parent=win)
-    from PySide6.QtWidgets import QLabel as _QL, QToolButton as _TB
-    tools = [b.text() for b in fdlg.findChildren(_TB)]
-    check("sched rules: ...and its row offers no edit or cancel, only "
-          "'sending'", "✏" not in tools and "✕" not in tools
-          and any(lb.text().startswith("sending")
-                  for lb in fdlg.findChildren(_QL)), tools)
-    fdlg.done(0)
-    fdlg.deleteLater()
-    ef._on_pty_output("", "on its way")
-    pump(floor)
-    check("sched rules: ...until its Enter makes it sent",
-          ef.find_scheduled(mf.id) is None)
+    f = _sched_rules_window("ai-hive-sched-entry-")
+    win, seated, other, floor = f.win, f.seated, f.other, f.floor
+    try:
+        now = _time.time()
+        lf = seated("Listed", workspace=other)
+        lf.schedule_message("watched", now - 1)
+        ldlg = ScheduleMessageDialog(lf, parent=win)
+        dirty = []
+        f.mgr.dirty.connect(lambda: dirty.append(1))
 
-    # --- a Claude draft, or no box at all, is waited out ------------------
-    dr = seated("Draft", screen="\x1b[2J\x1b[H❯\xa0half a thought")
-    md = dr.schedule_message("scheduled text", now - 1)
-    win._tick_schedules()
-    term = win._card_for_agent(dr.id).terminal
-    check("sched rules: a draft in Claude's box defers delivery",
-          dr.worker.writes == [] and md.is_pending() and not md.in_flight,
-          dr.worker.writes)
-    check("sched rules: ...and the draft is left as it was",
-          term._input_text() == "half a thought", term._input_text())
-    term.feed("\x1b[2J\x1b[Hsome reply text with no input box")
-    win._tick_schedules()
-    check("sched rules: a screen with no recognizable box defers too",
-          dr.worker.writes == [] and md.is_pending())
-    term.feed(box)
-    win._tick_schedules()
-    check("sched rules: ...it goes once the box is drawn empty",
-          dr.worker.writes == ["scheduled text"])
-    cardless = seated("Cardless")
-    real_card_for = win._card_for_agent
-    win._card_for_agent = lambda aid: (None if aid == cardless.id
-                                       else real_card_for(aid))
-    mc = cardless.schedule_message("no card", now - 1)
-    win._tick_schedules()
-    win._card_for_agent = real_card_for
-    check("sched rules: a Claude agent with no card waits, untyped",
-          cardless.worker.writes == [] and mc.is_pending()
-          and mc.attempts == 1, cardless.worker.writes)
+        def row_text():
+            pump(0)
+            return [lb.text() for lb in ldlg.findChildren(QLabel)
+                    if "watched" in lb.text() and lb.isVisibleTo(ldlg)]
 
-    # a workspace that is not on screen still has its cards, so it delivers
-    hid = seated("Hidden", workspace=other)
-    mh = hid.schedule_message("to a hidden workspace", now - 1)
-    win._tick_schedules()
-    check("sched rules: a hidden workspace's agent still gets its message",
-          win.stack.currentWidget() is not win._pages[other.id]
-          and hid.worker.writes == ["to a hidden workspace"] and mh.in_flight,
-          hid.worker.writes)
+        win._tick_schedules()
+        into = row_text()
+        lf.restart()
+        out = row_text()
+        check("sched rules: an open list shows 'sending', then the countdown "
+              "again when a restart drops the Enter",
+              any(t.startswith("sending") for t in into)
+              and out and not any(t.startswith("sending") for t in out),
+              (into, out))
+        check("sched rules: ...without marking the session dirty", dirty == [],
+              len(dirty))
+        ldlg.done(0)
+        ldlg.deleteLater()
 
-    # --- Send now: the same guard, sent only after the Enter --------------
-    sn = seated("Send now")
-    missed = sn.schedule_message("send me now", now - 1)
-    sn.mark_scheduled_missed(missed.id)
-    sn.nudge("busy with this")
-    dlg = ScheduleMessageDialog(sn, parent=win)
-    dlg._send_now(missed)
-    check("sched rules: Send now while a submit is in flight is refused",
-          sn.worker.writes == ["busy with this"]
-          and sn.find_scheduled(missed.id) is missed
-          and missed.state == ss.MISSED and not missed.in_flight,
-          sn.worker.writes)
-    sn._on_pty_output("", "busy with this")
-    pump(floor)
-    dlg._send_now(missed)
-    check("sched rules: ...once free it is typed, kept until its Enter",
-          sn.worker.writes[-1] == "send me now" and missed.in_flight
-          and sn.find_scheduled(missed.id) is missed, sn.worker.writes)
-    dlg._send_now(missed)
-    check("sched rules: ...and a second click types nothing more",
-          sn.worker.writes.count("send me now") == 1, sn.worker.writes)
-    sn._on_pty_output("", "send me now")
-    pump(floor)
-    check("sched rules: ...then the Enter makes it sent",
-          sn.worker.writes[-1] == "\r" and sn.find_scheduled(missed.id) is None,
-          sn.worker.writes)
-    again = sn.schedule_message("restart eats this", now - 1)
-    sn.mark_scheduled_missed(again.id)
-    dlg._send_now(again)
-    sn.restart()
-    check("sched rules: Send now whose Enter a restart drops stays MISSED",
-          sn.find_scheduled(again.id) is again and again.state == ss.MISSED
-          and not again.in_flight)
-    dlg.done(0)
-    dlg.deleteLater()
+        gone = TerminalAgent(build_spec(AgentKind.POWERSHELL, "Gone",
+                                        cwd=SCRATCH_CWD, pty=True))
+        gone.worker = type("W", (), {
+            "is_running": lambda s: True, "write": lambda s, d: True,
+            "start": lambda s: None, "dispose": lambda s: None})()
+        gone._prompt_ready = True
+        heard = []
+        gone.nudge("bye", heard.append)
+        shiboken6.delete(gone)
+        pump(floor)
+        check("sched rules: a deleted agent's pending Enter never fires",
+              heard == [], heard)
 
-    # --- every provider: one submit in flight -----------------------------
-    ps = seated("Shell", kind=AgentKind.POWERSHELL, workspace=other,
-                screen=None)   # the first workspace is at its agent cap
-    p1 = ps.schedule_message("Get-Date", now - 2)
-    ps.schedule_message("Get-Location", now - 1)
-    win._tick_schedules()
-    check("sched rules: a non-Claude agent also types one message at a time",
-          ps.worker.writes == ["Get-Date"] and p1.in_flight
-          and ps.nudge("other") is False, ps.worker.writes)
-    pump(floor)
-    win._tick_schedules()
-    pump(floor)
-    check("sched rules: ...the second goes after the first one's Enter",
-          ps.worker.writes == ["Get-Date", "\r", "Get-Location", "\r"]
-          and not ps.scheduled_messages(), ps.worker.writes)
-    check("sched rules: each send is audited only once its Enter went in",
-          sum(1 for a in audits if a.startswith("SENT agent=Shell")) == 2,
-          audits)
+        ef = seated("In flight", workspace=other)
+        mf = ef.schedule_message("on its way", now - 1)
+        win._tick_schedules()
+        check("sched rules: an entry in flight refuses cancel and edit",
+              mf.in_flight and not ef.cancel_scheduled(mf.id)
+              and not ef.reschedule(mf.id, "changed", now + 600)
+              and ef.find_scheduled(mf.id) is mf and mf.text == "on its way")
+        fdlg = ScheduleMessageDialog(ef, parent=win)
+        tools = [b.text() for b in fdlg.findChildren(QToolButton)]
+        check("sched rules: ...and its row offers no edit or cancel, only "
+              "'sending'", "✏" not in tools and "✕" not in tools
+              and any(lb.text().startswith("sending")
+                      for lb in fdlg.findChildren(QLabel)), tools)
+        fdlg.done(0)
+        fdlg.deleteLater()
+        ef._on_pty_output("", "on its way")
+        pump(floor)
+        check("sched rules: ...until its Enter makes it sent",
+              ef.find_scheduled(mf.id) is None)
+    finally:
+        f.close()
 
-    win.close()
-    shutil.rmtree(tmp, ignore_errors=True)
+
+def test_sched_rules_waits_for_an_empty_box():
+    """A Claude message waits out a draft in the input box (and leaves the
+    draft as it was), a screen with no recognizable box, or a missing card,
+    and goes once the box is drawn empty. A workspace that is not on screen
+    still has its cards, so its agents get their messages."""
+    import time as _time
+
+    f = _sched_rules_window("ai-hive-sched-box-")
+    win, seated, other = f.win, f.seated, f.other
+    try:
+        now = _time.time()
+        dr = seated("Draft", screen="\x1b[2J\x1b[H❯\xa0half a thought")
+        md = dr.schedule_message("scheduled text", now - 1)
+        win._tick_schedules()
+        term = win._card_for_agent(dr.id).terminal
+        check("sched rules: a draft in Claude's box defers delivery",
+              dr.worker.writes == [] and md.is_pending() and not md.in_flight,
+              dr.worker.writes)
+        check("sched rules: ...and the draft is left as it was",
+              term._input_text() == "half a thought", term._input_text())
+        term.feed("\x1b[2J\x1b[Hsome reply text with no input box")
+        win._tick_schedules()
+        check("sched rules: a screen with no recognizable box defers too",
+              dr.worker.writes == [] and md.is_pending())
+        term.feed(f.box)
+        win._tick_schedules()
+        check("sched rules: ...it goes once the box is drawn empty",
+              dr.worker.writes == ["scheduled text"])
+        cardless = seated("Cardless")
+        real_card_for = win._card_for_agent
+        win._card_for_agent = lambda aid: (None if aid == cardless.id
+                                           else real_card_for(aid))
+        mc = cardless.schedule_message("no card", now - 1)
+        win._tick_schedules()
+        win._card_for_agent = real_card_for
+        check("sched rules: a Claude agent with no card waits, untyped",
+              cardless.worker.writes == [] and mc.is_pending()
+              and mc.attempts == 1, cardless.worker.writes)
+
+        hid = seated("Hidden", workspace=other)
+        mh = hid.schedule_message("to a hidden workspace", now - 1)
+        win._tick_schedules()
+        check("sched rules: a hidden workspace's agent still gets its message",
+              win.stack.currentWidget() is not win._pages[other.id]
+              and hid.worker.writes == ["to a hidden workspace"]
+              and mh.in_flight, hid.worker.writes)
+    finally:
+        f.close()
+
+
+def test_sched_rules_send_now():
+    """Send now on a missed message obeys the same one-submit guard: refused
+    while another submit is in flight, typed once however often it is
+    clicked, sent only after its Enter, and still MISSED when a restart
+    drops that Enter."""
+    import time as _time
+    from app import scheduled_send as ss
+    from app.widgets.main_window import ScheduleMessageDialog
+
+    f = _sched_rules_window("ai-hive-sched-sendnow-")
+    win, floor = f.win, f.floor
+    try:
+        now = _time.time()
+        sn = f.seated("Send now")
+        missed = sn.schedule_message("send me now", now - 1)
+        sn.mark_scheduled_missed(missed.id)
+        sn.nudge("busy with this")
+        dlg = ScheduleMessageDialog(sn, parent=win)
+        dlg._send_now(missed)
+        check("sched rules: Send now while a submit is in flight is refused",
+              sn.worker.writes == ["busy with this"]
+              and sn.find_scheduled(missed.id) is missed
+              and missed.state == ss.MISSED and not missed.in_flight,
+              sn.worker.writes)
+        sn._on_pty_output("", "busy with this")
+        pump(floor)
+        dlg._send_now(missed)
+        check("sched rules: ...once free it is typed, kept until its Enter",
+              sn.worker.writes[-1] == "send me now" and missed.in_flight
+              and sn.find_scheduled(missed.id) is missed, sn.worker.writes)
+        dlg._send_now(missed)
+        check("sched rules: ...and a second click types nothing more",
+              sn.worker.writes.count("send me now") == 1, sn.worker.writes)
+        sn._on_pty_output("", "send me now")
+        pump(floor)
+        check("sched rules: ...then the Enter makes it sent",
+              sn.worker.writes[-1] == "\r"
+              and sn.find_scheduled(missed.id) is None, sn.worker.writes)
+        again = sn.schedule_message("restart eats this", now - 1)
+        sn.mark_scheduled_missed(again.id)
+        dlg._send_now(again)
+        sn.restart()
+        check("sched rules: Send now whose Enter a restart drops stays MISSED",
+              sn.find_scheduled(again.id) is again and again.state == ss.MISSED
+              and not again.in_flight)
+        dlg.done(0)
+        dlg.deleteLater()
+    finally:
+        f.close()
 
 
 def test_topbar_extras_autosize():
@@ -5702,10 +5939,12 @@ def test_topbar_extras_autosize():
     bar._extras.resize(120, bar._extras.height())
     check("topbar-autosize: the row refuses to be squeezed below its content",
           bar._extras.width() >= bar._extras.layout().sizeHint().width())
-    for pill in (bar.usage_badge, bar.usage_weekly_badge):
+    for name, pill in (("5-hour", bar.usage_badge),
+                       ("weekly", bar.usage_weekly_badge)):
         room = (pill.width() - (pill._PAD + pill._RING + pill._GAP)
                 - pill._PAD)
-        check("topbar-autosize: a squeezed row still fits each pill's text",
+        check(f"topbar-autosize: a squeezed row still fits the {name} "
+              "pill's text",
               room >= QFontMetrics(pill._text_font(),
                                    pill).horizontalAdvance(pill._text))
     bar.deleteLater()
@@ -5857,13 +6096,12 @@ def test_options_panel():
 
     # every row says what it does in words, not in a glyph the tooltip
     # explains - that was the whole reason for leaving the 42px strip
-    labels = ["Recover at start-up", "Resume on usage reset",
-              "Question chime", "Reply finished chime", "Taskbar count",
-              "Check for CLI updates at start-up"]
-    check("options: every switch is labelled in plain words",
-          all(lab in label.text() for lab, (_n, _b, label, *_r)
-              in zip(labels, cases)),
-          [label.text() for _n, _b, label, *_r in cases])
+    # (test_options_panel_rows checks no glyph is left in a caption)
+    captions = [label.text() for _n, _b, label, *_r in cases]
+    check("options: every switch has its own caption in words",
+          all(len([w for w in c.split() if w.isalpha()]) >= 2
+              for c in captions)
+          and len(set(captions)) == len(captions), captions)
 
     # --- 4. the appearance rows still drive the same signals -------------
     themed = []

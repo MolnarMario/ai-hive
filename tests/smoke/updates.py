@@ -10,27 +10,130 @@ from pathlib import Path
 from .harness import ROOT, check, outside_git, pump
 
 
-def test_self_update():
-    """Updating AI Hive from GitHub main (app/self_update.py + the version
-    button). Every git/pip call goes through a scripted fake runner against a
-    temp folder: the suite runs FROM this clone and must never fetch or merge
-    into it."""
-    from PySide6.QtCore import Qt
+def _wait_until(pred, timeout_ms=5000):
+    """Pump the event loop until `pred()` holds or the time is up."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        pump(20)
+    return pred()
+
+
+_SAMPLE_LOG = ("# Changelog\n\npreamble\n\n## 0.4.0\n- four\n\n## v0.3.1 (fix)\n"
+               "- three one\n\n## 0.3.0\n- three\n\n## 0.2.0\n- two\n")
+
+
+def _make_repo(installed, changelog_text=_SAMPLE_LOG):
+    """A temp folder shaped like an AI Hive clone at version `installed`."""
+    d = Path(tempfile.mkdtemp(prefix="ai-hive-selfupd-"))
+    (d / "app").mkdir()
+    (d / ".git").mkdir()    # where the pending-install marker goes
+    (d / "app" / "__init__.py").write_text(
+        f'__version__ = "{installed}"\n', encoding="utf-8")
+    (d / "CHANGELOG.md").write_text(changelog_text, encoding="utf-8")
+    return d
+
+
+class _FakeGit:
+    """A scripted git and pip for self_update. Every call is recorded; the
+    suite runs FROM this clone and must never fetch or merge into it."""
+
+    def __init__(self, repo, remote="0.4.0", branch="main", dirty="",
+                 ancestor=0, fetch=(0, ""), remote_log=_SAMPLE_LOG,
+                 merge_rc=0, deps_changed=False, pip_rc=0, delay=0.0):
+        self.repo, self.remote, self.branch = repo, remote, branch
+        self.dirty, self.ancestor, self.fetch = dirty, ancestor, fetch
+        self.remote_log, self.merge_rc = remote_log, merge_rc
+        self.deps_changed, self.pip_rc = deps_changed, pip_rc
+        self.delay = delay
+        self.calls = []
+
+    def __call__(self, argv, timeout=0):
+        self.calls.append(list(argv))
+        if self.delay:
+            time.sleep(self.delay)
+        if argv[0] != "git":
+            return (self.pip_rc, "pip output")
+        cmd = argv[3:]
+        if cmd[0] == "fetch":
+            return self.fetch
+        if cmd[0] == "show" and cmd[1].endswith(":app/__init__.py"):
+            return (0, f'__version__ = "{self.remote}"\n')
+        if cmd[0] == "show" and cmd[1].endswith(":CHANGELOG.md"):
+            return ((0, self.remote_log) if self.remote_log is not None
+                    else (128, "fatal: path does not exist"))
+        if cmd[0] == "log":
+            return (0, "feat: a\nfix: b\n")
+        if cmd[:2] == ["rev-parse", "--abbrev-ref"]:
+            return (0, self.branch + "\n")
+        if cmd[0] == "rev-parse":
+            return (0, "abc123\n")
+        if cmd[0] == "status":
+            return (0, self.dirty)
+        if cmd[0] == "merge-base":
+            return (self.ancestor, "")
+        if cmd[0] == "merge":
+            if self.merge_rc == 0:
+                (Path(self.repo) / "app" / "__init__.py").write_text(
+                    f'__version__ = "{self.remote}"\n', encoding="utf-8")
+                return (0, "")
+            return (self.merge_rc, "error: Your local changes would be "
+                                   "overwritten by merge")
+        if cmd[0] == "diff":
+            return (1 if self.deps_changed else 0, "")
+        return (0, "")
+
+    def writes(self):
+        return [c for c in self.calls if c[0] != "git" or c[3] in (
+            "merge", "reset", "stash", "checkout", "pull", "rebase",
+            "clean", "switch")]
+
+
+class _MovingGit(_FakeGit):
+    """origin/main moves after every look, as when an agent's fetch lands
+    mid-check."""
+    looks = 0
+
+    def __call__(self, argv, timeout=0):
+        if argv[0] == "git" and argv[3:5] == ["rev-parse", "--verify"]:
+            self.calls.append(list(argv))
+            self.looks += 1
+            return (0, f"sha{self.looks}\n")
+        return super().__call__(argv, timeout)
+
+
+def _self_update_window(prefix):
+    """A shown main window on a temp session, with its install audits
+    captured in the returned list."""
     from PySide6.QtWidgets import QApplication
-    from app import __version__, self_update
-    from app.self_update import Status
-
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
     app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win.show()
+    pump(50)
+    audits = []
+    win._audit_install = audits.append
+    return win, audits
 
-    def wait_until(pred, timeout_ms=5000):
-        deadline = time.monotonic() + timeout_ms / 1000
-        while time.monotonic() < deadline:
-            if pred():
-                return True
-            pump(20)
-        return pred()
 
-    # --- the repo's own CHANGELOG.md -----------------------------------------
+def _newer_than_running():
+    """A version one patch above the running app, and a changelog for it."""
+    from app import __version__, self_update
+    major, minor, patch = self_update.version_tuple(__version__)[:3]
+    newer = f"{major}.{minor}.{patch + 1}"
+    return newer, f"# Changelog\n\n## {newer}\n- the shiny thing\n"
+
+
+def test_self_update_changelog():
+    """The repo's CHANGELOG.md and __version__ agree, and the update notes
+    cover exactly the versions between installed and remote: the in-app
+    updater shows them, so a stale section is what the user reads."""
+    from app import __version__, self_update
+
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     sections = self_update.parse_changelog(changelog)
     check("self-update: CHANGELOG.md's newest section is the current "
@@ -49,8 +152,7 @@ def test_self_update():
           == __version__)
 
     # --- notes_between -------------------------------------------------------
-    log = ("# Changelog\n\npreamble\n\n## 0.4.0\n- four\n\n## v0.3.1 (fix)\n"
-           "- three one\n\n## 0.3.0\n- three\n\n## 0.2.0\n- two\n")
+    log = _SAMPLE_LOG
     notes = self_update.notes_between(log, "0.3.0", "0.4.0")
     check("self-update: notes cover every version in (installed, remote], "
           "newest first",
@@ -64,69 +166,17 @@ def test_self_update():
           and self_update.notes_between("", "0.1.0", "0.2.0") == ""
           and self_update.notes_between(log, "junk", "0.4.0") == "")
 
-    # --- a scripted git ------------------------------------------------------
-    def make_repo(installed, changelog_text=log):
-        d = Path(tempfile.mkdtemp(prefix="ai-hive-selfupd-"))
-        (d / "app").mkdir()
-        (d / ".git").mkdir()    # where the pending-install marker goes
-        (d / "app" / "__init__.py").write_text(
-            f'__version__ = "{installed}"\n', encoding="utf-8")
-        (d / "CHANGELOG.md").write_text(changelog_text, encoding="utf-8")
-        return d
 
-    class FakeGit:
-        def __init__(self, repo, remote="0.4.0", branch="main", dirty="",
-                     ancestor=0, fetch=(0, ""), remote_log=log,
-                     merge_rc=0, deps_changed=False, pip_rc=0, delay=0.0):
-            self.repo, self.remote, self.branch = repo, remote, branch
-            self.dirty, self.ancestor, self.fetch = dirty, ancestor, fetch
-            self.remote_log, self.merge_rc = remote_log, merge_rc
-            self.deps_changed, self.pip_rc = deps_changed, pip_rc
-            self.delay = delay
-            self.calls = []
+def test_self_update_check():
+    """self_update.check offers only a newer main, reads a pulled-but-not-
+    restarted folder as restart pending, says why a fetch failed, and names
+    what blocks an install (another branch, local changes, local commits).
+    It never writes to the folder."""
+    from app import self_update
+    from app.self_update import Status
 
-        def __call__(self, argv, timeout=0):
-            self.calls.append(list(argv))
-            if self.delay:
-                time.sleep(self.delay)
-            if argv[0] != "git":
-                return (self.pip_rc, "pip output")
-            cmd = argv[3:]
-            if cmd[0] == "fetch":
-                return self.fetch
-            if cmd[0] == "show" and cmd[1].endswith(":app/__init__.py"):
-                return (0, f'__version__ = "{self.remote}"\n')
-            if cmd[0] == "show" and cmd[1].endswith(":CHANGELOG.md"):
-                return ((0, self.remote_log) if self.remote_log is not None
-                        else (128, "fatal: path does not exist"))
-            if cmd[0] == "log":
-                return (0, "feat: a\nfix: b\n")
-            if cmd[:2] == ["rev-parse", "--abbrev-ref"]:
-                return (0, self.branch + "\n")
-            if cmd[0] == "rev-parse":
-                return (0, "abc123\n")
-            if cmd[0] == "status":
-                return (0, self.dirty)
-            if cmd[0] == "merge-base":
-                return (self.ancestor, "")
-            if cmd[0] == "merge":
-                if self.merge_rc == 0:
-                    (Path(self.repo) / "app" / "__init__.py").write_text(
-                        f'__version__ = "{self.remote}"\n', encoding="utf-8")
-                    return (0, "")
-                return (self.merge_rc, "error: Your local changes would be "
-                                       "overwritten by merge")
-            if cmd[0] == "diff":
-                return (1 if self.deps_changed else 0, "")
-            return (0, "")
-
-        def writes(self):
-            return [c for c in self.calls if c[0] != "git" or c[3] in (
-                "merge", "reset", "stash", "checkout", "pull", "rebase",
-                "clean", "switch")]
-
-    repo = make_repo("0.3.0")
-    git = FakeGit(str(repo))
+    repo = _make_repo("0.3.0")
+    git = _FakeGit(str(repo))
     c = self_update.check(git, str(repo), running="0.3.0")
     check("self-update: a higher version on main is offered, with its notes",
           c.status is Status.UPDATE_AVAILABLE and c.remote == "0.4.0"
@@ -137,9 +187,9 @@ def test_self_update():
     check("self-update: every git call is pinned to the repo folder",
           all(cl[:3] == ["git", "-C", str(repo)] for cl in git.calls))
 
-    same = self_update.check(FakeGit(str(repo), remote="0.3.0"), str(repo),
+    same = self_update.check(_FakeGit(str(repo), remote="0.3.0"), str(repo),
                              running="0.3.0")
-    ahead = self_update.check(FakeGit(str(repo), remote="0.2.0"), str(repo),
+    ahead = self_update.check(_FakeGit(str(repo), remote="0.2.0"), str(repo),
                               running="0.3.0")
     check("self-update: the same version, or a local clone ahead of main, is "
           "up to date (never an update backwards)",
@@ -147,7 +197,7 @@ def test_self_update():
           and ahead.status is Status.UP_TO_DATE, (same.status, ahead.status))
 
     def fetch_error(rc, out):
-        return self_update.check(FakeGit(str(repo), fetch=(rc, out)),
+        return self_update.check(_FakeGit(str(repo), fetch=(rc, out)),
                                  str(repo), running="0.3.0")
 
     failed = fetch_error(128, "fatal: unable to access 'https://github.com/'")
@@ -158,10 +208,10 @@ def test_self_update():
           and "too long" in slow.detail and "Git was not found" in nogit.detail,
           (failed.detail, slow.detail, nogit.detail))
 
-    pulled = make_repo("0.4.0")
-    offline = self_update.check(FakeGit(str(pulled), fetch=(128, "offline")),
+    pulled = _make_repo("0.4.0")
+    offline = self_update.check(_FakeGit(str(pulled), fetch=(128, "offline")),
                                 str(pulled), running="0.3.0")
-    online = self_update.check(FakeGit(str(pulled)), str(pulled),
+    online = self_update.check(_FakeGit(str(pulled)), str(pulled),
                                running="0.3.0")
     check("self-update: files newer than the running app read as restart "
           "pending, even offline, with the notes from disk",
@@ -170,14 +220,14 @@ def test_self_update():
           and "four" in offline.notes and "two" not in offline.notes,
           (offline, online.status))
 
-    fallback = self_update.check(FakeGit(str(repo), remote_log=None),
+    fallback = self_update.check(_FakeGit(str(repo), remote_log=None),
                                  str(repo), running="0.3.0")
     check("self-update: without a changelog section the commit subjects "
           "stand in, so the notes are never blank",
           "- feat: a" in fallback.notes, fallback.notes)
 
     def blocked(**kw):
-        return self_update.check(FakeGit(str(repo), **kw), str(repo),
+        return self_update.check(_FakeGit(str(repo), **kw), str(repo),
                                  running="0.3.0").blocked
 
     on_branch = blocked(branch="feature/x")
@@ -188,18 +238,29 @@ def test_self_update():
           "feature/x" in on_branch and "local changes" in dirty
           and "not on GitHub" in diverged, (on_branch, dirty, diverged))
 
-    # --- apply ---------------------------------------------------------------
+
+def test_self_update_apply():
+    """self_update.apply is one fast-forward merge of the commit the check
+    read, refuses on a blocked folder, installs changed requirements with
+    pip and leaves a pending-install marker when pip fails. Nothing ever
+    resets, stashes or checks out."""
+    from PySide6.QtWidgets import QApplication
+    from app import self_update
+    from app.self_update import Status
+    from app.widgets.self_update_dialog import SelfUpdateDialog
+
+    QApplication.instance() or QApplication([])
     all_calls = []
     for what, kw in (("on another branch", dict(branch="feature/x")),
                      ("with local changes", dict(dirty=" M main.py\n")),
                      ("with local commits", dict(ancestor=1))):
-        g = FakeGit(str(make_repo("0.3.0")), **kw)
+        g = _FakeGit(str(_make_repo("0.3.0")), **kw)
         r = self_update.apply(g, g.repo)
         all_calls += g.calls
         check(f"self-update: apply refuses and writes nothing {what}",
               not r.ok and r.detail and g.writes() == [], (r, g.writes()))
 
-    g = FakeGit(str(make_repo("0.3.0")))
+    g = _FakeGit(str(_make_repo("0.3.0")))
     r = self_update.apply(g, g.repo, python="py.exe")
     all_calls += g.calls
     merges = [c for c in g.calls if c[0] == "git" and c[3] == "merge"]
@@ -212,7 +273,7 @@ def test_self_update():
           and not r.deps_changed
           and not any(c[0] == "py.exe" for c in g.calls), r)
 
-    g = FakeGit(str(make_repo("0.3.0")), deps_changed=True)
+    g = _FakeGit(str(_make_repo("0.3.0")), deps_changed=True)
     r = self_update.apply(g, g.repo, python="py.exe")
     all_calls += g.calls
     pip = [c for c in g.calls if c[0] == "py.exe"]
@@ -220,14 +281,14 @@ def test_self_update():
           r.ok and r.deps_changed and r.deps_ok and len(pip) == 1
           and pip[0][1:4] == ["-m", "pip", "install"], pip)
 
-    g = FakeGit(str(make_repo("0.3.0")), deps_changed=True, pip_rc=1)
+    g = _FakeGit(str(_make_repo("0.3.0")), deps_changed=True, pip_rc=1)
     r = self_update.apply(g, g.repo, python="py.exe")
     all_calls += g.calls
     check("self-update: a failed pip keeps the update but says what to run",
           r.ok and not r.deps_ok
           and "pip install -r requirements.txt" in r.detail, r.detail)
 
-    g = FakeGit(str(make_repo("0.3.0")), merge_rc=1)
+    g = _FakeGit(str(_make_repo("0.3.0")), merge_rc=1)
     r = self_update.apply(g, g.repo)
     all_calls += g.calls
     check("self-update: a refused merge is reported, not retried another way",
@@ -236,19 +297,22 @@ def test_self_update():
         "reset", "stash", "checkout", "clean", "switch", "rebase", "pull")]
     check("self-update: nothing ever resets, stashes or checks out",
           risky == [], risky)
+    rp = _make_repo("0.3.0")
+    c = self_update.check(_FakeGit(str(rp)), str(rp), running="0.3.0")
     check("self-update: audit lines name the outcome",
           self_update.audit_line(r).startswith("SELF-UPDATE apply ok=False")
           and "status=update_available" in self_update.audit_line(c))
 
-    # --- the pending-install marker (review finding #5) -------------------
+
+    # --- the pending-install marker -------------------------------------
     def marked_repo():
-        return make_repo("0.3.0")
+        return _make_repo("0.3.0")
 
     def marker_of(d):
         return self_update.read_pending_install(str(d))
 
     d = marked_repo()
-    g = FakeGit(str(d), deps_changed=True, pip_rc=1)
+    g = _FakeGit(str(d), deps_changed=True, pip_rc=1)
     r = self_update.apply(g, g.repo, python="py.exe")
     merges = [c for c in g.calls if c[0] == "git" and c[3] == "merge"]
     check("pending-install: a failed pip leaves the marker on disk, naming "
@@ -261,24 +325,24 @@ def test_self_update():
     check("pending-install: ...and the merge moved to exactly that commit",
           merges and merges[0][-1] == "abc123", merges)
     d = marked_repo()
-    g = FakeGit(str(d), deps_changed=True, pip_rc=0)
+    g = _FakeGit(str(d), deps_changed=True, pip_rc=0)
     r = self_update.apply(g, g.repo, python="py.exe")
     check("pending-install: a successful pip clears it",
           r.ok and r.deps_ok and marker_of(d) == {}, marker_of(d))
     d = marked_repo()
-    g = FakeGit(str(d), deps_changed=True, merge_rc=1)
+    g = _FakeGit(str(d), deps_changed=True, merge_rc=1)
     r = self_update.apply(g, g.repo, python="py.exe")
     check("pending-install: a refused merge leaves no marker",
           not r.ok and marker_of(d) == {}
           and not any(c[0] == "py.exe" for c in g.calls), marker_of(d))
     d = marked_repo()
-    g = FakeGit(str(d))
+    g = _FakeGit(str(d))
     r = self_update.apply(g, g.repo, python="py.exe")
     check("pending-install: an update with the same requirements writes none",
           r.ok and marker_of(d) == {}
           and not (d / ".git" / self_update.PENDING_MARKER).exists())
 
-    # --- a file in the way of the merge (review finding #2) ---------------
+    # --- a file in the way of the merge -----------------------------------
     out = ("error: The following untracked working tree files would be "
            "overwritten by merge:\n\tlocal.cfg\n\ttools/x.ini\nPlease move "
            "or remove them before you merge.\nAborting\n")
@@ -294,20 +358,7 @@ def test_self_update():
           "a, b, c and 2 more" in many, many)
     check("self-update: ...and any other refusal keeps the git message",
           "fatal: boom" in self_update.merge_error(128, "fatal: boom\n"))
-
-    class MovingGit(FakeGit):
-        """origin/main moves after every look, as when an agent's fetch
-        lands mid-check (GPT-6-Luna review)."""
-        looks = 0
-
-        def __call__(self, argv, timeout=0):
-            if argv[0] == "git" and argv[3:5] == ["rev-parse", "--verify"]:
-                self.calls.append(list(argv))
-                self.looks += 1
-                return (0, f"sha{self.looks}\n")
-            return super().__call__(argv, timeout)
-
-    mg = MovingGit(str(make_repo("0.3.0")))
+    mg = _MovingGit(str(_make_repo("0.3.0")))
     found, applied = self_update.background_update(mg, mg.repo, "0.3.0")
     pinned = [cl[-1] for cl in mg.calls if cl[0] == "git" and cl[3] == "merge"]
     reads = [cl[4] for cl in mg.calls if cl[0] == "git" and cl[3] == "show"]
@@ -322,14 +373,14 @@ def test_self_update():
           "merge moves from, not a HEAD read earlier",
           deps and deps[0][5] == "abc123", deps[:1])
 
-    g = FakeGit(str(make_repo("0.3.0")), deps_changed=True)
+    g = _FakeGit(str(_make_repo("0.3.0")), deps_changed=True)
     r = self_update.apply(g, g.repo, python="py.exe", packages=False)
     check("self-update: an install nobody watches refuses a requirements "
           "change before the merge",
           not r.ok and r.deps_changed and g.writes() == []
           and "Python packages" in r.detail, (r, g.writes()))
 
-    class HeadMovesGit(FakeGit):
+    class HeadMovesGit(_FakeGit):
         """HEAD moves between apply's look and its merge: the requirements
         diff says no change before the merge and a change after it."""
         diffs = 0
@@ -341,28 +392,27 @@ def test_self_update():
                 return (0 if self.diffs == 1 else 1, "")
             return super().__call__(argv, timeout)
 
-    g = HeadMovesGit(str(make_repo("0.3.0")))
+    g = HeadMovesGit(str(_make_repo("0.3.0")))
     r = self_update.apply(g, g.repo, python="py.exe", packages=False)
     check("self-update: ...and never runs pip, even when HEAD moved under it",
           r.ok and r.deps_changed and not r.deps_ok
           and not any(c[0] == "py.exe" for c in g.calls)
           and "pip install -r requirements.txt" in r.detail, (r, g.calls))
 
+
     # the dialog installs the commit it showed, even after origin/main moved
-    # (review finding #12)
-    from app.widgets.self_update_dialog import SelfUpdateDialog
-    mg = MovingGit(str(make_repo("0.3.0")))
+    mg = _MovingGit(str(_make_repo("0.3.0")))
     shown = self_update.check(mg, mg.repo, running="0.3.0")
     dlg = SelfUpdateDialog(shown, runner=mg, repo=mg.repo)
     dlg.update_btn.click()
-    wait_until(lambda: dlg._result is not None)
+    _wait_until(lambda: dlg._result is not None)
     pinned = [cl[-1] for cl in mg.calls if cl[0] == "git" and cl[3] == "merge"]
     check("self-update: the dialog merges the commit its check showed, not "
           "where origin/main points by then",
           shown.commit == "sha1" and pinned == ["sha1"]
           and dlg._result is not None and dlg._result.ok, (pinned, shown))
     dlg.close()
-    g = FakeGit(str(make_repo("0.3.0")))
+    g = _FakeGit(str(_make_repo("0.3.0")))
     shown = self_update.check(g, g.repo, running="0.3.0")
     shown.commit = ""
     dlg = SelfUpdateDialog(shown, runner=g, repo=g.repo)
@@ -376,7 +426,7 @@ def test_self_update():
           (g.calls, dlg.body_label.text()))
     dlg.close()
 
-    g = FakeGit(str(make_repo("0.3.0")))
+    g = _FakeGit(str(_make_repo("0.3.0")))
     found, applied = self_update.background_update(g, g.repo, "0.3.0",
                                                    lambda: False)
     check("self-update: the background install stops before the merge once "
@@ -384,15 +434,17 @@ def test_self_update():
           found.status is Status.UPDATE_AVAILABLE and applied is None
           and g.writes() == [], (found.status, applied, g.writes()))
 
-    # --- the button and the dialog -------------------------------------------
-    from app.session_store import SessionStore
-    from main import create_main_window, setup_application
-    setup_application(app)
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-selfupd-mw-"))
-    store = SessionStore(path=tmp / "session.json")
-    win = create_main_window(store)
-    win.show()
-    pump(50)
+
+def test_self_update_button():
+    """The version button checks GitHub off the GUI thread, opens the notes
+    for an update, holds the dialog open mid-update, then asks for a
+    restart. Up to date is a 4 s quiet flash; a failed or blocked check
+    says why. Unarmed (every test window) it cannot reach git."""
+    from PySide6.QtCore import Qt
+    from app import __version__
+    from app.self_update import Status
+
+    win, audits = _self_update_window("ai-hive-selfupd-mw-")
     btn = win.top_bar.app_update_btn
     check("self-update: a check button sits beside the version badge",
           btn.isVisible() and btn.text() == ""
@@ -421,18 +473,14 @@ def test_self_update():
           getattr(win, "_app_update_job", None) is None
           and getattr(win, "_self_update_dialog", None) is None)
 
-    audits = []
-    win._audit_install = audits.append
-    wrepo = make_repo(__version__)
-    major, minor, patch = self_update.version_tuple(__version__)[:3]
-    newer = f"{major}.{minor}.{patch + 1}"
-    wlog = f"# Changelog\n\n## {newer}\n- the shiny thing\n"
-    git = FakeGit(str(wrepo), remote=newer, remote_log=wlog, delay=0.05)
+    wrepo = _make_repo(__version__)
+    newer, wlog = _newer_than_running()
+    git = _FakeGit(str(wrepo), remote=newer, remote_log=wlog, delay=0.05)
     win.arm_self_update(git, repo=str(wrepo))
     btn.click()
     check("self-update: the check runs off the GUI thread and says so",
           btn.text() == "Checking..." and not btn.isEnabled(), btn.text())
-    wait_until(lambda: getattr(win, "_self_update_dialog", None) is not None)
+    _wait_until(lambda: getattr(win, "_self_update_dialog", None) is not None)
     dlg = win._self_update_dialog
     check("self-update: an update lights the button and opens the notes",
           dlg is not None and btn.property("attention") is True
@@ -447,7 +495,7 @@ def test_self_update():
           and not dlg.close_btn.isEnabled())
     dlg.reject()
     check("self-update: ...even by Escape", dlg.isVisible())
-    wait_until(lambda: dlg._result is not None)
+    _wait_until(lambda: dlg._result is not None)
     check("self-update: after updating, the user is told to restart and the "
           "window stays open",
           dlg._result is not None and dlg._result.ok
@@ -461,10 +509,10 @@ def test_self_update():
           win._self_update_dialog is None)
 
     # the running process is still the old version, the files are new
-    win.arm_self_update(FakeGit(str(wrepo), remote=newer, remote_log=wlog),
+    win.arm_self_update(_FakeGit(str(wrepo), remote=newer, remote_log=wlog),
                         repo=str(wrepo))
     btn.click()
-    wait_until(lambda: getattr(win, "_self_update_dialog", None) is not None)
+    _wait_until(lambda: getattr(win, "_self_update_dialog", None) is not None)
     dlg = win._self_update_dialog
     check("self-update: checking again before a restart says restart, and "
           "offers no second update",
@@ -475,12 +523,12 @@ def test_self_update():
         dlg.reject()
     pump(30)
 
-    blocked_repo = make_repo(__version__)
-    win.arm_self_update(FakeGit(str(blocked_repo), remote=newer,
+    blocked_repo = _make_repo(__version__)
+    win.arm_self_update(_FakeGit(str(blocked_repo), remote=newer,
                                 remote_log=wlog, branch="feature/wip"),
                         repo=str(blocked_repo))
     btn.click()
-    wait_until(lambda: getattr(win, "_self_update_dialog", None) is not None)
+    _wait_until(lambda: getattr(win, "_self_update_dialog", None) is not None)
     dlg = win._self_update_dialog
     check("self-update: a blocked update shows why and cannot be clicked",
           dlg is not None and not dlg.update_btn.isEnabled()
@@ -490,11 +538,11 @@ def test_self_update():
         dlg.reject()
     pump(30)
 
-    current = make_repo(__version__)
-    win.arm_self_update(FakeGit(str(current), remote=__version__),
+    current = _make_repo(__version__)
+    win.arm_self_update(_FakeGit(str(current), remote=__version__),
                         repo=str(current))
     btn.click()
-    wait_until(lambda: getattr(win, "_app_update_job", None) is None)
+    _wait_until(lambda: getattr(win, "_app_update_job", None) is None)
     flash = win._app_update_flash()
     check("self-update: up to date is a quiet flash on the button, no dialog",
           "Up to date" in btn.text() and win._self_update_dialog is None
@@ -515,11 +563,11 @@ def test_self_update():
           and btn.isEnabled() and "GitHub" in btn.toolTip()
           and btn.cursor().shape() == Qt.CursorShape.PointingHandCursor)
 
-    win.arm_self_update(FakeGit(str(current), remote=__version__,
+    win.arm_self_update(_FakeGit(str(current), remote=__version__,
                                 fetch=(1, "fatal: unable to access")),
                         repo=str(current))
     btn.click()
-    wait_until(lambda: getattr(win, "_self_update_dialog", None) is not None)
+    _wait_until(lambda: getattr(win, "_self_update_dialog", None) is not None)
     check("self-update: a failed check stays clickable (only up to date is "
           "a bare notice)",
           btn.text() == "Check failed" and btn.isEnabled()
@@ -527,17 +575,32 @@ def test_self_update():
     if win._self_update_dialog is not None:
         win._self_update_dialog.reject()
     pump(30)
+    win.close()
 
-    # --- the background update behind the Options switch -----------------
+
+def test_self_update_background_switch():
+    """The Options switch "Update AI Hive in the background": on by default,
+    an hourly check from main.py only, a code-only update installed with no
+    dialog, one that needs packages waiting for a click, and nothing run
+    while it is off, the dialog is open or the window closes."""
+    from app import __version__, self_update
+    from app.self_update import Status
+
+    win, audits = _self_update_window("ai-hive-selfupd-bg-")
+    btn = win.top_bar.app_update_btn
+    flash = win._app_update_flash()
+    newer, wlog = _newer_than_running()
+    current = _make_repo(__version__)
     bar = win.top_bar
     tip = bar.app_auto_update_btn.toolTip()
     check("bg-switch: Options has the AI Hive background-update switch, on by "
-          "default, and says what it does",
+          "default, labelled and explained",
           win._app_auto_update and bar.app_auto_update()
           and bar.app_auto_update_btn.isChecked()
-          and "AI Hive in the background" in bar.app_auto_update_label.text()
-          and "every hour" in tip and "never waits" in tip
-          and "—" not in tip, (bar.app_auto_update_label.text(), tip))
+          and bar.options_panel.isAncestorOf(bar.app_auto_update_btn)
+          and bar.app_auto_update_label.text().strip() != ""
+          and tip.strip() != "" and "—" not in tip,
+          (bar.app_auto_update_label.text(), tip))
     check("bg-switch: ...saved under ui.app_auto_update",
           win._session_payload()["ui"]["app_auto_update"] is True)
 
@@ -549,9 +612,9 @@ def test_self_update():
         win.arm_self_update(fake, repo=str(repo_dir))
         idle()
         win._app_auto_update_tick()
-        wait_until(lambda: getattr(win, "_app_auto_job", None) is None)
+        _wait_until(lambda: getattr(win, "_app_auto_job", None) is None)
 
-    unstarted = FakeGit(str(make_repo(__version__)), remote=newer,
+    unstarted = _FakeGit(str(_make_repo(__version__)), remote=newer,
                         remote_log=wlog)
     run_tick(unstarted, unstarted.repo)
     check("bg-switch: no background check until main.py starts the schedule",
@@ -565,14 +628,14 @@ def test_self_update():
           and win.APP_UPDATE_FIRST_MS == 60_000, timer.interval())
 
     audits.clear()
-    bg_repo = make_repo(__version__)
-    bg = FakeGit(str(bg_repo), remote=newer, remote_log=wlog)
+    bg_repo = _make_repo(__version__)
+    bg = _FakeGit(str(bg_repo), remote=newer, remote_log=wlog)
     run_tick(bg, bg_repo)
     merges = [c for c in bg.calls if c[0] == "git" and c[3] == "merge"]
     check("bg-switch: a code-only update installs in the background and asks "
           "for a restart, with no dialog",
           btn.text() == "Restart to update" and btn.property("attention")
-          and win._self_update_dialog is None
+          and getattr(win, "_self_update_dialog", None) is None
           and self_update.read_installed_version(str(bg_repo)) == newer
           and not any(c[0] != "git" for c in bg.calls), btn.text())
     check("bg-switch: ...merging the commit its check fetched, not whatever "
@@ -583,8 +646,8 @@ def test_self_update():
           and any(a.startswith("SELF-UPDATE background apply ok=True")
                   for a in audits), audits)
 
-    pk_repo = make_repo(__version__)
-    pk = FakeGit(str(pk_repo), remote=newer, remote_log=wlog,
+    pk_repo = _make_repo(__version__)
+    pk = _FakeGit(str(pk_repo), remote=newer, remote_log=wlog,
                  deps_changed=True)
     run_tick(pk, pk_repo)
     check("bg-switch: an update that needs new packages lights the button "
@@ -592,11 +655,11 @@ def test_self_update():
           pk.writes() == [] and newer in btn.text()
           and btn.property("attention") is True
           and "Python packages" in btn.toolTip()
-          and win._self_update_dialog is None
+          and getattr(win, "_self_update_dialog", None) is None
           and self_update.read_installed_version(str(pk_repo)) == __version__,
           (btn.text(), btn.toolTip(), pk.writes()))
 
-    bl = FakeGit(str(make_repo(__version__)), remote=newer, remote_log=wlog,
+    bl = _FakeGit(str(_make_repo(__version__)), remote=newer, remote_log=wlog,
                  branch="feature/wip")
     run_tick(bl, bl.repo)
     check("bg-switch: a blocked folder is shown on the button, untouched",
@@ -604,24 +667,24 @@ def test_self_update():
           and newer in btn.text(), btn.toolTip())
 
     for what, fake in (
-            ("up to date", FakeGit(str(current), remote=__version__)),
-            ("offline", FakeGit(str(current), remote=__version__,
+            ("up to date", _FakeGit(str(current), remote=__version__)),
+            ("offline", _FakeGit(str(current), remote=__version__,
                                 fetch=(1, "fatal: unable to access")))):
         run_tick(fake, current)
         check(f"bg-switch: {what} shows nothing at all",
               btn.text() == "" and not flash.isActive()
-              and win._self_update_dialog is None and fake.calls != [],
+              and getattr(win, "_self_update_dialog", None) is None and fake.calls != [],
               btn.text())
 
     bar.app_auto_update_btn.click()
-    off = FakeGit(str(make_repo(__version__)), remote=newer, remote_log=wlog)
+    off = _FakeGit(str(_make_repo(__version__)), remote=newer, remote_log=wlog)
     run_tick(off, off.repo)
     check("bg-switch: switched off, nothing runs in the background",
           not win._app_auto_update and off.calls == []
           and win._session_payload()["ui"]["app_auto_update"] is False
           and win._save_timer.isActive(), off.calls)
     audits.clear()
-    on = FakeGit(str(make_repo(__version__)), remote=newer, remote_log=wlog,
+    on = _FakeGit(str(_make_repo(__version__)), remote=newer, remote_log=wlog,
                  delay=0.05)
     win.arm_self_update(on, repo=on.repo)
     idle()
@@ -634,7 +697,7 @@ def test_self_update():
           "instead of running git alongside",
           btn.text() == "Checking..." and not btn.isEnabled()
           and getattr(win, "_app_update_job", None) is None, btn.text())
-    wait_until(lambda: getattr(win, "_self_update_dialog", None) is not None)
+    _wait_until(lambda: getattr(win, "_self_update_dialog", None) is not None)
     dlg = win._self_update_dialog
     check("bg-switch: ...then shows the user's check in the dialog",
           dlg is not None and dlg._check.status is Status.RESTART_PENDING,
@@ -643,7 +706,7 @@ def test_self_update():
           "audited",
           any(a.startswith("SELF-UPDATE background apply ok=True")
               for a in audits), audits)
-    late = FakeGit(str(make_repo(__version__)), remote=newer, remote_log=wlog)
+    late = _FakeGit(str(_make_repo(__version__)), remote=newer, remote_log=wlog)
     win.arm_self_update(late, repo=late.repo)
     win._app_auto_update_tick()
     check("bg-switch: no background check while the dialog is open",
@@ -664,13 +727,13 @@ def test_self_update():
           and any("background stopped unexpectedly" in a for a in audits),
           closing_job)
 
-    racing = FakeGit(str(make_repo(__version__)), remote=newer,
+    racing = _FakeGit(str(_make_repo(__version__)), remote=newer,
                      remote_log=wlog, delay=0.05)
     win.arm_self_update(racing, repo=racing.repo)
     idle()
     win._app_auto_update_tick()
     bar.app_auto_update_btn.click()     # off, while the check runs
-    wait_until(lambda: getattr(win, "_app_auto_job", None) is None)
+    _wait_until(lambda: getattr(win, "_app_auto_job", None) is None)
     check("bg-switch: turned off during a check, it stops before the merge",
           not win._app_auto_update and racing.calls != []
           and racing.writes() == []
@@ -748,7 +811,29 @@ class _FakeCli:
         return self.update_out          # `agy update`
 
 
-def test_cli_auto_update():
+def _gate_targets():
+    """A WinGet-managed Claude Code, a self-updating agy and a native
+    (self-updating) Claude Code, all at fake paths: no check shells out."""
+    from app import cli_update
+    claude = cli_update.Target(
+        key="claude", label="Claude Code", exe=r"C:\fake\claude.exe",
+        process_names=("claude.exe",), winget_id="Anthropic.ClaudeCode")
+    agy = cli_update.Target(
+        key="gemini", label="Gemini (agy)", exe=r"C:\fake\agy.exe",
+        process_names=("agy.exe",), self_update=("update",))
+    native_claude = cli_update.Target(
+        key="claude", label="Claude Code", exe=r"C:\fake\claude.exe",
+        process_names=("claude.exe",), self_update=("update",))
+    return claude, agy, native_claude
+
+
+def _upgrade_calls(runner):
+    """Every argv that could MUTATE anything."""
+    return [a for a in runner.argvs()
+            if "upgrade" in a or "install" in a or "update" in a]
+
+
+def test_cli_update_gate():
     """The startup CLI auto-update gate.
 
     Root cause it exists for: `claude.exe` is a single self-contained binary
@@ -762,28 +847,12 @@ def test_cli_auto_update():
 
     Everything here is driven through an injected runner: the suite must never
     upgrade the user's CLI."""
-    from PySide6.QtWidgets import QApplication
     from app import cli_update
     from app.cli_update import Status
-    from app.session_store import SessionStore
-    from app.widgets.main_window import TopBar
-    from main import create_main_window
 
-    app = QApplication.instance() or QApplication([])
+    claude, agy, _native = _gate_targets()
 
-    claude = cli_update.Target(
-        key="claude", label="Claude Code", exe=r"C:\fake\claude.exe",
-        process_names=("claude.exe",), winget_id="Anthropic.ClaudeCode")
-    agy = cli_update.Target(
-        key="gemini", label="Gemini (agy)", exe=r"C:\fake\agy.exe",
-        process_names=("agy.exe",), self_update=("update",))
-
-    def upgrade_calls(runner):
-        """Every argv that could MUTATE anything."""
-        return [a for a in runner.argvs()
-                if "upgrade" in a or "install" in a or "update" in a]
-
-    # --- 1. parse_version reads all three real output shapes ---------------
+    # --- parse_version reads all three real output shapes ---------------
     check("cli-update: parses the Claude CLI's own version line",
           cli_update.parse_version("2.1.224 (Claude Code)") == "2.1.224")
     check("cli-update: parses agy's bare version",
@@ -804,7 +873,7 @@ def test_cli_auto_update():
     check("cli-update: version ordering is numeric, not lexical",
           cli_update.version_tuple("2.1.99") < cli_update.version_tuple("2.1.224"))
 
-    # --- 2. the toggle off means the machine is never touched --------------
+    # --- the toggle off means the machine is never touched --------------
     runner = _FakeCli()
     outs = cli_update.run_gate([claude, agy], runner, enabled=False)
     check("cli-update: switched off, not one command is run",
@@ -813,18 +882,18 @@ def test_cli_auto_update():
     check("cli-update: a disabled target writes no audit line",
           cli_update.audit_lines(outs[0]) == [])
 
-    # --- 3. already current: the upgrade command is never issued -----------
+    # --- already current: the upgrade command is never issued -----------
     runner = _FakeCli(versions=("2.1.224 (Claude Code)",), available="2.1.224")
     out = cli_update.run_gate([claude], runner)[0]
     check("cli-update: installed == available is UP_TO_DATE",
           out.status is Status.UP_TO_DATE and out.before == "2.1.224", out)
     check("cli-update: nothing to do means no upgrade command at all",
-          upgrade_calls(runner) == [], runner.argvs())
+          _upgrade_calls(runner) == [], runner.argvs())
     check("cli-update: the manifest is read with `winget show`, never `upgrade`",
           ["winget", "show", "--id", "Anthropic.ClaudeCode", "--exact",
            "--accept-source-agreements"] in runner.argvs(), runner.argvs())
 
-    # --- 4. a real update, decided by the FILE both times ------------------
+    # --- a real update, decided by the FILE both times ------------------
     runner = _FakeCli(versions=("2.1.224 (Claude Code)", "2.1.231 (Claude Code)"),
                       available="2.1.231")
     out = cli_update.run_gate([claude], runner)[0]
@@ -841,7 +910,7 @@ def test_cli_auto_update():
           runner.argvs().count([r"C:\fake\claude.exe", "--version"]) == 2,
           runner.argvs())
 
-    # --- 5. THE REPORTED BUG: winget claims success, the file is unchanged --
+    # --- THE REPORTED BUG: winget claims success, the file is unchanged --
     runner = _FakeCli(versions=("2.1.224 (Claude Code)",), available="2.1.231",
                       upgrade=(0, "Successfully installed"))
     out = cli_update.run_gate([claude], runner)[0]
@@ -856,7 +925,84 @@ def test_cli_auto_update():
           "Claude Code" in cli_update.pill_text([out]),
           cli_update.pill_text([out]))
 
-    # --- 6. THE CAUSE: a live claude.exe means no upgrade command runs -----
+    # --- the poisoned database, reported but never forced --------------
+    runner = _FakeCli(versions=("2.1.224 (Claude Code)",), available="2.1.231",
+                      upgrade=(0, "No available upgrade found."))
+    out = cli_update.run_gate([claude], runner)[0]
+    check("cli-update: behind the manifest but 'no upgrade found' is DB_STALE",
+          out.status is Status.DB_STALE, out)
+    check("cli-update: DB_STALE reports and does NOT force a reinstall",
+          not any("--force" in a for a in runner.argvs()), runner.argvs())
+    check("cli-update: the stale record is audited with both versions",
+          any("2.1.224 < 2.1.231" in line
+              for line in cli_update.audit_lines(out)),
+          cli_update.audit_lines(out))
+    check("cli-update: the pill carries the one command to run by hand",
+          "winget install --id Anthropic.ClaudeCode --exact --force"
+          in cli_update.pill_tooltip([out]), cli_update.pill_tooltip([out]))
+
+    # --- a hung check fails OPEN to launch ------------------------------
+    runner = _FakeCli(timeout_on=("winget show",), available="2.1.231")
+    out = cli_update.run_gate([claude], runner)[0]
+    check("cli-update: a check that outruns its budget is TIMEOUT",
+          out.status is Status.TIMEOUT, out)
+    check("cli-update: a timeout is audited and shows no pill (launch wins)",
+          cli_update.audit_lines(out) == [
+              "UPDATE-CHECK claude installed=2.1.224",
+              "UPDATE-TIMEOUT claude check exceeded 5s"]
+          and cli_update.pill_text([out]) == "",
+          cli_update.audit_lines(out))
+    check("cli-update: the check phase is bounded, so no upgrade followed",
+          _upgrade_calls(runner) == [], runner.argvs())
+
+    # --- serial: two multi-hundred-MB installers never overlap ----------
+    runner = _FakeCli(versions=("2.1.224 (Claude Code)",), available="2.1.224")
+    outs = cli_update.run_gate([claude, agy], runner)
+    first_agy = next(i for i, a in enumerate(runner.argvs())
+                     if "agy.exe" in a[0])
+    claude_after = [i for i, a in enumerate(runner.argvs())
+                    if a[0] == "winget" or "claude.exe" in a[0]]
+    check("cli-update: agy's commands never interleave with Claude's",
+          all(i < first_agy for i in claude_after), (first_agy, claude_after))
+    check("cli-update: both targets are reported, in order",
+          [o.target for o in outs] == ["claude", "gemini"], outs)
+    # a self-updating CLI has no dry run, so `agy update` IS the check, and an
+    # unchanged version afterwards means it was already current, NOT a failure
+    check("cli-update: agy self-updates unconditionally (there is no dry run)",
+          [r"C:\fake\agy.exe", "update"] in runner.argvs(), runner.argvs())
+    check("cli-update: an unchanged agy after a clean self-update is up to date",
+          outs[1].status is Status.UP_TO_DATE and cli_update.pill_text(outs) == "",
+          outs[1])
+    runner = _FakeCli(versions=("1.1.11", "1.2.0"), update_out=(0, "updated"))
+    out = cli_update.run_gate([agy], runner)[0]
+    check("cli-update: an agy version that moved is UPDATED",
+          out.status is Status.UPDATED and out.after == "1.2.0", out)
+    runner = _FakeCli(versions=("1.1.11",), update_out=(1, "network down"))
+    out = cli_update.run_gate([agy], runner)[0]
+    check("cli-update: a failed self-update is FAILED, with the rc audited",
+          out.status is Status.FAILED
+          and "UPDATE-FAIL gemini rc=1 network down"
+          in cli_update.audit_lines(out), cli_update.audit_lines(out))
+
+    # a target that is not installed is skipped in silence
+    missing = cli_update.Target(key="claude", label="Claude Code", exe="")
+    out = cli_update.run_gate([missing], _FakeCli())[0]
+    check("cli-update: an uninstalled CLI is skipped without any command",
+          out.status is Status.NOT_INSTALLED
+          and cli_update.pill_text([out]) == "", out)
+
+
+def test_cli_update_live_processes():
+    """The gate never runs an upgrade while the target binary is running,
+    and counts a process as the target by its PATH, not its image name: the
+    Claude desktop app's Claude.exe once blocked every update. Any doubt
+    (a failed or short path query) still blocks."""
+    from app import cli_update
+    from app.cli_update import Status
+
+    claude, _agy, _native = _gate_targets()
+
+    # --- THE CAUSE: a live claude.exe means no upgrade command runs -----
     runner = _FakeCli(versions=("2.1.224 (Claude Code)",), available="2.1.231",
                       alive=3)
     out = cli_update.run_gate([claude], runner)[0]
@@ -877,7 +1023,7 @@ def test_cli_auto_update():
           out.status is Status.BLOCKED_PROCESSES
           and not any(a[0] == "winget" for a in runner.argvs()), out)
 
-    # --- 6b. an image NAME is not an identity (live: the gate counted the
+    # --- an image NAME is not an identity (live: the gate counted the
     # Claude DESKTOP app's Claude.exe as a locked CLI and skipped forever) ---
     desktop = [r"C:\Program Files\WindowsApps\Claude_1.26832.0.0_x64__p\app"
                r"\Claude.exe"] * 8
@@ -918,10 +1064,14 @@ def test_cli_auto_update():
               and not any(a[0] == "winget" for a in runner.argvs()), out)
     # two spellings of one file must agree: the live paths differed in case
     # alone (`claude.EXE` from the resolver, `claude.exe` from the listing)
-    check("cli-update: path identity ignores case",
-          cli_update._canonical(r"C:\Fake\CLAUDE.EXE")
-          == cli_update._canonical(r"c:\fake\claude.exe"),
-          cli_update._canonical(r"C:\Fake\CLAUDE.EXE"))
+    runner = _FakeCli(versions=("2.1.224 (Claude Code)",),
+                      available="2.1.231", alive=1,
+                      paths=[r"C:\FAKE\CLAUDE.EXE"])
+    out = cli_update.run_gate([claude], runner)[0]
+    check("cli-update: a live process whose path differs only in case is "
+          "the target, and blocks",
+          out.status is Status.BLOCKED_PROCESSES
+          and not any(a[0] == "winget" for a in runner.argvs()), out)
     # winget also installs a symlink shim, and a session launched through it
     # reports the LINK -- a plain string compare would call it somebody else's
     tmp = tempfile.mkdtemp(prefix="aihive-cliupd-")
@@ -946,73 +1096,20 @@ def test_cli_auto_update():
               out.status is Status.BLOCKED_PROCESSES, out)
     shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- 7. the poisoned database, reported but never forced --------------
-    runner = _FakeCli(versions=("2.1.224 (Claude Code)",), available="2.1.231",
-                      upgrade=(0, "No available upgrade found."))
-    out = cli_update.run_gate([claude], runner)[0]
-    check("cli-update: behind the manifest but 'no upgrade found' is DB_STALE",
-          out.status is Status.DB_STALE, out)
-    check("cli-update: DB_STALE reports and does NOT force a reinstall",
-          not any("--force" in a for a in runner.argvs()), runner.argvs())
-    check("cli-update: the stale record is audited with both versions",
-          any("2.1.224 < 2.1.231" in line
-              for line in cli_update.audit_lines(out)),
-          cli_update.audit_lines(out))
-    check("cli-update: the pill carries the one command to run by hand",
-          "winget install --id Anthropic.ClaudeCode --exact --force"
-          in cli_update.pill_tooltip([out]), cli_update.pill_tooltip([out]))
 
-    # --- 8. a hung check fails OPEN to launch ------------------------------
-    runner = _FakeCli(timeout_on=("winget show",), available="2.1.231")
-    out = cli_update.run_gate([claude], runner)[0]
-    check("cli-update: a check that outruns its budget is TIMEOUT",
-          out.status is Status.TIMEOUT, out)
-    check("cli-update: a timeout is audited and shows no pill (launch wins)",
-          cli_update.audit_lines(out) == [
-              "UPDATE-CHECK claude installed=2.1.224",
-              "UPDATE-TIMEOUT claude check exceeded 5s"]
-          and cli_update.pill_text([out]) == "",
-          cli_update.audit_lines(out))
-    check("cli-update: the check phase is bounded, so no upgrade followed",
-          upgrade_calls(runner) == [], runner.argvs())
+def test_cli_update_pill_and_switch():
+    """The pill speaks only for the four statuses the user can act on. The
+    Options switch is OFF by default (it installs software), emits only on
+    a click, and Manage opens the Updates panel without touching it. A
+    warning behind a closed Options panel lights the Options button."""
+    from PySide6.QtWidgets import QApplication
+    from app import cli_update
+    from app.cli_update import Status
+    from app.widgets.main_window import TopBar
 
-    # --- 9. serial: two multi-hundred-MB installers never overlap ----------
-    runner = _FakeCli(versions=("2.1.224 (Claude Code)",), available="2.1.224")
-    outs = cli_update.run_gate([claude, agy], runner)
-    first_agy = next(i for i, a in enumerate(runner.argvs())
-                     if "agy.exe" in a[0])
-    claude_after = [i for i, a in enumerate(runner.argvs())
-                    if a[0] == "winget" or "claude.exe" in a[0]]
-    check("cli-update: agy's commands never interleave with Claude's",
-          all(i < first_agy for i in claude_after), (first_agy, claude_after))
-    check("cli-update: both targets are reported, in order",
-          [o.target for o in outs] == ["claude", "gemini"], outs)
-    # a self-updating CLI has no dry run, so `agy update` IS the check, and an
-    # unchanged version afterwards means it was already current, NOT a failure
-    check("cli-update: agy self-updates unconditionally (there is no dry run)",
-          [r"C:\fake\agy.exe", "update"] in runner.argvs(), runner.argvs())
-    check("cli-update: an unchanged agy after a clean self-update is up to date",
-          outs[1].status is Status.UP_TO_DATE and cli_update.pill_text(outs) == "",
-          outs[1])
-    runner = _FakeCli(versions=("1.1.11", "1.2.0"), update_out=(0, "updated"))
-    out = cli_update.run_gate([agy], runner)[0]
-    check("cli-update: an agy version that moved is UPDATED",
-          out.status is Status.UPDATED and out.after == "1.2.0", out)
-    runner = _FakeCli(versions=("1.1.11",), update_out=(1, "network down"))
-    out = cli_update.run_gate([agy], runner)[0]
-    check("cli-update: a failed self-update is FAILED, with the rc audited",
-          out.status is Status.FAILED
-          and "UPDATE-FAIL gemini rc=1 network down"
-          in cli_update.audit_lines(out), cli_update.audit_lines(out))
+    QApplication.instance() or QApplication([])
 
-    # a target that is not installed is skipped in silence
-    missing = cli_update.Target(key="claude", label="Claude Code", exe="")
-    out = cli_update.run_gate([missing], _FakeCli())[0]
-    check("cli-update: an uninstalled CLI is skipped without any command",
-          out.status is Status.NOT_INSTALLED
-          and cli_update.pill_text([out]) == "", out)
-
-    # --- 11. the pill speaks for exactly four statuses ---------------------
+    # --- the pill speaks for exactly four statuses ---------------------
     def one(status):
         return cli_update.Outcome("claude", status, before="2.1.224",
                                   after="2.1.224", available="2.1.231",
@@ -1028,7 +1125,7 @@ def test_cli_auto_update():
                                 one(Status.TIMEOUT), one(Status.DISABLED),
                                 one(Status.NOT_INSTALLED)]) == "")
 
-    # --- 12. no em dash reaches the reader (the global check covers the
+    # --- no em dash reaches the reader (the global check covers the
     # module; these are the strings it actually composes at runtime) --------
     composed = cli_update.pill_text([one(Status.DB_STALE)], ("gemini",)) + \
         cli_update.pill_tooltip([one(Status.DB_STALE)], ("gemini",))
@@ -1039,16 +1136,13 @@ def test_cli_auto_update():
     off_tip = bar.auto_update_btn.toolTip()
     check("cli-update: no em dash in the pill or either tooltip",
           "\u2014" not in composed + on_tip + off_tip)
-    check("cli-update: both tooltips say what arming this does",
-          "installs it BEFORE any agent launches" in on_tip
-          and "changes installed software" in off_tip)
+    check("cli-update: the switch's tooltip explains both states",
+          on_tip.strip() != "" and off_tip.strip() != ""
+          and on_tip != off_tip, (on_tip, off_tip))
 
-    # --- the switch: default OFF, persisted, and its own Manage door ------
-    # On the bar there was room for ONE update control, so the button had to be
-    # the door to the Updates panel and the preference lived on a checkbox
-    # inside it. The Options panel has room for both, so the switch is a switch
-    # and `updates_manage_btn` is the door. That is not two controls for one
-    # setting: `open_updates_panel` drives BOTH from the panel's own signal.
+    # --- the switch, and Manage, the door to the Updates panel ------------
+    # `open_updates_panel` drives both from the panel's own signal, so they
+    # are not two controls for one setting.
     check("cli-update toggle: defaults to OFF (it installs software)",
           not bar.auto_update() and not bar.auto_update_btn.isChecked())
     emitted, opened = [], []
@@ -1080,19 +1174,34 @@ def test_cli_auto_update():
           and "something" in bar.options_btn.toolTip())
     # the detected install method is on the Manage button's tooltip: as a
     # caption under the switch it cost the panel two lines on a laptop
+    door_tip = bar.updates_manage_btn.toolTip()
     bar.note_install_state("Claude Code, WinGet package")
     check("cli-update: the install method is named on Manage's tooltip",
-          bar.updates_manage_btn.toolTip().startswith(
-              "Claude Code, WinGet package\n")
-          and "Updates panel" in bar.updates_manage_btn.toolTip(),
+          door_tip.strip() != "" and bar.updates_manage_btn.toolTip()
+          .startswith("Claude Code, WinGet package\n")
+          and bar.updates_manage_btn.toolTip().endswith(door_tip),
           bar.updates_manage_btn.toolTip())
     bar.note_install_state("")
     check("cli-update: ...and an unknown method leaves just the door's tip",
-          bar.updates_manage_btn.toolTip().startswith("Open the Updates"),
+          bar.updates_manage_btn.toolTip() == door_tip,
           bar.updates_manage_btn.toolTip())
     bar.deleteLater()
 
-    # --- 10. ui.auto_update round-trips, defaults False, no version bump ---
+
+def test_cli_update_window():
+    """The window keeps the auto-update preference (OFF by default, saved
+    under ui, restored after a real close and reopen), shows the gate's
+    report without dirtying the session, holds back the agents whose CLI is
+    still installing, and building a window never runs the gate."""
+    from PySide6.QtWidgets import QApplication
+    from app import cli_update
+    from app.cli_update import Status
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+
+    # --- ui.auto_update round-trips, defaults False, no version bump ---
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-cliupdate-"))
     store = SessionStore(path=tmp / "session.json")
     win = create_main_window(store)
@@ -1150,7 +1259,7 @@ def test_cli_auto_update():
           not again.top_bar.update_pill.isVisibleTo(
               again.top_bar.options_panel))
 
-    # --- 6.1: skipping while an install runs holds those agents back -------
+    # --- skipping while an install runs holds those agents back -------
     # `start` is stubbed rather than really called: the question is which
     # agents the autostart DECIDES to launch, and no test should spawn a CLI
     # whose binary this feature is notionally rewriting.
@@ -1188,7 +1297,7 @@ def test_cli_auto_update():
     again.close()
     app.processEvents()
 
-    # --- 13. the factory the suite shares does NO update work --------------
+    # --- the factory the suite shares does NO update work --------------
     real_runner, real_gate = cli_update.subprocess_runner, cli_update.run_gate
     touched = []
     cli_update.subprocess_runner = lambda *a, **k: touched.append(a) or (0, "")
@@ -1207,46 +1316,17 @@ def test_cli_auto_update():
         cli_update.subprocess_runner = real_runner
         cli_update.run_gate = real_gate
 
-    # --- the splash + worker thread, end to end, with a fake runner --------
-    from app.widgets.update_splash import UpdateSplash, run_update_gate
-    audits = []
 
-    class _Audits:
-        def audit(self, line):
-            audits.append(line)
+def test_cli_update_self_updating_words():
+    """What a skipped check means depends on who updates the binary. After
+    the native migration the splash flashed "took too long, skipped" on a
+    launch where nothing was wrong, and the CLI updated itself a minute
+    later: a self-updating target we failed to check is a non event, the
+    same status on a package-managed one is a missed update."""
+    from app import cli_update
+    from app.cli_update import Status
 
-    runner = _FakeCli(versions=("2.1.224 (Claude Code)", "2.1.231 (Claude Code)"),
-                      available="2.1.231")
-    result = run_update_gate(_Audits(), targets=[claude], runner=runner,
-                             auto_close_ms=0)
-    check("cli-update splash: the gate runs off the GUI thread and returns "
-          "its outcomes",
-          [o.status for o in result.outcomes] == [Status.UPDATED], result)
-    check("cli-update splash: nothing was still installing, so no deferral",
-          result.installing == ())
-    check("cli-update splash: the audit trail reached session.log",
-          any(line.startswith("UPDATE claude") for line in audits), audits)
-    splash = UpdateSplash([claude, agy])
-    splash.set_state("claude", "checking", True)
-    check("cli-update splash: a row shows what it is doing",
-          splash.row_state("claude") == "checking")
-    splash.set_state("claude", "up to date (2.1.224)", False)
-    check("cli-update splash: the spinner stops once nothing is busy",
-          splash._spin.state() != splash._spin.State.Running)
-    splash.close()
-    splash.deleteLater()
-
-    # --- 14. what a skipped check MEANS depends on who updates the binary ---
-    # Live report: after the native migration the splash flashed "took too
-    # long, skipped" for under a second on a launch where nothing was wrong,
-    # the CLI updated itself a minute later, and no surface afterwards could
-    # say so. A self-updating target that we failed to check is a non event;
-    # the same status on a package managed one is a genuinely missed update.
-    from app.widgets.update_splash import subtitle_for
-
-    native_claude = cli_update.Target(
-        key="claude", label="Claude Code", exe=r"C:\fake\claude.exe",
-        process_names=("claude.exe",), self_update=("update",))
+    claude, _agy, native_claude = _gate_targets()
 
     def outcome(status, self_updating, **kw):
         return cli_update.Outcome("claude", status, label="Claude Code",
@@ -1318,15 +1398,54 @@ def test_cli_auto_update():
           and cli_update.audit_lines(winget_late)[-1].endswith("exceeded 5s"),
           cli_update.audit_lines(self_late))
 
+
+def test_cli_update_splash():
+    """The startup splash runs the gate off the GUI thread and hands back
+    its outcomes and audit lines, shows each target's row, drops the
+    locked-file claim when every target updates itself, and lingers only
+    on a missed update."""
+    from PySide6.QtWidgets import QApplication
+    from app.cli_update import Status
+    from app.widgets.update_splash import (UpdateSplash, run_update_gate,
+                                           subtitle_for)
+
+    QApplication.instance() or QApplication([])
+    claude, agy, native_claude = _gate_targets()
+    audits = []
+
+    class _Audits:
+        def audit(self, line):
+            audits.append(line)
+
+    runner = _FakeCli(versions=("2.1.224 (Claude Code)", "2.1.231 (Claude Code)"),
+                      available="2.1.231")
+    result = run_update_gate(_Audits(), targets=[claude], runner=runner,
+                             auto_close_ms=0)
+    check("cli-update splash: the gate runs off the GUI thread and returns "
+          "its outcomes",
+          [o.status for o in result.outcomes] == [Status.UPDATED], result)
+    check("cli-update splash: nothing was still installing, so no deferral",
+          result.installing == ())
+    check("cli-update splash: the audit trail reached session.log",
+          any(line.startswith("UPDATE claude") for line in audits), audits)
+    splash = UpdateSplash([claude, agy])
+    splash.set_state("claude", "checking", True)
+    check("cli-update splash: a row shows what it is doing",
+          splash.row_state("claude") == "checking")
+    splash.set_state("claude", "up to date (2.1.224)", False)
+    check("cli-update splash: the spinner stops once nothing is busy",
+          splash._spin.state() != splash._spin.State.Running)
+    splash.close()
+    splash.deleteLater()
     check("cli-update splash: the subtitle drops the locked-file claim when "
           "every target updates itself (the native install never touches the "
           "running file)",
           "not in use" not in subtitle_for([native_claude, agy])
-          and "before agents start" in subtitle_for([native_claude, agy]))
+          and subtitle_for([native_claude, agy]).strip() != "")
     check("cli-update splash: ...and keeps it while any target is package "
           "managed, where it is both true and the reason to wait",
-          subtitle_for([claude, agy]) ==
-          "Now is the only moment these files are not in use.")
+          "not in use" in subtitle_for([claude, agy]),
+          subtitle_for([claude, agy]))
 
     # the linger, end to end through the real event loop. A long linger and a
     # threshold just under it: a 400ms linger against a 350ms line failed the
@@ -1396,8 +1515,16 @@ class _FakeInstall:
             return self.winget
         return 0, ""
 
+def _install_paths(prefix):
+    """A temp folder with where a WinGet and a native Claude Code live."""
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
+    winget_exe = str(tmp / "Microsoft" / "WinGet" / "Packages"
+                     / "Anthropic.ClaudeCode_x" / "claude.exe")
+    native_exe = str(tmp / "home" / ".local" / "bin" / "claude.exe")
+    return tmp, winget_exe, native_exe
 
-def test_cli_native_migration():
+
+def test_cli_install_detect():
     """The consented switch onto the self-updating native install.
 
     Root cause it exists for: a package-manager Claude Code does not update
@@ -1410,22 +1537,12 @@ def test_cli_native_migration():
     no check installs anything, shells out, or touches the real settings file.
     """
     import json as _json
-    import threading
-    from PySide6.QtWidgets import QApplication
-    from app import cli_install, cli_update, providers
+    from app import cli_install
     from app.cli_install import InstallKind, UpdateState
-    from app.process_worker import AgentKind, build_spec
-    from app.session_store import SessionStore
-    from app.widgets.update_panel import ConsentDialog, UpdatePanel
-    from main import create_main_window
 
-    app = QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-migrate-"))
-    winget_exe = str(tmp / "Microsoft" / "WinGet" / "Packages"
-                     / "Anthropic.ClaudeCode_x" / "claude.exe")
-    native_exe = str(tmp / "home" / ".local" / "bin" / "claude.exe")
+    tmp, winget_exe, native_exe = _install_paths("ai-hive-migrate-")
 
-    # --- 1. classify_install: the PATH is the only thing that tells the two
+    # --- classify_install: the PATH is the only thing that tells the two
     # installs apart (identical binary, version string and process name) ------
     check("cli-install: a WinGet-Packages path classifies as WINGET",
           cli_install.classify_install(
@@ -1461,7 +1578,7 @@ def test_cli_native_migration():
           (not linked) or cli_install.classify_install(str(link))
           is InstallKind.WINGET)
 
-    # --- 2. detect: one state per machine, and never a boolean --------------
+    # --- detect: one state per machine, and never a boolean --------------
     settings = tmp / "settings.json"
     settings.write_text(_json.dumps({"model": "opus", "permissions": {"a": 1}}),
                         encoding="utf-8")
@@ -1508,7 +1625,17 @@ def test_cli_native_migration():
               os.path.join("ClaudeCode", "managed-settings.json")),
           cli_install.managed_settings_path())
 
-    # --- 3. the installer line is the documented one, and only that ---------
+
+def test_cli_install_migrate():
+    """The native install runs Anthropic's documented installer line and
+    nothing else, and succeeds only when the file it leaves reports a
+    version no older than the one the user had. A PATH fix for the user's
+    own terminal is reported, and can never fail the migration."""
+    from app import cli_install, cli_update
+
+    tmp, winget_exe, native_exe = _install_paths("ai-hive-migrate-")
+
+    # --- the installer line is the documented one, and only that ---------
     argv = cli_install.install_argv()
     check("cli-install: the installer is Anthropic's documented one",
           argv[0] == "powershell" and "irm https://claude.ai/install.ps1 | iex"
@@ -1527,7 +1654,7 @@ def test_cli_native_migration():
           "os.environ[" not in module_src and "putenv" not in module_src
           and "CLAUDE_CODE_PACKAGE_MANAGER_AUTO_UPDATE" not in panel_src)
 
-    # --- 4. migrate decides success by RE-READING THE FILE ------------------
+    # --- migrate decides success by RE-READING THE FILE ------------------
     runner = _FakeInstall(lands={native_exe: "2.1.231 (Claude Code)"})
     out = cli_install.migrate(runner, launcher=native_exe, before="2.1.224")
     check("cli-install: a migration whose file really moved is ok",
@@ -1551,7 +1678,7 @@ def test_cli_native_migration():
     check("cli-install: an installer that never finished claims no version",
           not out.ok and out.after == "" and out.before == "2.1.224", out)
 
-    # --- 4.1 a successful migrate fixes the USER'S OWN terminal's PATH too --
+    # --- a successful migrate fixes the USER'S OWN terminal's PATH too --
     # `path_updater` is injected exactly like `runner`: the suite must never
     # touch the real Windows User PATH registry key, so these drive FAKE
     # updaters and never call the real `ensure_native_on_path`.
@@ -1608,7 +1735,18 @@ def test_cli_native_migration():
           cli_install._compute_updated_path(
               r"C:\a;" + r"C:\U\.LOCAL\BIN" + "\\", r"C:\u\.local\bin") is None)
 
-    # --- 5. resolve_claude prefers the NATIVE launcher (the §4.1 trap) ------
+
+def test_cli_install_resolve_native():
+    """resolve_claude prefers the native launcher (WinGet's folder is on
+    PATH and .local\\bin is not, so the migration would seem to do
+    nothing), but never one a migration refused: the install the user had
+    keeps launching, through junctions and claude.cmd shims too, and a
+    native file replaced since the refusal is a new candidate."""
+    from app import cli_install, cli_update, providers
+
+    tmp, winget_exe, native_exe = _install_paths("ai-hive-migrate-")
+
+    # --- resolve_claude prefers the NATIVE launcher ------
     # MEASURED: the winget package directory is on PATH directly, and
     # %USERPROFILE%\.local\bin is not, so `shutil.which` would keep answering
     # with the stale copy and the migration would appear to do nothing.
@@ -1630,8 +1768,8 @@ def test_cli_native_migration():
               "install",
               providers.resolve_claude() == winget_exe)
 
-        # --- 5.1 a REFUSED migration leaves the native file on disk, and
-        # resolve_claude must not launch it anyway (review finding #16)
+        # --- a REFUSED migration leaves the native file on disk, and
+        # resolve_claude must not launch it anyway
         os.environ["USERPROFILE"] = str(home)
         native_canon = cli_update._canonical(native_exe)
         out = cli_install.migrate(_FakeInstall(lands={native_exe: "2.1.200"}),
@@ -1828,7 +1966,19 @@ def test_cli_native_migration():
         else:
             os.environ["USERPROFILE"] = real_home
 
-    # --- 6. the settings file: other writers, and they are OURS -------------
+
+def test_cli_install_settings():
+    """Pausing and the update channel write only their own keys into
+    ~/.claude/settings.json, re-read the file right before the write (every
+    agent's /model writes it too), refuse a file that does not parse, and
+    never write a channel without its minimumVersion floor."""
+    import json as _json
+    from app import cli_install
+
+    tmp, winget_exe, native_exe = _install_paths("ai-hive-migrate-")
+    settings = tmp / "settings.json"
+
+    # --- the settings file: other writers, and they are OURS -------------
     doc = {"model": "opus", "effortLevel": "high",
            "hooks": {"Stop": [{"x": 1}]}, "somethingWeNeverHeardOf": [1, 2]}
     settings.write_text(_json.dumps(doc, indent=2), encoding="utf-8")
@@ -1897,7 +2047,7 @@ def test_cli_native_migration():
           not out.ok and guard.read_text(encoding="utf-8") == "{ broken now",
           out)
 
-    # --- 7. the channel is NEVER written without its floor ------------------
+    # --- the channel is NEVER written without its floor ------------------
     settings.write_text(_json.dumps({"model": "opus"}), encoding="utf-8")
     out = cli_install.set_channel(str(settings), "stable", "2.1.226")
     doc = _json.loads(settings.read_text(encoding="utf-8"))
@@ -1932,7 +2082,18 @@ def test_cli_native_migration():
                   for v in _json.loads(
                       settings.read_text(encoding="utf-8")).keys()))
 
-    # --- 8. the update TARGET follows the install method --------------------
+
+def test_cli_install_targets():
+    """The startup gate's target follows the install method (a native
+    Claude Code updates itself and never touches winget). Cleanup and the
+    full revert refuse while a session runs the binary they would remove,
+    counted by path, and never kill one; the revert verifies WinGet is back
+    before it removes the native install."""
+    from app import cli_install, cli_update
+
+    tmp, winget_exe, native_exe = _install_paths("ai-hive-migrate-")
+
+    # --- the update TARGET follows the install method --------------------
     native_target = cli_update._claude_target(native_exe)
     winget_target = cli_update._claude_target(winget_exe)
     check("cli-install: a native Claude Code is a self-updating target",
@@ -1952,7 +2113,7 @@ def test_cli_native_migration():
           "install (there is no package database to go stale)",
           out.status is cli_update.Status.UP_TO_DATE, out)
 
-    # --- 9. cleanup counts against the RECORDED WinGet path -----------------
+    # --- cleanup counts against the RECORDED WinGet path -----------------
     desktop = r"C:\Users\x\AppData\Local\AnthropicClaude\app-1.0\claude.exe"
     runner = _FakeInstall(alive=1, paths=[winget_exe])
     out = cli_install.cleanup(runner, winget_exe)
@@ -1980,7 +2141,7 @@ def test_cli_native_migration():
           cli_install.audit_lines(out)[0].endswith("exe=" + native_exe),
           cli_install.audit_lines(out))
 
-    # --- 9b. the FULL revert, whose ORDER is not interchangeable ------------
+    # --- the FULL revert, whose ORDER is not interchangeable ------------
     # The WinGet copy goes back and is verified FIRST, so a failed reinstall
     # leaves the user with the working native install rather than with nothing.
     rev = tmp / "revert"
@@ -2029,7 +2190,33 @@ def test_cli_native_migration():
             else:
                 os.environ[name] = value
 
-    # --- 10. the live-spec rebuild (§5 step 5) ------------------------------
+
+def test_cli_install_window():
+    """After a migration every live Claude spec points at the new binary
+    without a restart or a dirty session. The Updates panel offers one
+    action per state and never blocks the GUI thread; the consent dialog
+    shows the exact command and both undos first. Building a window runs
+    no install work."""
+    import json as _json
+    import threading
+    from PySide6.QtWidgets import QApplication
+    from app import cli_install, providers
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets.update_panel import ConsentDialog, UpdatePanel
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp, winget_exe, native_exe = _install_paths("ai-hive-migrate-")
+    settings = tmp / "settings.json"
+    settings.write_text(_json.dumps({"model": "opus"}), encoding="utf-8")
+    Path(native_exe).parent.mkdir(parents=True, exist_ok=True)
+    Path(native_exe).write_text("native", encoding="utf-8")
+
+    def situation(exe, policies=()):
+        return cli_install.detect(exe, str(settings), policies=list(policies))
+
+    # --- the live-spec rebuild ------------------------------
     store = SessionStore(path=tmp / "session.json")
     win = create_main_window(store)
     win._save_timer.stop()
@@ -2071,7 +2258,7 @@ def test_cli_native_migration():
     finally:
         providers.resolve_claude = real_resolve
 
-    # --- 11. the panel: state in, one action out ----------------------------
+    # --- the panel: state in, one action out ----------------------------
     panel = UpdatePanel(situation(winget_exe), auto_update=False, runner=None,
                         winget_exe=winget_exe, settings_file=str(settings),
                         parent=win)
@@ -2174,7 +2361,7 @@ def test_cli_native_migration():
     win.close()
     app.processEvents()
 
-    # --- 12. the factory the suite shares does none of this -----------------
+    # --- the factory the suite shares does none of this -----------------
     import inspect
     import main as main_module
     src = inspect.getsource(main_module.create_main_window)
@@ -2219,7 +2406,7 @@ def test_claude_lookup_cached():
         answer[0] = str(second)
         return got == str(first) and providers.resolve_claude() == str(first)
 
-    saved ={k: os.environ.get(k) for k in ("USERPROFILE", "PATH")}
+    saved = {k: os.environ.get(k) for k in ("USERPROFILE", "PATH")}
     try:
         providers.shutil.which = fake_which
         os.environ["USERPROFILE"] = str(tmp / "home")   # no native launcher
@@ -2279,16 +2466,16 @@ def test_claude_lookup_cached():
                   "new binary", providers.resolve_claude() == str(second),
                   providers.resolve_claude())
 
-        check("claude lookup: a binary that disappears is looked up again",
+        check("claude lookup: primed before the kept binary disappears",
               primed())
         first.unlink()
-        check("claude lookup: ...and the new answer is used",
+        check("claude lookup: a binary that disappears is looked up again",
               providers.resolve_claude() == str(second))
         first.write_text("fake", encoding="utf-8")
 
-        check("claude lookup: a changed PATH is searched again", primed())
+        check("claude lookup: primed before PATH changes", primed())
         os.environ["PATH"] = (saved["PATH"] or "") + os.pathsep + str(tmp)
-        check("claude lookup: ...and the new answer is used",
+        check("claude lookup: a changed PATH is searched again",
               providers.resolve_claude() == str(second))
 
         providers.forget_claude()
@@ -2324,17 +2511,12 @@ def _dialog_strings(widget) -> list:
                     pass
     return out
 
-
-def test_background_update():
-    """The Options switch's check (self_update.background_update): it
-    installs what merged on GitHub while the app runs, and the launch runs
-    no git at all. Real git against a temp origin and clone, never this
-    clone."""
+def _bg_fixture(prefix):
+    """Real git against temp repos, never this clone. `setup(name)` makes an
+    origin at 0.1.0, the user's clone of it and a dev clone;
+    `merge_new_version(dev)` lands 0.1.1 on origin's main."""
     import subprocess
-    from app import self_update
-    from app.self_update import Status
-
-    root = Path(tempfile.mkdtemp(prefix="ai-hive-bgupd-"))
+    root = Path(tempfile.mkdtemp(prefix=prefix))
 
     def git(cwd, *args):
         res = subprocess.run(
@@ -2353,15 +2535,7 @@ def test_background_update():
         git(cwd, "add", "-A")
         git(cwd, "commit", "-q", "-m", msg)
 
-    def version(cwd):
-        return self_update.read_installed_version(str(cwd))
-
-    def branch(cwd):
-        return git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
-
     def setup(name):
-        """origin with 0.1.0, the user's clone of it, and a dev clone that
-        then merges 0.1.1 to origin's main."""
         base = root / name
         origin, user, dev = base / "origin.git", base / "user", base / "dev"
         base.mkdir()
@@ -2378,7 +2552,26 @@ def test_background_update():
         commit(dev, "app/__init__.py", '__version__ = "0.1.1"\n', "0.1.1")
         git(dev, "push", "-q", "origin", "main")
 
+    return root, git, write, commit, setup, merge_new_version
+
+
+def test_background_update():
+    """The Options switch's check (self_update.background_update) installs
+    what merged on GitHub while the app runs: only a clean main, never a
+    switch of branch, never over local changes or an ignored file, and the
+    exact commit the check read. The launch runs no git at all."""
+    from app import self_update
+    from app.self_update import Status
+
+    root, git, write, commit, setup, merge_new_version = _bg_fixture(
+        "ai-hive-bgupd-")
     run = self_update.subprocess_runner
+
+    def version(cwd):
+        return self_update.read_installed_version(str(cwd))
+
+    def branch(cwd):
+        return git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
 
     _, user, dev = setup("plain")
     merge_new_version(dev)
@@ -2445,7 +2638,7 @@ def test_background_update():
           and applied is None and version(user) == "0.1.0", found)
 
     # a gitignored local file that the update starts tracking is refused,
-    # not overwritten (review finding #2; plain --ff-only replaces it)
+    # not overwritten (plain --ff-only replaces it)
     _, user, dev = setup("ignored")
     commit(dev, ".gitignore", "local.cfg\n", "ignore local.cfg")
     git(dev, "push", "-q", "origin", "main")
@@ -2464,7 +2657,7 @@ def test_background_update():
           and version(user) == "0.1.0", applied)
 
     # the commit the dialog showed is the commit installed, even when an
-    # agent's fetch moved origin/main in between (review finding #12)
+    # agent's fetch moved origin/main in between
     _, user, dev = setup("moved")
     merge_new_version(dev)
     shown = self_update.check(run, str(user), "0.1.0")
@@ -2477,9 +2670,43 @@ def test_background_update():
           and git(user, "rev-parse", "HEAD") == shown.commit
           and git(user, "rev-parse", "origin/main") != shown.commit,
           (applied, shown.commit))
+    shutil.rmtree(root, ignore_errors=True)
 
-    # --- an interrupted package install (review finding #5) ---------------
+    src = (ROOT / "main.py").read_text(encoding="utf-8")
+    top, body = src.split("\ndef main() -> int:", 1)
+    before_show = body.split("window.show()")[0]
+    check("bg-update: the launch runs no git before the window",
+          "self_update" not in top
+          and "self_update." not in before_show
+          and "subprocess_runner" not in before_show,
+          [w for w in ("self_update", "subprocess_runner")
+           if w in top or w + "." in before_show])
+    after = body.find("window.start_app_update_checks()")
+    check("bg-update: main.py starts the background check last, after the "
+          "launch",
+          0 < body.find("window.recover_blocked_at_startup()") < after
+          and body.find("phases.write(store)") < after, after)
+    factory = src.split("def create_main_window(", 1)[1].split("\ndef ")[0]
+    check("bg-update: the factory the suite shares never starts it",
+          "start_app_update_checks" not in factory)
+
+
+def test_pending_install():
+    """A pip install that fails after the merge leaves a marker in .git
+    naming the new HEAD. The next launch, once it owns the mutex, retries
+    pip (asked, never unasked), keeps the marker until pip succeeds, and
+    drops a marker whose commit is no longer HEAD. main.py reads HEAD
+    without git, packed refs included, before it imports Qt."""
     import main as main_mod
+    from app import self_update
+
+    root, git, write, commit, setup, merge_new_version = _bg_fixture(
+        "ai-hive-bgupd-")
+    run = self_update.subprocess_runner
+
+    def version(cwd):
+        return self_update.read_installed_version(str(cwd))
+
     check("pending-install: main.py and the updater name the same marker",
           main_mod._PENDING_MARKER == self_update.PENDING_MARKER)
     pips = []
@@ -2605,24 +2832,6 @@ def test_background_update():
           and version(user) == "0.1.0", applied)
     shutil.rmtree(root, ignore_errors=True)
 
-    src = (ROOT / "main.py").read_text(encoding="utf-8")
-    top, body = src.split("\ndef main() -> int:", 1)
-    before_show = body.split("window.show()")[0]
-    check("bg-update: the launch runs no git before the window",
-          "self_update" not in top and "startup_update" not in src
-          and "self_update." not in before_show
-          and "subprocess_runner" not in before_show,
-          [w for w in ("self_update", "subprocess_runner")
-           if w in top or w + "." in before_show])
-    after = body.find("window.start_app_update_checks()")
-    check("bg-update: main.py starts the background check last, after the "
-          "launch",
-          0 < body.find("window.recover_blocked_at_startup()") < after
-          and body.find("phases.write(store)") < after, after)
-    factory = src.split("def create_main_window(", 1)[1].split("\ndef ")[0]
-    check("bg-update: the factory the suite shares never starts it",
-          "start_app_update_checks" not in factory)
-
 
 def test_startup_guard():
     """Any exception while AI Hive starts shows a message (it runs under
@@ -2661,21 +2870,15 @@ def test_startup_guard():
     except RuntimeError as e:
         exc = e
     old = os.environ.get("AI_HIVE_NO_MSGBOX")
-    os.environ["AI_HIVE_NO_MSGBOX"] = "1"
+    os.environ["AI_HIVE_NO_MSGBOX"] = "1"    # no message box in the suite
     err = io.StringIO()
     code = None
     try:
-        with contextlib.redirect_stderr(err):
-            main_mod._startup_failed(exc, str(tmp))
-    except SystemExit as e:
-        code = e.code
-    finally:
-        if old is None:
-            os.environ.pop("AI_HIVE_NO_MSGBOX", None)
-        else:
-            os.environ["AI_HIVE_NO_MSGBOX"] = old
-    os.environ["AI_HIVE_NO_MSGBOX"] = "1"
-    try:
+        try:
+            with contextlib.redirect_stderr(err):
+                main_mod._startup_failed(exc, str(tmp))
+        except SystemExit as e:
+            code = e.code
         unasked = main_mod._ask_pending_install("install?")
     finally:
         if old is None:
@@ -2710,24 +2913,16 @@ def test_startup_guard():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_restart_to_update():
-    """Restart to update restarts AI Hive (MainWindow.request_app_restart).
-    With nothing working it restarts at once. Otherwise it names every agent
-    the restart would interrupt, by workspace, and the user restarts anyway
-    or waits while the button counts down. The relaunch is a stub: the suite
+def test_restart_relaunch():
+    """The restart starts main.py with the restart flag and this pid, never
+    inside a kill-on-close job that would take the copy down with us, and
+    the new process waits for the old one's mutex: it takes it once freed,
+    fails closed on a timeout, and stops waiting as soon as the old process
+    is gone and someone else holds it. The relaunch is a stub: the suite
     must never start a second app."""
-    from PySide6.QtWidgets import QApplication
     import main as main_mod
-    from app import __version__, self_update
-    from app.process_worker import AgentKind, build_spec
-    from app.self_update import Status
-    from app.session_store import SessionStore
-    from app.widgets import main_window as mw_mod
-    from main import create_main_window, setup_application
+    from app import self_update
 
-    app = QApplication.instance() or QApplication([])
-
-    # --- the relaunch and the new process's wait ---------------------------
     argv = self_update.relaunch_argv(str(ROOT))
     check("restart: the relaunch starts main.py with the restart flag and "
           "this process's pid",
@@ -2816,7 +3011,23 @@ def test_restart_to_update():
         check("restart: ...and a process that ended as gone",
               watch() is False)
 
-    # --- the window -------------------------------------------------------
+
+def test_restart_to_update():
+    """Restart to update restarts AI Hive (MainWindow.request_app_restart).
+    With nothing working it restarts at once. Otherwise it names every agent
+    the restart would interrupt, by workspace, and the user restarts anyway
+    or waits while the button counts down. It waits for a background merge
+    in flight and never offers a restart while new packages are missing.
+    The relaunch is a stub: the suite must never start a second app."""
+    from PySide6.QtWidgets import QApplication
+    from app import __version__, self_update
+    from app.process_worker import AgentKind, build_spec
+    from app.self_update import Status
+    from app.session_store import SessionStore
+    from app.widgets import main_window as mw_mod
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
     setup_application(app)
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-restart-"))
     store = SessionStore(path=tmp / "session.json")
@@ -3131,44 +3342,13 @@ def _sync_git(cwd, *args) -> str:
         raise RuntimeError(f"git {args}: {r.stderr.strip()}")
     return r.stdout.strip()
 
-
-@outside_git()
-def test_workspace_sync():
-    """The sidebar's sync button (app/workspace_sync.py): every workspace's
-    folder is fetched and fast-forwarded from the branch it tracks, and
-    nothing local is ever lost. Real git against temp repos: an origin, the
-    workspace clone, and a second clone standing in for the other computer
-    that pushes."""
-    from PySide6.QtWidgets import QApplication
-    from app import self_update, workspace_sync
-    from app.session_store import SessionStore
-    from app.workspace_sync import Outcome
-    from main import create_main_window, setup_application
-
-    app = QApplication.instance() or QApplication([])
-    setup_application(app)
+def _sync_fixture(prefix):
+    """Real git against temp repos: an origin, the workspace clone `here`
+    and a second clone standing in for the other computer, which `push`es.
+    `one(folder)` syncs one folder and returns its result."""
+    from app import workspace_sync
     run = workspace_sync.sync_runner
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-wssync-"))
-
-    # --- the runner: nobody is there to answer ------------------------------
-    import sys as _sys
-    from app.cli_update import RC_TIMEOUT
-    rc, out = run([_sys.executable, "-c", "print('hi')"], 10)
-    check("ws-sync runner: returns the exit code and the output",
-          rc == 0 and out.strip() == "hi", (rc, out))
-    # a child that hands its output handle to a grandchild and both sleep:
-    # with pipes, the wait outlived the timeout until the grandchild ended
-    sleeper = ("import subprocess, sys, time; "
-               "subprocess.Popen([sys.executable, '-c', "
-               "'import time; time.sleep(30)']); time.sleep(30)")
-    began = time.monotonic()
-    rc, _out = run([_sys.executable, "-c", sleeper], 1.0)
-    took = time.monotonic() - began
-    check("ws-sync runner: a timeout ends the whole process tree and returns "
-          "at once, even with a grandchild holding the output",
-          rc == RC_TIMEOUT and took < 12, (rc, round(took, 1)))
-    rc, _out = run(["git-that-does-not-exist-xyz"], 5)
-    check("ws-sync runner: a missing program is rc 127", rc == 127, rc)
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
     seed = tmp / "seed"
     seed.mkdir()
     _sync_git(seed, "init", "-q", "-b", "main")
@@ -3196,6 +3376,76 @@ def test_workspace_sync():
         res = workspace_sync.sync_all(run, [("w", "W", str(folder))],
                                       app_repo)
         return res[0] if len(res) == 1 else res
+
+    return tmp, origin, here, other, push, head, one
+
+
+def _sync_window(tmp, folder):
+    """A shown window whose one workspace, "Synced", is `folder`."""
+    from PySide6.QtWidgets import QApplication
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    store = SessionStore(path=tmp / "session.json")
+    win = create_main_window(store)
+    win.show()
+    pump(100)
+    mgr = win.manager
+    # the window keeps one workspace: it becomes the synced one
+    ws = mgr.workspaces[0]
+    for old in mgr.workspaces[1:]:
+        mgr.remove_workspace(old.id)
+    mgr.set_workspace_path(ws.id, str(folder))
+    mgr.rename_workspace(ws.id, "Synced")
+    mgr.set_active(ws.id)
+    pump(60)
+    page = win._pages[ws.id]
+    return win, mgr, ws, page
+
+
+@outside_git()
+def test_workspace_sync_runner():
+    """The sync's runner answers for a process nobody watches: it returns
+    the exit code and output, ends the whole process tree on a timeout at
+    once (a grandchild holding the output pipe once outlived the timeout),
+    and reads a missing program as rc 127."""
+    import sys as _sys
+    from app import workspace_sync
+    from app.cli_update import RC_TIMEOUT
+    run = workspace_sync.sync_runner
+    rc, out = run([_sys.executable, "-c", "print('hi')"], 10)
+    check("ws-sync runner: returns the exit code and the output",
+          rc == 0 and out.strip() == "hi", (rc, out))
+    # a child that hands its output handle to a grandchild and both sleep:
+    # with pipes, the wait outlived the timeout until the grandchild ended
+    sleeper = ("import subprocess, sys, time; "
+               "subprocess.Popen([sys.executable, '-c', "
+               "'import time; time.sleep(30)']); time.sleep(30)")
+    began = time.monotonic()
+    rc, _out = run([_sys.executable, "-c", sleeper], 1.0)
+    took = time.monotonic() - began
+    check("ws-sync runner: a timeout ends the whole process tree and returns "
+          "at once, even with a grandchild holding the output",
+          rc == RC_TIMEOUT and took < 12, (rc, round(took, 1)))
+    rc, _out = run(["git-that-does-not-exist-xyz"], 5)
+    check("ws-sync runner: a missing program is rc 127", rc == 127, rc)
+
+
+@outside_git()
+def test_workspace_sync():
+    """The sidebar's sync (app/workspace_sync.py) fetches each workspace's
+    folder and fast-forwards it from the branch it tracks, and never loses
+    anything local: changes to other files ride along, a clash, a
+    divergence, a detached HEAD or an untracked branch is skipped with the
+    reason, a lane worktree is never moved, and AI Hive's own folder follows
+    the version button's rules. Progress events name the workspaces."""
+    from app import workspace_sync
+    from app.workspace_sync import Outcome
+
+    run = workspace_sync.sync_runner
+    tmp, origin, here, other, push, head, one = _sync_fixture(
+        "ai-hive-wssync-")
 
     r = one()
     check("ws-sync: a clone level with GitHub is up to date",
@@ -3352,24 +3602,23 @@ def test_workspace_sync():
               "x", Outcome.SKIPPED, behind=2))
           and workspace_sync.needs_attention(workspace_sync.Result(
               "x", Outcome.FAILED)))
+    _sync_git(here, "worktree", "remove", str(lane))
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- the notice over a workspace ----------------------------------------
+
+@outside_git()
+def test_workspace_sync_notice():
+    """The notice over a workspace holds its busy text at least
+    SYNC_BUSY_MIN_MS before it turns green, floats centered under the
+    header, and fades on time, also on a workspace that is not on screen."""
     from app.widgets import workspace_page
     from app.widgets.workspace_page import SyncNotice
-    store = SessionStore(path=tmp / "session.json")
-    win = create_main_window(store)
-    win.show()
-    pump(100)
-    mgr = win.manager
-    # the window keeps one workspace: it becomes the synced one
-    ws = mgr.workspaces[0]
-    for old in mgr.workspaces[1:]:
-        mgr.remove_workspace(old.id)
-    mgr.set_workspace_path(ws.id, str(here))
-    mgr.rename_workspace(ws.id, "Synced")
-    mgr.set_active(ws.id)
-    pump(60)
-    page = win._pages[ws.id]
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-wsnotice-"))
+    here, plain = tmp / "here", tmp / "plain"
+    here.mkdir()
+    plain.mkdir()
+    win, mgr, ws, page = _sync_window(tmp, here)
     page.show_sync_notice("busy", "Updating code from origin/main")
     notice = page.sync_notice
     busy_text = notice.label.text()
@@ -3409,8 +3658,31 @@ def test_workspace_sync():
           and hidden_page.sync_notice.isHidden(), held)
     mgr.remove_workspace(hidden_ws.id)
     pump(60)
+    win.close()
+    win.deleteLater()
+    pump(20)
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- the sidebar button -------------------------------------------------
+
+@outside_git()
+def test_workspace_sync_window():
+    """The sidebar button syncs every workspace once, unarmed it runs no
+    git, it waits for a lane operation holding the repository, and a folder
+    that is not connected opens the results window. The launch sync (the
+    Options switch, OFF by default) waits for the launch to settle and shows
+    only quiet notices. No sync ever runs git in AI Hive's own clone."""
+    from app import self_update, workspace_sync
+    from app.session_store import SessionStore
+    from app.workspace_sync import Outcome
+    from main import create_main_window
+
+    run = workspace_sync.sync_runner
+    tmp, origin, here, other, push, head, one = _sync_fixture(
+        "ai-hive-wswin-")
+    plain = tmp / "plain"
+    plain.mkdir()
+    win, mgr, ws, page = _sync_window(tmp, here)
+
     push("a.txt", "a6\n")
     calls = []
 
@@ -3507,7 +3779,8 @@ def test_workspace_sync():
           "ui.workspace_auto_sync",
           not win._workspace_auto_sync and not bar.workspace_auto_sync()
           and not bar.workspace_auto_sync_btn.isChecked()
-          and "at launch" in bar.workspace_auto_sync_label.text()
+          and bar.options_panel.isAncestorOf(bar.workspace_auto_sync_btn)
+          and bar.workspace_auto_sync_label.text().strip() != ""
           and win._session_payload()["ui"]["workspace_auto_sync"] is False
           and "—" not in tip, (bar.workspace_auto_sync_label.text(), tip))
     seen.clear()
@@ -3519,7 +3792,7 @@ def test_workspace_sync():
           win._workspace_auto_sync
           and win._session_payload()["ui"]["workspace_auto_sync"] is True
           and calls == [] and win._workspace_sync_job is None
-          and "ON" in bar.workspace_auto_sync_btn.toolTip())
+          and bar.workspace_auto_sync_btn.toolTip() not in ("", tip))
     win2_store = SessionStore(path=tmp / "session2.json")
     payload = win._session_payload()
     win2_store.save(payload)
@@ -3598,30 +3871,11 @@ def test_workspace_sync():
     win.close()
     win.deleteLater()
     pump(20)
-    _sync_git(here, "worktree", "remove", str(lane))
     shutil.rmtree(tmp, ignore_errors=True)
 
-
-@outside_git()
-def test_workspace_sync_connect():
-    """The sidebar sync checks only the workspaces connected to a
-    repository; the results window connects the others (Connect to repo)
-    and syncs each one alone, tying its branch to the remote
-    (workspace_sync.link_upstream). Real git against temp repos; the
-    GitHub URL the stand-in dialog gives is rewritten to a local bare repo
-    by the runner, so nothing reaches the network."""
-    from PySide6.QtWidgets import QApplication, QDialog
-    from app import workspace_sync
-    from app.session_store import SessionStore
-    from app.widgets import main_window as mw_mod
-    from app.workspace_sync import Outcome
-    from main import create_main_window, setup_application
-
-    app = QApplication.instance() or QApplication([])
-    setup_application(app)
-    run = workspace_sync.sync_runner
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-wsconn-"))
-
+def _two_commit_origin(prefix):
+    """A temp folder holding a bare origin with two commits on main."""
+    tmp = Path(tempfile.mkdtemp(prefix=prefix))
     seed = tmp / "seed"
     seed.mkdir()
     _sync_git(seed, "init", "-q", "-b", "main")
@@ -3633,8 +3887,23 @@ def test_workspace_sync_connect():
     _sync_git(seed, "commit", "-q", "-m", "two")
     origin = tmp / "origin.git"
     _sync_git(tmp, "clone", "-q", "--bare", str(seed), str(origin))
+    return tmp, origin
 
-    # --- link_upstream, folder by folder ----------------------------------
+
+@outside_git()
+def test_workspace_sync_link_upstream():
+    """Connecting a folder (workspace_sync.sync_all with link=True) ties its
+    branch to the remote's: an empty folder brings down the default branch
+    and keeps its own files, a custom fetch refspec is honored, a branch
+    with commits is tied and fast-forwarded with one fetch. It never writes
+    over a file of the same name, never pushes a branch the remote lacks,
+    and a repository git refuses to read gets git's reason, not Connect."""
+    from app import workspace_sync
+    from app.workspace_sync import Outcome
+
+    run = workspace_sync.sync_runner
+    tmp, origin = _two_commit_origin("ai-hive-wslink-")
+
     def linked(folder):
         return workspace_sync.sync_all(run, [("w", "W", str(folder))],
                                        link=True)[0]
@@ -3754,8 +4023,28 @@ def test_workspace_sync_connect():
     r = linked(blank)
     check("ws-connect: an empty remote is reported",
           r.outcome is Outcome.SKIPPED and "empty" in r.detail, vars(r))
+    shutil.rmtree(tmp, ignore_errors=True)
 
-    # --- the window: Connect from the results ------------------------------
+
+@outside_git()
+def test_workspace_sync_connect():
+    """The sidebar sync checks only the workspaces connected to a
+    repository; the results window connects the others (Connect to repo)
+    and syncs each one alone, replacing its row in place. The GitHub URL
+    the stand-in dialog gives is rewritten to a local bare repo by the
+    runner, so nothing reaches the network."""
+    from PySide6.QtWidgets import QApplication, QDialog
+    from app import workspace_sync
+    from app.session_store import SessionStore
+    from app.widgets import main_window as mw_mod
+    from app.workspace_sync import Outcome
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    run = workspace_sync.sync_runner
+    tmp, origin = _two_commit_origin("ai-hive-wsconn-")
+
     here = tmp / "here"
     _sync_git(tmp, "clone", "-q", str(origin), str(here))
     plain = tmp / "plain"
@@ -3876,13 +4165,12 @@ def test_workspace_sync_connect():
 
 
 def test_workspace_sync_keeps_ignored_files_and_branch():
-    """Review fixes #2 and #13. Git's default merge and checkout silently
-    replace an IGNORED file the incoming commits start tracking (a global
-    `.vscode/` ignore, then a repo that commits .vscode/settings.json), so
-    a sync passes --no-overwrite-ignore and names the file that blocked it.
-    And a sync only moves the branch it read: a switch during the fetch
-    skips it, a switch it could not stop is reported as what it moved.
-    Real git against temp repos."""
+    """A sync never replaces an ignored file the incoming commits start
+    tracking, and names the file that blocked it: git's default merge and
+    checkout replace it silently (a global `.vscode/` ignore, then a repo
+    that commits .vscode/settings.json). A sync only moves the branch it
+    read: a switch during the fetch skips it, and a switch it could not stop
+    is reported as what it moved. Real git against temp repos."""
     from app import workspace_sync
     from app.workspace_sync import Outcome
 

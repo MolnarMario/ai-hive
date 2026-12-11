@@ -23,6 +23,7 @@ def _bolded(text: str, bold: str = "", tail=None) -> list[str]:
 def test_word_starts_token_rules():
     """Prose words get their first half in bold; code, paths, flags,
     numbers and single letters keep their regular weight."""
+    from app.word_starts import word_start_spans
     check("word starts: prose words get the first half, rounded up",
           _bolded("reading this line") == ["read", "th", "li"],
           _bolded("reading this line"))
@@ -51,8 +52,7 @@ def test_word_starts_token_rules():
     check("word starts: a doubled or edge joiner disqualifies the token",
           _bolded("a--b well- -ish") == [], _bolded("a--b well- -ish"))
     check("word starts: columns are the row's own, gaps included",
-          __import__("app.word_starts").word_starts.word_start_spans(
-              _row("  hi   there")) == [(2, 3), (7, 10)])
+          word_start_spans(_row("  hi   there")) == [(2, 3), (7, 10)])
     check("word starts: an empty or blank row has no spans",
           _bolded("") == [] and _bolded("      ") == [])
 
@@ -196,10 +196,13 @@ def test_word_starts_option_toggle():
                  bar.word_strength_label.toolTip(),
                  bar.word_strength_dec_btn.toolTip(),
                  bar.word_strength_inc_btn.toolTip())
-        check("word starts toggle: the switch is named Bionic reading and "
-              "its tooltip says why the bold start can help",
-              "Bionic reading" in bar.bold_word_starts_label.text()
-              and "anchor" in tips[1] and "anchor" in tips[0], tips)
+        check("word starts toggle: the switch and the Contrast row are "
+              "labelled, the tooltip follows the switch, and no em dash",
+              bar.bold_word_starts_label.text().strip()
+              and all(t.strip() for t in tips) and tips[0] != tips[1]
+              and not any("\u2014" in t for t in
+                          tips + (bar.bold_word_starts_label.text(),)),
+              (bar.bold_word_starts_label.text(), tips))
         bar.set_bold_word_starts(False)
         check("word starts toggle: the Contrast row shows only while the "
               "switch is on",

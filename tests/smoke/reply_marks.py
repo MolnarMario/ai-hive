@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check
+from .harness import SCRATCH_CWD, check, skip
 
 
 def test_reply_marks_need_a_submitted_turn():
@@ -15,21 +15,17 @@ def test_reply_marks_need_a_submitted_turn():
 
     A busy -> idle settle is 2 s of quiet and nothing more, and a launch
     produces several that are not replies: a --resume launch reprints the whole
-    past conversation as real output, pausing while Claude loads the transcript
-    and again once the reprint ends, and settle_layout then hands every card
-    its real width, which makes the child redraw its entire frame. The old
-    guard suppressed only the FIRST settle of a resumed launch, so reopening
-    the app stamped the CURRENT time over the last reply in every terminal --
-    live-reported, and the check below that settles TWICE is the one that
-    reproduces it.
+    past conversation, pausing while Claude loads the transcript and again once
+    the reprint ends, and the card's first real width makes the child redraw
+    its frame. A guard that stopped only the first of those settles stamped the
+    CURRENT time over the last reply in every terminal on each reopen.
 
     Second half: ONE stamp per turn. Claude falls quiet mid-reply whenever a
     tool runs longer than the idle window, and each of those lulls used to mint
-    its own mark, so a single long reply wore a stamp at every pause it took
-    instead of one where it ended."""
+    its own mark, so a single long reply wore a stamp at every pause."""
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent, AgentStatus, submits_a_line
-    from app.process_worker import AgentKind, build_spec
+    from app.process_worker import AgentKind, WorkerState, build_spec
 
     QApplication.instance() or QApplication([])
 
@@ -46,13 +42,11 @@ def test_reply_marks_need_a_submitted_turn():
 
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "ResumeSettle", cwd=SCRATCH_CWD,
                                  pty=True))
-    a.status = AgentStatus.RUNNING
-    a._resume_attempt = True          # simulate a --resume launch
-    a._turn_open = False              # nothing has been asked of it yet
+    a.status = AgentStatus.RUNNING    # a resumed launch: nothing asked yet
 
     # the resume replay arrives as real output and falls quiet, TWICE: Claude
     # pauses while it loads the conversation, then again once it has reprinted
-    # it. The old one-shot guard let the second one through.
+    # it. A one-shot guard let the second one through.
     for burst in ("Claude Code v2.1 ...", "...replayed conversation..."):
         a._on_pty_output("pty", burst)
         a._on_idle_timeout()
@@ -68,7 +62,6 @@ def test_reply_marks_need_a_submitted_turn():
 
     # ---- a real turn: submit, output, settle ------------------------------
     a.write("do the thing\r")
-    check("reply-turn: a submitted line opens a turn", a._turn_open)
     # the real reply lands well after the pty echoed the keystrokes back, so
     # _mark_busy reads it as work rather than echo (see INPUT_ECHO_S)
     a._last_input_ts = 0.0
@@ -104,12 +97,13 @@ def test_reply_marks_need_a_submitted_turn():
     # a stub: from IDLE, PtyWorker.restart() STARTS a real claude
     a.worker.restart = lambda: None
     a.restart()
-    check("reply-turn: a restart closes the open turn",
-          not a._turn_open and a._turn_mark_uid is None)
+    # the new child starting is what lets its output through again
+    a._on_worker_state(WorkerState.STARTING)
     a.status = AgentStatus.RUNNING
     a._on_pty_output("pty", "output from the fresh session")
     a._on_idle_timeout()
-    check("reply-turn: ...so its output settles without a stamp",
+    check("reply-turn: a restart closes the turn, so the fresh session's "
+          "output settles without a stamp",
           a.reply_marks() == [], a.reply_marks())
 
     a.dispose()
@@ -196,7 +190,7 @@ def test_reply_stamp_survives_a_reopen():
     """The newest reply of a reopened conversation gets its stamp, however
     the reprint happened to arrive.
 
-    Live-reported on 0.38.1: a reply finished at 02:58, AI Hive restarted at
+    Live-reported: a reply finished at 02:58, AI Hive restarted at
     03:01 and resumed the agent, and the reprinted reply sat there with no
     stamp. Replayed offline against the same transcript, recovery placed it
     fine. What failed was WHEN recovery ran: only on the agent's busy -> idle
@@ -534,10 +528,12 @@ def test_reply_stamp_repaint_and_merge():
     # DELETING the attribute, never by assigning the bound method back: that
     # leaves view.__dict__["update"] holding a method bound to view, i.e. a
     # reference cycle that outlives deleteLater() and keeps a dead card's
-    # widget tree alive for the rest of the process.
+    # widget tree alive for the rest of the process. The class's own update
+    # is called with the view, so no bound method is held anywhere.
     painted = []
-    real_update = view.update
-    view.update = lambda *a, **k: (painted.append(1), real_update(*a, **k))[1]
+    real_update = type(view).update
+    view.update = lambda *a, **k: (painted.append(1),
+                                   real_update(view, *a, **k))[1]
     view.set_reply_marks([(3, "Aug 19, 19:14")])
     check("reply-paint: setting a reply stamp asks for a repaint", painted)
     # the SAME view state twice: _notify_view returns at its signature guard,
@@ -551,7 +547,6 @@ def test_reply_stamp_repaint_and_merge():
     check("reply-paint: a prompt milestone repaints too",
           len(painted) > before, (before, len(painted)))
     del view.update
-    del real_update
 
     # ---- the merge -------------------------------------------------------
     when = time.time() - 7200        # what the transcript recorded
@@ -654,16 +649,11 @@ def test_transcript_reply_times():
             fh.write("\n".join(lines) + "\n")
         got = transcripts._read_reply_times(path)
 
-    check("reply-times: one entry per FINISHED reply, not per assistant text",
-          len(got) == 2, got)
-    check("reply-times: a mid-turn narration is not a reply ending",
+    check("reply-times: one entry per FINISHED reply; a mid-turn narration, "
+          "a tool result and a sidechain turn end nothing",
           [t for _, t in got] == ["Done, all green.", "Second reply."], got)
     check("reply-times: each carries the record's OWN timestamp",
           [w for w, _ in got] == [at(3), at(6)], got)
-    check("reply-times: a tool result does not end a turn",
-          got[0][0] == at(3), got[0])
-    check("reply-times: a sidechain turn is skipped",
-          all("sidechain" not in t for _, t in got), got)
 
     # a missing / unreadable transcript is "" rather than an exception
     check("reply-times: no transcript -> empty, never raises",
@@ -680,9 +670,6 @@ def test_recovered_prompts_are_cached():
     the GUI thread, per card. Re-reading within one conversation cannot find
     anything the card doesn't already know: it watched those prompts being
     typed, so they carry live marks that outrank a recovered one."""
-    import pathlib
-    import tempfile
-
     from PySide6.QtWidgets import QApplication
 
     from app import transcripts
@@ -692,9 +679,10 @@ def test_recovered_prompts_are_cached():
     from app.widgets import terminal_card as tc
 
     if not HAS_CONPTY:
+        skip("recover: transcript read cache", "ConPTY unavailable")
         return
     QApplication.instance() or QApplication([])
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="aihive-recover-"))
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-recover-"))
 
     calls = []
     real = transcripts.typed_prompts
@@ -727,9 +715,11 @@ def test_recovered_prompts_are_cached():
         card._recover_marks()
         check("recover: a NEW conversation re-reads (a /clear or a pin change "
               "means different prompts)", len(calls) == first + 1, calls)
-        card.detach(); agent.dispose()
+        card.detach()
+        agent.dispose()
     finally:
         transcripts.typed_prompts = real
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_reply_marks_recovered_from_transcript():
@@ -806,13 +796,6 @@ def test_reply_marks_recovered_from_transcript():
           card.terminal.reply_marks())
 
     # ---- the same placement when the footer IS in the scrollback ---------
-    from app.widgets.terminal_view import is_reply_footer
-    check("reply-recover: Claude's turn footer is recognised",
-          is_reply_footer("✻ Worked for 16m 36s")
-          and is_reply_footer("✻ Cooked for 8m 2s · 1 shell still running"))
-    check("reply-recover: ...and the input box's own hints are not",
-          not is_reply_footer("? for shortcuts")
-          and not is_reply_footer("← for agents"))
     footered = ["the reply ends here.", "", "✻ Worked for 3m 13s", "", "> "]
     check("reply-recover: a footer moves the anchor down BELOW it",
           _reply_end_row(footered, "reply ends here.", 0) == 3,
@@ -863,9 +846,7 @@ def agent_row_after(card, text):
 def test_reply_marks_inline():
     """Reply-finished milestones drawn INLINE in the terminal content -- a dim
     date-and-time stamp on the blank row directly UNDER Claude's own "for Ns"
-    footer. This is the only reply-time surface there is: the card header's
-    #CardReplyTime badge was removed at the user's request, along with the
-    agent-side reply clock that fed it. Covers the anchor scan
+    footer, the only place a reply's time is shown. Covers the anchor scan
     (TerminalView.reply_anchor_line), the shared stamp formatter, a card
     rebuild re-deriving the same anchor, and every reset path that must wipe
     a reply mark alongside a prompt mark."""
@@ -1091,15 +1072,18 @@ def test_reply_stamp_time_comes_from_stop_hook():
 
 
 def test_reply_stamps_survive_a_reprojection():
-    """A width change, a retile or a rebuilt card must not erase reply stamps.
+    """A width change, a retile or a rebuilt card must not erase reply stamps,
+    and a real wipe still does.
 
-    Live-reported: reply times did not show in any terminal. Cause: both
-    projection paths (_reproject_on_size on a width change, _rerender_restored
-    when a card is built) blank the screen through note_history_cleared, and
-    that signal is also what a REAL wipe (a /clear, an ED 3) uses to drop the
-    agent's marks. So every resize, sidebar toggle, retile and workspace
-    switch deleted every live prompt and reply mark, and the replay that
-    followed had nothing to re-anchor. A real wipe must still clear them."""
+    Both projection paths blank the screen through note_history_cleared, the
+    signal a REAL wipe (a /clear, an ED 3) uses to drop the agent's marks, so
+    every resize, retile and workspace switch once deleted every live prompt
+    and reply mark. Second half: a stream that holds an old ED 3 (a `cls`)
+    replays that wipe on every projection. Live, the view missed it: it sees
+    a wipe only as history shrinking within one feed, and the output after
+    the ED 3 refilled it. A narrower replay wraps the lines before it into
+    more history, the replayed ED 3 then shrinks it, and without the
+    replay's own guard every mark went."""
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
@@ -1107,27 +1091,39 @@ def test_reply_stamps_survive_a_reprojection():
     from app.widgets.terminal_card import TerminalCard
 
     QApplication.instance() or QApplication([])
-    agent = TerminalAgent(build_spec(AgentKind.CLAUDE, "Reproject",
-                                     cwd=SCRATCH_CWD, pty=True))
-    agent.status = AgentStatus.RUNNING
-    card = TerminalCard(agent)
-    card.resize(900, 500)
-    card._proj_cols = card.terminal.screen.columns
-    body = "".join(f"line {i}\r\n" for i in range(60))
-    agent._note_submit()
-    agent._on_pty_output("pty", "> hello\r\n\r\n● " + body
-                         + "\r\n✳ Crunched for 58s\r\n\r\n" + "─" * 40
-                         + "\r\n> ")
-    mark = agent.note_reply_settled()
+
+    def running_card(name, cols=None):
+        agent = TerminalAgent(build_spec(AgentKind.CLAUDE, name,
+                                         cwd=SCRATCH_CWD, pty=True))
+        agent.status = AgentStatus.RUNNING
+        card = TerminalCard(agent)
+        card.resize(900, 500)
+        if cols:
+            card.terminal.screen.resize(30, cols)
+        card._proj_cols = card.terminal.screen.columns
+        return agent, card
+
+    def turn(agent, text):
+        agent._note_submit()
+        agent._on_pty_output("pty", text + "\r\n✳ Crunched for 5s\r\n\r\n"
+                             + "─" * 40 + "\r\n> ")
+        return agent.note_reply_settled()
+
+    def reproject(card, cols):
+        card.terminal.screen.resize(30, cols)
+        card._clear_for_projection()
+        card._replay_with_marks(card.agent.pty_replay())
+
+    # ---- a projection keeps the marks, a real wipe drops them -------------
+    agent, card = running_card("Reproject")
+    mark = turn(agent, "> hello\r\n\r\n● "
+                + "".join(f"line {i}\r\n" for i in range(60)))
     check("reproject: the fixture minted a stamp",
           mark is not None and len(card.terminal.reply_marks()) == 1,
           card.terminal.reply_marks())
-
-    # a replay onto a narrower screen, what a width change used to run and a
-    # rebuild of a card without recorded sizes still does
-    card.terminal.screen.resize(30, card.terminal.screen.columns - 20)
-    card._clear_for_projection()
-    card._replay_with_marks(agent.pty_replay())
+    # what a width change used to run, and a rebuild of a card without
+    # recorded sizes still does
+    reproject(card, card.terminal.screen.columns - 20)
     check("reproject: a width change keeps the agent's reply mark",
           agent.reply_marks() == [mark], agent.reply_marks())
     check("reproject: ...and the view carries the stamp again",
@@ -1142,7 +1138,6 @@ def test_reply_stamps_survive_a_reprojection():
           (agent.reply_marks(), card2.terminal.reply_marks()))
     card2.deleteLater()
 
-    # a REAL wipe still drops everything
     card.terminal.feed("\x1b[3J")
     check("reproject: a real ED 3 wipe still clears the marks",
           agent.reply_marks() == [] and card.terminal.reply_marks() == [],
@@ -1150,49 +1145,19 @@ def test_reply_stamps_survive_a_reprojection():
     card.deleteLater()
     agent.dispose()
 
-
-def test_reply_stamps_survive_replaying_an_old_wipe():
-    """A stream that holds an ED 3 (a `cls`, a CLI clearing its scrollback)
-    replays that wipe on every projection, and a replay must never drop the
-    agent's marks. The view only sees a wipe as history shrinking within one
-    feed, so an ED 3 that arrived with plenty of output behind it went
-    unseen live and its marks stayed. A narrower reprojection wraps the long
-    lines before it into more history, the replayed ED 3 then shrinks it,
-    and without the guard every mark of the agent went."""
-    from PySide6.QtWidgets import QApplication
-
-    from app.process_worker import AgentKind, build_spec
-    from app.terminal_agent import AgentStatus, TerminalAgent
-    from app.widgets.terminal_card import TerminalCard
-
-    QApplication.instance() or QApplication([])
-    agent = TerminalAgent(build_spec(AgentKind.CLAUDE, "Old wipe",
-                                     cwd=SCRATCH_CWD, pty=True))
-    agent.status = AgentStatus.RUNNING
-    card = TerminalCard(agent)
-    card.resize(900, 500)
-    term = card.terminal
-    term.screen.resize(30, 120)
-    card._proj_cols = 120
-
-    def turn(text):
-        agent._note_submit()
-        agent._on_pty_output("pty", text + "\r\n✳ Crunched for 5s\r\n\r\n"
-                             + "─" * 40 + "\r\n> ")
-        return agent.note_reply_settled()
-
-    first = turn("● " + "".join("x" * 300 + "\r\n" for _ in range(40)))
-    hist = len(term.screen.history.top)
+    # ---- an old ED 3 inside the replayed stream ---------------------------
+    agent, card = running_card("Old wipe", cols=120)
+    first = turn(agent, "● " + "".join("x" * 300 + "\r\n" for _ in range(40)))
+    hist = len(card.terminal.screen.history.top)
     # one chunk: the wipe, then more lines than history held before it
-    second = turn("\x1b[3J" + "".join(f"line {i}\r\n"
-                                      for i in range(hist + 40)))
-    check("old-wipe: the live ED 3 went unseen and kept the first mark",
+    second = turn(agent, "\x1b[3J" + "".join(f"line {i}\r\n"
+                                            for i in range(hist + 40)))
+    check("reproject: a live ED 3 followed by more output goes unseen and "
+          "keeps the first mark",
           first is not None and second is not None
           and agent.reply_marks() == [first, second], agent.reply_marks())
-    term.screen.resize(30, 50)
-    card._clear_for_projection()
-    card._replay_with_marks(agent.pty_replay())
-    check("old-wipe: a narrower replay of the old ED 3 keeps the marks",
+    reproject(card, 50)
+    check("reproject: a narrower replay of that old ED 3 keeps the marks",
           agent.reply_marks() == [first, second], agent.reply_marks())
     card.deleteLater()
     agent.dispose()
@@ -1247,12 +1212,13 @@ def test_reply_anchor_for_codex_and_gemini_screens():
           g.reply_anchor_line())
 
     for text in ("  Sautéed for 9m 25s · done 3:18 PM",
+                 "✻ Worked for 16m 36s",
                  "✻ Worked for 2s • 3:40 PM",
                  "✻ Cooked for 8m 2s · 1 shell still running"):
-        check(f"footer regex: {text.strip()[:24]!r} is a turn footer",
+        check(f"footer regex: {ascii(text.strip()[:24])} is a turn footer",
               is_reply_footer(text), text)
     for text in ("? for shortcuts", "← for agents", "3 files for review"):
-        check(f"footer regex: {text!r} is not a turn footer",
+        check(f"footer regex: {ascii(text)} is not a turn footer",
               not is_reply_footer(text), text)
 
 
