@@ -67,7 +67,7 @@ WHICH LOGIN. A pill reads the login new agents of its provider start on
 (`accounts.active_account`), the one its right-click menu picks. A source
 names it with `login` and reads a non-main one with `fetch_on`. A pick moves
 the pill at once (`follow_login`, which MainWindow calls on the pick and on
-every tick, so a pick made in Accounts and integrations lands too): the old
+every tick, so a pick made in Accounts and Integrations lands too): the old
 login's number is dropped, never shown under the new one, and a fetch still
 out for the old login is thrown away when it lands. `login()` says whose
 number `reading()` is, for the features that act on it.

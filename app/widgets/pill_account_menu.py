@@ -1,11 +1,11 @@
 """Right-click on a usage pill: which login new agents of that provider start
-on. It is the same setting as Accounts and integrations' "Use for new
+on. It is the same setting as Accounts and Integrations' "Use for new
 agents" (`accounts.Registry.active`), kept where the usage is.
 
 ONLY THE DEFAULT MOVES. Running agents stay on their own logins and nothing
 restarts: every agent records its own account (`AgentSpec.account`), and
 `pty_worker` applies it to that agent's process alone. Moving agents that
-already exist stays in Accounts and integrations (Move agents here,
+already exist stays in Accounts and Integrations (Move agents here,
 `MainWindow._switch_agent_account`).
 
 THE PILL FOLLOWS THE PICK. A pick moves the pill to that login
@@ -20,7 +20,7 @@ endpoint again), the others' read off the GUI thread by MainWindow
 open.
 
 A login with no login file still shows, marked "not signed in", and can be
-picked: Accounts and integrations allows it too. A Codex login kept in the
+picked: Accounts and Integrations allows it too. A Codex login kept in the
 OS keyring has no file to find (`accounts.login_known` None), so its row
 says nothing rather than "not signed in", and its usage isn't read (the
 reader reads the file too).
@@ -42,7 +42,7 @@ from .. import accounts, providers
 # shown for a signed-in login whose usage is still being read
 READING = "reading usage..."
 NOT_SIGNED_IN = "not signed in"
-MANAGE = "Accounts and integrations..."
+MANAGE = "Accounts and Integrations..."
 
 
 def provider_name(key: str) -> str:

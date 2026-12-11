@@ -1,4 +1,4 @@
-"""Accounts and integrations (app/accounts.py): more than one login per AI
+"""Accounts and Integrations (app/accounts.py): more than one login per AI
 provider, each in a folder of its own, and switching agents between them."""
 
 import base64
@@ -779,6 +779,74 @@ def test_usage_meter_windows_pace_and_colors():
     meter.set_limit(MuseLimit(14, None, "weekly", as_of=now - 60))
     check("meter: a carried weekly number says it is the last known",
           meter.last_known and "last known" in meter.tip())
+
+
+def test_accounts_dialog_says_it_is_loading():
+    """While the logins and their usage are still being read, Accounts and
+    Integrations says so in words instead of only "checking..." on each
+    card, and the notice goes once the reads are done. A read that answers
+    at once never flashes it."""
+    import threading
+    from PySide6.QtWidgets import QApplication
+    from app import accounts
+    from app.widgets import accounts_dialog as ad
+
+    app = QApplication.instance() or QApplication([])
+    _clear_registry()
+    gate = threading.Event()
+
+    def status(acc):
+        return accounts.Status(True, who="me@example.com")
+
+    def usage(acc):
+        gate.wait(10)       # a slow usage endpoint
+        return None
+
+    def wait_until(cond, secs=10):
+        deadline = time.monotonic() + secs
+        while not cond() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        return cond()
+
+    try:
+        dlg = ad.AccountsDialog(lambda p: [], lambda *a: "", lambda a: "",
+                                registry=accounts.Registry.load(),
+                                status_reader=status, usage_reader=usage,
+                                detected=lambda k: True)
+        dlg.show()
+        check("accounts loading: the title capitalizes Integrations",
+              dlg.windowTitle() == "Accounts and Integrations")
+        check("accounts loading: no notice before the delay",
+              dlg.is_loading() and dlg.loading.isHidden())
+        shown = wait_until(lambda: not dlg.loading.isHidden())
+        check("accounts loading: a slow read shows the notice in words",
+              shown and dlg.loading.title.text() == ad.LOADING_TITLE
+              and "fills in by itself" in dlg.loading.detail.text()
+              and dlg.loading.bar.running())
+        gate.set()
+        check("accounts loading: the notice goes once the reads are done",
+              wait_until(lambda: not dlg.is_loading())
+              and dlg.loading.isHidden()
+              and not dlg._loading_delay.isActive())
+        dlg.close()
+
+        quick = ad.AccountsDialog(lambda p: [], lambda *a: "", lambda a: "",
+                                  registry=accounts.Registry.load(),
+                                  status_reader=status,
+                                  usage_reader=lambda acc: None,
+                                  detected=lambda k: True)
+        quick.show()
+        done = wait_until(lambda: not quick.is_loading())
+        time.sleep(ad.LOADING_DELAY_MS / 1000 + 0.1)
+        app.processEvents()
+        check("accounts loading: a read that answers at once never shows it",
+              done and quick.loading.isHidden())
+        quick.close()
+        app.processEvents()
+    finally:
+        gate.set()
+        _clear_registry()
 
 
 def test_accounts_dialog():
@@ -2075,7 +2143,7 @@ def test_usage_pill_account_menu():
     """Right-click on a usage pill: a menu of the provider's logins that
     sets where New Agent's Account picker starts, with each login's usage
     filled in off the GUI thread. Running agents keep their own login, an
-    open Accounts and integrations re-reads the file, and Gemini has no
+    open Accounts and Integrations re-reads the file, and Gemini has no
     picker. The pill's own menu replaces the top bar's on a right-click."""
     import time
     from types import SimpleNamespace
@@ -2188,9 +2256,9 @@ def test_usage_pill_account_menu():
         menu = win._pill_menu
         texts = [a.text() for a in menu.actions()]
         check("pill menu: Gemini has no picker, only the one-login note "
-              "and the way to Accounts and integrations",
+              "and the way to Accounts and Integrations",
               not menu.rows and any("one login" in t for t in texts)
-              and texts[-1] == "Accounts and integrations...", texts)
+              and texts[-1] == "Accounts and Integrations...", texts)
         menu.close()
         app.processEvents()
 
@@ -2203,7 +2271,7 @@ def test_usage_pill_account_menu():
 
 
 def test_accounts_dialog_reloads_the_registry():
-    """A default picked outside Accounts and integrations (a usage pill's
+    """A default picked outside Accounts and Integrations (a usage pill's
     right-click) must not be undone by the dialog's next save of its own
     old copy."""
     from PySide6.QtWidgets import QApplication
@@ -2371,14 +2439,14 @@ def test_picked_login_moves_pill_reviewers_and_models():
               poller.login())
 
         # a pill stopped because its login had no sign-in polls again
-        # when Accounts and integrations changes or closes
+        # when Accounts and Integrations changes or closes
         poller.wanted = lambda: True
         poller._started = True   # main.py started polling (start())
         poller.stop()
         polls.clear()
         win._on_accounts_changed()
         check("picked login: a pill stopped for a missing sign-in polls "
-              "again after Accounts and integrations",
+              "again after Accounts and Integrations",
               poller.is_running() and polls, polls)
         del poller.wanted
 
@@ -2594,7 +2662,7 @@ def test_review_codex_sandbox_per_login():
 
 
 def test_accounts_dialog_starts_from_the_pill_reading():
-    """Accounts and integrations shows the pills' reading of a login and
+    """Accounts and Integrations shows the pills' reading of a login and
     asks the network only for the logins no pill reads, so opening it right
     after a pill's poll no longer gets "asked too often". Refresh reads
     them all, and a failed read keeps the pill's number."""

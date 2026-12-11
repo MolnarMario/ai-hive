@@ -1167,10 +1167,10 @@ class TerminalAgent(QObject):
         self._refresh_program()
         if (self.spec.account and accounts.find_account(
                 self.spec.provider, self.spec.account) is None):
-            # forgotten in Accounts and integrations (or its file unreadable):
+            # forgotten in Accounts and Integrations (or its file unreadable):
             # pty_worker launches it on the main login, and the card says so
             self.notice("[this agent's account is no longer in Accounts and "
-                        "integrations; it runs on the main login]")
+                        "Integrations; it runs on the main login]")
         self._resume_attempt = self.spec.resume  # for the fast-fail fallback
         self._dialog_watch = not self.spec.resume
         self._turn_open = False        # nothing asked yet, so nothing to stamp

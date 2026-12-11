@@ -1,7 +1,7 @@
 """One plan-limit window drawn as a meter: its name, a big percent, and a
 bar in the provider's pill colour with a pace mark and the time to reset.
 
-Used by Accounts and integrations (widgets/accounts_dialog.py), one meter
+Used by Accounts and Integrations (widgets/accounts_dialog.py), one meter
 per window of each login.
 
 WHAT THE BAR SAYS. With "Show usage left" off the fill is what is used,

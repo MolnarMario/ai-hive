@@ -1,7 +1,7 @@
 """The offer to move an agent that ran out of usage onto another login of
 its provider (app/account_fallback.py has the rules).
 
-With the automatic move off (Accounts and integrations), MainWindow opens
+With the automatic move off (Accounts and Integrations), MainWindow opens
 one, non-modal, per agent, once it has read the usage of the provider's
 other logins and at least one has room. With it on, the agent moves with
 this dialog's first picks and no dialog (`MainWindow._auto_move`). It lists those
@@ -87,7 +87,7 @@ class AccountSwitchDialog(QDialog):
             "Once the limit resets and the agent is idle, AI Hive restarts "
             "it on this account again, with the model it has now. Needs "
             "Move agents back when their limit resets on in Accounts and "
-            "integrations.")
+            "Integrations.")
         self.back_box.setChecked(bool(switch_back_default))
         lay.addWidget(self.back_box)
 
