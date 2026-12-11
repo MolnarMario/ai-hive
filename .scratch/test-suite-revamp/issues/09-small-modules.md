@@ -1,6 +1,6 @@
 # Revamp tests: the small modules
 
-Status: claimed
+Status: done
 
 Spec: `../spec.md`. Read it first.
 
@@ -81,5 +81,57 @@ Checks exclude the runner's own "suite: no test launched a real AI CLI" line.
 | harness | (no tests) | KEEP | Sandbox profile and real-AI-launch guard; no change needed. |
 | e2e | test_lifecycle_e2e | KEEP | Never touch; docstring already states the journey. |
 | e2e | test_e2e_trust_dialog_accept | KEEP | Docstring states the behavior and the incident. |
+
+### After
+
+| Module | Tests | Checks | Lines | `-m` seconds |
+|---|---|---|---|---|
+| reply_marks | 14 -> 13 | 145 -> 139 | 1435 -> 1401 | 3 -> 1 |
+| word_starts | 10 -> 10 | 100 -> 100 | 647 -> 650 | 4 -> 1 |
+| board | 9 -> 9 | 96 -> 95 | 789 -> 788 | 4 -> 2 |
+| runner | 4 -> 4 | 28 -> 28 | 214 -> 214 | 8 -> 6 |
+| harness | 0 | 0 | 344 -> 344 | - |
+| e2e | 2 | 27 | 389 -> 389 | not run |
+
+The seconds swing with machine load (the second `--quick` took 138 s against 90 s for the first), so read them as roughly unchanged. `--quick` was green twice (6492 passed, 0 failed), and each module passed at `-j 1`. pyflakes reports nothing in my six files.
+
+### The lead questions
+
+- `test_reply_stamps_survive_a_reprojection` and `test_reply_stamps_survive_replaying_an_old_wipe` do NOT repeat each other's assertions. They guard two different `_reprojecting` holds: `_clear_for_projection` (terminal_card.py:2578) and the hold around the feed in `_replay_with_marks` (an ED 3 inside the replayed stream). Their coverage overlaps because both go through the same projection code. They were merged into one test, all 7 checks kept, and removing either hold fails it.
+- `word_starts.py`: the tokenizer tests share only the `_bolded` helper and test different rules (tokens, wraps, unicode), so they stay separate.
+
+### DELETEs (checks only; no test was deleted)
+
+| Check | Reason | Evidence |
+|---|---|---|
+| reply-recover: Claude's turn footer is recognised / ...input box's own hints are not | 4, exact duplicate | The same inputs are in test_reply_anchor_for_codex_and_gemini_screens' footer loop; the one unique input ("Worked for 16m 36s") moved there. |
+| reply-times: one entry per FINISHED reply (len == 2), a tool result does not end a turn, a sidechain turn is skipped | 4, implied by the same test's list-equality checks | Folded into the surviving check's name. |
+| reply-turn: a submitted line opens a turn / a restart closes the open turn (`_turn_open` reads) | private shape; the observable check right after each covers it | The restart one only after the observable check was made real (below). |
+| board-rotate: the first rotation's note says to read the archive only if needed | 4, exact duplicate | The check before it asserts the board gained `ARCHIVE_NOTE`, which holds the phrase (coordination.py:111). |
+
+### REWRITEs and mutation checks
+
+Every mutation was reverted, and `git diff --stat -- app main.py` came back empty each time.
+
+| Test | Mutation | Result |
+|---|---|---|
+| test_reply_marks_need_a_submitted_turn | `_on_idle_timeout` mints without checking `_turn_open` | 5 FAILs |
+| test_reply_marks_need_a_submitted_turn | `restart()` leaves `_turn_open` set | FAIL. The first attempt PASSED: `_fresh_screen` drops all output until the new child reports STARTING, so the old observable check could never fail, and only the private check caught this. The test now drives `_on_worker_state(WorkerState.STARTING)` the way the real worker does. |
+| test_reply_stamps_survive_a_reprojection (merged) | `_clear_for_projection` without its `_reprojecting = True` | 4 FAILs |
+| test_reply_stamps_survive_a_reprojection (merged) | `_replay_with_marks` without its `_reprojecting` hold | 4 FAILs |
+| test_reply_stamp_repaint_and_merge (paint counter changed to fix a pyflakes finding) | `set_reply_marks` without `update()` | 2 FAILs |
+| test_word_starts_option_toggle (tooltip copy check -> meaning) | the switch's tooltip frozen at its first state | FAIL |
+
+### Unsure
+
+- test_reply_stamp_survives_a_reopen (~290 lines) sits just under the SPLIT bar. Its sections share agents and cards (partial reprint -> wipe re-arm), so it was not split.
+
+### App bugs found
+
+None.
+
+### Moves for later
+
+None.
 
 ## Comments
