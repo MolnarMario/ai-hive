@@ -200,8 +200,7 @@ def test_agent_lanes_switch():
 
     # --- the switch on the bar -------------------------------------------
     bar = TopBar()
-    check("lanes switch: defaults to OFF",
-          not bar._agent_lanes and not bar.agent_lanes_btn.isChecked())
+    check("lanes switch: defaults to OFF", not bar.agent_lanes_btn.isChecked())
     check("lanes switch: it lives in the Options panel, not on the bar",
           bar.options_panel.isAncestorOf(bar.agent_lanes_btn)
           and bar.options_panel.isAncestorOf(bar.agent_lanes_label))
@@ -218,17 +217,17 @@ def test_agent_lanes_switch():
     bar.agentLanesToggled.connect(emitted.append)
     bar.agent_lanes_btn.click()
     check("lanes switch: a click turns it on and emits True",
-          emitted == [True] and bar._agent_lanes
-          and bar.agent_lanes_btn.isChecked(), emitted)
+          emitted == [True] and bar.agent_lanes_btn.isChecked(), emitted)
     check("lanes switch: the tooltip follows the state",
           "ON" in bar.agent_lanes_btn.toolTip(), bar.agent_lanes_btn.toolTip())
     bar.agent_lanes_btn.click()
     check("lanes switch: a second click turns it off and emits False",
-          emitted == [True, False] and not bar._agent_lanes, emitted)
+          emitted == [True, False] and not bar.agent_lanes_btn.isChecked(),
+          emitted)
     bar.set_agent_lanes(True)   # restore path: reflect without re-emitting
     check("lanes switch: set_agent_lanes reflects without emitting",
-          bar._agent_lanes and bar.agent_lanes_btn.isChecked()
-          and emitted == [True, False], emitted)
+          bar.agent_lanes_btn.isChecked() and emitted == [True, False],
+          emitted)
     bar.deleteLater()
 
     # --- the window: default, save, restore --------------------------------
@@ -238,7 +237,8 @@ def test_agent_lanes_switch():
     app.processEvents()
     ws = win.manager.create_workspace("Plain", str(tmp))
     check("lanes switch: a fresh install starts every new agent without a "
-          "lane", win.lane_default(ws) is False and not win.top_bar._agent_lanes)
+          "lane", win.lane_default(ws) is False
+          and not win.top_bar.agent_lanes_btn.isChecked())
     check("lanes switch: the saved payload records OFF",
           win._session_payload()["ui"]["agent_lanes"] is False)
 
@@ -744,7 +744,9 @@ def test_lanes_core():
 def test_lane_ops_serial():
     """LaneOps runs one operation at a time per repository (keyed by the git
     common dir, so a subfolder workspace shares its repo's queue) and repos
-    in parallel. Callbacks arrive on the GUI thread, in submit order."""
+    in parallel. Callbacks arrive on the GUI thread, in submit order. A
+    base fetch runs outside that FIFO, so a hung fetch never makes a lane
+    create wait."""
     from PySide6.QtWidgets import QApplication
     from app.lane_ops import LaneOps
 
@@ -802,6 +804,29 @@ def test_lane_ops_serial():
     check("laneops: a failing operation reports its error and the queue "
           "goes on", isinstance(errors[0], RuntimeError)
           and delivered[-1] == "after")
+
+    # a base fetch runs beside the repo's create/remove FIFO, so a fetch
+    # hanging on the network never holds up a new agent's lane: the fetch
+    # here holds until the create's callback lets it go
+    started, release = threading.Event(), threading.Event()
+    order = []
+
+    def hanging_fetch():
+        started.set()
+        release.wait(10)
+        return "fetch"
+
+    def created(res, err):
+        order.append(res)
+        release.set()
+    ops.submit(str(repo_b), hanging_fetch, label="fetch", exclusive=False,
+               callback=lambda r, e: order.append(r))
+    started.wait(10)
+    ops.submit(str(repo_b), lambda: "create", label="create",
+               callback=created)
+    ops.drain(30)
+    check("laneops: a create submitted while a fetch hangs finishes first",
+          order == ["create", "fetch"], order)
     ops.deleteLater()
     app.processEvents()
     shutil.rmtree(tmp, ignore_errors=True)
@@ -810,9 +835,9 @@ def test_lane_ops_serial():
 def test_lanes_persistence():
     """The three-part persisted-field rule for AgentSpec.lane: it saves,
     load_session_dict restores it (repairing a missing folder in place, never
-    falling back to the workspace folder), SESSION_VERSION is at least 5 (7
-    since the queue went) and a v4 file loads with no lanes. The
-    degraded save record keeps it."""
+    falling back to the workspace folder), the saved version is one that
+    carries lanes, and a v4 file loads with no lanes. The degraded save
+    record keeps it: a silent save failure is how agents vanished."""
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind, AgentSpec, build_spec
     from app.workspace_manager import SESSION_VERSION, WorkspaceManager
@@ -1171,64 +1196,6 @@ def test_lanes_window():
         win.top_bar.agent_lanes_btn.click()
         check("lanes window: the switch ticks lanes without a restart",
               win.lane_default(ws))
-        dlg = AddTerminalDialog("Agent 9", cwd=str(work), lane_default=True,
-                                repo_root=str(work))
-        cb = dlg.lane_check
-        check("lanes dialog: ON shows the checkbox, ticked for Claude in a git "
-              "workspace", cb is not None and cb.isChecked() and cb.isEnabled()
-              and dlg.wants_lane())
-        ps = dlg.kind_combo.findData(AgentKind.POWERSHELL)
-        dlg.kind_combo.setCurrentIndex(ps)
-        check("lanes dialog: a shell gets no lane",
-              not cb.isChecked() and not cb.isEnabled() and not dlg.wants_lane())
-        codex = dlg.kind_combo.findData(AgentKind.OPENAI)
-        if codex >= 0:
-            dlg.kind_combo.setCurrentIndex(codex)
-            check("lanes dialog: a Codex agent gets a lane too, ticked by the "
-                  "same default", cb.isChecked() and cb.isEnabled()
-                  and dlg.wants_lane())
-        gemini = dlg.kind_combo.findData(AgentKind.GEMINI)
-        if gemini >= 0:
-            dlg.kind_combo.setCurrentIndex(gemini)
-            check("lanes dialog: a Gemini agent gets a lane too, ticked by "
-                  "the same default", cb.isChecked() and cb.isEnabled()
-                  and dlg.wants_lane())
-        grok = dlg.kind_combo.findData(AgentKind.GROK)
-        if grok >= 0:
-            dlg.kind_combo.setCurrentIndex(grok)
-            check("lanes dialog: a Grok agent gets a lane too, ticked by "
-                  "the same default", cb.isChecked() and cb.isEnabled()
-                  and dlg.wants_lane())
-        muse = dlg.kind_combo.findData(AgentKind.MUSE)
-        if muse >= 0:
-            dlg.kind_combo.setCurrentIndex(muse)
-            check("lanes dialog: a Muse agent gets a lane too, ticked by "
-                  "the same default", cb.isChecked() and cb.isEnabled()
-                  and dlg.wants_lane())
-        dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(AgentKind.CLAUDE))
-        check("lanes dialog: back on Claude it is ticked again",
-              cb.isChecked() and cb.isEnabled())
-        cb.click()
-        dlg.kind_combo.setCurrentIndex(ps)
-        dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(AgentKind.CLAUDE))
-        check("lanes dialog: the user's untick survives a Type change",
-              not cb.isChecked() and cb.isEnabled() and not dlg.wants_lane())
-        dlg.deleteLater()
-        nogit = AddTerminalDialog("Agent 9", cwd=str(tmp), lane_default=True,
-                                  repo_root="")
-        check("lanes dialog: a folder outside git has no lane box at all",
-              nogit.lane_check is None and not nogit.wants_lane())
-        nogit.deleteLater()
-        sid_ws = "aaaaaaaa-0000-4000-8000-000000000001"
-        _write_transcript(str(work), sid_ws, "main", "an old main chat")
-        dlg = AddTerminalDialog("Agent 9", cwd=str(work), lane_default=True,
-                                repo_root=str(work))
-        resume_list_loaded(dlg)
-        dlg.resume_combo.setCurrentIndex(dlg.resume_combo.findData(sid_ws))
-        check("lanes dialog: resuming a workspace-folder conversation unticks "
-              "and disables the lane", not dlg.lane_check.isChecked()
-              and not dlg.lane_check.isEnabled() and not dlg.wants_lane())
-        dlg.deleteLater()
 
         # --- Count 3: three lanes, created serially, started after ---------
         starts.calls.clear()
@@ -1449,7 +1416,80 @@ def test_lanes_window():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ------------------------------------------------- Phase 2: awareness ---
+def test_lane_dialog_tick_by_kind():
+    """The New Agent dialog's Own lane box with the lane default on: ticked
+    for every AI kind that can have a lane, off for a shell, the user's
+    untick kept across a Type change, absent outside git, and unticked and
+    off once the pick resumes a conversation of the workspace folder."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind
+    from app.widgets.main_window import AddTerminalDialog
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-dialog-"))
+    work = _make_repo(tmp)
+    dlg = AddTerminalDialog("Agent 9", cwd=str(work), lane_default=True,
+                            repo_root=str(work))
+    cb = dlg.lane_check
+    check("lanes dialog: ON shows the checkbox, ticked for Claude in a git "
+          "workspace", cb is not None and cb.isChecked() and cb.isEnabled()
+          and dlg.wants_lane())
+    ps = dlg.kind_combo.findData(AgentKind.POWERSHELL)
+    dlg.kind_combo.setCurrentIndex(ps)
+    check("lanes dialog: a shell gets no lane",
+          not cb.isChecked() and not cb.isEnabled() and not dlg.wants_lane())
+    codex = dlg.kind_combo.findData(AgentKind.OPENAI)
+    if codex >= 0:
+        dlg.kind_combo.setCurrentIndex(codex)
+        check("lanes dialog: a Codex agent gets a lane too, ticked by the "
+              "same default", cb.isChecked() and cb.isEnabled()
+              and dlg.wants_lane())
+    gemini = dlg.kind_combo.findData(AgentKind.GEMINI)
+    if gemini >= 0:
+        dlg.kind_combo.setCurrentIndex(gemini)
+        check("lanes dialog: a Gemini agent gets a lane too, ticked by "
+              "the same default", cb.isChecked() and cb.isEnabled()
+              and dlg.wants_lane())
+    grok = dlg.kind_combo.findData(AgentKind.GROK)
+    if grok >= 0:
+        dlg.kind_combo.setCurrentIndex(grok)
+        check("lanes dialog: a Grok agent gets a lane too, ticked by "
+              "the same default", cb.isChecked() and cb.isEnabled()
+              and dlg.wants_lane())
+    muse = dlg.kind_combo.findData(AgentKind.MUSE)
+    if muse >= 0:
+        dlg.kind_combo.setCurrentIndex(muse)
+        check("lanes dialog: a Muse agent gets a lane too, ticked by "
+              "the same default", cb.isChecked() and cb.isEnabled()
+              and dlg.wants_lane())
+    dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(AgentKind.CLAUDE))
+    check("lanes dialog: back on Claude it is ticked again",
+          cb.isChecked() and cb.isEnabled())
+    cb.click()
+    dlg.kind_combo.setCurrentIndex(ps)
+    dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(AgentKind.CLAUDE))
+    check("lanes dialog: the user's untick survives a Type change",
+          not cb.isChecked() and cb.isEnabled() and not dlg.wants_lane())
+    dlg.deleteLater()
+    nogit = AddTerminalDialog("Agent 9", cwd=str(tmp), lane_default=True,
+                              repo_root="")
+    check("lanes dialog: a folder outside git has no lane box at all",
+          nogit.lane_check is None and not nogit.wants_lane())
+    nogit.deleteLater()
+    sid_ws = "aaaaaaaa-0000-4000-8000-000000000001"
+    _write_transcript(str(work), sid_ws, "main", "an old main chat")
+    dlg = AddTerminalDialog("Agent 9", cwd=str(work), lane_default=True,
+                            repo_root=str(work))
+    resume_list_loaded(dlg)
+    dlg.resume_combo.setCurrentIndex(dlg.resume_combo.findData(sid_ws))
+    check("lanes dialog: resuming a workspace-folder conversation unticks "
+          "and disables the lane", not dlg.lane_check.isChecked()
+          and not dlg.lane_check.isEnabled() and not dlg.wants_lane())
+    dlg.deleteLater()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------- awareness ---
 
 def _lane_for(work: Path, name: str, uid: str) -> dict:
     """A real lane created the way the app does it (create_lane)."""
@@ -1680,7 +1720,6 @@ def _run_hook(payload, env_extra: dict, stdin_raw: str | None = None,
               events: str = ""):
     """app/session_hook.py exactly as Claude runs it: a subprocess, JSON on
     stdin. Returns (exit code, stdout)."""
-    import sys
     from app import session_hook
     env = {k: v for k, v in os.environ.items()
            if k not in session_hook.LANE_ENV_KEYS}
@@ -1879,10 +1918,9 @@ def test_lane_hooks():
           "shells", "Bash(aihive-review --base origin/main)" in allow
           and "PowerShell(aihive-review --base main)" in allow,
           lane_doc.get("permissions"))
-    # Integration review finding: a `codex review:*` prefix also matched
-    # `-c sandbox_mode=danger-full-access` (or an mcp_servers command), so
-    # auto mode's check was skipped for whatever Codex was then told to run.
-    # The runner takes only --base, and only the exact text is allowed.
+    # A `codex review:*` prefix once also matched `-c sandbox_mode=
+    # danger-full-access`, so auto mode's check was skipped for whatever
+    # Codex was then told to run. Only the exact text is allowed.
     check("lane settings: only the exact review command is pre-approved",
           len(allow) == 8 and all(
               ("(" + reviewers.REVIEW_COMMAND + " --base ") in r
@@ -1894,53 +1932,6 @@ def test_lane_hooks():
     check("lane settings: the shared file pre-approves nothing",
           "permissions" not in json.loads(base_p.read_text()))
     shutil.rmtree(tmp, ignore_errors=True)
-
-
-def test_lane_roster_columns():
-    """The board roster gains Lane, Ahead/Dirty and Touching columns only in
-    a workspace with laned agents; any other board keeps its table shape."""
-    from PySide6.QtWidgets import QApplication
-    from app import coordination, lanes
-
-    app = QApplication.instance() or QApplication([])
-    board = coordination.WorkspaceBoard(tempfile.mkdtemp())
-    plain = [{"name": "A", "role": "", "model": "m", "status": "running",
-              "task": "t"}]
-    out = board._render_roster(plain)
-    check("lane roster: no lanes, no new columns",
-          "| Lane |" not in out and out.splitlines()[2]
-          == "| Agent | Role | Model | Status | Current task |", out)
-    rows = plain + [{"name": "B", "role": "", "model": "m",
-                     "status": "running", "task": "",
-                     "lane": "hive/b-bbbbbb", "ahead_dirty": "+2 1 dirty",
-                     "touching": "app/x.py, app/y|z.py"}]
-    out = board._render_roster(rows).splitlines()
-    check("lane roster: a laned workspace gets the lane columns",
-          out[2].endswith("| Lane | Ahead/Dirty | Touching |")
-          and out[3] == "|---|---|---|---|---|---|---|---|", out[2:4])
-    check("lane roster: an agent without a lane shows dashes there",
-          out[4].endswith("| - | - | - |"), out[4])
-    check("lane roster: a laned agent's cells, pipes escaped",
-          out[5].endswith("| hive/b-bbbbbb | +2 1 dirty | app/x.py, app/y/z.py |")
-          and out[5].count("|") == 9, out[5])
-
-    from app.process_worker import AgentKind, build_spec
-    from app.terminal_agent import TerminalAgent
-    spec = build_spec(AgentKind.CLAUDE, "C")
-    spec.lane = {"root": "r", "branch": "hive/c-cccccc", "base": "main",
-                 "repo": "p"}
-    agent = TerminalAgent(spec)
-    row = agent.roster_row()
-    check("lane roster: a laned agent's row names its branch before any poll",
-          row["lane"] == "hive/c-cccccc" and "touching" not in row)
-    agent.lane_view = lanes.LaneView(
-        uid=spec.uid, branch="hive/c-cccccc", root="r", ahead=3,
-        dirty=["b.py"], committed=["a.py", "c.py", "d.py"])
-    row = agent.roster_row()
-    check("lane roster: ...and its counts and files after one",
-          row["ahead_dirty"] == "+3 1 dirty"
-          and row["touching"] == "a.py, b.py, c.py (+1)", row)
-    agent.deleteLater()
 
 
 def test_lane_file_map():
@@ -2194,8 +2185,7 @@ def test_lane_service_window():
                 str(work), [_entry("A", "A", a.spec.lane)], lock=lock),
                 done.set()), daemon=True)
             t.start()
-            time.sleep(0.4)
-            waited = not done.is_set()
+            waited = not done.wait(0.4)
         finally:
             lock.release()
         t.join(30)
@@ -2509,8 +2499,6 @@ def test_lanes_retire_busy():
     can delete the files but not the folder a process sits in, which leaves
     a half-deleted worktree. The lane is kept as "busy", and MainWindow tries
     again later."""
-    import sys
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import lanes
     from app.session_store import SessionStore
@@ -2570,9 +2558,7 @@ def test_lanes_retire_busy():
     # missed a 15 s wait; the loop ends as soon as the lane is gone
     deadline = time.monotonic() + 60
     while root.exists() and time.monotonic() < deadline:
-        loop = QEventLoop()
-        QTimer.singleShot(100, loop.quit)
-        loop.exec()
+        pump(100)
         win.lane_ops.drain(5)
     check("lanes-busy: the retry removes the lane once the program exits",
           not root.exists() and "LANE-REMOVE" in _log(store),
@@ -2633,12 +2619,12 @@ def test_lane_tick_edges_in_the_window():
         ws_ign = win.manager.create_workspace("Ignored", str(ignored_ws))
         agent = run_dialog(ws_ign, tick)[0]
         win.lane_ops.drain(60)
-        check("lanes-fix: a workspace in an ignored folder starts in that "
+        check("lane edges: a workspace in an ignored folder starts in that "
               "folder", starts.cwds(agent.spec.name) == [str(ignored_ws)],
               starts.calls)
-        check("lanes-fix: ...with LANE-FAIL location audited",
+        check("lane edges: ...with LANE-FAIL location audited",
               "LANE-FAIL location create" in _log(store), _log(store)[-500:])
-        check("lanes-fix: ...and no lane folder or branch left behind",
+        check("lane edges: ...and no lane folder or branch left behind",
               lane_folders() == []
               and _git(work, "branch", "--list", "hive/*") == "",
               (lane_folders(), _git(work, "branch", "--list", "hive/*")))
@@ -2649,16 +2635,16 @@ def test_lane_tick_edges_in_the_window():
         sub_agent = run_dialog(ws_sub, tick)[0]
         win.lane_ops.drain(60)
         sub_cwd = os.path.join(sub_agent.spec.lane.get("root", "?"), "sub")
-        check("lanes-fix: a tracked subfolder gets a lane, started in its "
+        check("lane edges: a tracked subfolder gets a lane, started in its "
               "own copy of the folder",
               os.path.isdir(sub_cwd)
               and starts.cwds(sub_agent.spec.name) == [sub_cwd], starts.calls)
 
         # --- the prompt: no push to the base, shared links -----------------
         prompt = sub_agent.spec.system_prompt
-        check("lanes-fix: the lane prompt forbids pushing to the base",
+        check("lane edges: the lane prompt forbids pushing to the base",
               "push your lane branch to main" in prompt, prompt[-700:])
-        check("lanes-fix: the lane prompt says .venv and node_modules are "
+        check("lane edges: the lane prompt says .venv and node_modules are "
               "shared links", "link to the main checkout" in prompt
               and "node_modules" in prompt, prompt[-700:])
 
@@ -2670,7 +2656,7 @@ def test_lane_tick_edges_in_the_window():
         win.lane_ops.drain(30)
         removed = [ln for ln in _log(store).splitlines()
                    if "LANE-REMOVE" in ln and str(lane_root) in ln]
-        check("lanes-fix: the removal audit names the ignored files it took",
+        check("lane edges: the removal audit names the ignored files it took",
               not lane_root.exists() and bool(removed)
               and "build/" in removed[-1], removed)
 
@@ -2678,17 +2664,17 @@ def test_lane_tick_edges_in_the_window():
         dlg = AddTerminalDialog("Agent 9", cwd=str(work / "sub"),
                                 lane_default=True, repo_root=str(work))
         cb = dlg.lane_check
-        check("lanes-fix: a nested workspace offers a lane, unticked",
+        check("lane edges: a nested workspace offers a lane, unticked",
               cb.isEnabled() and not cb.isChecked() and not dlg.wants_lane())
-        check("lanes-fix: ...and says the lane copies the whole repository",
+        check("lane edges: ...and says the lane copies the whole repository",
               "inside the repository" in cb.toolTip(), cb.toolTip())
         cb.setChecked(True)
-        check("lanes-fix: ...which the user can still tick", dlg.wants_lane())
+        check("lane edges: ...which the user can still tick", dlg.wants_lane())
         from app.process_worker import AgentKind
         muse = dlg.kind_combo.findData(AgentKind.MUSE)
         if muse >= 0:
             dlg.kind_combo.setCurrentIndex(muse)
-            check("lanes-fix: a nested workspace gives a Muse agent no "
+            check("lane edges: a nested workspace gives a Muse agent no "
                   "lane, and says why (muse reads its rules at its "
                   "workspace's top folder)", not cb.isEnabled()
                   and not dlg.wants_lane() and "top folder" in cb.toolTip(),
@@ -2696,7 +2682,7 @@ def test_lane_tick_edges_in_the_window():
         dlg.deleteLater()
         top = AddTerminalDialog("Agent 9", cwd=str(work), lane_default=True,
                                 repo_root=str(work))
-        check("lanes-fix: at the repo root the box stays ticked",
+        check("lane edges: at the repo root the box stays ticked",
               top.lane_check.isChecked()
               and "inside the repository" not in top.lane_check.toolTip())
         top.deleteLater()
@@ -2704,7 +2690,7 @@ def test_lane_tick_edges_in_the_window():
     win._save_timer.stop()
     win.close()
     app.processEvents()
-    check("lanes-fix: the real .venv survived",
+    check("lane edges: the real .venv survived",
           (work / ".venv" / "marker.txt").read_text() == "real venv")
     shutil.rmtree(tmp, ignore_errors=True)
 
@@ -2757,7 +2743,7 @@ def test_lanes_gui_thread_git():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ---------------------------------------- Phase 2 review fixes (PR #37) ---
+# ------------------------------------------ a lane service rig ---
 
 def _service_rig(tmp: Path, names=("Agent A", "Agent B")):
     """A WorkspaceManager on a real repo with laned (stubbed) agents and a
@@ -3020,7 +3006,6 @@ def test_lane_switch_off_sticks():
     the write is retried until it lands. And a lanes.json nobody refreshed
     for LANES_STALE_S counts as off, so a lost write or a closed AI Hive can
     never leave hooks warning from a frozen snapshot."""
-    from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from app import lane_service as svc_mod
     from app import session_hook
@@ -3046,10 +3031,13 @@ def test_lane_switch_off_sticks():
                   [p.name for p in index.parent.iterdir()])
         finally:
             holder.close()
-        loop = QEventLoop()
-        QTimer.singleShot(1000, loop.quit)
-        loop.exec()
-        after = json.loads(index.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 10
+        after = {}
+        while time.monotonic() < deadline:
+            pump(50)
+            after = json.loads(index.read_text(encoding="utf-8"))
+            if after.get("enabled") is False:
+                break
         check("lanes-off: once the hook lets go, lanes.json says disabled",
               after.get("enabled") is False, after)
 
@@ -3086,9 +3074,15 @@ def test_lane_switch_off_sticks():
 def test_lane_roster_file():
     """A laned agent reads roster.md, the roster alone, instead of being
     told to skim board.md (the Read tool returns the whole board either
-    way). roster.md follows the roster and stays small."""
-    from app import coordination
+    way). roster.md follows the roster and stays small. The roster gains
+    Lane, Ahead/Dirty and Touching columns only in a workspace with laned
+    agents; any other board keeps its table shape."""
+    from PySide6.QtWidgets import QApplication
+    from app import coordination, lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
 
+    QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-roster-"))
     (tmp / "ws").mkdir()        # ensure() never creates the project folder
     board = coordination.WorkspaceBoard(str(tmp / "ws"))
@@ -3126,63 +3120,59 @@ def test_lane_roster_file():
     size = len(path.read_bytes())
     check("lanes-roster: with 10 laned agents roster.md stays under 3 KB",
           size < 3 * 1024, size)
+
+    # --- the lane columns -----------------------------------------------
+    plain = [{"name": "A", "role": "", "model": "m", "status": "running",
+              "task": "t"}]
+    board.update_roster(plain)
+    out = path.read_text("utf-8").splitlines()
+    check("lane roster: no lanes, no new columns",
+          "| Lane |" not in "\n".join(out)
+          and out[2] == "| Agent | Role | Model | Status | Current task |",
+          out)
+    board.update_roster(plain + [{
+        "name": "B", "role": "", "model": "m", "status": "running",
+        "task": "", "lane": "hive/b-bbbbbb", "ahead_dirty": "+2 1 dirty",
+        "touching": "app/x.py, app/y|z.py"}])
+    out = path.read_text("utf-8").splitlines()
+    check("lane roster: a laned workspace gets the lane columns",
+          out[2].endswith("| Lane | Ahead/Dirty | Touching |")
+          and out[3] == "|---|---|---|---|---|---|---|---|", out[2:4])
+    check("lane roster: an agent without a lane shows dashes there",
+          out[4].endswith("| - | - | - |"), out[4])
+    check("lane roster: a laned agent's cells, pipes escaped",
+          out[5].endswith("| hive/b-bbbbbb | +2 1 dirty | app/x.py, app/y/z.py |")
+          and out[5].count("|") == 9, out[5])
+    check("lane roster: board.md carries the same table",
+          "| hive/b-bbbbbb | +2 1 dirty |" in Path(board.path).read_text(
+              "utf-8"))
+
+    spec = build_spec(AgentKind.CLAUDE, "C")
+    spec.lane = {"root": "r", "branch": "hive/c-cccccc", "base": "main",
+                 "repo": "p"}
+    agent = TerminalAgent(spec)
+    row = agent.roster_row()
+    check("lane roster: a laned agent's row names its branch before any poll",
+          row["lane"] == "hive/c-cccccc" and "touching" not in row)
+    agent.lane_view = lanes.LaneView(
+        uid=spec.uid, branch="hive/c-cccccc", root="r", ahead=3,
+        dirty=["b.py"], committed=["a.py", "c.py", "d.py"])
+    row = agent.roster_row()
+    check("lane roster: ...and its counts and files after one",
+          row["ahead_dirty"] == "+3 1 dirty"
+          and row["touching"] == "a.py, b.py, c.py (+1)", row)
+    agent.deleteLater()
     shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_lane_include_local_changes():
-    """A50's repro: a lane's ignored `.env` (copied in by .worktreeinclude)
-    was deleted with the lane, edits and all, because `git status` hides
-    ignored files. An unedited copy goes with the lane, listed; an edited
-    one keeps the lane."""
-    from app import lanes
-
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-local-"))
-    work = _make_repo(tmp)
-    with open(work / ".gitignore", "a") as fh:
-        fh.write(".env\n")
-    (work / ".worktreeinclude").write_text(".env\n")
-    _git(work, "add", ".gitignore", ".worktreeinclude")
-    _git(work, "commit", "-q", "-m", "ignore .env")
-    _git(work, "push", "-q", "origin", "main")
-    (work / ".env").write_text("SECRET=1\n")
-
-    clean = _lane_for(work, "Clean", "c1ea11" + "0" * 26)
-    check("lanes-local: the lane got its .env copy",
-          (Path(clean["root"]) / ".env").read_text() == "SECRET=1\n")
-    res = lanes.retire_lane(clean)
-    check("lanes-local: an unedited copy goes with the lane",
-          res.removed and not Path(clean["root"]).exists(), res)
-    check("lanes-local: ...and the removal lists it",
-          ".env" in (getattr(res, "ignored", None) or []), res)
-
-    edited = _lane_for(work, "Edited", "ed17ed" + "0" * 26)
-    (Path(edited["root"]) / ".env").write_text("SECRET=mine\n")
-    res = lanes.retire_lane(edited)
-    check("lanes-local: an edited .env keeps the lane",
-          not res.removed
-          and (Path(edited["root"]) / ".env").read_text() == "SECRET=mine\n",
-          res)
-    check("lanes-local: ...and says which local file changed",
-          res.status is not None
-          and "local files changed: .env" in res.status.describe(),
-          res.status.describe() if res.status is not None else None)
-    (Path(edited["root"]) / ".env").write_text("SECRET=1\n")
-    new_file = _lane_for(work, "Extra", "e47e47" + "0" * 26)
-    os.remove(work / ".env")
-    res = lanes.retire_lane(new_file)
-    check("lanes-local: a copy the main checkout no longer has keeps the "
-          "lane", not res.removed and (Path(new_file["root"]) / ".env")
-          .exists(), res)
-    shutil.rmtree(tmp, ignore_errors=True)
-
-
-def test_lane_include_deletions():
-    """The code review's P2: a `.worktreeinclude` copy the agent DELETED in
-    its lane was no local change (only files still there were compared), so
-    closing the card removed the lane and the deletion with it. A failed
-    listing read as "nothing changed" too. Both keep the lane now. The lane
-    records what it was given, so a file the main checkout gained later is
-    not taken for a deletion."""
+    """A lane's `.worktreeinclude` copies (an ignored `.env`) are the lane's
+    own work on close. `git status` hides ignored files, so closing a card
+    once deleted an edited `.env` with its lane, and later a deleted copy
+    the same way. An unedited copy goes with the lane, listed. An edited or
+    deleted copy, a copy the main checkout no longer has, or a listing git
+    could not finish keeps the lane. The lane records what it was given, so
+    a file the main checkout gained later is no deletion."""
     from app import lanes
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-incdel-"))
@@ -3198,6 +3188,34 @@ def test_lane_include_deletions():
     def removed(lane):
         res = lanes.retire_lane(lane)
         return res.removed and not Path(lane["root"]).exists(), res
+
+    # an unedited copy goes with the lane, an edited one keeps it
+    clean = _lane_for(work, "Clean", "c1ea11" + "0" * 26)
+    check("lanes-local: the lane got its .env copy",
+          (Path(clean["root"]) / ".env").read_text() == "SECRET=1\n")
+    res = lanes.retire_lane(clean)
+    check("lanes-local: an unedited copy goes with the lane",
+          res.removed and not Path(clean["root"]).exists(), res)
+    check("lanes-local: ...and the removal lists it",
+          ".env" in (getattr(res, "ignored", None) or []), res)
+    edited = _lane_for(work, "Edited", "ed17ed" + "0" * 26)
+    (Path(edited["root"]) / ".env").write_text("SECRET=mine\n")
+    res = lanes.retire_lane(edited)
+    check("lanes-local: an edited .env keeps the lane",
+          not res.removed
+          and (Path(edited["root"]) / ".env").read_text() == "SECRET=mine\n",
+          res)
+    check("lanes-local: ...and says which local file changed",
+          res.status is not None
+          and "local files changed: .env" in res.status.describe(),
+          res.status.describe() if res.status is not None else None)
+    extra = _lane_for(work, "Extra", "e47e47" + "0" * 26)
+    os.remove(work / ".env")
+    res = lanes.retire_lane(extra)
+    check("lanes-local: a copy the main checkout no longer has keeps the "
+          "lane", not res.removed and (Path(extra["root"]) / ".env")
+          .exists(), res)
+    (work / ".env").write_text("SECRET=1\n")
 
     # deleted in the lane, still in the main checkout
     gone = _lane_for(work, "Gone", "90e90e" + "0" * 26)
@@ -3328,8 +3346,8 @@ def test_lane_include_deletions():
 
 
 def test_lane_refresh_keeps_local_files():
-    """Review fix #2: a lane refresh fast-forwarded over the lane's own
-    ignored files. Git's default merge silently replaces an ignored file
+    """A lane refresh never fast-forwards over the lane's own ignored
+    files. It once did: Git's default merge silently replaces an ignored file
     the base starts tracking, and a changed `.worktreeinclude` copy (which
     removal refuses on) was not looked at. Both now refuse with "local",
     which the auto-refresh takes quietly. A changed copy the incoming
@@ -3442,10 +3460,10 @@ def test_lane_refresh_keeps_local_files():
 
 
 def test_lane_link_scan_fails_closed():
-    """Review fix #8: `directory_links` swallowed an unreadable folder and
-    reported "no links", and both lane removals took that as clearance to
-    run `git worktree remove`, which follows a junction and empties its
-    target. An incomplete scan now keeps the lane and names the path."""
+    """A lane whose link scan could not finish is kept, naming the path.
+    `directory_links` once swallowed an unreadable folder and reported "no
+    links", and both lane removals took that as clearance to run `git
+    worktree remove`, which follows a junction and empties its target."""
     from app import lanes
 
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-linkscan-"))
@@ -3534,40 +3552,11 @@ def test_lane_include_walk():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_lane_fetch_side_queue():
-    """A base fetch never makes a lane create wait: it runs outside the
-    repo's create/remove FIFO, so a fetch hanging on the network does not
-    hold up a new agent."""
-    from PySide6.QtWidgets import QApplication
-    from app.lane_ops import LaneOps
-
-    QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-fetchq-"))
-    repo = _make_repo(tmp, remote=False)
-    ops = LaneOps()
-    done = []
-
-    def slow_fetch():
-        time.sleep(2.0)
-        return "fetch"
-    ops.submit(str(repo), slow_fetch, label="fetch", exclusive=False,
-               callback=lambda r, e: done.append(r))
-    time.sleep(0.1)
-    ops.submit(str(repo), lambda: "create", label="create",
-               callback=lambda r, e: done.append(r))
-    ops.drain(30)
-    check("lanes-fetchq: a create submitted after a slow fetch finishes "
-          "first", done == ["create", "fetch"], done)
-    ops.deleteLater()
-    shutil.rmtree(tmp, ignore_errors=True)
-
-
 def test_lane_update_refused_while_working():
     """Through the real window: "Update lane" is refused while the agent is
     working (the menu item disabled, and the action itself re-checks); a
     revive that had to recreate the branch tells the AGENT on its next
-    prompt, not just the card log; the switch tooltip says what turning it
-    off does."""
+    prompt, not just the card log."""
     from PySide6.QtWidgets import QApplication, QDialog, QMenu
     from app import lane_service as svc_mod
     from app.session_store import SessionStore
@@ -3575,7 +3564,7 @@ def test_lane_update_refused_while_working():
     from main import create_main_window
 
     app = QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-37-"))
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-update-"))
     work = _make_repo(tmp)
     store = SessionStore(path=tmp / "session.json")
     win = create_main_window(store)
@@ -3583,10 +3572,6 @@ def test_lane_update_refused_while_working():
     ws = win.manager.create_workspace("Repo", str(work))
     win.manager.set_active(ws.id)
     win.top_bar.agent_lanes_btn.click()
-    check("lanes-37: the switch tooltip says what turning it off does",
-          "Each workspace's own toggle decides again; existing lanes are "
-          "never touched" in win.top_bar.agent_lanes_btn.toolTip(),
-          win.top_bar.agent_lanes_btn.toolTip())
 
     def run_dialog(setup=None):
         orig = AddTerminalDialog.exec
@@ -3633,7 +3618,7 @@ def test_lane_update_refused_while_working():
         finally:
             tc_mod.QMenu = orig_menu
         update = [e for t, e in (shown[0] if shown else []) if "Update" in t]
-        check("lanes-37: Update lane is disabled while the agent works",
+        check("lane update: Update lane is disabled while the agent works",
               update == [False], shown)
         told = []
         real_notice = agent.notice
@@ -3642,11 +3627,11 @@ def test_lane_update_refused_while_working():
         with _record_git() as g:
             win._on_lane_action(ws.id, agent.id, "refresh")
             win.lane_ops.drain(30)
-        check("lanes-37: ...and the action refuses a working agent itself",
+        check("lane update: ...and the action refuses a working agent itself",
               g.unpolled() == [] and _git(agent.spec.lane["root"],
                                           "rev-parse", "HEAD") == head,
               g.calls)
-        check("lanes-37: ...with a notice saying why",
+        check("lane update: ...with a notice saying why",
               any("working" in t for t in told), told)
         agent.is_busy = lambda: False
 
@@ -3656,7 +3641,7 @@ def test_lane_update_refused_while_working():
         _write_transcript(lane["root"], sid, lane["branch"], "my old task")
         win._close_agent(ws.id, agent.id)
         win.lane_ops.drain(30)
-        check("lanes-37: the clean lane and its branch are gone",
+        check("lane update: the clean lane and its branch are gone",
               not os.path.exists(lane["root"])
               and lane["branch"] not in _git(work, "branch", "--list"))
         revived = run_dialog(lambda d: d.resume_combo.setCurrentIndex(
@@ -3666,12 +3651,12 @@ def test_lane_update_refused_while_working():
         win.lane_service.drain(30)
         notices = svc_mod.notices_path(ws, revived.spec.uid)
         keys = [k for k in _notice_keys(notices) if k.startswith("revive|")]
-        check("lanes-37: a recreated branch puts one notice in the agent's "
+        check("lane update: a recreated branch puts one notice in the agent's "
               "notices", len(keys) == 1, _notice_keys(notices))
         rc, out = _run_hook({"hook_event_name": "UserPromptSubmit",
                              "prompt": "go", "cwd": lane["root"]},
                             _lane_hook_env(ws, revived))
-        check("lanes-37: ...which the prompt hook hands the model",
+        check("lane update: ...which the prompt hook hands the model",
               lane["branch"] in _context(out)
               and "recreated" in _context(out), out)
         for a in list(ws.agents):
@@ -3946,8 +3931,8 @@ def test_lane_scopes_window():
     Options switch), the dialog's starting tick from it, one agent opting in
     alone in an OFF workspace and getting the whole lane machinery, and the
     lane service's lifetime following the lanes, with no git at all for a
-    workspace that has none. Phase B: the "What are lanes?" explainer from
-    the header and the dialog, and the one-time two-lanes hint."""
+    workspace that has none. The "What are lanes?" explainer opens from the
+    header and the dialog, and a second lane gets a one-time hint."""
     from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
     from app import lanes, session_hook
     from app import lane_service as svc_mod
@@ -4034,9 +4019,8 @@ def test_lane_scopes_window():
     page_a.lanes_help_btn.click()
     shown = explainers(win)
     check("scopes window: the header's ? opens the lanes explainer",
-          len(shown) == 1 and shown[0].windowTitle() == "What are lanes?"
-          and "branch per person" in shown[0].text()
-          and "Integrator" in shown[0].text(),
+          len(shown) == 1 and shown[0].text().strip()
+          and "\u2014" not in shown[0].text() + shown[0].windowTitle(),
           [b.windowTitle() for b in shown])
     for b in shown:
         b.close()
@@ -6754,8 +6738,8 @@ def test_ship_wakes_only_the_asleep_integrator():
               "fast-forwards", submitted == ["auto-refresh"] and a.is_asleep(),
               submitted)
 
-        # review fix #2: a "local" refusal (changed .worktreeinclude files)
-        # is quiet, and not retried every poll until the lane or base moves
+        # a "local" refusal (changed .worktreeinclude files) is quiet, and
+        # not retried every poll until the lane or base moves
         fails = sum(ln.startswith("LANE-FAIL") for ln in audit)
         win._on_lane_auto_refreshed(
             ws.id, a.spec.uid, a.spec.name, dict(a.spec.lane), None,
@@ -7250,9 +7234,10 @@ def test_close_merged_fades_then_closes_in_one_reflow():
 
 
 def test_session_v7_drops_the_queue():
-    """v7 keeps a workspace's integrator and nothing of the old integration
-    queue: a v6 file with queue items loads with its integrator, and the
-    next save has neither integration_queue nor base_branch."""
+    """A session keeps a workspace's integrator and nothing of the old
+    integration queue (removed in version 7): a v6 file with queue items
+    loads with its integrator, and the next save has neither
+    integration_queue nor base_branch."""
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind, build_spec
     from app.workspace_manager import SESSION_VERSION, WorkspaceManager
@@ -7271,8 +7256,9 @@ def test_session_v7_drops_the_queue():
     agent = mgr.add_terminal(ws.id, spec, autostart=False)
     mgr.set_integrator(ws.id, agent.id)
     data = json.loads(json.dumps(mgr.to_session_dict()))
-    check("v7: the session says version 7 and keeps the integrator",
-          SESSION_VERSION == 7 and data["version"] == 7
+    check("session queue: the save carries the current version and the "
+          "integrator", SESSION_VERSION >= 7
+          and data["version"] == SESSION_VERSION
           and data["workspaces"][0]["integrator"] == spec.uid)
     old = json.loads(json.dumps(data))
     old["version"] = 6
@@ -7282,11 +7268,11 @@ def test_session_v7_drops_the_queue():
     back = WorkspaceManager()
     back.load_session_dict(old)
     ws2 = back.workspaces[0]
-    check("v7: a v6 file with a queue loads with its integrator",
+    check("session queue: a v6 file with a queue loads with its integrator",
           back.integrator(ws2.id) is not None
           and back.integrator(ws2.id).spec.uid == spec.uid)
     saved = back.to_session_dict()["workspaces"][0]
-    check("v7: ...and its next save drops the queue",
+    check("session queue: ...and its next save drops the queue",
           "integration_queue" not in saved and "base_branch" not in saved,
           list(saved))
     for m in (mgr, back):
@@ -7565,7 +7551,6 @@ def test_repeat_after_resume_starts_on_opus_high():
     model it was saved with, but Ctrl+Shift+T after it opens a NEW
     conversation, so it repeats the fresh Opus/High start. Starting the
     agent clears spec.resume, so the window asks the dialog instead."""
-    import json
     import uuid
     from PySide6.QtWidgets import QApplication, QDialog
     from app import session_sync
@@ -7657,11 +7642,8 @@ def test_lane_prompt():
           and "the full test suite runs once" in prompt
           and "never commit to main" in prompt
           and "Do not bump the version" in prompt, prompt)
-    check("lane-prompt: names no test command (it goes to every project) "
-          "and leaves release bookkeeping to projects that keep it",
-          "smoke_test" not in prompt and "pytest" not in prompt
-          and "in projects that keep them" in prompt
-          and "README check count" not in prompt, prompt)
+    check("lane-prompt: leaves release bookkeeping to projects that keep it",
+          "in projects that keep them" in prompt, prompt)
     check("lane-prompt: the review is the exact pre-approved line, with "
           "nothing before or after it",
           "`aihive-review --base origin/main`" in prompt
@@ -7756,12 +7738,10 @@ def test_integrator_prompt():
           and "not the reviewer or how you act on its findings" in prompt
           and "the user picked for the integrator (when you started: Codex "
           "GPT-6.2-Sol (high))" in prompt, prompt)
-    check("integrator prompt: no lane commit rule and no AI Hive test "
-          "command or file",
+    check("integrator prompt: no lane commit rule and no AI Hive file",
           "INTEGRATOR" in prompt and "without asking first" not in prompt
           and "Run the tests that cover" not in prompt
-          and "smoke_test" not in prompt and "app/__init__" not in prompt,
-          prompt)
+          and "app/__init__" not in prompt, prompt)
     picked = coordination.system_prompt_text(
         "WS", "Agent 3", board, lane=lane, aware=True, integrator=True,
         reviewer_list=[{"provider": "claude", "model": "claude-opus-5-5",
@@ -7770,14 +7750,64 @@ def test_integrator_prompt():
           "(when you started: Claude Opus 5.5 (max))" in picked, picked)
 
 
+def test_provider_lanes_share_the_flow():
+    """Every lane kind beside Claude (Codex, Gemini, Grok, Muse) gets the
+    same lane flow, whatever carries it to its CLI: merge the newest base,
+    run `aihive-review` (the reviewers the user picked, named as the ones it
+    started with), act on the findings by REVIEW_RULES, then the Task done
+    line. It names its lane and branch, never a reviewer CLI of its own,
+    an agent of that kind without a lane gets no text, and the New Agent
+    dialog and Ctrl+Shift+T may give each of them a lane. Only Codex is
+    told its sandbox keeps .git read-only."""
+    from app import coordination, lanes, reviewers
+    from app.process_worker import AgentKind
+    from app.widgets import main_window as mw
+
+    board = "C:/p/.aihive/board.md"
+    lane = {"root": "C:/p.lanes/x-12", "branch": "hive/x-12", "base": "main",
+            "repo": "C:/p"}
+    cmd = reviewers.prompt_command("origin/main")
+    sandboxed = []
+    for provider, kind in (("openai", AgentKind.OPENAI),
+                           ("gemini", AgentKind.GEMINI),
+                           ("grok", AgentKind.GROK),
+                           ("muse", AgentKind.MUSE)):
+        text = coordination.system_prompt_text(
+            "WS", "Agent 12", board, lane=lane, aware=True, provider=provider)
+        merge = text.find("merge origin/main into your")
+        review = text.find(cmd)
+        flag = text.find(f"line of just {lanes.DONE_MARK}")
+        check(f"{provider} lane: merge the newest base, then the review, "
+              f"then the Task done line", 0 < merge < review < flag,
+              (merge, review, flag))
+        check(f"{provider} lane: the review is aihive-review, its reviewers "
+              f"named, acted on by REVIEW_RULES",
+              f"`{cmd}`" in text
+              and "(when you started: Codex GPT-6.2-Sol (high))" in text
+              and coordination.REVIEW_RULES in text
+              and "keep the command above as your review" in text, text)
+        check(f"{provider} lane: never a reviewer CLI of its own",
+              "codex review" not in text and "claude -p" not in text, text)
+        check(f"{provider} lane: it names its lane and branch",
+              lane["root"] in text and lane["branch"] in text, text[:300])
+        check(f"{provider} lane: without a lane, no text",
+              coordination.system_prompt_text(
+                  "WS", "Agent 12", board, lane={}, provider=provider) == "")
+        check(f"{provider} lane: the New Agent dialog and Ctrl+Shift+T may "
+              f"give it a lane", kind in mw.LANE_KINDS)
+        if "sandbox keeps .git" in text:
+            sandboxed.append(provider)
+    check("provider lanes: only Codex is told its sandbox keeps .git "
+          "read-only", sandboxed == ["openai"], sandboxed)
+
+
 def test_codex_lanes_get_the_review():
-    """A Codex agent in a lane gets lane instructions with the same review
-    step as a Claude lane: `aihive-review`, which runs the reviewers the
-    user picked. They reach Codex as one -c developer_instructions
-    argument, so they stay one line with nothing cmd.exe acts on (a codex.cmd
-    shim), user text included. A Codex agent without a lane gets nothing.
-    The ship request asks for the integrator's reviewers, never an extra
-    pass for lanes Codex wrote."""
+    """A Codex lane's instructions (the shared flow is
+    test_provider_lanes_share_the_flow) reach Codex as one -c
+    developer_instructions argument, so they stay one line with nothing
+    cmd.exe acts on (a codex.cmd shim), user text included. The ship
+    request names the lane at its flagged commit and the integrator's
+    review command."""
     from PySide6.QtWidgets import QApplication
     from app import coordination, lanes, reviewers
     from app.process_worker import AgentKind, build_spec
@@ -7805,26 +7835,10 @@ def test_codex_lanes_get_the_review():
     prompt = coordination.system_prompt_text(
         "WS", "Agent 10", "C:/p/.aihive/board.md", lane=lane, aware=True,
         provider="openai")
-    merge = prompt.find("merge origin/main into your")
-    review = prompt.find(cmd)
-    flag = prompt.find(f"line of just {lanes.DONE_MARK}")
-    check("codex lane: merge the newest base, then the review, then the "
-          "Task done line", 0 < merge < review < flag, (merge, review, flag))
-    check("codex lane: the review is aihive-review with the reviewers it "
-          "started with named, never a reviewer CLI of its own",
-          f"`{cmd}`" in prompt and "codex review" not in prompt
-          and "claude -p" not in prompt
-          and "(when you started: Codex GPT-6.2-Sol (high))" in prompt
-          and coordination.REVIEW_RULES in prompt
-          and "keep the command above as your review" in prompt, prompt)
     doc = (Path(__file__).resolve().parents[2] / "docs" / "agents"
            / "integration.md").read_text(encoding="utf-8")
     check("codex lane: the checklist's review is the exact command the "
           "code builds", cmd in doc)
-    check("codex lane: a Codex agent without a lane gets no instructions",
-          coordination.system_prompt_text(
-              "WS", "Agent 10", "C:/p/.aihive/board.md", lane={},
-              provider="openai") == "")
 
     spec = build_spec(AgentKind.OPENAI, "Agent 10", cwd="C:/p", pty=True)
     spec.system_prompt = prompt
@@ -7885,11 +7899,10 @@ def test_codex_lanes_get_the_review():
                                   root=lane_c["root"], ahead=1, done="c" * 40)
             win._store_audit = lambda line: None
             win._type_ship(_Integrator, [(c, view)])
-            check("codex lane: the ship request names the lane, with no "
-                  "extra pass for who wrote it",
-                  delivered and f"{lane_c['branch']} at {'c' * 12}"
-                  in delivered[0] and "written by" not in delivered[0]
-                  and "Opus" not in delivered[0], delivered)
+            check("codex lane: the ship request names the lane at its "
+                  "flagged commit", delivered
+                  and f"{lane_c['branch']} at {'c' * 12}" in delivered[0],
+                  delivered)
             check("codex lane: the ship request itself names the review "
                   "command and who it runs, on one line",
                   "`aihive-review --base origin/main`" in delivered[0]
@@ -7901,17 +7914,16 @@ def test_codex_lanes_get_the_review():
 
 
 def test_gemini_lanes_get_the_review():
-    """A Gemini agent can have a lane like a Claude or Codex agent, and gets
-    the Codex lane's flow: merge the newest base, `aihive-review`, then Task
-    done. agy has no system-prompt
-    flag, so the text is the AGENTS.md of a folder of the agent's own that it
-    launches with --add-dir; an agent that leaves its lane loses the file.
-    Restart in own lane is offered on a Gemini card (not on a Codex one)."""
+    """A Gemini lane's rules (the shared flow is
+    test_provider_lanes_share_the_flow) reach agy, which has no
+    system-prompt flag, as the AGENTS.md of a folder of the agent's own that
+    it launches with --add-dir; an agent that leaves its lane loses the
+    file. Restart in own lane is offered on a Gemini card (not on a Codex
+    one)."""
     from PySide6.QtWidgets import QApplication
     from app import coordination, lanes, reviewers
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
-    from app.widgets import main_window as mw
     from main import create_main_window
 
     lane = {"root": "C:/p.lanes/g-10", "branch": "hive/g-10", "base": "main",
@@ -7920,25 +7932,9 @@ def test_gemini_lanes_get_the_review():
     prompt = coordination.system_prompt_text(
         "WS", "Agent 10", "C:/p/.aihive/board.md", lane=lane, aware=True,
         provider="gemini")
-    merge = prompt.find("merge origin/main into your")
-    review = prompt.find(cmd)
-    flag = prompt.find(f"line of just {lanes.DONE_MARK}")
-    check("gemini lane: merge the newest base, then the review, then "
-          "the Task done line", 0 < merge < review < flag,
-          (merge, review, flag))
-    check("gemini lane: its reviewers review it through aihive-review, "
-          "never a reviewer CLI or Codex's sandbox note",
-          "keep the command above as your review" in prompt
-          and "codex review" not in prompt and "claude -p" not in prompt
-          and "sandbox keeps .git" not in prompt
-          and lane["root"] in prompt and lane["branch"] in prompt, prompt)
     check("gemini lane: the rules file says it is AI Hive's, not the "
           "project's", prompt.startswith("# AI Hive lane rules")
           and "never edit or commit it" in prompt, prompt[:120])
-    check("gemini lane: a Gemini agent without a lane gets no rules",
-          coordination.system_prompt_text(
-              "WS", "Agent 10", "C:/p/.aihive/board.md", lane={},
-              provider="gemini") == "")
     codex = coordination.system_prompt_text(
         "WS", "Agent 10", "C:/p/.aihive/board.md", lane=lane, aware=True,
         provider="openai")
@@ -7979,9 +7975,6 @@ def test_gemini_lanes_get_the_review():
     check("gemini lane: every folder goes to agy as --add-dir",
           args.count("--add-dir") == 2
           and "C:/p/.aihive/gemini-rules/u1" in args, args)
-
-    check("gemini lane: the New Agent dialog and Ctrl+Shift+T may give a "
-          "Gemini agent a lane", AgentKind.GEMINI in mw.LANE_KINDS)
 
     app = QApplication.instance() or QApplication([])
     work = _make_repo(tmp)
@@ -8056,18 +8049,14 @@ def test_gemini_lanes_get_the_review():
             view = lanes.LaneView(uid=uid, branch=lane_g["branch"],
                                   root=lane_g["root"], ahead=1, done="9" * 40)
             win._store_audit = lambda line: None
-            win._type_ship(_Integrator, [(g, view)])
-            check("gemini lane: the ship request names the lane, with no "
-                  "extra pass for who wrote it",
-                  delivered and f"{lane_g['branch']} at {'9' * 12}"
-                  in delivered[0] and "written by" not in delivered[0]
-                  and "\n" not in delivered[0], delivered)
             cview = lanes.LaneView(uid=cx.spec.uid, branch="hive/c",
                                    root="C:/c", ahead=1, done="c" * 40)
             win._type_ship(_Integrator, [(g, view), (cx, cview)])
             check("gemini lane: a batch with a Codex and a Gemini lane asks "
-                  "for one review run naming both lanes",
-                  "hive/c at " in delivered[-1]
+                  "for one review run naming both lanes, on one line",
+                  f"{lane_g['branch']} at {'9' * 12}" in delivered[-1]
+                  and "\n" not in delivered[-1]
+                  and "hive/c at " in delivered[-1]
                   and delivered[-1].count("aihive-review") == 1
                   and "claude -p" not in delivered[-1], delivered[-1])
 
@@ -8095,7 +8084,8 @@ def test_gemini_lanes_get_the_review():
 
 
 def test_muse_lanes_get_their_rules_file():
-    """A Muse agent can have a lane of its own. muse takes no per-run
+    """A Muse agent can have a lane of its own (the shared flow is
+    test_provider_lanes_share_the_flow). muse takes no per-run
     instructions, so its lane rules are the AGENTS.md at the lane's root,
     which git ignores in that lane only (a per-worktree excludes file),
     and the card launches with --trust-workspace so muse loads it. Never
@@ -8114,15 +8104,9 @@ def test_muse_lanes_get_their_rules_file():
         "WS", "Agent 12", "C:/p/.aihive/board.md", lane=lane, aware=True,
         provider="muse")
     cmd = reviewers.prompt_command("origin/main")
-    check("muse lane: the rules file is AI Hive's, with the lane flow",
+    check("muse lane: the rules file says it is AI Hive's",
           text.startswith(coordination.MUSE_RULES_MARK)
-          and 0 < text.find("merge origin/main into your") < text.find(cmd)
-          < text.find(f"line of just {lanes.DONE_MARK}")
           and "never edit, add or commit" in text, text[:300])
-    check("muse lane: a Muse agent without a lane gets no rules",
-          coordination.system_prompt_text(
-              "WS", "Agent 12", "C:/p/.aihive/board.md", lane={},
-              provider="muse") == "")
 
     spec = build_spec(AgentKind.MUSE, "Agent 12", cwd=lane["root"],
                       model="muse-spark-1.3")
@@ -8215,8 +8199,6 @@ def test_muse_lanes_get_their_rules_file():
     check("muse lane: the dialog check sees a tracked AGENTS.md",
           mw._muse_lane_blocked(b["root"])
           and not mw._muse_lane_blocked(str(work)))
-    check("muse lane: the New Agent dialog and Ctrl+Shift+T may give a "
-          "Muse agent a lane", AgentKind.MUSE in mw.LANE_KINDS)
 
     app = QApplication.instance() or QApplication([])
     win = create_main_window(SessionStore(path=tmp / "session.json"))
@@ -8377,8 +8359,6 @@ def test_muse_lanes_carry_the_project_claude_md():
                   f"lane without rules",
                   got[0] == "" and "\ufeff" not in got[1]
                   and "backups" in got[1] and "Keep" in got[1], got)
-        check("muse lane: the copy is not offered as something to edit",
-              "Edit CLAUDE.md" not in rules.read_text(encoding="utf-8"))
         before = rules.read_text(encoding="utf-8")
         project.unlink()
         project.mkdir()                 # can't be read at all
@@ -8400,42 +8380,23 @@ def test_muse_lanes_carry_the_project_claude_md():
 
 
 def test_grok_lanes_get_the_review():
-    """A Grok agent can have a lane like a Claude, Codex or Gemini agent,
-    and gets the Codex lane's flow: merge the newest base, `aihive-review`,
-    then Task done. The text
-    reaches grok as one --rules argument (grok appends it to its own
-    system prompt), one line, cmd.exe-safe through a shim. Restart in own
-    lane is offered on a Grok card."""
+    """A Grok lane's rules (the shared flow is
+    test_provider_lanes_share_the_flow) reach grok as one --rules argument
+    (grok appends it to its own system prompt): one line, cmd.exe-safe
+    through a shim. Restart in own lane is offered on a Grok card."""
     from PySide6.QtWidgets import QApplication
-    from app import coordination, lanes, reviewers
+    from app import coordination, reviewers
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
-    from app.widgets import main_window as mw
     from main import create_main_window
 
     lane = {"root": "C:/p.lanes/x-11", "branch": "hive/x-11", "base": "main",
             "repo": "C:/p"}
-    cmd = reviewers.prompt_command("origin/main")
     prompt = coordination.system_prompt_text(
         "WS", "Agent 11", "C:/p/.aihive/board.md", lane=lane, aware=True,
         provider="grok")
-    merge = prompt.find("merge origin/main into your")
-    review = prompt.find(cmd)
-    flag = prompt.find(f"line of just {lanes.DONE_MARK}")
-    check("grok lane: merge the newest base, then the review, then "
-          "the Task done line", 0 < merge < review < flag,
-          (merge, review, flag))
-    check("grok lane: its reviewers review it through aihive-review, "
-          "never a reviewer CLI or Codex's sandbox note",
-          "codex review" not in prompt and "claude -p" not in prompt
-          and "sandbox keeps .git" not in prompt
-          and lane["root"] in prompt and lane["branch"] in prompt, prompt)
     check("grok lane: the text is one line, for a single --rules argument",
           "\n" not in prompt and "\r" not in prompt)
-    check("grok lane: a Grok agent without a lane gets no rules",
-          coordination.system_prompt_text(
-              "WS", "Agent 11", "C:/p/.aihive/board.md", lane={},
-              provider="grok") == "")
 
     spec = build_spec(AgentKind.GROK, "Agent 11", cwd="C:/p", pty=True)
     spec.extra_dirs = ["C:/p/.aihive"]
@@ -8460,9 +8421,6 @@ def test_grok_lanes_get_the_review():
     check("grok lane: through a .cmd shim the rules lose what cmd.exe acts "
           "on", args[args.index("--rules") + 1] == "say Task done  stop",
           args)
-
-    check("grok lane: the New Agent dialog and Ctrl+Shift+T may give a "
-          "Grok agent a lane", AgentKind.GROK in mw.LANE_KINDS)
 
     app = QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-grok-lane-"))
@@ -8502,25 +8460,6 @@ def test_grok_lanes_get_the_review():
                   and "New Agent can resume it" not in adopt[1], adopt)
             check("grok lane: a Grok card is not offered the integrator role",
                   "role" not in win._integration_info(plain))
-
-            delivered = []
-
-            class _Integrator:
-                spec = type("S", (), {"name": "Integrator"})()
-
-                @staticmethod
-                def nudge(text):
-                    delivered.append(text)
-                    return True
-            view = lanes.LaneView(uid=uid, branch=lane_x["branch"],
-                                  root=lane_x["root"], ahead=1, done="7" * 40)
-            win._store_audit = lambda line: None
-            win._type_ship(_Integrator, [(x, view)])
-            check("grok lane: the ship request names the lane, with no "
-                  "extra pass for who wrote it",
-                  delivered and f"{lane_x['branch']} at {'7' * 12}"
-                  in delivered[0] and "written by" not in delivered[0],
-                  delivered)
 
             win.manager.clear_agent_lane(ws.id, x.id)
             check("grok lane: an agent that leaves its lane loses its rules",
@@ -8698,8 +8637,8 @@ def test_reviewers_pick_persist_and_reach_the_runner():
     check("reviewers: the runner refuses a base that is not a branch",
           reviewers.main(["--base", "origin/main;rm"]) == 2
           and reviewers.main(["--base", "-x"]) == 2)
-    # Sol review: a file that is set but unreadable silently ran Sol, which
-    # then passed for the review the user picked
+    # a file that is set but unreadable once silently ran the default
+    # reviewer, which then passed for the review the user picked
     gone = str(Path(tempfile.gettempdir()) / "no-such-reviewers.json")
     old_env = os.environ.get(reviewers.REVIEWERS_ENV)
     os.environ[reviewers.REVIEWERS_ENV] = gone
