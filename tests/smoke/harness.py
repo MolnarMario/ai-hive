@@ -321,24 +321,40 @@ def sweep_stale_temp(root=None):
     return removed
 
 
-def _remove_fixture_transcripts():
+def _remove_fixture_transcripts(root=None):
     """Delete the conversation folders the suite left in the REAL
     ~/.claude/projects. test_lifecycle_e2e cleans its own in a finally; this
     sweeps what a killed run left behind, and what runs from before the
     sandbox profile wrote there (105 folders by 2026-09-24, all showing in
     Claude's /resume picker). Every such folder is named after a
     `tempfile.mkdtemp(prefix="ai-hive-...")` cwd, so it starts with the
-    encoded temp dir plus "-ai-hive-", and nothing else does."""
+    encoded temp dir plus "-ai-hive-", and nothing else does.
+
+    Only folders older than STALE_TEMP_AGE_S go, like sweep_stale_temp: a
+    run in another lane ending mid-e2e deleted that e2e's live transcript,
+    so its reopen found no conversation and started fresh (both e2e resume
+    checks failed). Returns how many it removed."""
     from app import transcripts
-    with real_profile():
-        root = Path(transcripts.projects_root())
+    if root is None:
+        with real_profile():
+            root = transcripts.projects_root()
+    root = Path(root)
     # the REAL temp dir: mkdtemp now lands in the sandbox, whose folders all
     # sit under REAL_TMP\ai-hive-home-..., so this one prefix covers both
     prefix = transcripts.encode_project_dir(str(REAL_TMP)) + "-ai-hive-"
+    cutoff = time.time() - STALE_TEMP_AGE_S
+    removed = 0
     try:
-        entries = list(root.iterdir())
+        entries = list(os.scandir(root))
     except OSError:
-        return
+        return 0
     for entry in entries:
-        if entry.is_dir() and entry.name.startswith(prefix):
-            shutil.rmtree(entry, ignore_errors=True)
+        try:
+            if (entry.name.startswith(prefix)
+                    and entry.is_dir(follow_symlinks=False)
+                    and entry.stat(follow_symlinks=False).st_mtime < cutoff):
+                shutil.rmtree(entry.path, ignore_errors=True)
+                removed += not os.path.exists(entry.path)
+        except OSError:
+            continue
+    return removed
