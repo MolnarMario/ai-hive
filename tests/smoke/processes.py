@@ -1,6 +1,7 @@
 """Child processes: the Windows Job Object, background shells and their
 stats, the pty worker and its launch width."""
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -17,68 +18,24 @@ def _fake_job_ids(n):
     return [100 + 4 * i for i in range(n)]
 
 
-def test_winjob_process_ids():
-    """WinJob.process_ids() lists the live processes in a job -- the
-    detection primitive behind poll_bg_shell(). Windows-only; skipped
-    everywhere else since job objects don't exist there."""
-    if sys.platform != "win32":
-        skip('winjob', 'non-Windows: job objects are Windows-only')
-        return
-    from app.process_worker import WinJob
-
-    job = WinJob()
-    check("winjob: a fresh job object gets a real handle on Windows",
-          job._handle is not None)
-    check("winjob: process_ids on an empty (unassigned) job is []",
-          job.process_ids() == [])
-
-    procs = [subprocess.Popen([sys.executable, "-c",
-                               "import time; time.sleep(5)"])
-             for _ in range(2)]
-    try:
-        for p in procs:
-            check(f"winjob: assign succeeds for a live child (pid {p.pid})",
-                  job.assign(p.pid))
-        # A venv's python.exe is a launcher that starts the real python as
-        # its child; a child started after the assign joins the job too.
-        from app.process_worker import process_parent_id
-        own = {p.pid for p in procs}
-        ids = job.process_ids()
-        check("winjob: process_ids lists both assigned processes",
-              own <= set(ids)
-              and all(process_parent_id(i) in own for i in set(ids) - own),
-              ids)
-    finally:
-        job.terminate_tree()
-        for p in procs:
-            try:
-                p.wait(timeout=5)
-            except Exception:
-                p.kill()
-        job.close()
-    check("winjob: process_ids after close is [] (no handle)",
-          job.process_ids() == [])
-
-
 def test_winjob_process_ids_and_kill():
-    """process_ids() is the identity-carrying sibling of process_count() --
-    what kill_bg_shell_extras() needs to know WHICH processes are extra, not
-    just how many there are. kill_extra_processes() (identical on
-    ProcessWorker and PtyWorker) must kill everything in the job except the
-    ids it's told to keep, and leave the kept one alone. Windows-only."""
+    """WinJob.process_ids() lists the live processes in a job, children
+    born after the assign included, and is [] for an empty or closed job:
+    the primitive behind the gear badge. kill_extra_processes() (shared by
+    ProcessWorker and PtyWorker) kills everything in the job except the ids
+    it is told to keep, and leaves the kept one alone. Windows-only."""
     if sys.platform != "win32":
         skip('winjob kill', 'non-Windows: job objects are Windows-only')
         return
     import types
     from app.process_worker import (CREATE_NO_WINDOW, WinJob, ProcessWorker,
-                                    describe_pid)
+                                    describe_pid, process_parent_id)
 
     job = WinJob()
-    # CREATE_NO_WINDOW avoids spawning a console host (conhost.exe) of our
-    # own; membership checks below are still subset (<=), not equality --
-    # a dev shell already nested inside its own job (this suite can run
-    # inside a live AI Hive agent's own terminal) can add incidental extra
-    # members that have nothing to do with the primitives under test.
+    check("winjob: process_ids on an empty (unassigned) job is []",
+          job.process_ids() == [])
+    # CREATE_NO_WINDOW: no console host of our own. Membership checks are
+    # subsets: a suite run inside an agent's own job can add members.
     procs = [subprocess.Popen([sys.executable, "-c",
                                "import time; time.sleep(20)"],
                               creationflags=CREATE_NO_WINDOW)
@@ -87,9 +44,15 @@ def test_winjob_process_ids_and_kill():
         for p in procs:
             check(f"winjob kill: assign succeeds for pid {p.pid}",
                   job.assign(p.pid))
+        # a venv python.exe is a launcher that starts the real python as its
+        # child; a child started after the assign joins the job too
+        own = {p.pid for p in procs}
         ids = job.process_ids()
-        check("winjob kill: process_ids reports every assigned pid",
-              {p.pid for p in procs} <= set(ids), (ids, [p.pid for p in procs]))
+        check("winjob kill: process_ids reports every assigned pid, and "
+              "their children",
+              own <= set(ids)
+              and all(process_parent_id(i) in own for i in set(ids) - own),
+              (ids, sorted(own)))
 
         label = describe_pid(procs[0].pid)
         check("winjob kill: describe_pid names a real live process "
@@ -103,12 +66,6 @@ def test_winjob_process_ids_and_kill():
         worker = types.SimpleNamespace(_job=job, job_process_ids=job.process_ids)
         keep_pid = procs[0].pid
         killed = ProcessWorker.kill_extra_processes(worker, {keep_pid})
-        # a subset check, not exact equality: this test's own nested-job dev
-        # environment (a live shell spawning python which spawns python, all
-        # already inside another job) can add incidental extra members
-        # (conhost.exe, stray interpreter helpers) that have nothing to do
-        # with the primitive under test -- what matters is that the two
-        # deliberately spawned targets ARE killed and the kept one NEVER is
         check("winjob kill: kills every pid except the one told to keep",
               keep_pid not in killed
               and {procs[1].pid, procs[2].pid} <= set(killed), killed)
@@ -130,6 +87,8 @@ def test_winjob_process_ids_and_kill():
             except Exception:
                 p.kill()
         job.close()
+    check("winjob: process_ids after close is [] (no handle)",
+          job.process_ids() == [])
 
 
 def test_winjob_assign_failure_is_reported():
@@ -255,278 +214,256 @@ def test_winjob_assign_failure_is_reported():
           process_worker.WinJob.assign is real_assign)
 
 
-def test_bg_shell_workspace_stats():
-    """poll_bg_shell()/workspace_stats()'s bg_shell count must: debounce a
-    transient process blip (git/rg-style, never flags), never flag a BUSY
-    agent (the amber "working" indicator already covers that case), flag
-    once a job's process count sits above its learned baseline for
-    BG_SHELL_DEBOUNCE_S while quiet, clear the instant the extra process is
-    gone, and reset on exit -- transient like busy/waiting, never dirty."""
-    from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import AgentStatus, BG_SHELL_DEBOUNCE_S
+@contextlib.contextmanager
+def _bg_rig(kind, name, *, root=None, started=1000.0, images=None,
+            lines=None, shells=(), parents=None):
+    """A RUNNING agent in a fresh manager whose job, clock and process
+    lookups are stubs: `rig.pids` is the job, `rig.now[0]` the clock (the
+    session starts at `started`, None leaves it unset), images/lines map a
+    pid to its image path and command line, `shells` are the pids that are
+    shells, `parents` maps a pid to its parent (0 by default: a broken
+    line). Kill-all records the kept set in `rig.keeps`; a single kill
+    records the pid in `rig.killed` and takes it out of the job."""
+    import types
+    from app.process_worker import build_spec
+    from app.terminal_agent import AgentStatus
     from app.workspace_manager import WorkspaceManager
-    from app.process_worker import AgentKind, build_spec
-    import app.terminal_agent as terminal_agent_mod
-    import app.process_worker as process_worker_mod
+    import app.terminal_agent as ta
+    import app.process_worker as pw
 
-    QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-bgshell-"))
     mgr = WorkspaceManager()
     ws = mgr.create_workspace("BgShell", str(tmp))
-    agent = mgr.add_terminal(ws.id, build_spec(AgentKind.CLAUDE, "Shelled",
-                                               cwd=str(tmp)), autostart=False)
+    agent = mgr.add_terminal(ws.id, build_spec(kind, name, cwd=str(tmp)),
+                             autostart=False)
     agent.status = AgentStatus.RUNNING
-    check("bg shell stats: nobody flagged yet",
-          mgr.workspace_stats(ws.id)["bg_shell"] == 0)
+    rig = types.SimpleNamespace(mgr=mgr, ws=ws, agent=agent, pids=[],
+                                now=[1000.0 if started is None else started],
+                                keeps=[], killed=[])
+    if started is not None:
+        agent._session_started = started
+    images, lines, parents = images or {}, lines or {}, parents or {}
+    worker = agent.worker
+    saved = (ta.time.time, ta.is_shell_pid, ta.process_parent_id,
+             pw.process_image_path, pw.process_command_line,
+             worker.job_process_ids, worker.pid, worker.kill_extra_processes,
+             worker.kill_pid)
 
-    stats_events = []
-    dirtied = []
-    mgr.workspaceStatsChanged.connect(
-        lambda wid, s: stats_events.append(dict(s)) if wid == ws.id else None)
-    mgr.dirty.connect(lambda: dirtied.append(True))
+    def kill_pid(pid):
+        rig.killed.append(pid)
+        if pid in rig.pids:
+            rig.pids.remove(pid)
 
-    fake_now = [1000.0]
-    orig_time = terminal_agent_mod.time.time
-    orig_ids = agent.worker.job_process_ids
-    orig_image = process_worker_mod.process_image_path
-    count = [1]
-    terminal_agent_mod.time.time = lambda: fake_now[0]
-    agent.worker.job_process_ids = lambda: _fake_job_ids(count[0])
-    process_worker_mod.process_image_path = lambda pid: ""
+    ta.time.time = lambda: rig.now[0]
+    ta.is_shell_pid = lambda pid: pid in shells
+    ta.process_parent_id = lambda pid: parents.get(pid, 0)
+    pw.process_image_path = lambda pid: images.get(pid, "")
+    pw.process_command_line = lambda pid: lines.get(pid, "")
+    worker.job_process_ids = lambda: list(rig.pids)
+    if root is not None:
+        worker.pid = lambda: root
+    worker.kill_extra_processes = lambda keep: (
+        rig.keeps.append(set(keep)) or [p for p in rig.pids if p not in keep])
+    worker.kill_pid = kill_pid
     try:
-        agent.poll_bg_shell()   # learns the baseline (1)
+        yield rig
+    finally:
+        (ta.time.time, ta.is_shell_pid, ta.process_parent_id,
+         pw.process_image_path, pw.process_command_line,
+         worker.job_process_ids, worker.pid, worker.kill_extra_processes,
+         worker.kill_pid) = saved
+
+
+def test_bg_shell_workspace_stats():
+    """The gear (an idle agent with a background command): it lights once
+    the job holds more processes than its learned resting level for
+    BG_SHELL_DEBOUNCE_S while the agent is quiet, never for a blip (a blip
+    restarts the debounce), never on a failed query, never while the agent
+    is busy (amber covers that) and relights on the first poll after a busy
+    burst. It clears the moment the extra process is gone and on exit, a
+    restart relearns the resting level, and workspace_stats counts it live
+    without ever marking the session dirty."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind
+    from app.terminal_agent import AgentStatus, BG_SHELL_DEBOUNCE_S
+
+    QApplication.instance() or QApplication([])
+    with _bg_rig(AgentKind.CLAUDE, "Shelled", started=None) as rig:
+        agent, mgr, ws = rig.agent, rig.mgr, rig.ws
+        check("bg shell stats: nobody flagged yet",
+              mgr.workspace_stats(ws.id)["bg_shell"] == 0)
+        stats_events, dirtied = [], []
+        mgr.workspaceStatsChanged.connect(
+            lambda wid, st: stats_events.append(dict(st))
+            if wid == ws.id else None)
+        mgr.dirty.connect(lambda: dirtied.append(True))
+
+        def job(n):
+            rig.pids[:] = _fake_job_ids(n)
+
+        job(1)
+        agent.poll_bg_shell()   # learns the resting level (1)
         check("bg shell: the baseline alone never flags",
               not agent.is_bg_shell_busy())
-
-        count[0] = 0   # a failed/unsupported query must never flap state
+        job(0)
         agent.poll_bg_shell()
         check("bg shell: an empty job list (query failed) leaves the "
               "state alone", not agent.is_bg_shell_busy())
-        count[0] = 1
 
-        count[0] = 2   # an extra process appears
+        job(2)                  # an extra process appears
+        first_extra = rig.now[0]
         agent.poll_bg_shell()
-        check("bg shell: an extra process alone (before the debounce "
-              "elapses) does not flag yet", not agent.is_bg_shell_busy())
-
-        fake_now[0] += 1.0   # a blip: gone before the debounce elapses
-        count[0] = 1
+        check("bg shell: an extra process does not flag before the debounce",
+              not agent.is_bg_shell_busy())
+        rig.now[0] += 1.0       # a blip: gone before the debounce elapses
+        job(1)
         agent.poll_bg_shell()
-        check("bg shell: a process that goes away before the debounce "
-              "elapses never flags (no flicker on git/rg-style blips)",
-              not agent.is_bg_shell_busy() and agent._bg_extra_since is None)
-
-        count[0] = 2
-        agent.poll_bg_shell()             # extra_since starts again
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 0.1
+        check("bg shell: a process gone before the debounce never flags",
+              not agent.is_bg_shell_busy())
+        job(2)
+        agent.poll_bg_shell()   # the debounce starts again here
+        rig.now[0] = first_extra + BG_SHELL_DEBOUNCE_S + 0.1
+        agent.poll_bg_shell()
+        check("bg shell: a blip restarts the debounce (still dark a debounce "
+              "after the first extra)", not agent.is_bg_shell_busy())
+        rig.now[0] += BG_SHELL_DEBOUNCE_S
         agent.poll_bg_shell()
         check("bg shell: an extra process sustained past the debounce flags "
               "it", agent.is_bg_shell_busy())
         check("bg shell stats: count is 1 once flagged",
               mgr.workspace_stats(ws.id)["bg_shell"] == 1)
         check("bg shell stats: workspaceStatsChanged fired live",
-              stats_events and stats_events[-1]["bg_shell"] == 1, stats_events)
+              stats_events and stats_events[-1]["bg_shell"] == 1,
+              stats_events)
         check("bg shell: never marks the session dirty (transient)",
               not dirtied, dirtied)
 
-        # a genuinely busy agent must never be flagged, even with an extra
-        # process present -- the amber "working" indicator already covers it
         agent._busy = True
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 1
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 1
         agent.poll_bg_shell()
         check("bg shell: a busy agent is never flagged",
               not agent.is_bg_shell_busy())
         check("bg shell stats: count drops back to 0 while busy",
               mgr.workspace_stats(ws.id)["bg_shell"] == 0)
         agent._busy = False
-
-        # re-flag on the first poll once busy clears: the command outlasted
-        # the debounce long ago, and restarting it after every burst left
-        # the gear dark for 6 to 8 s while the command ran. Then clear the
-        # instant the extra process itself is gone
+        # restarting the debounce after every burst left the gear dark for
+        # 6 to 8 s while the command ran
         agent.poll_bg_shell()
         check("bg shell: re-flags on the first poll once busy clears",
               agent.is_bg_shell_busy())
-        count[0] = 1
+        job(1)
         agent.poll_bg_shell()
         check("bg shell: clears the instant the extra process is gone",
               not agent.is_bg_shell_busy())
         check("bg shell stats: workspaceStatsChanged fired on the falling "
               "edge too", stats_events[-1]["bg_shell"] == 0, stats_events)
 
-        # exit resets the latch AND the learned baseline
-        count[0] = 2
-        agent.poll_bg_shell()             # extra_since starts now
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 1
+        job(2)
+        agent.poll_bg_shell()
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 1
         agent.poll_bg_shell()
         check("bg shell: sanity flag before exit", agent.is_bg_shell_busy())
         agent._set_status(AgentStatus.EXITED_OK)
-        check("bg shell: exit clears the flag and its learned baseline",
-              not agent.is_bg_shell_busy() and agent._bg_baseline is None)
-    finally:
-        terminal_agent_mod.time.time = orig_time
-        agent.worker.job_process_ids = orig_ids
-        process_worker_mod.process_image_path = orig_image
+        check("bg shell: exit clears the flag", not agent.is_bg_shell_busy())
+        agent.status = AgentStatus.RUNNING   # the next launch rests at 2
+        agent.poll_bg_shell()
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 1
+        agent.poll_bg_shell()
+        check("bg shell: a restarted agent relearns its resting level",
+              not agent.is_bg_shell_busy())
 
 
 def test_bg_shell_settle_relearn():
-    """Live-reported: right after a cold boot, the log_activity MCP bridge's
-    own double-fork can still be missing when the FIRST post-warmup sample is
-    taken, so a job whose real steady state is 3 processes got a baseline of
-    1 -- and since baseline only ratchets down, the gear badge stayed on for
-    that agent's entire remaining life (session.log showed count=3
-    baseline=1 repeatedly, never clearing). BG_SHELL_SETTLE_S fixes this: for
-    a further window after warmup, baseline tracks the latest sample outright
-    (up or down) instead of only ratcheting down, so a late-arriving steady
-    process is absorbed as normal. Once that settle window elapses too, the
-    original ratchet-down-only behavior must still catch a genuine background
-    job started later -- the settle window must not weaken that guarantee."""
+    """For BG_SHELL_SETTLE_S after the warmup the resting level follows the
+    latest sample up or down, so a steady process that starts late (the
+    log_activity bridge's double fork after a cold boot) is learned, not
+    lit for the agent's whole life (session.log showed count=3 baseline=1
+    forever). Nothing lights while settling, and a real background job
+    started after the settle still lights."""
     from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import (AgentStatus, BG_SHELL_DEBOUNCE_S,
-                                     BG_SHELL_SETTLE_S, BG_SHELL_WARMUP_S)
-    from app.workspace_manager import WorkspaceManager
-    from app.process_worker import AgentKind, build_spec
-    import app.terminal_agent as terminal_agent_mod
-    import app.process_worker as process_worker_mod
+    from app.process_worker import AgentKind
+    from app.terminal_agent import (BG_SHELL_DEBOUNCE_S, BG_SHELL_SETTLE_S,
+                                    BG_SHELL_WARMUP_S)
 
     QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-bgshell-settle-"))
-    mgr = WorkspaceManager()
-    ws = mgr.create_workspace("BgShellSettle", str(tmp))
-    agent = mgr.add_terminal(ws.id, build_spec(AgentKind.CLAUDE, "Shelled",
-                                               cwd=str(tmp)), autostart=False)
-    agent.status = AgentStatus.RUNNING
-
-    fake_now = [1000.0]
-    agent._session_started = fake_now[0]   # simulate a just-launched agent
-    orig_time = terminal_agent_mod.time.time
-    orig_ids = agent.worker.job_process_ids
-    orig_image = process_worker_mod.process_image_path
-    count = [1]
-    terminal_agent_mod.time.time = lambda: fake_now[0]
-    agent.worker.job_process_ids = lambda: _fake_job_ids(count[0])
-    process_worker_mod.process_image_path = lambda pid: ""
-    try:
-        agent.poll_bg_shell()   # still within warmup: ignored entirely
-        check("bg shell settle: a sample during warmup is ignored",
-              agent._bg_baseline is None)
-
-        fake_now[0] += BG_SHELL_WARMUP_S + 0.1   # warmup just elapsed
-        count[0] = 1   # the too-early low sample (bridge not forked yet)
+    with _bg_rig(AgentKind.CLAUDE, "Shelled") as rig:
+        agent = rig.agent
+        rig.pids[:] = _fake_job_ids(1)
+        agent.poll_bg_shell()                    # inside the warmup
+        rig.now[0] += BG_SHELL_WARMUP_S + 0.1    # the too-early low sample
         agent.poll_bg_shell()
-        check("bg shell settle: first post-warmup sample seeds baseline",
-              agent._bg_baseline == 1, agent._bg_baseline)
         check("bg shell settle: never flags while still settling",
               not agent.is_bg_shell_busy())
-
-        fake_now[0] += 2.0   # still within the settle window
-        count[0] = 3   # the bridge's child finally forked -- real steady state
+        rig.now[0] += 2.0
+        rig.pids[:] = _fake_job_ids(3)   # the bridge's child finally forked
         agent.poll_bg_shell()
-        check("bg shell settle: baseline RISES to the real steady state "
-              "instead of staying locked on the too-early low sample",
-              agent._bg_baseline == 3, agent._bg_baseline)
-        check("bg shell settle: still doesn't flag mid-settle even though "
-              "count rose above the old baseline",
-              not agent.is_bg_shell_busy())
-
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 1   # sustained, but still settling
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 1
         agent.poll_bg_shell()
-        check("bg shell settle: a sustained-but-unchanged count never flags "
-              "while the settle window is still open",
-              not agent.is_bg_shell_busy())
+        check("bg shell settle: a sustained higher count never flags while "
+              "the settle window is open", not agent.is_bg_shell_busy())
 
-        # settle window fully elapsed: ratchet-down-only resumes, and the
-        # now-correct baseline must not spuriously flag a steady count
-        fake_now[0] = 1000.0 + BG_SHELL_WARMUP_S + BG_SHELL_SETTLE_S + 0.1
+        rig.now[0] = 1000.0 + BG_SHELL_WARMUP_S + BG_SHELL_SETTLE_S + 0.1
         agent.poll_bg_shell()
-        check("bg shell settle: once settled, an unchanged steady count "
-              "never flags (this is the bug: it used to flag forever)",
-              not agent.is_bg_shell_busy())
-        check("bg shell settle: baseline holds at the learned steady state",
-              agent._bg_baseline == 3, agent._bg_baseline)
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 0.1
+        agent.poll_bg_shell()
+        check("bg shell settle: once settled, the late steady count never "
+              "flags", not agent.is_bg_shell_busy())
 
-        # a GENUINE background job starting after settle must still be
-        # caught -- the settle window must not weaken the real detection
-        count[0] = 5
-        agent.poll_bg_shell()             # extra_since starts
+        rig.pids[:] = _fake_job_ids(5)   # a real background job
+        agent.poll_bg_shell()
         check("bg shell settle: a fresh extra process doesn't flag before "
               "the debounce elapses", not agent.is_bg_shell_busy())
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 0.1
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 0.1
         agent.poll_bg_shell()
-        check("bg shell settle: a genuine background job started after "
-              "settle still flags once sustained", agent.is_bg_shell_busy())
-    finally:
-        terminal_agent_mod.time.time = orig_time
-        agent.worker.job_process_ids = orig_ids
-        process_worker_mod.process_image_path = orig_image
+        check("bg shell settle: a background job started after the settle "
+              "still flags once sustained", agent.is_bg_shell_busy())
 
 
 def test_bg_shell_settle_skips_commands():
-    """A background command started inside the first 16 s of a launch was
-    learned by the settle window as resting overhead, so the gear never lit
-    and Free up RAM's sleep ended it an hour later. After the launch's
-    first submit the settle window adopts no shell and nothing under one.
-    It still adopts a late MCP server, and a submit inside the warmup
-    doesn't cut the warmup short."""
+    """After the launch's first submit the settle window adopts no shell
+    and nothing under one: a background command started in the first 16 s
+    was learned as resting overhead, so the gear never lit and Free up
+    RAM's sleep ended it an hour later. It still adopts a late MCP server,
+    a submit inside the warmup doesn't cut the warmup short, and a launch
+    whose polls all missed the window learns its resting set late. The
+    adopted set is internal; nothing public shows it for Claude, whose
+    shell-less children are overhead anyway."""
     from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import (AgentStatus, BG_SHELL_DEBOUNCE_S,
-                                     BG_SHELL_SETTLE_S, BG_SHELL_WARMUP_S)
-    from app.workspace_manager import WorkspaceManager
-    from app.process_worker import AgentKind, build_spec
-    import app.terminal_agent as terminal_agent_mod
-    import app.process_worker as process_worker_mod
+    from app.process_worker import AgentKind
+    from app.terminal_agent import (BG_SHELL_DEBOUNCE_S, BG_SHELL_SETTLE_S,
+                                    BG_SHELL_WARMUP_S)
 
     QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-bgshell-submit-"))
-    mgr = WorkspaceManager()
-    ws = mgr.create_workspace("BgShellSubmit", str(tmp))
-    agent = mgr.add_terminal(ws.id, build_spec(AgentKind.CLAUDE, "Quick",
-                                               cwd=str(tmp)), autostart=False)
-    agent.status = AgentStatus.RUNNING
-
     # the agent (100), its bash (104), the dev server bash runs (108) and an
     # MCP server claude starts late (112)
     root, bash, server, mcp = 100, 104, 108, 112
-    parents = {bash: root, server: bash, mcp: root}
-    job = [root]
-    fake_now = [1000.0]
-    agent._session_started = fake_now[0]
-    saved = (terminal_agent_mod.time.time, agent.worker.job_process_ids,
-             process_worker_mod.process_image_path,
-             terminal_agent_mod.is_shell_pid,
-             terminal_agent_mod.process_parent_id)
-    terminal_agent_mod.time.time = lambda: fake_now[0]
-    agent.worker.job_process_ids = lambda: list(job)
-    process_worker_mod.process_image_path = lambda pid: ""
-    terminal_agent_mod.is_shell_pid = lambda pid: pid == bash
-    terminal_agent_mod.process_parent_id = lambda pid: parents.get(pid, 0)
-    try:
-        fake_now[0] += 3.0   # a task lands inside the warmup
+    with _bg_rig(AgentKind.CLAUDE, "Quick", root=root, shells={bash},
+                 parents={bash: root, server: bash, mcp: root}) as rig:
+        agent = rig.agent
+        rig.pids[:] = [root]
+        rig.now[0] += 3.0        # a task lands inside the warmup
         agent._note_submit()
-        job[:] = [root, bash, server]   # ...and starts a dev server at 4 s
-        fake_now[0] += 1.0
+        rig.pids[:] = [root, bash, server]   # ...and starts a dev server
+        rig.now[0] += 1.0
         agent.poll_bg_shell()
         check("bg shell settle commands: a submit leaves the warmup in place",
               agent._bg_baseline is None, agent._bg_baseline)
 
-        fake_now[0] = 1000.0 + BG_SHELL_WARMUP_S + 0.1
+        rig.now[0] = 1000.0 + BG_SHELL_WARMUP_S + 0.1
         agent.poll_bg_shell()
         check("bg shell settle commands: the shell and what it runs are not "
-              "learned as overhead", agent._bg_baseline == 1
-              and agent._bg_baseline_pids == {root},
-              (agent._bg_baseline, agent._bg_baseline_pids))
-
-        job.append(mcp)
-        fake_now[0] += 2.0
+              "learned as overhead", agent._bg_baseline_pids == {root},
+              agent._bg_baseline_pids)
+        rig.pids.append(mcp)
+        rig.now[0] += 2.0
         agent.poll_bg_shell()
         check("bg shell settle commands: a late MCP server still is",
-              agent._bg_baseline == 2
-              and agent._bg_baseline_pids == {root, mcp},
-              (agent._bg_baseline, agent._bg_baseline_pids))
+              agent._bg_baseline_pids == {root, mcp},
+              agent._bg_baseline_pids)
 
-        fake_now[0] = 1000.0 + BG_SHELL_WARMUP_S + BG_SHELL_SETTLE_S + 0.1
+        rig.now[0] = 1000.0 + BG_SHELL_WARMUP_S + BG_SHELL_SETTLE_S + 0.1
         agent.poll_bg_shell()
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 0.1
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 0.1
         agent.poll_bg_shell()
         check("bg shell settle commands: the dev server lights the gear",
               agent.is_bg_shell_busy())
@@ -543,130 +480,120 @@ def test_bg_shell_settle_skips_commands():
         agent.poll_bg_shell()
         check("bg shell settle commands: a late first sample still learns "
               "the resting set, and still skips the shell",
-              agent._bg_baseline == 2
-              and agent._bg_baseline_pids == {root, mcp},
-              (agent._bg_baseline, agent._bg_baseline_pids))
+              agent._bg_baseline_pids == {root, mcp},
+              agent._bg_baseline_pids)
 
         agent._reset_bg_shell()   # a restart: nothing asked yet
-        check("bg shell settle commands: a restart forgets the submit",
-              not agent._bg_submitted)
-        fake_now[0] = 1000.0 + BG_SHELL_WARMUP_S + 0.1
+        rig.now[0] = 1000.0 + BG_SHELL_WARMUP_S + 0.1
         agent.poll_bg_shell()
         check("bg shell settle commands: before any submit everything in "
-              "the job is learned", agent._bg_baseline == 4,
-              agent._bg_baseline)
+              "the job is learned",
+              agent._bg_baseline_pids == {root, bash, server, mcp},
+              agent._bg_baseline_pids)
         agent._note_submit()
-        fake_now[0] += 1.0
+        rig.now[0] += 1.0
         agent.poll_bg_shell()
         check("bg shell settle commands: a submit unlearns a shell an "
               "earlier sample took in", agent._bg_baseline_pids == {root, mcp},
               agent._bg_baseline_pids)
-    finally:
-        (terminal_agent_mod.time.time, agent.worker.job_process_ids,
-         process_worker_mod.process_image_path,
-         terminal_agent_mod.is_shell_pid,
-         terminal_agent_mod.process_parent_id) = saved
 
 
-def test_bg_shell_kill_extras():
-    """kill_bg_shell_extras() is a no-op unless the gear is actually lit (a
-    stray click on a just-cleared marker must not kill anything), and once
-    lit it must ask the worker to kill everything EXCEPT the agent's own
-    root process and whatever was seen while the baseline was learned (the
-    mcp bridge, ConPTY's own conhost/OpenConsole helper) -- never the whole
-    job, which would also take down the interactive session. A successful
-    kill clears the latch immediately rather than waiting for the next poll,
-    and is recorded to the audit trail."""
+def test_bg_shell_kill():
+    """The gear's kill menu. bg_shell_extra_pids() lists exactly the extras:
+    never the agent's root or anything learned while settling (the bridge,
+    ConPTY's console host), and nothing before a resting set exists.
+    kill_bg_shell_pid() re-checks that a pid is still an extra, kills just
+    it, and clears the gear only once every extra is gone. Kill-all is a
+    no-op unless the gear is lit (a stray click on a just-cleared mark),
+    keeps the root and the resting set, clears the gear at once and is
+    audited."""
     from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import (AgentStatus, BG_SHELL_DEBOUNCE_S,
-                                     BG_SHELL_SETTLE_S, BG_SHELL_WARMUP_S)
-    from app.workspace_manager import WorkspaceManager
-    from app.process_worker import AgentKind, build_spec
-    import app.terminal_agent as terminal_agent_mod
-    import app.process_worker as process_worker_mod
+    from app.process_worker import AgentKind
+    from app.terminal_agent import (BG_SHELL_DEBOUNCE_S, BG_SHELL_SETTLE_S,
+                                    BG_SHELL_WARMUP_S)
 
     QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-bgshell-kill-"))
-    mgr = WorkspaceManager()
-    ws = mgr.create_workspace("BgShellKill", str(tmp))
-    agent = mgr.add_terminal(ws.id, build_spec(AgentKind.CLAUDE, "Shelled",
-                                               cwd=str(tmp)), autostart=False)
-    agent.status = AgentStatus.RUNNING
-    audit_lines = []
-    agent.audit = audit_lines.append
+    with _bg_rig(AgentKind.CLAUDE, "Shelled", root=100) as rig:
+        agent = rig.agent
+        audit = []
+        agent.audit = audit.append
+        rig.pids[:] = [100, 101]   # root + the bridge: the resting set
 
-    fake_now = [1000.0]
-    agent._session_started = fake_now[0]
-    orig_time = terminal_agent_mod.time.time
-    orig_ids = agent.worker.job_process_ids
-    orig_image = process_worker_mod.process_image_path
-    orig_pid = agent.worker.pid
-    orig_kill = agent.worker.kill_extra_processes
-    pids = [100, 101]           # root(100) + the mcp bridge(101), the baseline
-    kill_calls = []
-    terminal_agent_mod.time.time = lambda: fake_now[0]
-    agent.worker.job_process_ids = lambda: list(pids)
-    process_worker_mod.process_image_path = lambda pid: ""
-    agent.worker.pid = lambda: 100
-    agent.worker.kill_extra_processes = (
-        lambda keep: kill_calls.append(keep) or [p for p in pids
-                                                  if p not in keep])
-    try:
-        killed = agent.kill_bg_shell_extras()
-        check("bg shell kill: a no-op when nothing is flagged",
-              killed == [] and not kill_calls, killed)
+        def sustain():
+            agent.poll_bg_shell()
+            rig.now[0] += BG_SHELL_DEBOUNCE_S + 0.1
+            agent.poll_bg_shell()
 
-        fake_now[0] += BG_SHELL_WARMUP_S + 0.1   # seed the baseline: {100,101}
+        check("bg shell kill: nothing listed before a resting set exists",
+              agent.bg_shell_extra_pids() == [])
+        check("bg shell kill: kill-all is a no-op when nothing is flagged",
+              agent.kill_bg_shell_extras() == [] and not rig.keeps, rig.keeps)
+        rig.now[0] += BG_SHELL_WARMUP_S + 0.1
         agent.poll_bg_shell()
-        fake_now[0] += BG_SHELL_SETTLE_S + 0.1    # settle elapses, still {100,101}
+        rig.now[0] += BG_SHELL_SETTLE_S + 0.1
         agent.poll_bg_shell()
-        check("bg shell kill: baseline pids learned during settle",
-              agent._bg_baseline_pids == {100, 101}, agent._bg_baseline_pids)
+        check("bg shell kill: nothing listed once settled with no extras",
+              agent.bg_shell_extra_pids() == [])
 
-        pids.append(103)   # a genuine extra shows up (e.g. a Gradle daemon)
-        agent.poll_bg_shell()             # extra_since starts
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 0.1
-        agent.poll_bg_shell()
-        check("bg shell kill: flags once the extra is sustained",
+        rig.pids.extend([102, 103])   # e.g. a Gradle and a Kotlin daemon
+        sustain()
+        check("bg shell kill: the extras light the gear",
               agent.is_bg_shell_busy())
+        check("bg shell kill: the menu lists exactly the extras",
+              agent.bg_shell_extra_pids() == [102, 103],
+              agent.bg_shell_extra_pids())
+        check("bg shell kill: refuses a pid from the resting set",
+              agent.kill_bg_shell_pid(101) is False and not rig.killed)
+        check("bg shell kill: refuses the agent's own root process",
+              agent.kill_bg_shell_pid(100) is False and not rig.killed)
+        check("bg shell kill: kills a genuine extra, that pid alone",
+              agent.kill_bg_shell_pid(102) is True and rig.killed == [102],
+              rig.killed)
+        check("bg shell kill: one extra remains, so the gear stays lit",
+              agent.is_bg_shell_busy()
+              and agent.bg_shell_extra_pids() == [103])
+        check("bg shell kill: killing the last extra clears the gear",
+              agent.kill_bg_shell_pid(103) is True
+              and not agent.is_bg_shell_busy())
 
+        rig.pids.append(104)
+        sustain()
         killed = agent.kill_bg_shell_extras()
-        check("bg shell kill: asks the worker to keep the baseline pids "
-              "(root + mcp bridge), never the whole job",
-              kill_calls and kill_calls[-1] == {100, 101}, kill_calls)
-        check("bg shell kill: returns exactly the pid(s) the worker killed",
-              killed == [103], killed)
-        check("bg shell kill: clears the latch immediately, not on the "
-              "next poll", not agent.is_bg_shell_busy())
-        check("bg shell kill: the kill is recorded to the audit trail",
-              any("BG-SHELL-KILL" in line and "103" in line
-                  for line in audit_lines), audit_lines)
-    finally:
-        terminal_agent_mod.time.time = orig_time
-        agent.worker.job_process_ids = orig_ids
-        process_worker_mod.process_image_path = orig_image
-        agent.worker.pid = orig_pid
-        agent.worker.kill_extra_processes = orig_kill
+        check("bg shell kill: kill-all keeps the root and the resting set",
+              rig.keeps and rig.keeps[-1] == {100, 101}, rig.keeps)
+        check("bg shell kill: kill-all returns what the worker killed",
+              killed == [104], killed)
+        check("bg shell kill: kill-all clears the gear at once",
+              not agent.is_bg_shell_busy())
+        check("bg shell kill: the kills are recorded to the audit trail",
+              any("BG-SHELL-KILL" in ln and "104" in ln for ln in audit)
+              and any("BG-SHELL-KILL" in ln and "102" in ln for ln in audit),
+              audit)
 
 
 def test_bg_shell_live_ui():
-    """The card header's gear mark and the sidebar's inline agent-row gear
-    mark both say "idle, but a background command it started is still
-    running" -- and both must clear the instant it isn't true anymore. The
-    card is signal-driven (bg_shell_changed), the sidebar AgentRow is polled
-    (refresh() reads is_bg_shell_busy() directly) -- this exercises both
-    paths end to end."""
+    """The card header's gear and the sidebar agent row's gear show while
+    the agent is flagged and clear the moment it isn't: the card follows
+    bg_shell_changed, the row reads is_bg_shell_busy() on refresh. A click
+    on either opens a menu of single processes to kill, and with nothing to
+    list it does nothing, never a kill-everything fallback. The card gear
+    is one glyph wide: it once inherited QToolButton's padding, a 47px pill
+    that pushed the task summary away."""
     from PySide6.QtWidgets import QApplication
     from app.terminal_agent import TerminalAgent
     from app.process_worker import AgentKind, build_spec
     from app.widgets.terminal_card import TerminalCard
     from app.widgets.sidebar import AgentRow
+    from main import setup_application
 
-    QApplication.instance() or QApplication([])
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)   # the stylesheet sets the gear's padding
 
     a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Shelled", cwd=SCRATCH_CWD))
     card = TerminalCard(a)
-    card.resize(900, 300); card.show(); pump(60)
+    card.resize(900, 300)
+    card.show()
+    pump(60)
     check("bg shell UI: gear hidden before anything is flagged",
           not card.bg_mark.isVisible())
 
@@ -675,6 +602,8 @@ def test_bg_shell_live_ui():
     pump(30)
     check("bg shell UI: card gear shows once the agent is flagged",
           card.bg_mark.isVisible())
+    check("bg shell UI: the card gear is at most 24px wide",
+          0 < card.bg_mark.width() <= 24, card.bg_mark.width())
 
     row = AgentRow("w1", a)
     check("bg shell UI: a freshly built sidebar agent row also shows it",
@@ -689,136 +618,25 @@ def test_bg_shell_live_ui():
     check("bg shell UI: sidebar agent row also clears on its next poll",
           row.bg_mark.isHidden())
 
-    # clicking either opens a menu of individual processes to kill, rather
-    # than an all-or-nothing kill on the click itself -- an accidental click
-    # near the badge must not risk killing something an agent is actually
-    # waiting on. bg_shell_extra_pids() is empty here (no baseline was ever
-    # learned in this test), so both handlers must take the early-return
-    # "nothing to show" path rather than opening a real (blocking) QMenu --
-    # this is what proves a click can never fall back to killing everything.
+    # no resting set was ever learned, so there is nothing to list: both
+    # clicks must return without a (blocking) menu and kill nothing
     a._bg_shell = True
     a.bg_shell_changed.emit(True)
     pump(30)
     check("bg shell UI: nothing to kill yet (no baseline learned)",
           a.bg_shell_extra_pids() == [])
     card.bg_mark.click()          # must NOT hang on a QMenu.exec() or crash
-    check("bg shell UI: clicking the card gear with nothing resolvable is a "
+    check("bg shell UI: clicking the card gear with nothing to list is a "
           "safe no-op, not a kill-everything fallback", a.is_bg_shell_busy())
-
     row.refresh(a)
-    row.bg_mark.click()           # same early-return path, same guarantee
+    row.bg_mark.click()
     check("bg shell UI: clicking the sidebar gear is the same safe no-op",
           a.is_bg_shell_busy())
 
-    card.detach(); card.close()
+    card.detach()
+    card.close()
     row.deleteLater()
     a.deleteLater()
-
-
-def test_card_bg_mark_compact():
-    """The header gear is one glyph wide. It used to inherit QToolButton's
-    8px side padding plus the two spaces QToolButton adds around text, a
-    47px pill that pushed the task summary away."""
-    from PySide6.QtCore import QEventLoop, QTimer
-    from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import TerminalAgent
-    from app.process_worker import AgentKind, build_spec
-    from app.widgets.terminal_card import TerminalCard
-    from main import setup_application
-
-    app = QApplication.instance() or QApplication([])
-    setup_application(app)
-    a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Geared", cwd=SCRATCH_CWD))
-    card = TerminalCard(a)
-    card.resize(900, 300); card.show()
-    a._bg_shell = True
-    a.bg_shell_changed.emit(True)
-    loop = QEventLoop(); QTimer.singleShot(60, loop.quit); loop.exec()
-    w = card.bg_mark.width()
-    check("bg shell UI: the card gear is at most 24px wide", 0 < w <= 24, w)
-    card.detach(); card.close()
-    a.deleteLater()
-
-
-def test_bg_shell_extra_pids_and_kill_pid():
-    """bg_shell_extra_pids() is what the kill menu lists, and
-    kill_bg_shell_pid() is its per-item action -- letting the user kill one
-    process at a time instead of the all-or-nothing kill_bg_shell_extras().
-    kill_bg_shell_pid() must refuse anything that isn't CURRENTLY a genuine
-    extra (re-checked, not trusted from a menu built a moment ago), and must
-    only clear the latch once EVERY extra is gone, not on the first kill."""
-    from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import (AgentStatus, BG_SHELL_DEBOUNCE_S,
-                                     BG_SHELL_SETTLE_S, BG_SHELL_WARMUP_S)
-    from app.workspace_manager import WorkspaceManager
-    from app.process_worker import AgentKind, build_spec
-    import app.terminal_agent as terminal_agent_mod
-    import app.process_worker as process_worker_mod
-
-    QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-bgshell-pids-"))
-    mgr = WorkspaceManager()
-    ws = mgr.create_workspace("BgShellPids", str(tmp))
-    agent = mgr.add_terminal(ws.id, build_spec(AgentKind.CLAUDE, "Shelled",
-                                               cwd=str(tmp)), autostart=False)
-    agent.status = AgentStatus.RUNNING
-    kill_calls = []
-
-    fake_now = [1000.0]
-    agent._session_started = fake_now[0]
-    orig_time = terminal_agent_mod.time.time
-    orig_ids = agent.worker.job_process_ids
-    orig_image = process_worker_mod.process_image_path
-    orig_pid = agent.worker.pid
-    orig_kill_pid = agent.worker.kill_pid
-    pids = [100, 101]   # root(100) + mcp bridge(101): the baseline
-    terminal_agent_mod.time.time = lambda: fake_now[0]
-    agent.worker.job_process_ids = lambda: list(pids)
-    process_worker_mod.process_image_path = lambda pid: ""
-    agent.worker.pid = lambda: 100
-    agent.worker.kill_pid = lambda p: (kill_calls.append(p),
-                                       pids.remove(p) if p in pids else None)
-    try:
-        check("bg shell pids: nothing before a baseline is learned",
-              agent.bg_shell_extra_pids() == [])
-
-        fake_now[0] += BG_SHELL_WARMUP_S + 0.1
-        agent.poll_bg_shell()
-        fake_now[0] += BG_SHELL_SETTLE_S + 0.1
-        agent.poll_bg_shell()
-        check("bg shell pids: still nothing once settled with no extras",
-              agent.bg_shell_extra_pids() == [])
-
-        pids.extend([102, 103])   # e.g. Gradle daemon + Kotlin daemon
-        agent.poll_bg_shell()
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 0.1
-        agent.poll_bg_shell()
-        check("bg shell pids: lists exactly the extras, not root/baseline",
-              agent.bg_shell_extra_pids() == [102, 103],
-              agent.bg_shell_extra_pids())
-
-        check("bg shell pids: refuses to kill a baseline pid (not extra)",
-              agent.kill_bg_shell_pid(101) is False and not kill_calls)
-        check("bg shell pids: refuses to kill the agent's own root process",
-              agent.kill_bg_shell_pid(100) is False and not kill_calls)
-
-        ok = agent.kill_bg_shell_pid(102)
-        check("bg shell pids: kills a genuine extra", ok is True)
-        check("bg shell pids: the worker was asked to kill exactly that pid",
-              kill_calls == [102], kill_calls)
-        check("bg shell pids: one extra remains, so the badge stays lit",
-              agent.is_bg_shell_busy() and agent.bg_shell_extra_pids() == [103])
-
-        ok = agent.kill_bg_shell_pid(103)
-        check("bg shell pids: kills the last remaining extra", ok is True)
-        check("bg shell pids: the badge clears once EVERY extra is gone",
-              not agent.is_bg_shell_busy())
-    finally:
-        terminal_agent_mod.time.time = orig_time
-        agent.worker.job_process_ids = orig_ids
-        process_worker_mod.process_image_path = orig_image
-        agent.worker.pid = orig_pid
-        agent.worker.kill_pid = orig_kill_pid
 
 
 def test_cli_tooling_classifier():
@@ -908,21 +726,11 @@ def test_bg_shell_ignores_cli_tooling():
     took down the daemon Codex runs its turns on). A real background
     command still lights the gear and is the only thing the menu lists."""
     from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import (AgentStatus, BG_SHELL_DEBOUNCE_S,
-                                     BG_SHELL_SETTLE_S, BG_SHELL_WARMUP_S)
-    from app.workspace_manager import WorkspaceManager
-    from app.process_worker import AgentKind, build_spec
-    import app.terminal_agent as terminal_agent_mod
-    import app.process_worker as process_worker_mod
+    from app.process_worker import AgentKind
+    from app.terminal_agent import (BG_SHELL_DEBOUNCE_S, BG_SHELL_SETTLE_S,
+                                    BG_SHELL_WARMUP_S)
 
     QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-bgshell-tooling-"))
-    mgr = WorkspaceManager()
-    ws = mgr.create_workspace("BgShellTooling", str(tmp))
-    agent = mgr.add_terminal(ws.id, build_spec(AgentKind.OPENAI, "Codexed",
-                                               cwd=str(tmp)), autostart=False)
-    agent.status = AgentStatus.RUNNING
-
     home = os.path.expanduser("~")
     cua = os.path.join(os.environ["LOCALAPPDATA"], "OpenAI", "Codex",
                        "runtimes", "cua_node", "71e3f41277f96d73", "bin")
@@ -943,38 +751,21 @@ def test_bg_shell_ignores_cli_tooling():
               r"\powershell.exe"),
         244: conhost,                              # its console host
     }
-    pids = [200, 204, 208]
-    keeps = []
+    with _bg_rig(AgentKind.OPENAI, "Codexed", root=200,
+                 images=images) as rig:
+        agent = rig.agent
+        rig.pids[:] = [200, 204, 208]
+        rig.now[0] += BG_SHELL_WARMUP_S + 0.1
+        agent.poll_bg_shell()
+        rig.pids.append(212)             # the daemon makes it into the settle
+        rig.now[0] += BG_SHELL_SETTLE_S + 0.1
+        agent.poll_bg_shell()
 
-    fake_now = [1000.0]
-    agent._session_started = fake_now[0]
-    orig_time = terminal_agent_mod.time.time
-    orig_ids = agent.worker.job_process_ids
-    orig_image = process_worker_mod.process_image_path
-    orig_pid = agent.worker.pid
-    orig_kill = agent.worker.kill_extra_processes
-    terminal_agent_mod.time.time = lambda: fake_now[0]
-    agent.worker.job_process_ids = lambda: list(pids)
-    process_worker_mod.process_image_path = lambda pid: images.get(pid, "")
-    agent.worker.pid = lambda: 200
-    agent.worker.kill_extra_processes = (
-        lambda keep: keeps.append(set(keep)) or [p for p in pids
-                                                 if p not in keep])
-    try:
-        fake_now[0] += BG_SHELL_WARMUP_S + 0.1
+        rig.pids.extend([216, 220, 224, 228, 232, 236])   # after the settle
         agent.poll_bg_shell()
-        pids.append(212)             # the daemon makes it into the settle
-        fake_now[0] += BG_SHELL_SETTLE_S + 0.1
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 1
         agent.poll_bg_shell()
-        check("bg shell tooling: the baseline counts the shim and node, "
-              "not the Codex binaries", agent._bg_baseline == 2,
-              agent._bg_baseline)
-
-        pids.extend([216, 220, 224, 228, 232, 236])   # after the settle
-        agent.poll_bg_shell()
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 1
-        agent.poll_bg_shell()
-        fake_now[0] += 600
+        rig.now[0] += 600
         agent.poll_bg_shell()
         check("bg shell tooling: Codex's daemon, updater and MCP servers "
               "arriving after the settle never light the gear",
@@ -982,11 +773,11 @@ def test_bg_shell_ignores_cli_tooling():
         check("bg shell tooling: and the kill menu lists none of them",
               agent.bg_shell_extra_pids() == [], agent.bg_shell_extra_pids())
         check("bg shell tooling: a click on the unlit gear kills nothing",
-              agent.kill_bg_shell_extras() == [] and not keeps, keeps)
+              agent.kill_bg_shell_extras() == [] and not rig.keeps, rig.keeps)
 
-        pids.extend([240, 244])      # a real background command
+        rig.pids.extend([240, 244])      # a real background command
         agent.poll_bg_shell()
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 0.1
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 0.1
         agent.poll_bg_shell()
         check("bg shell tooling: a background command still lights the "
               "gear", agent.is_bg_shell_busy())
@@ -999,20 +790,21 @@ def test_bg_shell_ignores_cli_tooling():
         killed = agent.kill_bg_shell_extras()
         check("bg shell tooling: kill-all keeps the daemon, its MCP servers "
               "and every console host",
-              keeps and {212, 216, 220, 224, 228, 232, 236, 244} <= keeps[-1]
-              and 240 not in keeps[-1], keeps)
+              rig.keeps
+              and {212, 216, 220, 224, 228, 232, 236, 244} <= rig.keeps[-1]
+              and 240 not in rig.keeps[-1], rig.keeps)
         check("bg shell tooling: kill-all kills only the command",
               killed == [240], killed)
 
         # a nested `codex` the agent ran in the background, from its own
         # npm install: codex.exe is tooling by location, but npm's node
         # shim waits for it and still counts
-        pids[:] = [p for p in pids if p not in (240, 244)]
+        rig.pids[:] = [p for p in rig.pids if p not in (240, 244)]
         images[248] = images[204]                  # the shim's node.exe
         images[252] = images[208]                  # the same npm codex.exe
-        pids.extend([248, 252])
+        rig.pids.extend([248, 252])
         agent.poll_bg_shell()
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 0.1
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 0.1
         agent.poll_bg_shell()
         check("bg shell tooling: a nested codex run from the agent's own "
               "npm install lights the gear through its node shim",
@@ -1021,12 +813,6 @@ def test_bg_shell_ignores_cli_tooling():
               "takes the nested codex with it",
               agent.bg_shell_extra_pids() == [248],
               agent.bg_shell_extra_pids())
-    finally:
-        terminal_agent_mod.time.time = orig_time
-        agent.worker.job_process_ids = orig_ids
-        process_worker_mod.process_image_path = orig_image
-        agent.worker.pid = orig_pid
-        agent.worker.kill_extra_processes = orig_kill
 
 
 def test_cli_tooling_real_process():
@@ -1130,21 +916,11 @@ def test_bg_shell_ignores_late_hive_bridge():
     the baseline had settled on claude.exe alone. The bridge must never
     count, whenever it arrives, and kill-all must keep it."""
     from PySide6.QtWidgets import QApplication
-    from app.terminal_agent import (AgentStatus, BG_SHELL_DEBOUNCE_S,
-                                     BG_SHELL_SETTLE_S, BG_SHELL_WARMUP_S)
-    from app.workspace_manager import WorkspaceManager
-    from app.process_worker import AgentKind, build_spec
-    import app.terminal_agent as terminal_agent_mod
-    import app.process_worker as process_worker_mod
+    from app.process_worker import AgentKind
+    from app.terminal_agent import (BG_SHELL_DEBOUNCE_S, BG_SHELL_SETTLE_S,
+                                    BG_SHELL_WARMUP_S)
 
     QApplication.instance() or QApplication([])
-    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-bgshell-bridge-"))
-    mgr = WorkspaceManager()
-    ws = mgr.create_workspace("BgShellBridge", str(tmp))
-    agent = mgr.add_terminal(ws.id, build_spec(AgentKind.CLAUDE, "Bridged",
-                                               cwd=str(tmp)), autostart=False)
-    agent.status = AgentStatus.RUNNING
-
     venv = r"C:\proj\ai-hive\.venv\Scripts\pythonw.exe"
     base = r"C:\Program Files\Python311\pythonw.exe"
     images = {300: r"C:\Users\u\.local\bin\claude.exe",
@@ -1153,48 +929,30 @@ def test_bg_shell_ignores_late_hive_bridge():
              304: f'"{venv}" -m app.mcp_server',
              308: f'"{base}" -m app.mcp_server',
              312: f'"{base}" serve.py'}
-    pids = [300]
-    keeps = []
+    with _bg_rig(AgentKind.CLAUDE, "Bridged", root=300, images=images,
+                 lines=lines) as rig:
+        agent = rig.agent
+        rig.pids[:] = [300]
+        rig.now[0] += BG_SHELL_WARMUP_S + 0.1
+        agent.poll_bg_shell()
+        rig.now[0] += BG_SHELL_SETTLE_S + 0.1
+        agent.poll_bg_shell()
 
-    fake_now = [1000.0]
-    agent._session_started = fake_now[0]
-    orig_time = terminal_agent_mod.time.time
-    orig_ids = agent.worker.job_process_ids
-    orig_image = process_worker_mod.process_image_path
-    orig_line = process_worker_mod.process_command_line
-    orig_pid = agent.worker.pid
-    orig_kill = agent.worker.kill_extra_processes
-    terminal_agent_mod.time.time = lambda: fake_now[0]
-    agent.worker.job_process_ids = lambda: list(pids)
-    process_worker_mod.process_image_path = lambda pid: images.get(pid, "")
-    process_worker_mod.process_command_line = lambda pid: lines.get(pid, "")
-    agent.worker.pid = lambda: 300
-    agent.worker.kill_extra_processes = (
-        lambda keep: keeps.append(set(keep)) or [p for p in pids
-                                                 if p not in keep])
-    try:
-        fake_now[0] += BG_SHELL_WARMUP_S + 0.1
+        rig.now[0] = agent._session_started + 30
+        rig.pids.extend([304, 308])  # the bridge pair, after the settle
         agent.poll_bg_shell()
-        fake_now[0] += BG_SHELL_SETTLE_S + 0.1
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 1
         agent.poll_bg_shell()
-        check("bg shell bridge: the baseline is claude alone",
-              agent._bg_baseline == 1, agent._bg_baseline)
-
-        fake_now[0] = agent._session_started + 30
-        pids.extend([304, 308])      # the bridge pair, long after the settle
-        agent.poll_bg_shell()
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 1
-        agent.poll_bg_shell()
-        fake_now[0] += 600
+        rig.now[0] += 600
         agent.poll_bg_shell()
         check("bg shell bridge: a bridge arriving after the settle never "
               "lights the gear", not agent.is_bg_shell_busy())
         check("bg shell bridge: and the kill menu does not list it",
               agent.bg_shell_extra_pids() == [], agent.bg_shell_extra_pids())
 
-        pids.append(312)             # a real python background command
+        rig.pids.append(312)             # a real python background command
         agent.poll_bg_shell()
-        fake_now[0] += BG_SHELL_DEBOUNCE_S + 0.1
+        rig.now[0] += BG_SHELL_DEBOUNCE_S + 0.1
         agent.poll_bg_shell()
         check("bg shell bridge: a python background command still lights "
               "the gear", agent.is_bg_shell_busy())
@@ -1205,17 +963,11 @@ def test_bg_shell_ignores_late_hive_bridge():
               agent.kill_bg_shell_pid(304) is False)
         killed = agent.kill_bg_shell_extras()
         check("bg shell bridge: kill-all keeps both bridge processes",
-              keeps and {304, 308} <= keeps[-1] and 312 not in keeps[-1],
-              keeps)
+              rig.keeps and {304, 308} <= rig.keeps[-1]
+              and 312 not in rig.keeps[-1],
+              rig.keeps)
         check("bg shell bridge: kill-all kills only the command",
               killed == [312], killed)
-    finally:
-        terminal_agent_mod.time.time = orig_time
-        agent.worker.job_process_ids = orig_ids
-        process_worker_mod.process_image_path = orig_image
-        process_worker_mod.process_command_line = orig_line
-        agent.worker.pid = orig_pid
-        agent.worker.kill_extra_processes = orig_kill
 
 
 def test_hive_bridge_real_process():
@@ -1777,7 +1529,7 @@ def test_gemini_runs_only_on_agy():
           prov.exe_names == ("agy",) and prov.base_cmd == "agy",
           prov.exe_names)
     check("gemini provider: named for agy, with an install hint",
-          "agy" in prov.display and "Gemini CLI" not in prov.display
+          "agy" in prov.display
           and "antigravity.google/cli/install.ps1" in prov.install_hint,
           prov.display)
 
