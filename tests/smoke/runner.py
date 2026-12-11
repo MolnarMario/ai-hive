@@ -5,6 +5,7 @@ old test folders."""
 
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -185,6 +186,40 @@ def test_stale_temp_sweep():
     check("sweep: fresh test folders and other folders stay",
           left == ["ai-hive-home-fresh", "aihive-theme", "someone-elses-old"],
           left)
+
+
+def test_fixture_transcript_sweep_spares_live_runs():
+    """_remove_fixture_transcripts deletes only OLD suite conversation
+    folders. It runs as every suite run exits, and a run in another lane
+    ending mid-e2e deleted that e2e's live transcript: the reopen found no
+    conversation, started fresh and failed both resume checks."""
+    from app import transcripts
+
+    from . import harness
+
+    root = Path(tempfile.mkdtemp(prefix="sweep-projects-"))
+    prefix = transcripts.encode_project_dir(str(harness.REAL_TMP))
+    old = time.time() - harness.STALE_TEMP_AGE_S - 60
+    names = {f"{prefix}-ai-hive-home-old-tmp-ai-hive-e2e-a": True,
+             f"{prefix}-ai-hive-home-live-tmp-ai-hive-e2e-b": False,
+             f"{prefix}-someone-elses": True,
+             "C--Users-x-project": True}
+    for name, is_old in names.items():
+        (root / name).mkdir()
+        (root / name / "s.jsonl").write_text("{}", encoding="utf-8")
+        if is_old:
+            os.utime(root / name, (old, old))
+    removed = harness._remove_fixture_transcripts(root)
+    left = sorted(p.name for p in root.iterdir())
+    check("transcript sweep: an old suite conversation folder is removed",
+          removed == 1 and
+          f"{prefix}-ai-hive-home-old-tmp-ai-hive-e2e-a" not in left,
+          (removed, left))
+    check("transcript sweep: a live run's folder and other folders stay",
+          left == sorted([f"{prefix}-ai-hive-home-live-tmp-ai-hive-e2e-b",
+                          f"{prefix}-someone-elses", "C--Users-x-project"]),
+          left)
+    shutil.rmtree(root, ignore_errors=True)
 
 
 def test_sandbox_profile():

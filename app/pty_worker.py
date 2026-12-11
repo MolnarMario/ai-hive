@@ -21,6 +21,7 @@ pipes are independent, so this split is safe.
 import os
 import sys
 import threading
+import time
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -122,6 +123,15 @@ except ImportError:  # pragma: no cover - dependency always present on target
     HAS_CONPTY = False
 
 FLUSH_INTERVAL_MS = 33
+# How often a live child is checked for having ended, and how long its
+# output must then stay quiet before the pty's read is cut short. Without
+# the cut, pywinpty's blocking read only reports EOF about 5 s after the
+# child dies (measured: 5.1 s after a taskkill, 7.5 s after a natural exit;
+# 0.06 s after cancel_io), and the card shows a dead agent as running for
+# that long. The quiet window keeps a natural exit's last words: conhost
+# hands them over after the process is gone.
+EXIT_WATCH_MS = 150
+EXIT_DRAIN_MS = 300
 DEFAULT_ROWS = 30
 DEFAULT_COLS = 100
 CTRL_C = "\x03"
@@ -182,6 +192,12 @@ class PtyWorker(QObject):
         self._flush_timer = QTimer(self)
         self._flush_timer.setInterval(FLUSH_INTERVAL_MS)
         self._flush_timer.timeout.connect(self._flush)
+        self._exit_watch = QTimer(self)
+        self._exit_watch.setInterval(EXIT_WATCH_MS)
+        self._exit_watch.timeout.connect(self._check_exit)
+        self._dead_since = 0.0
+        self._last_chunk = 0.0
+        self._killed = False
 
     # ------------------------------------------------------------ control ---
 
@@ -197,6 +213,9 @@ class PtyWorker(QObject):
         self._gen += 1
         self.exit_info = None
         self._pend = []
+        self._dead_since = 0.0
+        self._last_chunk = 0.0
+        self._killed = False
         self._set_state(WorkerState.STARTING)
 
         argv = [self.spec.program] + list(self.spec.effective_args())
@@ -235,6 +254,7 @@ class PtyWorker(QObject):
         self._reader.chunk.connect(self._on_chunk)
         self._reader.eof.connect(self._on_eof)
         self._reader.start()
+        self._exit_watch.start()
         self._set_state(WorkerState.RUNNING)
         self.started.emit(self._proc.pid)
 
@@ -292,6 +312,10 @@ class PtyWorker(QObject):
             self._proc.terminate(force=True)
         except (OSError, RuntimeError):
             pass
+        # terminate() only cuts the read short while the child is alive, and
+        # the tree kill above has usually ended it already: the watch does it
+        self._killed = True
+        self._check_exit()
 
     def restart(self) -> None:
         if self.state in (WorkerState.RUNNING, WorkerState.STARTING,
@@ -347,6 +371,7 @@ class PtyWorker(QObject):
             self.state_changed.emit(state)
 
     def _on_chunk(self, data: str) -> None:
+        self._last_chunk = time.monotonic()
         self._pend.append(data)
         if not self._flush_timer.isActive():
             self._flush_timer.start()
@@ -369,7 +394,38 @@ class PtyWorker(QObject):
         if gen == self._gen and self.state is WorkerState.STOPPING:
             self.kill()
 
+    def _check_exit(self) -> None:
+        """Once the child is gone and its output has gone quiet (right away
+        after a kill, nobody needs a killed child's last bytes), cancel the
+        pty's pending read so the reader sees EOF now. Repeats every tick
+        until EOF: a cancel that lands while no read is pending does
+        nothing."""
+        proc = self._proc
+        if proc is None:
+            return
+        # proc.pty's own check: PtyProcess.isalive() marks the process
+        # closed, and its close() then skips the pty's sockets. A check that
+        # fails counts as alive: cancelling a live child's read ends the
+        # agent (EOF closes its Job Object), while waiting costs only the
+        # old ~5 s until EOF
+        try:
+            if proc.pty.isalive():
+                return
+        except Exception:
+            return
+        now = time.monotonic()
+        if not self._dead_since:
+            self._dead_since = now
+        quiet_since = max(self._dead_since, self._last_chunk)
+        if not self._killed and now - quiet_since < EXIT_DRAIN_MS / 1000:
+            return
+        try:
+            proc.pty.cancel_io()
+        except Exception:
+            pass
+
     def _on_eof(self) -> None:
+        self._exit_watch.stop()
         self._flush()
         self._flush_timer.stop()
         code = 0
