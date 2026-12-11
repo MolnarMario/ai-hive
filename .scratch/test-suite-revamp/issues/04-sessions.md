@@ -1,6 +1,6 @@
 # Revamp tests: sessions
 
-Status: claimed
+Status: done
 
 Spec: `../spec.md`. Read it first.
 
@@ -19,7 +19,18 @@ This ticket owns these files. No other ticket edits them.
 
 ## Answer
 
-Baseline (before edits): `tests/smoke/sessions.py` 5917 lines, 47 tests, 627 checks, `-m sessions` 9 s, all green.
+### Counts
+
+| `tests/smoke/sessions.py` | Tests | Checks | Lines | `-m sessions` |
+|---|---|---|---|---|
+| Before | 47 | 627 | 5917 | 9 s |
+| After | 61 | 627 | 6037 | 6 s (31 s with `-j 1`) |
+
+The file grew by 120 lines: each of the seven splits needs its own imports,
+fixture and docstring, and this module is mostly invariants, so almost
+nothing qualified for DELETE. The split tests now run in parallel, so the
+module is faster, and a failure names its topic. `--quick` was green twice
+(6499 checks each run), and `-m sessions -j 1` was green once.
 
 ### Verdict table (written before editing)
 
@@ -77,5 +88,74 @@ Sleep vs Grok/Gemini pin overlap (from the leads): read side by side, the
 sleep tests each drive a different hold (command, MCP line, sub-agent,
 timer, focus, launch) and the Grok/Gemini tests different providers'
 stores; no two drive the same input to the same assertion, so none merge.
+
+### What changed
+
+- New helpers `_saved_agent` / `_saved_session` build a session record
+  through `build_spec(...).to_dict()` at the current `SESSION_VERSION`.
+  Seven tests that built v3 dicts with `is_orchestrator`, `assignment` and
+  `auto_created` inline now use them. Legacy dicts are left only where
+  migration is the subject: `test_session_migration` and
+  `test_legacy_session_restore`. `_wait_until` replaces three local copies.
+- Splits: `test_persistence_resume` became `test_save_is_immediate_and_bom_tolerant`,
+  `test_legacy_session_restore`, `test_save_is_never_silent` and
+  `test_save_degrade_is_audited`. `test_restore_missing_folders` became itself,
+  `test_restore_missing_folder_sleepers`, `test_missing_folder_look_counts` and
+  `test_missing_workspace_folder_board`. `test_session_pinning` became itself,
+  `test_agent_env_strips_nested_markers` and `test_claude_readiness_is_the_input_footer`.
+  `test_session_recovery` became `test_resolve_live_ids`,
+  `test_restore_verifies_resume_target` and `test_sync_live_sessions_claude`.
+  `test_screen_snapshots` became `test_screen_snapshot_store`,
+  `test_restored_screen_on_card`, `test_screen_snapshot_round_trip` and
+  `test_corrupt_screen_reads`. `test_sleep_idle_agents` became itself and
+  `test_sleep_window`.
+- `test_transcript_backups`: two `sleep(1.1)` replaced by `os.utime`.
+- `test_resume_list_reads_off_the_gui_thread`: its local `pump` copy is gone (now `harness.pump`).
+- Docstrings: "review finding #N", "found by review", "folded in from" and
+  version history are gone, and each docstring states the behavior first.
+
+### DELETEs (checks only, no test deleted)
+
+| Check | Reason | Evidence |
+|---|---|---|
+| agent-kind: Qt really does hand back a plain str | 5 (tests Qt) | It asserts QComboBox behavior, not AI Hive's. The Qt value is still the input to `build_spec`, and a new check feeds it a plain str too. |
+| resume-fallback: attempt flagged (`_resume_attempt`) | private noise | The start counts (1, then 2, then no third) are the observable guarantee. |
+| resume-fallback: fallback marked done (`_resume_fallback_done`) | private noise | Same: "no infinite relaunch loop" checks it through the start count. |
+| iso: agent1 has its pinned session_id (before the second add) | noise | It read back the value the test had just set. It is replaced by a check after the duplicate add that the first agent keeps its pin. |
+| iso: sync_live_sessions keeps agent1 and agent2 distinct | cannot fail | No Gemini store exists in that test, so sync has nothing to read. The dedupe check before it already guarantees distinct pins. |
+
+### REWRITEs and mutation checks
+
+Each mutation went into `app/` locally and was reverted, and
+`git diff --stat -- app main.py` was empty afterwards.
+
+| Rewritten check | Mutation | Result |
+|---|---|---|
+| persist: a stopped task-created agent keeps its resume intent (now restored from a legacy record, not set by attribute) | dropped `or (a.auto_created and a.autostart_on_restore)` in `WorkspaceManager._agent_dict` | FAILED |
+| persist: degrade checks, read through `to_session_dict()` instead of `_agent_dict_safe` | dropped `task` from the fallback record; silenced the SAVE-DEGRADE audit | both FAILED |
+| timers: a job in the conversation before this launch holds nothing (was: `_launch_files` offset is 3 or 4) | `_note_conversation` launch offset forced to 0 | FAILED |
+
+### Unsure
+
+- `test_resume_list_skips_and_reports` reads the busy-id closure's cells
+  (private) to prove the lookup holds no workspace. Nothing public can see
+  it, because a removed workspace's agents are disposed either way, so I kept it.
+- `test_autostart_skips_discarded_replay` has a fixed sleep. It models a
+  slow window build that makes the settle backstops overdue, so there is no
+  condition to wait on, and I kept it.
+
+### App bugs found
+
+None.
+
+### Moves for later
+
+- `test_combo_boxes_drop_down` is app-theme behavior: it belongs with the window/theme tests.
+- `test_corrupt_screen_reads`, `test_boot_veil`, `test_boot_veil_lifts_for_trust_dialog`,
+  `test_restart_veil`, `test_held_start_veil` and `test_restored_screen_on_card` are
+  card/terminal behavior: they belong in `terminal.py`.
+- `test_agent_env_strips_nested_markers` belongs with the process tests.
+- `test_grok_header_follows_the_session` and the Gemini parser half of
+  `test_gemini_session_pinning` are header parsing, not sessions.
 
 ## Comments
