@@ -1,6 +1,6 @@
 # Revamp tests: usage and accounts
 
-Status: claimed
+Status: done
 
 Spec: `../spec.md`. Read it first.
 
@@ -79,5 +79,96 @@ login), not round narration. The only narration is two comments in
 | test_picked_login_moves_pill_reviewers_and_models | TIGHTEN | `if codex >= 0` guard becomes a check. |
 | test_review_codex_sandbox_per_login | KEEP | Invariant: Codex sandbox marker per login. |
 | test_accounts_dialog_starts_from_the_pill_reading | KEEP | No re-read on open, a failed read keeps the number. |
+
+### Report
+
+#### Counts
+
+| Module | Tests | Checks | Lines | `-m` seconds |
+|---|---|---|---|---|
+| usage.py before | 21 | 384 | 3122 | 4 |
+| usage.py after | 30 | 377 | 3166 | 2 (6 with `-j 1`) |
+| accounts.py before | 22 | 309 | 2605 | 8 |
+| accounts.py after | 25 | 315 | 2677 | 9 (20 with `-j 1`) |
+
+The line counts grow a little because the splits add a header and a
+docstring per test, plus shared fixtures (`_claude_window`,
+`_FakeClockPoller`, `_grok_payloads`, `_AutoMove`). `--quick` ran green
+twice (6498 checks each), and both modules pass with `-j 1`.
+
+#### Splits
+
+- `test_plan_usage` -> `test_plan_usage_parsing_and_format`,
+  `test_plan_usage_never_writes_credentials`,
+  `test_plan_usage_pills_in_window`, `test_plan_usage_failure_pills`.
+- `test_usage_poll_policy` -> `test_usage_poll_cadence_rules`,
+  `test_usage_poller_retry_backoff_and_stale`,
+  `test_usage_poller_unused_wake_and_reset`,
+  `test_usage_poller_startup_and_expired`,
+  `test_usage_pills_all_on_shared_policy`.
+- `test_grok_usage_reads_plan_allowance` -> `test_grok_usage_parses_billing`,
+  `test_grok_usage_fetch_never_sends_expired_token`,
+  `test_grok_usage_pills_follow_windows`.
+- `test_account_fallback_moves_by_itself` -> `test_account_auto_move_options`,
+  `test_account_auto_move_first_cut_off`,
+  `test_account_auto_move_model_and_move_back`,
+  `test_account_auto_move_waits_for_the_user`,
+  `test_account_auto_move_skips_and_off`.
+
+#### Merge
+
+- `test_accounts_dialog_usage_colors` merged into
+  `test_usage_meter_windows_pace_and_colors`.
+
+#### DELETEs (checks; no whole test was deleted)
+
+| Check | Reason | Evidence |
+|---|---|---|
+| plan-usage: preference persisted under ui.usage_trackers | 4 | test_usage_trackers_preference "persisted per key under ui.usage_trackers" |
+| plan-usage: preference restored on reopen | 4 | test_usage_trackers_preference "restored per key on reopen" |
+| plan-usage: default is ON when never saved | 4 | test_usage_trackers_preference "every readout is on by default" |
+| tokens: sidechain usage never wins | 4 | same value (`used == 201000`) as the check above it, which now names the sidechain |
+| usage-pill: the X reserves NO width | 3 | restates `_chrome_width()` + text, already asserted by the width check |
+| usage-pill: the full text fits | 3 | follows from width == chrome + text advance |
+| usage-pill: `_measure_width is UsagePillBadge._measure_width` (part of a check) | 3 | class shape; the value comparison of both pills stays |
+| usage-pill: the shared base owns the geometry (issubclass) | 3/5 | class shape, not behavior |
+| usage-pill: _color returns a QColor | 5 | type check; colours are test_usage_pill_provider_inks |
+| dashboard: sign in is off for a signed-in login | 4 | same state and assertion as "the main login is not signed in from here" |
+
+Escapes removed (each made a check unable to fail):
+`or not is_grok_session_id(sid)` (the id matches `_GROK_ID_RE`,
+`app/transcripts.py:2013`), `if provider == "claude" else True`,
+`hasattr(mgr, "remove_terminal")` (`app/workspace_manager.py:855`), `if
+codex >= 0` (the kind list is static, `app/widgets/main_window.py:2314`).
+Silent `if card is not None:` guards now check the card first.
+
+#### REWRITE
+
+- `tokens: an unchanged file is not read again`: it checked a cache tuple
+  and equal totals, which a full re-read also gives. It now counts
+  `read_claude_file` calls on the second `read_history`. Mutation: made
+  `token_usage._read_cached` skip its cache hit (`if False and hit ...`):
+  the check FAILED listing the three re-read files. Reverted;
+  `git diff --stat -- app main.py` was empty.
+
+#### Unsure
+
+- None kept for uncertainty. `test_codex_usage_limit_latch` drives the
+  latch through private PTY entry points (`_on_pty_output`,
+  `_last_submit_ts`); that is the honest route today, so it stays.
+
+#### App bugs found
+
+- None.
+
+#### Moves for later
+
+- `test_codex_summary_reads_first_real_prompt` (usage.py) tests transcript
+  summaries, not usage: it belongs with the transcript/session tests.
+- `test_codex_usage_limit_latch` (accounts.py) tests the limit latch: it
+  belongs with the limits tests (ticket 06's area).
+- `test_review_retries_on_another_account` and
+  `test_review_codex_sandbox_per_login` (accounts.py) drive
+  `reviewers.main`: they could sit with the reviewer tests.
 
 ## Comments
