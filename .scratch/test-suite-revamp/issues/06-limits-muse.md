@@ -1,6 +1,6 @@
 # Revamp tests: limits and muse
 
-Status: claimed
+Status: resolved
 
 Spec: `../spec.md`. Read it first.
 
@@ -57,5 +57,101 @@ This ticket owns these files. No other ticket edits them.
 | `test_muse_program_path_with_spaces` | KEEP | argv list for a spaced program path. |
 
 No DELETE and no REWRITE planned. Shared fixtures (stub agent, transcript writer, record builders) move to module level, so each split test builds only what it uses.
+
+### Counts
+
+| Module | Tests | Checks | Lines | `-m` time |
+|---|---|---|---|---|
+| `limits.py` before | 17 | 427 | 3554 | 12 s |
+| `limits.py` after | 34 | 426 | 3808 | 11 s (27 s with `-j 1`) |
+| `muse.py` before | 8 | 94 | 821 | 2 s |
+| `muse.py` after | 8 | 94 | 821 | 1 s (unchanged) |
+
+The one fewer check is the toggle merge: three auto-continue persistence
+checks and three startup-recovery ones became five in
+`test_limit_toggles_persist`, which now checks both preferences in both
+directions. Every other check moved verbatim. `limits.py` grew by 254 lines:
+each split test now builds its own window and fixtures, and has a behavior
+docstring. The shared fixtures moved to module level (stub agents, running
+agents, transcript writer, record builders, the shrunk-timer window,
+`_drain`) and replaced eight per-test copies, which won back about 80 lines.
+
+`--quick` passed twice (6498 checks, 0 failed). `-m limits -j 1` and
+`-m muse -j 1` pass. pyflakes reports nothing new in either file, only the
+`app` QApplication idiom.
+
+### What the splits became
+
+- `test_auto_continue_on_limit_reset` became: `test_limit_latch_from_screen`,
+  `test_limit_no_latch_is_audited`, `test_limit_banner_echo_does_not_relatch`,
+  `test_prompt_ready_detection` (merged with the reliability readiness
+  section), `test_nudge_keeps_persisted_metadata`, `test_limit_summary_on_card`,
+  `test_auto_continue_resume_pass`, `test_limit_watchdog_due_times` (plus the
+  hardening weekly-rule checks), `test_limit_transcript_veto` (plus the
+  hardening CLI-self-resume checks), `test_auto_continue_waits_for_claude_own_timer`,
+  `test_limit_blocked_agent_does_not_chime` and `test_limit_toggles_persist`.
+  Its clock-rollover checks moved into `test_reset_clock_zones`.
+- `test_startup_limit_recovery` became: `test_transcript_limit_reader` (merged
+  with the hardening on-disk section), `test_startup_recovery_arms_cut_offs`
+  and `test_startup_recovery_scan_races`.
+- `test_limit_recovery_reliability` became:
+  `test_limit_latch_padded_and_guttered_screens`,
+  `test_request_repaint_takes_a_row_back` (unchanged) and
+  `test_limit_wait_asks_for_a_repaint`.
+- `test_limit_detection_hardening` became: `test_limit_banner_wordings`,
+  `test_limit_latch_on_the_pty` and
+  `test_transcript_sweep_adopts_missed_cut_off`. The `limit-hardening:` check
+  names are now retitled by behavior.
+- One accuracy fix that came with the split: in the original single window, the
+  check "the watchdog resumes it with NO usage reading at all" actually ran
+  with an earlier test step's usage reading still set. It now really runs
+  with none, and the account-hold section that follows gets the same reading
+  back explicitly.
+
+TIGHTEN: in `test_limit_blocked_live_ui` and the echo, torn-banner and
+quoted-menu tests, the docstrings now state the behavior first, then the
+incident in one sentence. Version history and bug history are out of the
+check names. `test_gemini_limit_detection` lost the reporter name from its
+docstring and its three fixed 1200 ms pumps.
+
+### DELETEs
+
+None. Every test guards behavior the app still has.
+
+### REWRITEs and mutation checks
+
+No REWRITE. As a sample, I still ran mutation checks on the split and merged
+tests. Each mutation was applied to `app/widgets/main_window.py`, run, and
+reverted, and `git diff --stat -- app main.py` came back empty afterwards.
+
+| Mutation | Test | Result |
+|---|---|---|
+| Toggle gate removed from `_resume_blocked_agents` | `test_auto_continue_resume_pass`, `test_startup_recovery_arms_cut_offs` | both FAIL |
+| `ui.auto_continue` not restored on load | `test_limit_toggles_persist` | FAIL |
+| Grace after the reset clock removed | `test_limit_watchdog_due_times` | FAIL (3 checks) |
+| Transcript veto disabled | `test_limit_transcript_veto` | FAIL (4 checks) |
+| Esc sent with no menu up | `test_auto_continue_resume_pass`, `test_limit_watchdog_due_times` | both FAIL |
+| Weekly bare clock treated as exact | `test_limit_watchdog_due_times` | FAIL (2 checks) |
+
+### Unsure
+
+- `test_muse_folder_mates_never_swap_sessions` reaches far into
+  `transcripts._MUSE_*` caches. Nothing public shows the grace or probe-budget
+  timing it guards, so it stays KEEP.
+
+### App bugs found
+
+None.
+
+### Moves for later
+
+- `test_request_repaint_takes_a_row_back` and `test_prompt_ready_detection`
+  are terminal behavior: they belong in `tests/smoke/terminal.py` (ticket 02).
+- `test_review_limit_note_from_the_runner`, `test_review_limit_reset_times`
+  and `test_review_restarts_after_reviewer_limit_resets` are about
+  `aihive-review` and would sit better next to the other reviewer tests.
+- `test_muse_usage_pill` and `test_muse_quiet_window_keeps_weekly` could join
+  the usage-pill tests (ticket 07) if that module wants every provider's
+  pill in one place.
 
 ## Comments
