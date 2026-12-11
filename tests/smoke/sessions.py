@@ -4503,22 +4503,19 @@ def test_sleep_recap_reader():
 
 
 def test_sleep_idle_agents():
-    """Options > Free up RAM: which agents may sleep, what a sleep does to
-    the agent, its save record and its card, and the Options switches."""
+    """Options > Free up RAM, the agent's side: which agents may sleep, and
+    what a sleep does to the agent and its save record. A sleeping agent
+    saves as running and asleep with its last activity, so the next launch
+    can decide whether it stays asleep."""
     import time
 
     from PySide6.QtWidgets import QApplication
 
     from app.process_worker import AgentKind, build_spec
-    from app.session_store import SessionStore
     from app.terminal_agent import AgentStatus
     from app.workspace_manager import WorkspaceManager
-    from main import create_main_window, setup_application
 
-    app = QApplication.instance() or QApplication([])
-    setup_application(app)
-
-    # -- the agent's own rules ---------------------------------------------
+    QApplication.instance() or QApplication([])
     mgr = WorkspaceManager()
     ws = mgr.create_workspace("Sleep", SCRATCH_CWD)
     agent, calls, live = _sleepy_claude(mgr, ws.id, "Sleeper", SCRATCH_CWD)
@@ -4587,7 +4584,25 @@ def test_sleep_idle_agents():
     check("sleep: any start wakes it", not agent.is_asleep()
           and calls[-1] == "start" and seen == [True, False], (calls, seen))
 
-    # -- the window: Options switches, the tick, the card -------------------
+
+
+def test_sleep_window():
+    """Options > Free up RAM, the window's side: the switches and hours and
+    how they save and restore, the tick that sleeps idle agents and spares
+    busy ones, the card's sleep screen with its summary and recap, a wake
+    during the stop's grace, and an unsent prompt that keeps its agent
+    awake (the stop's Ctrl+C would clear it)."""
+    import time
+
+    from PySide6.QtWidgets import QApplication
+
+    from app.session_store import SessionStore
+    from app.terminal_agent import AgentStatus
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    hour = 3600.0
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-sleep-"))
     win = create_main_window(SessionStore(path=tmp / "s.json"))
     win.show(); pump(120)
@@ -5447,13 +5462,13 @@ def test_sleep_spares_timers():
         file = Path(transcripts.transcript_path(SCRATCH_CWD,
                                                 agent.spec.session_id))
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text("{}\n", encoding="utf-8")
+        # a job set in this conversation before this launch died with the
+        # last child: the launch reads on from where the file ended
+        file.write_text(every + every_done, encoding="utf-8")
         agent._launch_files = {}
         agent._note_conversation(launch=True)
-        check("timers: a launch reads from the end of the old conversation",
-              agent._launch_files[agent.spec.session_id][1] == 3
-              or agent._launch_files[agent.spec.session_id][1] == 4,
-              agent._launch_files)
+        check("timers: a job in the conversation before this launch holds "
+              "nothing", agent.sleep_due(hour) and audited == [], audited)
         file.write_text(once + once_done, encoding="utf-8")
         agent._launch_files = {}
         check("timers: a job set this launch holds the sleep",
