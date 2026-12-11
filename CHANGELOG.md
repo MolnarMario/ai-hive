@@ -8,6 +8,15 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.80.0
+
+- Token usage says it is reading your transcripts while it counts, with a
+  moving bar, instead of showing zeros until the numbers arrive. If the
+  read fails, the page says so and Refresh tries again.
+- Accounts and Integrations shows a "Checking your logins and usage"
+  notice while it asks each provider, so a window still waiting no longer
+  looks empty. The name is now written with a capital I everywhere.
+
 ## 0.79.6
 
 - A card shows its agent has stopped as soon as it exits or you kill it,
