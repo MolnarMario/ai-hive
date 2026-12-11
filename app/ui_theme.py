@@ -1378,6 +1378,17 @@ QLabel#AccountUsageNote {{ color: {p.TEXT_DIM}; font-size: 12px; }}
 QLabel#AccountUsageNote[checking="true"] {{ color: {p.TEXT_FAINT}; font-style: italic; }}
 QPushButton#AccountsHistory {{ padding: 3px 12px; }}
 
+/* ---------------------------------------------- loading notice --- */
+/* widgets/loading_notice.py: a read under way, said in words, so a page
+   still waiting on its numbers never reads as a page with no data. */
+QFrame#LoadingNotice {{
+    background: {p.BG_PANEL}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 6px;
+}}
+QLabel#LoadingTitle {{ font-size: 15px; font-weight: 600; color: {p.TEXT}; }}
+QFrame#LoadingNotice[compact="true"] QLabel#LoadingTitle {{ font-size: 13px; }}
+QLabel#LoadingDetail {{ color: {p.TEXT_DIM}; font-size: 12px; }}
+
 /* -------------------------------------------- token usage dialog --- */
 QScrollArea#UsageScroll, QWidget#UsageBody {{ background: transparent; }}
 QLabel#UsageTitle {{ font-size: 18px; font-weight: 600; color: {p.TEXT}; }}

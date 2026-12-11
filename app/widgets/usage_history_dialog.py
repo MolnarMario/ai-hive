@@ -1,11 +1,18 @@
 """Token usage: what the agents' CLIs used over the last 7, 30 or 90 days,
 per day, model and effort, and what that would cost at API list prices.
 
-Opened from Accounts and integrations (widgets/accounts_dialog.py): a
+Opened from Accounts and Integrations (widgets/accounts_dialog.py): a
 provider section's Token usage opens it on that provider, the bottom row's
 on all of them. The numbers come from app/token_usage.py, read off the GUI
 thread; a period read once is kept while the window is open, and Refresh
 reads it again.
+
+LOADING. A read of every transcript can take ten seconds or more, and a
+page of zeros meanwhile read as "nothing was ever logged". Until the
+period's numbers are in, the page under the header is a notice
+(widgets/loading_notice.py) that says the read is under way and that the
+page fills in by itself; a read that failed says so there too, with
+Refresh to try again, instead of showing zeros.
 
 The page, top to bottom:
 
@@ -42,18 +49,25 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QDialog,
                                QFrame, QHBoxLayout, QHeaderView, QLabel,
                                QPushButton, QScrollArea, QSizePolicy,
-                               QTableWidget, QTableWidgetItem, QToolTip,
-                               QVBoxLayout, QWidget)
+                               QStackedWidget, QTableWidget, QTableWidgetItem,
+                               QToolTip, QVBoxLayout, QWidget)
 
 from .. import token_usage, ui_theme
 from ..token_usage import format_cost, format_tokens
 from ..ui_theme import Palette
+from .loading_notice import LoadingNotice
 from .self_update_dialog import Job
 
 PERIODS = (7, 30, 90)
 DEFAULT_DAYS = 30
 SHORT_NAMES = {"claude": "Claude Code", "openai": "Codex"}
 EFFORT_ORDER = ("max", "xhigh", "high", "medium", "low", "minimal", "none", "")
+LOADING_TITLE = "Gathering your token usage..."
+LOADING_DETAIL = ("AI Hive is reading Claude Code's and Codex's transcripts "
+                  "on this computer to count the most recent numbers. With "
+                  "a lot of history this takes a few seconds, sometimes "
+                  "ten or more. The page fills in by itself as soon as the "
+                  "count is done.")
 
 
 def short_name(provider: str) -> str:
@@ -545,11 +559,32 @@ class UsageHistoryDialog(QDialog):
         lay.addWidget(self.sources)
         lay.addStretch(1)
         scroll.setWidget(body)
-        outer.addWidget(scroll, 1)
+        # LOADING: the notice stands in for the figures until they are in
+        self.pages = QStackedWidget(self)
+        wait = QWidget()
+        wait_lay = QVBoxLayout(wait)
+        wait_lay.setContentsMargins(0, 0, 0, 0)
+        wait_lay.addStretch(1)
+        self.loading = LoadingNotice(LOADING_TITLE, LOADING_DETAIL, wait)
+        # a fixed width, so the wrapped detail gets the height it needs
+        self.loading.setFixedWidth(540)
+        # centred by stretches, not an alignment: an aligned item gets its
+        # size hint, and a wrapped label's hint is too short for its text
+        middle = QHBoxLayout()
+        middle.addStretch(1)
+        middle.addWidget(self.loading)
+        middle.addStretch(1)
+        wait_lay.addLayout(middle)
+        wait_lay.addStretch(2)
+        self.pages.addWidget(scroll)
+        self.pages.addWidget(wait)
+        self._figures_page, self._wait_page = scroll, wait
+        outer.addWidget(self.pages, 1)
 
         self.status = QLabel(self)
         self.status.setObjectName("UsageNote")
         outer.addWidget(self.status)
+        self._error = ""        # why the shown period's read failed, or ""
         self._render()
         self.load()
 
@@ -567,6 +602,7 @@ class UsageHistoryDialog(QDialog):
         if self.days in self.histories:
             # another period may still be reading: this one is not
             self._job = None
+            self._error = ""
             self.refresh_btn.setEnabled(True)
             self.status.setText(self._read_text(self.histories[self.days]))
             self._render()
@@ -591,6 +627,7 @@ class UsageHistoryDialog(QDialog):
             self.histories.clear()
             self._pending.clear()     # a read started earlier is outdated
         days = self.days
+        self._error = ""
         self.status.setText("Reading transcripts...")
         self.refresh_btn.setEnabled(False)
         if days in self._pending:
@@ -620,8 +657,9 @@ class UsageHistoryDialog(QDialog):
             self.histories[days] = result
             self.status.setText(self._read_text(result))
         else:
+            self._error = type(result).__name__
             self.status.setText(f"Could not read the transcripts "
-                                f"({type(result).__name__}).")
+                                f"({self._error}).")
         self._render()
 
     @staticmethod
@@ -685,6 +723,28 @@ class UsageHistoryDialog(QDialog):
         self.chart.set_data(days, shown, values, self.mode)
         self._fill_tiles(total, hist, prov)
         self._fill_table(hist, prov, total)
+        self._show_page(hist)
+
+    def is_waiting(self) -> bool:
+        """The notice, not the figures, fills the page."""
+        return self.pages.currentWidget() is self._wait_page
+
+    def _show_page(self, hist) -> None:
+        """The figures once the period is read; until then the notice, or
+        why the read failed."""
+        if hist is not None:
+            self.pages.setCurrentWidget(self._figures_page)
+            return
+        if self._job is None and self._error:
+            self.loading.set_text(
+                "Could not read the transcripts",
+                f"Reading them stopped with {self._error}. Refresh tries "
+                f"again.")
+            self.loading.set_busy(False)
+        else:
+            self.loading.set_text(LOADING_TITLE, LOADING_DETAIL)
+            self.loading.set_busy(True)
+        self.pages.setCurrentWidget(self._wait_page)
 
     def _fill_tiles(self, total, hist, prov) -> None:
         active = 0
@@ -823,5 +883,5 @@ class UsageHistoryDialog(QDialog):
         super().changeEvent(event)
         from PySide6.QtCore import QEvent
         if (event.type() == QEvent.Type.StyleChange
-                and getattr(self, "chart", None) is not None):
+                and getattr(self, "_error", None) is not None):
             self._render()
