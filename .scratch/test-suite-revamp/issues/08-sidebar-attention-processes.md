@@ -1,6 +1,6 @@
 # Revamp tests: sidebar, attention and processes
 
-Status: claimed
+Status: done
 
 Spec: `../spec.md`. Read it first.
 
@@ -20,15 +20,18 @@ This ticket owns these files. No other ticket edits them.
 
 ## Answer
 
-## Comments
-
-### Baseline (before)
+### Counts
 
 | Module | Tests | Checks | Lines | `-m` seconds |
 |---|---|---|---|---|
-| sidebar | 34 | 370 | 3075 | 9 |
-| attention | 19 | 248 | 1996 | 3 |
-| processes | 28 | 291 | 2463 | 12 |
+| sidebar | 34 -> 30 | 370 -> 354 | 3075 -> 2971 | 9 -> 9 |
+| attention | 19 -> 18 | 248 -> 244 | 1996 -> 1918 | 3 -> 2 |
+| processes | 28 -> 25 | 291 -> 278 | 2463 -> 2215 | 12 -> 12 |
+
+Wall time is set by the slowest test in each module (the 6 s clone
+test was split into two; the 11 s winjob test and the 10 s pty test are
+real-process waits). `-m <module> -j 1` passes for all three, and
+`--quick` passed twice.
 
 ### Verdicts
 
@@ -101,7 +104,7 @@ This ticket owns these files. No other ticket edits them.
 |---|---|---|
 | test_winjob_process_ids | MERGE -> test_winjob_process_ids_and_kill | 43 lines, same real WinJob + python children fixture, same feature. `job._handle` check dropped (assign succeeding shows it). |
 | test_winjob_process_ids_and_kill | KEEP | Merge target. |
-| test_winjob_assign_failure_is_reported | TIGHTEN | 11 s: find the wait and stub it if the check survives. Guards the Job Object invariant. |
+| test_winjob_assign_failure_is_reported | KEEP | Was TIGHTEN pending the 11 s. The time is two real ConPTY EOF delays after a pty kill (App bugs found), so no stub can replace it without dropping the "kill still ends the child" check. |
 | test_bg_shell_workspace_stats | REWRITE | Shared `_bg_rig` fixture; `_bg_extra_since is None` -> the debounce restarts (gear stays dark a debounce after the first extra); `_bg_baseline is None` at exit -> a restarted agent relearns its resting level. |
 | test_bg_shell_settle_relearn | REWRITE | `_bg_rig`; intermediate `_bg_baseline` values dropped where the observable outcome (steady count never lights, later job lights) is the guarantee. |
 | test_bg_shell_settle_skips_commands | TIGHTEN | `_bg_rig`. Baseline pid checks stay: nothing public shows what the settle window adopted for Claude (its CLI-line processes are overhead anyway). |
@@ -127,3 +130,50 @@ This ticket owns these files. No other ticket edits them.
 | test_piped_worker_missing_cwd_fails | KEEP | Missing cwd fails, names the folder. |
 | test_new_agent_type_list_icons | KEEP | (Move for later.) |
 | test_terminal_cards | KEEP | Admin route never runs a bare shell; em dash check stays (invariant). |
+
+### DELETEs (checks; no whole test was deleted)
+
+| Check | Reason | Evidence |
+|---|---|---|
+| sidebar `tiling: auto n=3 is one row of three` | 4 | Same input and assertion as the n=3 row of the table in the same test (`tiling: n=3 cells` / `dims`). |
+| sidebar `clone: dialog says it clones the default branch` | copy only | Asserted only the NewWorkspaceDialog note's wording. |
+| sidebar file-type checks in test_agent_file_map | 4 | Image, python and unknown-extension checks duplicated test_filetypes_icons; the two unique ones (code icons shared, four distinct kinds) moved there. |
+| sidebar `reveal: the agent's card was located` (with test_reveal_agent) | 4 / vacuous | `card_for()` returns the card whether or not reveal ran; the merged check asserts the workspace switch and focus instead. |
+| sidebar `cat persist: sidebar key holds the category` | 4 | The reload check right after restores the category from that key. |
+| sidebar toggle tooltip `startswith("Collapse/Expand sidebar")` | copy | The icon-name check carries the state. |
+| attention `reply chime: the question sound ends mid-slide UP...` | 3 | Read `chime._SOUNDS` envelope data; the distinct-files check stays. |
+| attention label text "Question chime" / "Reply finished chime" | copy | The switch state and bell icon carry the meaning. |
+| attention `echo: write() records the user-input timestamp` | 4 | `_last_input_ts`; the next check (echo is not busy) fails without it. |
+| processes `winjob: a fresh job object gets a real handle` | 4 | `job._handle`; every assign check fails without a handle. |
+| processes `gemini provider` `"Gemini CLI" not in prov.display` | 2 | Negative copy. "Gemini CLI" survives only in a comment in app/providers.py:322. |
+| processes `_bg_baseline == N` in the tooling, bridge and kill tests, `_bg_baseline_pids` in the kill test | 4 | Observed by the "never lights the gear" checks and by the keep set kill-all hands the worker. |
+
+### REWRITEs and mutations (each mutation made the test fail; `git diff --stat -- app main.py` empty after each)
+
+| Test | Mutation | Failed check |
+|---|---|---|
+| test_bg_shell_workspace_stats | `poll_bg_shell` never clears `_bg_extra_since` | a blip restarts the debounce |
+| test_bg_shell_workspace_stats | `_reset_bg_shell` keeps `_bg_baseline`/`_bg_baseline_pids` | a restarted agent relearns its resting level |
+| test_bg_shell_settle_relearn | settle window only ratchets the baseline down | once settled, the late steady count never flags |
+| test_bg_shell_kill | kill-all runs while the gear is dark | kill-all is a no-op when nothing is flagged |
+| test_agent_waiting (merged hook part) | `_reset_waiting` keeps `_tool_waiting` | exit resets every waiting source |
+| test_workspace_reorder | drop handler's self-drop and no-op guards removed | dropping a row on itself emits nothing |
+| test_new_agent_count (merged autofocus) | no reveal after opening the agents | workspace becomes active; focus in the terminal |
+
+### Unsure
+
+- test_bg_shell_settle_skips_commands keeps its `_bg_baseline_pids` checks. For Claude every shell-less child of the root is overhead anyway, so nothing public shows what the settle window adopted.
+- test_workspace_header and test_sidebar_count_badge still drive and read some privates (`_header_need`, `_compact_labels`, `b._state`, `_anim`). The guarantees there are layout and paint levels with no public readout short of pixel sampling.
+
+### App bugs found
+
+- **A killed pty agent reads as running for about 5.5 s.** `PtyWorker.kill` (app/pty_worker.py:284) tree-kills the child (job or `taskkill /T /F`) before `self._proc.terminate(force=True)`. With the child already dead, pywinpty's terminate doesn't close the pseudo-console, so the reader thread gets EOF only about 5.5 s later. Measured standalone on a ConPTY python child: EOF 5.57 s after taskkill, 0.11 s after `terminate(force=True)`. That is the 10 s in test_winjob_assign_failure_is_reported (kill, then dispose) and most of test_pty's dispose wait. Not fixed here (tests only).
+
+### Moves for later
+
+- test_new_agent_type_list_icons, test_terminal_cards (processes) and test_new_agent_count, test_new_workspace_*, test_workspace_clone_* (sidebar) test dialogs: window.py or a dialogs module.
+- test_codex_version_from_shims, test_codex_launches_without_daemon, test_gemini_runs_only_on_agy (processes) test providers, not processes.
+- test_fsopen_helpers, test_open_workspace_terminal (sidebar) test app/fsopen.py.
+- test_agent_file_map (sidebar) could be its own module.
+
+## Comments
