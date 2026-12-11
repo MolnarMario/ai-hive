@@ -24,7 +24,7 @@ This ticket owns these files. No other ticket edits them.
 | `tests/smoke/terminal.py` | Tests | Checks | Lines | `-m terminal` |
 |---|---|---|---|---|
 | Before | 67 | 996 | 7940 | 10 s |
-| After | 73 | 988 | 8074 | 9 s (29 s with `-j 1`) |
+| After | 73 | 988 | 8073 | 9 s (29 s with `-j 1`) |
 
 There are more tests and lines because of the splits: each split-off test gets its own docstring, imports and fixture. No check was loosened. The 9 checks removed were private-state checks whose outcome the bytes sent, or `selected_text()`, already prove (`_mouse_tracking`, `_mouse_sgr`, `_pending_fwd` x2, the X10 mode check, `_word_at` x2, and one in each of the two rewritten delete paths). `--quick` passed twice (6490 checks), `-m terminal -j 1` passed, and pyflakes reports nothing new for the file.
 
