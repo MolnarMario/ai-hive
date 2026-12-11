@@ -5496,8 +5496,14 @@ def test_terminal_scrollbar_overlay():
     card.resize(640, 420)
     t = card.terminal
     cols_without_bar = t.screen.columns
+    # enough output for scrollback, so the bar is showing when its columns
+    # are counted below
+    agent._on_pty_output("pty", "".join(f"line {i}\r\n" for i in range(80)))
+    card.scroll_bar.refresh()
 
     # ---- the overlay contract ------------------------------------------
+    check("scrollbar: (fixture) the card's bar is showing",
+          card.scroll_bar.isVisibleTo(t))
     check("scrollbar: it is a child of the terminal, not a layout sibling",
           card.scroll_bar.parent() is t)
     check("scrollbar: it never takes focus off the terminal",
