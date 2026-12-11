@@ -1423,8 +1423,14 @@ def test_usage_pill_geometry_and_close():
         fm = QFontMetrics(instance._text_font(), instance)
         return instance._chrome_width() + fm.horizontalAdvance(text)
 
+    # spelled out from the constants as well, not only through
+    # `_chrome_width`: production sizes the pill with that helper, so a
+    # close-button reservation added there would pass a check built on it
     check("usage-pill: width is ring + pads + text; the X reserves none",
-          badge.width() == want(badge, badge._text))
+          badge.width() == want(badge, badge._text)
+          == badge._PAD * 2 + badge._RING + badge._GAP + badge._TEXT_SLACK
+          + QFontMetrics(badge._text_font(), badge).horizontalAdvance(
+              badge._text))
     # ONE formula, not a per-subclass copy. The two pills are given the same
     # font first, deliberately: a measurement follows the pill's OWN font now
     # (the fix for pills that measured one face and painted another), so two

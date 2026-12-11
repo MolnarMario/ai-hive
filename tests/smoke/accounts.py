@@ -1451,9 +1451,18 @@ class _AutoMove:
         self.win = win = create_main_window(SessionStore(path=tmp / "s.json"))
         self.mw = mw
         self._saved = (mw.ACCOUNT_CONTINUE_POLL_MS, mw.ACCOUNT_AUTO_RETRY_MS)
+        self.made = []
         mw.ACCOUNT_CONTINUE_POLL_MS = 10
         mw.ACCOUNT_AUTO_RETRY_MS = 20
-        self.made = []
+        # the caller's finally only reaches close() once __init__ returns, so
+        # a setup step that raises undoes the timers and fixtures here
+        try:
+            self._setup(win, accounts)
+        except BaseException:
+            self.close()
+            raise
+
+    def _setup(self, win, accounts):
         self.audit = []
         real_audit = win._store_audit
 
