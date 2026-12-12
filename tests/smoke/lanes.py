@@ -5252,6 +5252,59 @@ def test_landed_commit_core():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_merged_lane_new_round_ships_again():
+    """A merged lane's agent given new work goes through the usual steps
+    again, on a real repo: its first uncommitted file drops "merged", a
+    commit keeps it off, and its next "Task done" is a fresh flag the
+    integrator sees (LaneView.done, verified once reviewed). Work that
+    leaves the lane untouched (a deploy, a browser task) keeps "merged":
+    there is nothing in it to ship."""
+    from app import lanes
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-round2-"))
+    work = _make_repo(tmp)
+    a = _lane_for(work, "Agent A", "20a0d1" + "0" * 26)
+    ea = _entry("A", "Agent A", a)
+
+    def view():
+        return lanes.RepoSnapshot(repo=str(work), lanes=[
+            lanes.lane_snap(ea, {})]).view("A")
+
+    _commit(a["root"], "a.txt", "a2\n", "a's work\n\nTask done")
+    first = _git(a["root"], "rev-parse", "HEAD")
+    _reviewed(a["root"])
+    check("round2: the first flag is up", view().done == first)
+    _git(work, "merge", "-q", "--no-ff", "-m", "integrate A", first)
+    _git(work, "push", "-q", "origin", "main")
+    _git(work, "fetch", "-q")
+    lanes.refresh_lane(a)
+    v = view()
+    check("round2: shipped and fast-forwarded, the lane says merged",
+          v.merged == first and not v.done, (v.merged, v.done))
+
+    (Path(a["root"]) / "b.txt").write_text("new work\n")
+    v = view()
+    check("round2: an uncommitted file of new work drops merged",
+          v.merged == "" and v.dirty == ["b.txt"], (v.merged, v.dirty))
+    _git(a["root"], "add", "-A")
+    _git(a["root"], "commit", "-q", "-m", "new work")
+    v = view()
+    check("round2: a new commit keeps merged off, nothing flagged yet",
+          v.merged == "" and v.ahead == 1 and not v.done,
+          (v.merged, v.ahead, v.done))
+    _git(a["root"], "commit", "-q", "--allow-empty", "-m",
+         "new work reviewed\n\nTask done")
+    second = _git(a["root"], "rev-parse", "HEAD")
+    v = view()
+    check("round2: the new Task done is a fresh flag, not merged",
+          v.done == second and v.merged == "" and v.state.startswith("done"),
+          (v.done, v.merged, v.state))
+    _reviewed(a["root"])
+    check("round2: reviewed, the new flag verifies", view().verified,
+          view().done_issues)
+    _drop_lane_folder(a["root"])
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_close_merged_agents_from_integrator_chip():
     """The integrator's lane chip offers Close merged agents. It closes,
     after the user confirms, each laned agent whose lane committed work the

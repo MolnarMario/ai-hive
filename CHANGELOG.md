@@ -8,6 +8,11 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.80.1
+
+- No change you will notice in the app: a new check makes sure a lane that
+  already shipped can take new work and ship it again the usual way.
+
 ## 0.80.0
 
 - Token usage says it is reading your transcripts while it counts, with a
