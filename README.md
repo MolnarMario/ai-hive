@@ -581,3 +581,8 @@ tools/                  render capture and replay for terminal bugs,
 
 [MIT](LICENSE). Built by Mario Molnar, mostly by agents running inside AI
 Hive itself.
+
+The provider logos in `app/assets/icons/providers/` come from
+[Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT). The logos are
+trademarks of their owners and only label which provider's CLI an agent
+runs; AI Hive is not affiliated with or endorsed by any of them.
