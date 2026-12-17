@@ -4964,6 +4964,7 @@ class MainWindow(QMainWindow):
                 self._on_workspace_added(ws)
                 for agent in ws.agents:
                     self._pages[ws.id].add_agent(agent)
+                    self._watch_agent_name(agent)
                 self.sidebar.set_stats(ws.id,
                                        self.manager.workspace_stats(ws.id))
             # arrange rows into the restored order + categories (rows were
@@ -8853,6 +8854,15 @@ class MainWindow(QMainWindow):
         # role
         self._refresh_reviewers_tip(ws_id)
 
+    def _watch_agent_name(self, agent) -> None:
+        """The header Reviewers tip names agents, so a rename redraws it.
+        Every page's: the tip is cheap and an agent's workspace is not
+        captured. Wired for added and restored agents alike; the connection
+        goes with the agent (its sender), deleteLater'd on removal."""
+        agent.name_changed.connect(
+            lambda *_: [self._refresh_reviewers_tip(w)
+                        for w in list(self._pages)])
+
     def _refresh_reviewers_tip(self, ws_id: str) -> None:
         """The header Reviewers tip names agents (the integrator by name),
         so a close or a rename redraws it, or it named a closed card."""
@@ -11389,10 +11399,7 @@ class MainWindow(QMainWindow):
                     and self.stack.isVisible()
                     and not self.stack.contentsRect().isEmpty()):
                 card.terminal.flush_resize()
-        # the header Reviewers tip names agents; the connection goes with
-        # the agent (its sender), which is deleteLater'd on removal
-        agent.name_changed.connect(
-            lambda *_, w=ws_id: self._refresh_reviewers_tip(w))
+        self._watch_agent_name(agent)
         if agent.spec.lane:
             # after the add returns: by then the dialog has marked a lane
             # being created as pending, so the first poll skips its folder

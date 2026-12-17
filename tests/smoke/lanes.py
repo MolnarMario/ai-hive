@@ -8843,6 +8843,39 @@ def test_workspace_reviewers_dialog_names_own_lists():
                   and "the integrator, uses" not in
                   page.reviewers_btn.toolTip(),
                   page.reviewers_btn.toolTip())
+            marked = ReviewersDialog(
+                "Reviewers: Repo", win.REVIEWERS_INTRO,
+                [("integrator", "Integrator", None, None, "",
+                  "<b>Agent X</b>, the integrator, uses its own")])
+            label = marked.overridden["integrator"]
+            check("reviewers own: a name with markup stays literal in the "
+                  "override line and its tooltip",
+                  label.text().startswith("<b>Agent X</b>")
+                  and "&lt;b&gt;Agent X&lt;/b&gt;" in label.toolTip(),
+                  label.toolTip())
+            marked.deleteLater()
+            # a restored integrator: its card is adopted, not added
+            with _stub_starts():
+                win2 = create_main_window(
+                    SessionStore(path=tmp / "session2.json"),
+                    session=win.manager.to_session_dict())
+            win2._save_timer.stop()
+            try:
+                ws2 = next(w for w in win2.manager.workspaces
+                           if w.name == "Repo")
+                back = next(a for a in ws2.agents
+                            if a.spec.uid == lane_a.spec.uid)
+                win2.manager.set_integrator(ws2.id, back.id)
+                win2._refresh_reviewers_tip(ws2.id)
+                back.set_name("Agent R")
+                app.processEvents()
+                tip2 = win2._pages[ws2.id].reviewers_btn.toolTip()
+                check("reviewers own: renaming a restored integrator "
+                      "redraws the header tip",
+                      "Agent R, the integrator" in tip2, tip2)
+            finally:
+                win2.close()
+                app.processEvents()
     finally:
         win.close()
         app.processEvents()

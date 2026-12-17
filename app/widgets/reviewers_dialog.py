@@ -27,6 +27,8 @@ which rewrites the reviewers files running agents read at their next
 review, so nothing restarts.
 """
 
+import html
+
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog,
@@ -375,7 +377,9 @@ class ReviewersDialog(QDialog):
                     # a long model ID wraps instead of widening the dialog
                     line.setSizePolicy(QSizePolicy.Policy.Ignored,
                                        QSizePolicy.Policy.Preferred)
-                    line.setToolTip(overridden)
+                    # a tooltip guesses rich text on its own: escape it
+                    line.setToolTip(
+                        f"<qt>{html.escape(overridden)}</qt>")
                     box.addWidget(line)
                     self.overridden[key] = line
                 box.addSpacing(6)
