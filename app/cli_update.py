@@ -877,8 +877,12 @@ def _codex_target(exe: str) -> Target:
       process is counted at all. Counting would also be wrong in practice:
       the Codex desktop app runs a `codex.exe` app-server all day.
     - an npm install replaces the package folder in place, so a codex.exe
-      running from INSIDE that folder blocks it (`lock_dir`), found the way
-      `providers.codex_version` finds the package behind a shim.
+      running from inside it blocks the update (`lock_dir`), found the way
+      `providers.codex_version` finds the package behind a shim. The lock is
+      the package's `node_modules\\@openai` folder, not the package itself:
+      the codex.exe that runs lives in the platform package
+      (`@openai\\codex-win32-x64`), which npm may nest inside `codex` or
+      hoist beside it (`process_worker._in_npm_codex_package` knows both).
     - any other `codex.exe` is counted by its exact path, like Claude Code.
     """
     from . import providers
@@ -891,7 +895,8 @@ def _codex_target(exe: str) -> Target:
         found = [d for d in providers._codex_package_dirs(exe)
                  if os.path.isdir(d)]
         return Target(**common, process_names=("codex.exe",),
-                      lock_dir=found[0] if found else os.path.dirname(exe))
+                      lock_dir=(os.path.dirname(found[0]) if found
+                                else os.path.dirname(exe)))
     return Target(**common, process_names=(_image_name(exe, "codex.exe"),))
 
 

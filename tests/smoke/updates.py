@@ -1207,22 +1207,27 @@ def test_cli_update_codex_grok_targets():
             '@"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
             encoding="utf-8")
         shim = cli_update._codex_target(str(npm / "codex.cmd"))
-        check("cli-update targets: an npm Codex is locked by its package "
-              "folder", shim.process_names == ("codex.exe",)
+        check("cli-update targets: an npm Codex is locked by its package's "
+              "@openai folder", shim.process_names == ("codex.exe",)
               and cli_update._canonical(shim.lock_dir)
-              == cli_update._canonical(str(pkg)), shim)
-        inside = str(pkg / "vendor" / "x86_64" / "codex" / "codex.exe")
+              == cli_update._canonical(str(pkg.parent)), shim)
         desktop = (r"C:\Program Files\WindowsApps\OpenAI.Codex_26_x64__p"
                    r"\app\resources\codex.exe")
-        runner = _FakeCli(versions=("codex-cli 0.178.0",), alive=2,
-                          paths=[desktop, inside])
-        out = cli_update.run_gate([shim], runner)[0]
-        check("cli-update targets: a codex.exe running inside the npm "
-              "package blocks the update, and only that one is counted",
-              out.status is Status.BLOCKED_PROCESSES
-              and "1 codex.exe" in out.detail
-              and [str(npm / "codex.cmd"), "update"] not in runner.argvs(),
-              out)
+        # the platform package npm may nest inside `codex` or hoist beside it
+        nested = str(pkg / "node_modules" / "@openai" / "codex-win32-x64"
+                     / "vendor" / "codex.exe")
+        hoisted = str(pkg.parent / "codex-win32-x64" / "vendor" / "codex.exe")
+        for where, inside in (("nested", nested), ("hoisted", hoisted)):
+            runner = _FakeCli(versions=("codex-cli 0.178.0",), alive=2,
+                              paths=[desktop, inside])
+            out = cli_update.run_gate([shim], runner)[0]
+            check(f"cli-update targets: a codex.exe running from the {where} "
+                  "platform package blocks the update, and only that one is "
+                  "counted",
+                  out.status is Status.BLOCKED_PROCESSES
+                  and "1 codex.exe" in out.detail
+                  and [str(npm / "codex.cmd"), "update"]
+                  not in runner.argvs(), out)
         runner = _FakeCli(versions=("codex-cli 0.178.0",), alive=1,
                           paths=[desktop])
         out = cli_update.run_gate([shim], runner)[0]
