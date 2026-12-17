@@ -8849,10 +8849,16 @@ class MainWindow(QMainWindow):
         page = self._pages.get(ws_id)
         for card in (page.cards if page is not None else []):
             card.refresh_lane()
+        # the tip names the integrator's own reviewers, so it follows the
+        # role
+        self._refresh_reviewers_tip(ws_id)
+
+    def _refresh_reviewers_tip(self, ws_id: str) -> None:
+        """The header Reviewers tip names agents (the integrator by name),
+        so a close or a rename redraws it, or it named a closed card."""
+        page = self._pages.get(ws_id)
         ws = self.manager.workspace(ws_id)
         if page is not None and ws is not None:
-            # the tip names the integrator's own reviewers, so it follows
-            # the role
             page.set_reviewers_tip(self._reviewers_tip(ws))
 
     # Reviewers (app/reviewers.py). The user picks them: per workspace from
@@ -11383,6 +11389,10 @@ class MainWindow(QMainWindow):
                     and self.stack.isVisible()
                     and not self.stack.contentsRect().isEmpty()):
                 card.terminal.flush_resize()
+        # the header Reviewers tip names agents; the connection goes with
+        # the agent (its sender), which is deleteLater'd on removal
+        agent.name_changed.connect(
+            lambda *_, w=ws_id: self._refresh_reviewers_tip(w))
         if agent.spec.lane:
             # after the add returns: by then the dialog has marked a lane
             # being created as pending, so the first poll skips its folder
@@ -11397,6 +11407,8 @@ class MainWindow(QMainWindow):
             page.remove_agent(agent_id)
             if not page.isVisible():
                 self.stack.layout_hidden_pages()   # the retile widened the rest
+            # a closed integrator takes its role, and its name, with it
+            self._refresh_reviewers_tip(ws_id)
         # the last laned card closed: the service stops and says so
         self._sync_lane_service()
 

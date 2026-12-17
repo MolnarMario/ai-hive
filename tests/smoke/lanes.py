@@ -8742,6 +8742,7 @@ def test_workspace_reviewers_dialog_names_own_lists():
     workspace's dialog and saw the other model under Integrator, with no
     word that the integrator ran its own. Each section now names the
     agents that run their own list instead, and so does the header tip."""
+    from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
@@ -8806,11 +8807,22 @@ def test_workspace_reviewers_dialog_names_own_lists():
                   and "Agent I" in dlg.overridden["integrator"].text()
                   and dlg.values()["integrator"][0]["model"]
                   != "gpt-6.3-astra")
+            dlg_format = dlg.overridden["integrator"].textFormat()
             dlg.deleteLater()
             tip = win._reviewers_tip(ws)
             check("reviewers own: the header tip names the integrator's own",
                   "Agent I, the integrator, uses its own" in tip
                   and "2 agents picked" in tip, tip)
+            page = win._pages[ws.id]
+            win._refresh_reviewers_tip(ws.id)
+            integ.set_name("Agent J")
+            app.processEvents()
+            check("reviewers own: renaming the integrator redraws the "
+                  "header tip",
+                  "Agent J, the integrator" in page.reviewers_btn.toolTip(),
+                  page.reviewers_btn.toolTip())
+            integ.set_name("Agent I")
+            app.processEvents()
             win.manager.set_integrator(ws.id, "")
             win._edit_workspace_reviewers(ws.id)
             after = {sec[0]: sec[5] for sec in asked[-1]}
@@ -8818,6 +8830,19 @@ def test_workspace_reviewers_dialog_names_own_lists():
                   "own list counts with the implementers",
                   after["integrator"] == "" and "Agent I" in after["lane"],
                   after)
+            check("reviewers own: the override line is plain text (agent "
+                  "names are the user's)",
+                  dlg_format == Qt.TextFormat.PlainText, dlg_format)
+            win.manager.set_integrator(ws.id, integ.id)
+            win._refresh_reviewers_tip(ws.id)
+            win.manager.remove_terminal(ws.id, integ.id)
+            app.processEvents()
+            check("reviewers own: closing the integrator drops it from the "
+                  "header tip",
+                  "Agent I" not in page.reviewers_btn.toolTip()
+                  and "the integrator, uses" not in
+                  page.reviewers_btn.toolTip(),
+                  page.reviewers_btn.toolTip())
     finally:
         win.close()
         app.processEvents()

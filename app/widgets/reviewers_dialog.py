@@ -369,6 +369,8 @@ class ReviewersDialog(QDialog):
                 if overridden:
                     line = QLabel(overridden, panel)
                     line.setObjectName("ReviewerOverrideNote")
+                    # it carries agent names, which the user types
+                    line.setTextFormat(Qt.TextFormat.PlainText)
                     line.setWordWrap(True)
                     # a long model ID wraps instead of widening the dialog
                     line.setSizePolicy(QSizePolicy.Policy.Ignored,
