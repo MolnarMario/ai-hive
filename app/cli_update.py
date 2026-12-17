@@ -178,11 +178,11 @@ class Target:
     process_names: tuple = ()
     winget_id: str | None = None     # winget-managed (Claude Code)
     self_update: tuple | None = None  # e.g. ("update",) for `agy update`
-    # A process holds this target when its binary lies anywhere under this
-    # folder, instead of when it IS `exe`. For a CLI reached through a
+    # A process holds this target when its binary lies anywhere under one of
+    # these folders, instead of when it IS `exe`. For a CLI reached through a
     # `.cmd` shim (an npm install), where the running image is some
     # vendor `.exe` inside the package folder, never the shim itself.
-    lock_dir: str = ""
+    lock_dirs: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -288,7 +288,7 @@ def process_paths_argv(name: str) -> list:
 
 
 def count_processes(names, runner, timeout: float = CHECK_TIMEOUT_S,
-                    exe: str = "", under: str = "") -> int:
+                    exe: str = "", under=()) -> int:
     """How many processes are holding `exe` open. `UNKNOWN_PROCESSES` when that
     could not be answered.
 
@@ -309,7 +309,7 @@ def count_processes(names, runner, timeout: float = CHECK_TIMEOUT_S,
     construction: another window of the user's, or another app's.
 
     `under`, when given, replaces the exact-file match with "anywhere inside
-    this folder" (see `Target.lock_dir`)."""
+    one of these folders" (see `Target.lock_dirs`)."""
     total = 0
     for name in names or ():
         rc, out = runner(tasklist_argv(name), timeout)
@@ -330,9 +330,9 @@ def count_processes(names, runner, timeout: float = CHECK_TIMEOUT_S,
 
 
 def _count_by_path(name: str, exe: str, runner, timeout: float,
-                   under: str = ""):
+                   under=()):
     """How many `name` processes are running THIS file (or, with `under`, a
-    file inside that folder), or None when the question could not be
+    file inside one of those folders), or None when the question could not be
     answered (the caller then keeps the name count).
 
     None is also the answer when the listing comes back empty while `tasklist`
@@ -345,9 +345,9 @@ def _count_by_path(name: str, exe: str, runner, timeout: float,
     if not lines:
         return None
     if under:
-        prefix = _canonical(under).rstrip("\\/") + os.sep
+        prefixes = tuple(_canonical(d).rstrip("\\/") + os.sep for d in under)
         return sum(1 for line in lines
-                   if line == "?" or _canonical(line).startswith(prefix))
+                   if line == "?" or _canonical(line).startswith(prefixes))
     mine = _canonical(exe)
     return sum(1 for line in lines
                if line == "?" or _canonical(line) == mine)
@@ -423,7 +423,7 @@ def check(target: Target, runner, budget: float = CHECK_TIMEOUT_S,
     # process check FIRST: a blocked target must not issue any other command,
     # so there is no path on which a locked file reaches winget
     alive = count_processes(target.process_names, runner, left(),
-                            exe=target.exe, under=target.lock_dir)
+                            exe=target.exe, under=target.lock_dirs)
     if alive != 0:
         return replace(out, status=Status.BLOCKED_PROCESSES,
                        detail=_blocked_detail(target.process_names, alive))
@@ -877,9 +877,13 @@ def _codex_target(exe: str) -> Target:
       process is counted at all. Counting would also be wrong in practice:
       the Codex desktop app runs a `codex.exe` app-server all day.
     - an npm install replaces the package folder in place, so a codex.exe
-      running from inside it blocks the update (`lock_dir`), found the way
-      `providers.codex_version` finds the package behind a shim. The lock is
-      the package's `node_modules\\@openai` folder, not the package itself:
+      running from inside it blocks the update (`lock_dirs`), found the way
+      `providers.codex_version` finds the package behind a shim. Every
+      package that lookup finds is locked, not just the first: a hand-written
+      shim may name a package elsewhere while an old one sits beside it, and
+      watching the wrong one would let the update run under a live codex.
+      The lock is each package's `node_modules\\@openai` folder, not the
+      package itself:
       the codex.exe that runs lives in the platform package
       (`@openai\\codex-win32-x64`), which npm may nest inside `codex` or
       hoist beside it (`process_worker._in_npm_codex_package` knows both).
@@ -895,8 +899,8 @@ def _codex_target(exe: str) -> Target:
         found = [d for d in providers._codex_package_dirs(exe)
                  if os.path.isdir(d)]
         return Target(**common, process_names=("codex.exe",),
-                      lock_dir=(os.path.dirname(found[0]) if found
-                                else os.path.dirname(exe)))
+                      lock_dirs=(tuple(os.path.dirname(d) for d in found)
+                                 or (os.path.dirname(exe),)))
     return Target(**common, process_names=(_image_name(exe, "codex.exe"),))
 
 
@@ -911,7 +915,7 @@ def _grok_target(exe: str) -> Target:
                   self_update=("update",))
     if _is_shim(exe):
         return Target(**common, process_names=("grok.exe",),
-                      lock_dir=os.path.dirname(exe))
+                      lock_dirs=(os.path.dirname(exe),))
     return Target(**common)
 
 

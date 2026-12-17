@@ -1209,8 +1209,8 @@ def test_cli_update_codex_grok_targets():
         shim = cli_update._codex_target(str(npm / "codex.cmd"))
         check("cli-update targets: an npm Codex is locked by its package's "
               "@openai folder", shim.process_names == ("codex.exe",)
-              and cli_update._canonical(shim.lock_dir)
-              == cli_update._canonical(str(pkg.parent)), shim)
+              and [cli_update._canonical(d) for d in shim.lock_dirs]
+              == [cli_update._canonical(str(pkg.parent))], shim)
         desktop = (r"C:\Program Files\WindowsApps\OpenAI.Codex_26_x64__p"
                    r"\app\resources\codex.exe")
         # the platform package npm may nest inside `codex` or hoist beside it
@@ -1237,10 +1237,27 @@ def test_cli_update_codex_grok_targets():
               and [str(npm / "codex.cmd"), "update"] in runner.argvs(), out)
         check("cli-update targets: Codex's version line parses",
               out.before == "0.178.0", out)
+        # a hand-written shim naming a package elsewhere, with an old package
+        # still beside it: a codex running from EITHER one blocks the update
+        far = tmp / "far" / "node_modules" / "@openai" / "codex"
+        far.mkdir(parents=True)
+        (npm / "custom.cmd").write_text(
+            f'@ECHO off\r\nnode "{far}\\bin\\codex.js" %*\r\n',
+            encoding="utf-8")
+        custom = cli_update._codex_target(str(npm / "custom.cmd"))
+        running = str(far.parent / "codex-win32-x64" / "vendor" / "codex.exe")
+        runner = _FakeCli(versions=("codex-cli 0.178.0",), alive=1,
+                          paths=[running])
+        out = cli_update.run_gate([custom], runner)[0]
+        check("cli-update targets: a shim's named package is locked even when "
+              "another package sits beside the shim",
+              out.status is Status.BLOCKED_PROCESSES
+              and cli_update._canonical(str(far.parent))
+              in [cli_update._canonical(d) for d in custom.lock_dirs], custom)
         other = cli_update._codex_target(r"C:\tools\codex.exe")
         check("cli-update targets: any other codex.exe is counted by its "
               "exact path", other.process_names == ("codex.exe",)
-              and other.lock_dir == "", other)
+              and other.lock_dirs == (), other)
 
         grok = cli_update._grok_target(r"C:\Users\x\.grok\bin\grok.exe")
         check("cli-update targets: Grok updates itself and counts no process",
@@ -1252,7 +1269,7 @@ def test_cli_update_codex_grok_targets():
         grok_shim = cli_update._grok_target(str(npm / "grok.cmd"))
         check("cli-update targets: an npm Grok is locked by its folder",
               grok_shim.process_names == ("grok.exe",)
-              and grok_shim.lock_dir == str(npm), grok_shim)
+              and grok_shim.lock_dirs == (str(npm),), grok_shim)
 
         # default_targets offers every installed CLI, and never a guess
         saved = (providers.detected, providers.resolve_program,
