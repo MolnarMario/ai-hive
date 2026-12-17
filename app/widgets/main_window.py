@@ -1770,10 +1770,12 @@ class TopBar(QFrame):
         # the app. The detected install state is on the tooltip of the
         # Manage button, on the row below (`note_install_state`).
         tip = (
-            "Startup check: ON. Next time AI Hive starts, it checks for a "
-            "newer Claude Code and Gemini (agy) CLI and installs it BEFORE "
-            "any agent launches, which is the only moment those files are "
-            "not locked.\nClick to turn off."
+            "Startup check: ON. Next time AI Hive starts, it checks every "
+            "installed CLI (Claude Code, Codex, Gemini (agy) and Grok) for a "
+            "newer version, all at the same time, and installs it BEFORE any "
+            "agent launches, which is the only moment those files are not "
+            "locked. Muse updates itself in the background.\n"
+            "Click to turn off."
             if self._auto_update else
             "Startup check: OFF. Startup is untouched, so you keep whatever "
             "CLI version is installed and may keep seeing Claude's own "
