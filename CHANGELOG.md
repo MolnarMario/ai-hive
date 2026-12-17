@@ -15,8 +15,9 @@ em dashes: this text is shown in the app.
   you picked instead of Claude on Opus 5.5 at High.
 - The agent type list shows the providers' real logos for Claude, OpenAI,
   Gemini, Grok and Meta instead of look-alikes.
-- The startup CLI update now covers Codex and Grok too, and checks every
-  CLI at the same time, so startup waits only for the slowest one.
+- "Check for CLI updates at start-up" in Options now updates Codex and
+  Grok too, and checks every CLI at the same time, so startup waits only
+  for the slowest one.
 
 ## 0.80.1
 
