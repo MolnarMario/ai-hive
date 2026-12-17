@@ -3,7 +3,8 @@ or one card's own work (app/reviewers.py).
 
 One dialog for both. The workspace's opens from its header's Reviewers
 button (and from the New Workspace dialog, before there is a workspace)
-with two sections, implementers and integrator. A card's opens from its
+with two sections, implementers and integrator, each saying which agents
+run reviewers of their own instead of its list. A card's opens from its
 Reviewers tray button or its lane chip's menu with one section and a choice between
 the workspace's list for its role and a list of its own. A row is one
 reviewer: the CLI, the model and the effort, under column labels. Rows can
@@ -25,6 +26,8 @@ The dialog only collects the choice; MainWindow hands it to the manager,
 which rewrites the reviewers files running agents read at their next
 review, so nothing restarts.
 """
+
+import html
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QColor
@@ -295,10 +298,13 @@ class ReviewerListEditor(QWidget):
 
 
 class ReviewersDialog(QDialog):
-    """`sections`: [(key, heading, value, inherited[, note])]. `inherited`
-    is the list the section falls back to (a card's workspace list) or None
-    for a workspace section. `note`, optional, is one line under the
-    heading. `values()` gives {key: list}, with None for a card section left
+    """`sections`: [(key, heading, value, inherited[, note[, overridden]])].
+    `inherited` is the list the section falls back to (a card's workspace
+    list) or None for a workspace section. `note`, optional, is one line
+    under the heading. `overridden`, optional and only on a workspace
+    section, says which agents run their own list instead of this one:
+    without it the workspace's integrator list read as what the integrator
+    runs while its card's own list won. `values()` gives {key: list}, with None for a card section left
     on the workspace's list.
 
     A section with an `inherited` list shows two choices instead of a
@@ -339,10 +345,12 @@ class ReviewersDialog(QDialog):
         root.addWidget(self._scroll, 1)
         self.editors: dict = {}
         self.inherit: dict = {}
+        self.overridden: dict = {}      # key: the override line's label
         self._groups: list = []
         for section in sections:
             key, heading, value, inherited = section[:4]
             sub = section[4] if len(section) > 4 else ""
+            overridden = section[5] if len(section) > 5 else ""
             panel = QFrame(self._body)
             panel.setObjectName("ReviewerSection")
             box = QVBoxLayout(panel)
@@ -360,6 +368,20 @@ class ReviewersDialog(QDialog):
                     line.setObjectName("ReviewerSectionNote")
                     line.setWordWrap(True)
                     box.addWidget(line)
+                if overridden:
+                    line = QLabel(overridden, panel)
+                    line.setObjectName("ReviewerOverrideNote")
+                    # it carries agent names, which the user types
+                    line.setTextFormat(Qt.TextFormat.PlainText)
+                    line.setWordWrap(True)
+                    # a long model ID wraps instead of widening the dialog
+                    line.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                       QSizePolicy.Policy.Preferred)
+                    # a tooltip guesses rich text on its own: escape it
+                    line.setToolTip(
+                        f"<qt>{html.escape(overridden)}</qt>")
+                    box.addWidget(line)
+                    self.overridden[key] = line
                 box.addSpacing(6)
                 box.addWidget(editor)
             else:

@@ -8735,6 +8735,152 @@ def test_reviewers_dialog_choice_grays_and_keeps_values():
         d.deleteLater()
 
 
+def test_workspace_reviewers_dialog_names_own_lists():
+    """The workspace Reviewers dialog edits the workspace's list for each
+    role, but a card's own list wins (manager.effective_reviewers). The
+    user set the integrator's own reviewers from its card, opened the
+    workspace's dialog and saw the other model under Integrator, with no
+    word that the integrator ran its own. Each section now names the
+    agents that run their own list instead, and so does the header tip."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets.reviewers_dialog import ReviewersDialog
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-reviewers-own-"))
+    work = _make_repo(tmp)
+    store = SessionStore(path=tmp / "session.json")
+    win = create_main_window(store)
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    asked = []
+    win._ask_reviewers = lambda title, intro, sections: (
+        asked.append(sections) or None)
+    try:
+        with _stub_starts():
+            made = []
+            for n, name in enumerate(("Agent I", "Agent L", "Agent M")):
+                uid = f"7e7702{n}" + "0" * 25
+                lane = _lane_for(work, name, uid)
+                spec = build_spec(AgentKind.CLAUDE, name, cwd=lane["root"],
+                                  pty=True)
+                spec.uid, spec.lane = uid, lane
+                made.append(win.manager.add_terminal(ws.id, spec,
+                                                     autostart=False))
+            app.processEvents()
+            integ, lane_a, lane_b = made
+            check("reviewers own: the integrator role is given",
+                  win.manager.set_integrator(ws.id, integ.id))
+            win._edit_workspace_reviewers(ws.id)
+            plain = {sec[0]: sec[5] for sec in asked[-1]}
+            check("reviewers own: no own lists, no override line",
+                  plain == {"lane": "", "integrator": ""}, plain)
+            astra = [{"provider": "openai", "model": "gpt-6.3-astra",
+                      "effort": "high"}]
+            win.manager.set_agent_reviewers(ws.id, integ.id, astra)
+            win.manager.set_agent_reviewers(ws.id, lane_a.id, astra)
+            win._edit_workspace_reviewers(ws.id)
+            lines = {sec[0]: sec[5] for sec in asked[-1]}
+            check("reviewers own: the Integrator section names the "
+                  "integrator's own list",
+                  "Agent I" in lines["integrator"]
+                  and "gpt-6.3-astra" in lines["integrator"].lower(), lines)
+            check("reviewers own: the Implementers section names a laned "
+                  "agent's own list, never the integrator",
+                  "Agent L" in lines["lane"]
+                  and "Agent I" not in lines["lane"]
+                  and "Agent M" not in lines["lane"], lines)
+            win.manager.set_agent_reviewers(ws.id, lane_b.id, astra)
+            win._edit_workspace_reviewers(ws.id)
+            two = {sec[0]: sec[5] for sec in asked[-1]}["lane"]
+            check("reviewers own: two laned agents are both named",
+                  "Agent L" in two and "Agent M" in two
+                  and "their own" in two, two)
+            dlg = ReviewersDialog("Reviewers: Repo", win.REVIEWERS_INTRO,
+                                  asked[-1])
+            check("reviewers own: the dialog shows the line, the list it "
+                  "edits stays the workspace's",
+                  set(dlg.overridden) == {"lane", "integrator"}
+                  and "Agent I" in dlg.overridden["integrator"].text()
+                  and dlg.values()["integrator"][0]["model"]
+                  != "gpt-6.3-astra")
+            dlg_format = dlg.overridden["integrator"].textFormat()
+            dlg.deleteLater()
+            tip = win._reviewers_tip(ws)
+            check("reviewers own: the header tip names the integrator's own",
+                  "Agent I, the integrator, uses its own" in tip
+                  and "2 agents picked" in tip, tip)
+            page = win._pages[ws.id]
+            win._refresh_reviewers_tip(ws.id)
+            integ.set_name("Agent J")
+            app.processEvents()
+            check("reviewers own: renaming the integrator redraws the "
+                  "header tip",
+                  "Agent J, the integrator" in page.reviewers_btn.toolTip(),
+                  page.reviewers_btn.toolTip())
+            integ.set_name("Agent I")
+            app.processEvents()
+            win.manager.set_integrator(ws.id, "")
+            win._edit_workspace_reviewers(ws.id)
+            after = {sec[0]: sec[5] for sec in asked[-1]}
+            check("reviewers own: once it is no longer the integrator, its "
+                  "own list counts with the implementers",
+                  after["integrator"] == "" and "Agent I" in after["lane"],
+                  after)
+            check("reviewers own: the override line is plain text (agent "
+                  "names are the user's)",
+                  dlg_format == Qt.TextFormat.PlainText, dlg_format)
+            win.manager.set_integrator(ws.id, integ.id)
+            win._refresh_reviewers_tip(ws.id)
+            win.manager.remove_terminal(ws.id, integ.id)
+            app.processEvents()
+            check("reviewers own: closing the integrator drops it from the "
+                  "header tip",
+                  "Agent I" not in page.reviewers_btn.toolTip()
+                  and "the integrator, uses" not in
+                  page.reviewers_btn.toolTip(),
+                  page.reviewers_btn.toolTip())
+            marked = ReviewersDialog(
+                "Reviewers: Repo", win.REVIEWERS_INTRO,
+                [("integrator", "Integrator", None, None, "",
+                  "<b>Agent X</b>, the integrator, uses its own")])
+            label = marked.overridden["integrator"]
+            check("reviewers own: a name with markup stays literal in the "
+                  "override line and its tooltip",
+                  label.text().startswith("<b>Agent X</b>")
+                  and "&lt;b&gt;Agent X&lt;/b&gt;" in label.toolTip(),
+                  label.toolTip())
+            marked.deleteLater()
+            # a restored integrator: its card is adopted, not added
+            with _stub_starts():
+                win2 = create_main_window(
+                    SessionStore(path=tmp / "session2.json"),
+                    session=win.manager.to_session_dict())
+            win2._save_timer.stop()
+            try:
+                ws2 = next(w for w in win2.manager.workspaces
+                           if w.name == "Repo")
+                back = next(a for a in ws2.agents
+                            if a.spec.uid == lane_a.spec.uid)
+                win2.manager.set_integrator(ws2.id, back.id)
+                win2._refresh_reviewers_tip(ws2.id)
+                back.set_name("Agent R")
+                app.processEvents()
+                tip2 = win2._pages[ws2.id].reviewers_btn.toolTip()
+                check("reviewers own: renaming a restored integrator "
+                      "redraws the header tip",
+                      "Agent R, the integrator" in tip2, tip2)
+            finally:
+                win2.close()
+                app.processEvents()
+    finally:
+        win.close()
+        app.processEvents()
+
+
 def test_reviewers_pick_persist_and_reach_the_runner():
     """The user's reviewers (app/reviewers.py): bad entries are dropped, a
     card's own list wins over its workspace's role list, both survive a
