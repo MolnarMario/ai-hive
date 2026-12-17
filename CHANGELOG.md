@@ -8,6 +8,13 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.81.1
+
+- The workspace Reviewers window now says when an agent runs reviewers of
+  its own instead of the list you are editing, and names them, including
+  the integrator. The Reviewers button's tooltip names the integrator's
+  own reviewers too.
+
 ## 0.81.0
 
 - The New Agent dialog has a "Make this the default for new agents" box.
