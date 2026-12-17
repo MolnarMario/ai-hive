@@ -8,6 +8,16 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.81.0
+
+- The New Agent dialog has a "Make this the default for new agents" box.
+  Tick it and every new agent opens on the type, model, effort and mode
+  you picked instead of Claude on Opus 5.5 at High.
+- The agent type list shows the providers' real logos for Claude, OpenAI,
+  Gemini, Grok and Meta instead of look-alikes.
+- The startup CLI update now covers Codex and Grok too, and checks every
+  CLI at the same time, so startup waits only for the slowest one.
+
 ## 0.80.1
 
 - No change you will notice in the app: a new check makes sure a lane that
