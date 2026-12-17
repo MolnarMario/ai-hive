@@ -1442,6 +1442,7 @@ QLabel#ReviewerSectionNote, QLabel#ReviewerChoiceNote {{
     color: {p.TEXT_DIM}; font-size: 12px;
 }}
 QLabel#ReviewerChoiceNote {{ margin-left: 22px; }}
+QLabel#ReviewerOverrideNote {{ color: {p.YELLOW}; font-size: 12px; }}
 QRadioButton#ReviewerChoice {{ font-weight: 600; }}
 QLabel#ReviewerColumn {{
     color: {p.TEXT_FAINT}; font-size: 11px; font-weight: 600;
