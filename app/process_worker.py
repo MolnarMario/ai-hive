@@ -537,6 +537,32 @@ def setup_template(spec: AgentSpec, lane: bool = False) -> dict:
     }
 
 
+# What the New Agent dialog opens on, saved when the user ticks its "Make
+# this the default for new agents" box: the Type, and for an AI agent its
+# Model, Effort and Mode. Account stays with Accounts and Integrations,
+# which already picks the login new agents start on, and the lane tick with
+# the lanes toggles. {} means none: the dialog's own start pick.
+AGENT_DEFAULT_FIELDS = ("model", "effort", "permission_mode")
+
+
+def clean_agent_default(raw) -> dict:
+    """A saved default as the dialog reads it, or {} when `raw` is not one
+    (a hand-edited or future session file)."""
+    if not isinstance(raw, dict):
+        return {}
+    try:
+        kind = AgentKind(raw.get("kind"))
+    except (TypeError, ValueError):    # a list or dict is unhashable
+        return {}
+    out = {"kind": kind.value}
+    for key in AGENT_DEFAULT_FIELDS:
+        value = raw.get(key, "")
+        if not isinstance(value, str):
+            return {}
+        out[key] = value if kind in AI_KINDS else ""
+    return out
+
+
 def spec_from_template(template, name: str, cwd: str) -> AgentSpec | None:
     """A fresh spec from `setup_template`'s dict, or None when it is not
     one (a hand-edited or future session file): the caller then asks."""

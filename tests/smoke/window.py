@@ -708,6 +708,107 @@ def test_new_agent_starts_on_opus_high():
         dlg.deleteLater()
 
 
+def test_new_agent_make_default():
+    """New Agent's "Make this the default for new agents" box: ticked, OK
+    saves the Type, Model, Effort and Mode, and later dialogs open on them
+    instead of the built-in Opus 5.5 at High. A saved model the login
+    doesn't offer falls back to that start pick, and a broken saved value
+    is dropped."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, clean_agent_default
+    from app.widgets.main_window import AddTerminalDialog
+
+    QApplication.instance() or QApplication([])
+
+    def pick(combo, value):
+        combo.setCurrentIndex(combo.findData(value))
+        combo.activated.emit(combo.currentIndex())
+
+    dlg = AddTerminalDialog("Agent 1", cwd=str(SCRATCH_CWD))
+    try:
+        check("make default: the box is there, unticked",
+              not dlg.default_check.isChecked()
+              and not dlg.default_check.isHidden())
+        check("make default: unticked saves nothing", dlg.default_setup() == {})
+        pick(dlg.model_combo, "sonnet")
+        pick(dlg.effort_combo, "low")
+        mode = dlg.mode_combo.itemData(dlg.mode_combo.count() - 1)
+        dlg.mode_combo.setCurrentIndex(dlg.mode_combo.count() - 1)
+        dlg.default_check.setChecked(True)
+        saved = dlg.default_setup()
+        check("make default: ticked saves Type, Model, Effort and Mode",
+              saved == {"kind": "claude", "model": "sonnet",
+                        "effort": "low", "permission_mode": mode}, saved)
+    finally:
+        dlg.done(0)
+        dlg.deleteLater()
+
+    dlg = AddTerminalDialog("Agent 2", cwd=str(SCRATCH_CWD),
+                            agent_default=saved)
+    try:
+        spec = dlg.result_spec(str(SCRATCH_CWD))
+        check("make default: the next dialog opens on the saved setup",
+              (dlg._kind(), spec.model, spec.effort,
+               spec.launch_permission_mode)
+              == (AgentKind.CLAUDE, "sonnet", "low", mode)
+              and not dlg.default_check.isChecked(),
+              (dlg._kind(), spec.model, spec.effort,
+               spec.launch_permission_mode))
+        check("make default: Ctrl+Shift+T repeats the saved pick",
+              dlg.repeat_pick() == ("sonnet", "low"), dlg.repeat_pick())
+        # the saved effort goes with the saved model, like High with Opus
+        pick(dlg.model_combo, "opus")
+        check("make default: another model picked starts on its saved effort",
+              dlg.effort_combo.currentData() == "",
+              dlg.effort_combo.currentData())
+        pick(dlg.model_combo, "sonnet")
+        check("make default: the saved model picked back gets its effort",
+              dlg.effort_combo.currentData() == "low",
+              dlg.effort_combo.currentData())
+    finally:
+        dlg.done(0)
+        dlg.deleteLater()
+
+    dlg = AddTerminalDialog("Agent 3", cwd=str(SCRATCH_CWD), agent_default={
+        "kind": "claude", "model": "no-such-model", "effort": "low",
+        "permission_mode": ""})
+    try:
+        check("make default: a model the login lacks falls back to Opus/High",
+              (dlg.model_combo.currentData(), dlg.effort_combo.currentData())
+              == ("opus", "high"),
+              (dlg.model_combo.currentData(), dlg.effort_combo.currentData()))
+    finally:
+        dlg.done(0)
+        dlg.deleteLater()
+
+    dlg = AddTerminalDialog("Agent 4", cwd=str(SCRATCH_CWD),
+                            agent_default={"kind": "powershell"})
+    try:
+        check("make default: another Type opens as the default",
+              dlg._kind() == AgentKind.POWERSHELL, dlg._kind())
+        dlg.default_check.setChecked(True)
+        check("make default: a non-AI Type saves the Type alone",
+              dlg.default_setup() == {"kind": "powershell", "model": "",
+                                      "effort": "", "permission_mode": ""},
+              dlg.default_setup())
+        # Claude picked from there still starts on its own start pick
+        dlg.kind_combo.setCurrentIndex(
+            dlg.kind_combo.findData(AgentKind.CLAUDE))
+        check("make default: Claude without a Claude default starts on "
+              "Opus/High",
+              (dlg.model_combo.currentData(), dlg.effort_combo.currentData())
+              == ("opus", "high"))
+    finally:
+        dlg.done(0)
+        dlg.deleteLater()
+
+    check("make default: a broken saved value is dropped",
+          all(clean_agent_default(bad) == {} for bad in (
+              None, [], {}, {"kind": "nope"}, {"kind": ["claude"]},
+              {"kind": "claude", "model": 3},
+              {"kind": "claude", "effort": None})))
+
+
 def test_new_agent_default_names_saved_pick():
     """The New Agent dialog's Default launches Claude with no --model or
     --effort, so the CLI uses whatever /model and /effort last saved from
