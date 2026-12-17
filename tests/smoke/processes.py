@@ -2197,6 +2197,20 @@ def test_new_agent_type_list_icons():
                     if img.pixelColor(x, y).alpha() > 0)
         check(f"type icons: {kind.value} draws at 24px",
               30 < inked < total, (inked, total))
+    # the AI providers show their real marks, the shipped SVGs (Lobe Icons,
+    # MIT), not look-alikes drawn in code
+    import os
+    from app.process_worker import AI_KINDS
+    folder = os.path.join(os.path.dirname(kind_icons.__file__), os.pardir,
+                          "assets", "icons", "providers")
+    check("type icons: the provider marks ship their license",
+          os.path.isfile(os.path.join(folder, "LICENSE-lobe-icons.txt")))
+    for kind, key in AI_KINDS.items():
+        with open(os.path.join(folder, key + ".svg"), encoding="utf-8") as f:
+            shipped = f.read()
+        check(f"type icons: {kind.value} draws its real mark",
+              kind_icons.kind_svg(kind, "#123456")
+              == shipped.replace("currentColor", "#123456"))
     for kind in (AgentKind.OPENAI, AgentKind.GROK, AgentKind.TERMINAL):
         check(f"type icons: {kind.value} follows the skin's ink",
               "#123456" in kind_icons.kind_svg(kind, "#123456")

@@ -1,0 +1,31 @@
+The provider marks in this folder (claude.svg, openai.svg, gemini.svg,
+grok.svg, muse.svg) are unmodified copies of the static SVGs in Lobe Icons
+(@lobehub/icons-static-svg 1.100.0, https://github.com/lobehub/lobe-icons):
+claude-color, openai, gemini-color, grok and meta-color. AI Hive only
+substitutes the theme's text colour for `currentColor` when it draws them.
+
+The logos themselves are trademarks of their owners (Anthropic, OpenAI,
+Google, xAI and Meta). AI Hive shows them only to label which provider's
+CLI an agent runs, and is not affiliated with or endorsed by any of them.
+
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
