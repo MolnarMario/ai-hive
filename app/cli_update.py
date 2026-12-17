@@ -71,6 +71,21 @@ afterwards that could say so. Hence `last_check_summary`, which unlike
 on purpose. The audit lines record the shape for the same reason: which of the
 two a line describes is read off the install, so it can change between runs on
 one machine.
+
+CODEX AND GROK ARE THE SELF-UPDATING SHAPE, AND EVERY TARGET RUNS AT ONCE
+-------------------------------------------------------------------------
+`codex update` and `grok update` take the same shape as `agy update`: no dry
+run, and a background updater of their own. Both of their own installers also
+put a new binary somewhere the running one is not (Codex a new release
+folder, Grok a rename of the running file), so neither counts a process
+unless it was installed through an npm shim, which replaces its package
+folder in place (`_codex_target`, `_grok_target`). Muse stays out of the gate
+(see `default_targets`).
+
+`run_gate` checks and installs every target in parallel, one thread each, so
+a launch with four CLIs waits for the slowest one rather than for all four in
+turn. Each CLI owns its own folder and only Claude Code can be a winget
+package, so no two installers share a file or winget's database.
 """
 
 from __future__ import annotations
@@ -78,6 +93,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -115,7 +131,8 @@ CLAUDE_WINGET_ID = "Anthropic.ClaudeCode"
 # because the pill has to name a target whose Outcome never arrived: an install
 # the user skipped mid-flight is exactly the case with no outcome to read a
 # label from.
-LABELS = {"claude": "Claude Code", "gemini": "Gemini (agy)"}
+LABELS = {"claude": "Claude Code", "gemini": "Gemini (agy)",
+          "openai": "Codex CLI", "grok": "Grok CLI"}
 
 
 class Status(str, Enum):
@@ -161,6 +178,11 @@ class Target:
     process_names: tuple = ()
     winget_id: str | None = None     # winget-managed (Claude Code)
     self_update: tuple | None = None  # e.g. ("update",) for `agy update`
+    # A process holds this target when its binary lies anywhere under one of
+    # these folders, instead of when it IS `exe`. For a CLI reached through a
+    # `.cmd` shim (an npm install), where the running image is some
+    # vendor `.exe` inside the package folder, never the shim itself.
+    lock_dirs: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -266,7 +288,7 @@ def process_paths_argv(name: str) -> list:
 
 
 def count_processes(names, runner, timeout: float = CHECK_TIMEOUT_S,
-                    exe: str = "") -> int:
+                    exe: str = "", under=()) -> int:
     """How many processes are holding `exe` open. `UNKNOWN_PROCESSES` when that
     could not be answered.
 
@@ -284,7 +306,10 @@ def count_processes(names, runner, timeout: float = CHECK_TIMEOUT_S,
     what writes the false database record this whole module exists to avoid.
 
     At gate time AI Hive has started no agents, so every hit is foreign by
-    construction: another window of the user's, or another app's."""
+    construction: another window of the user's, or another app's.
+
+    `under`, when given, replaces the exact-file match with "anywhere inside
+    one of these folders" (see `Target.lock_dirs`)."""
     total = 0
     for name in names or ():
         rc, out = runner(tasklist_argv(name), timeout)
@@ -296,17 +321,19 @@ def count_processes(names, runner, timeout: float = CHECK_TIMEOUT_S,
             head = line.strip().split(" ")[0].strip()
             if head.lower() == lowered:
                 hits += 1
-        if hits and exe:
-            refined = _count_by_path(name, exe, runner, timeout)
+        if hits and (exe or under):
+            refined = _count_by_path(name, exe, runner, timeout, under)
             if refined is not None:
                 hits = refined
         total += hits
     return total
 
 
-def _count_by_path(name: str, exe: str, runner, timeout: float):
-    """How many `name` processes are running THIS file, or None when the
-    question could not be answered (the caller then keeps the name count).
+def _count_by_path(name: str, exe: str, runner, timeout: float,
+                   under=()):
+    """How many `name` processes are running THIS file (or, with `under`, a
+    file inside one of those folders), or None when the question could not be
+    answered (the caller then keeps the name count).
 
     None is also the answer when the listing comes back empty while `tasklist`
     saw hits: the two disagreeing means the path pass cannot see what the name
@@ -317,6 +344,10 @@ def _count_by_path(name: str, exe: str, runner, timeout: float):
     lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
     if not lines:
         return None
+    if under:
+        prefixes = tuple(_canonical(d).rstrip("\\/") + os.sep for d in under)
+        return sum(1 for line in lines
+                   if line == "?" or _canonical(line).startswith(prefixes))
     mine = _canonical(exe)
     return sum(1 for line in lines
                if line == "?" or _canonical(line) == mine)
@@ -392,7 +423,7 @@ def check(target: Target, runner, budget: float = CHECK_TIMEOUT_S,
     # process check FIRST: a blocked target must not issue any other command,
     # so there is no path on which a locked file reaches winget
     alive = count_processes(target.process_names, runner, left(),
-                            exe=target.exe)
+                            exe=target.exe, under=target.lock_dirs)
     if alive != 0:
         return replace(out, status=Status.BLOCKED_PROCESSES,
                        detail=_blocked_detail(target.process_names, alive))
@@ -472,28 +503,57 @@ def apply(target: Target, outcome: Outcome, runner,
 def run_gate(targets, runner, enabled: bool = True, on_event=None,
              budget: float = CHECK_TIMEOUT_S,
              install_timeout: float = INSTALL_TIMEOUT_S) -> list:
-    """Check then, if needed, install every target SERIALLY.
+    """Check then, if needed, install every target, ALL AT ONCE.
 
-    Serial is not stylistic: two multi-hundred-MB installers writing at once is
-    a bad day, and one target at a time is what lets the splash name what is
-    happening. `on_event(kind, payload)` reports progress to the splash and the
-    audit trail: "start"/"install" carry the Target, "outcome" an Outcome,
-    "audit" one `session.log` line."""
-    results = []
-    for target in targets or ():
-        if not enabled:
-            results.append(Outcome(target.key, Status.DISABLED,
-                                   label=target.label))
-            continue
+    Each target gets its own thread, so the gate costs the slowest CLI
+    rather than the sum of them: every check is mostly waiting on a network
+    round trip, and the splash keeps one row and one spinner per target.
+    Running them side by side is safe because no two targets share anything
+    an installer writes. Each CLI owns its own folder, and only Claude Code
+    can be a winget package, so two winget runs (which share winget's own
+    lock and database) never overlap. A second winget target would have to
+    change that.
+
+    A target whose check or install raises becomes FAILED rather than
+    taking the others down with it. `on_event(kind, payload)` reports
+    progress to the splash and the audit trail from the worker threads, so
+    it must be thread safe (the splash hands in a `queue.Queue.put`):
+    "start"/"install" carry the Target, "outcome" an Outcome, "audit" one
+    `session.log` line. One target's lines always arrive together, after its
+    "outcome". The returned list is in `targets` order, whatever order the
+    targets finished in."""
+    targets = list(targets or ())
+    if not enabled:
+        return [Outcome(target.key, Status.DISABLED, label=target.label)
+                for target in targets]
+    results = [None] * len(targets)
+
+    def one(index: int, target: Target) -> None:
         _emit(on_event, "start", target)
-        outcome = check(target, runner, budget)
-        if needs_apply(target, outcome):
-            _emit(on_event, "install", target)
-            outcome = apply(target, outcome, runner, install_timeout)
-        results.append(outcome)
+        try:
+            outcome = check(target, runner, budget)
+            if needs_apply(target, outcome):
+                _emit(on_event, "install", target)
+                outcome = apply(target, outcome, runner, install_timeout)
+        except Exception as e:  # noqa: BLE001 - one CLI must not sink the rest
+            outcome = Outcome(target.key, Status.FAILED, label=target.label,
+                              self_updating=bool(target.self_update),
+                              detail=f"{type(e).__name__}: {e}"[:160])
+        results[index] = outcome
         _emit(on_event, "outcome", outcome)
         for line in audit_lines(outcome):
             _emit(on_event, "audit", line)
+
+    if len(targets) == 1:
+        one(0, targets[0])
+    else:
+        workers = [threading.Thread(target=one, args=(i, t), daemon=True,
+                                    name=f"ai-hive-cli-update-{t.key}")
+                   for i, t in enumerate(targets)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
     return results
 
 
@@ -790,13 +850,89 @@ def _claude_target(exe: str) -> Target:
     return Target(**common, self_update=("update",))
 
 
+# Codex's standalone installer keeps every version in its own folder under
+# `<CODEX_HOME>\packages\standalone\releases\` and points a `current`
+# junction at the newest, so an update never writes the file a running codex
+# is executing (measured: nine release folders side by side, the
+# `auto-update-version` file its background updater writes, and `bin` being
+# a junction into `current`). `realpath` resolves the junction, so this is
+# matched against the canonical path.
+_CODEX_STANDALONE = os.path.normcase(
+    os.path.join("packages", "standalone", "releases")) + os.sep
+_SHIM_EXTS = ("", ".cmd", ".bat", ".ps1")
+
+
+def _is_shim(exe: str) -> bool:
+    return os.path.splitext(exe or "")[1].lower() in _SHIM_EXTS
+
+
+def _codex_target(exe: str) -> Target:
+    """The Codex CLI, which updates itself (`codex update`, no dry run, and
+    a background updater of its own, hence `self_update`).
+
+    Whether a running codex can block that depends on the install:
+
+    - the standalone installer writes each version to a new folder
+      (`_CODEX_STANDALONE`), so nothing running is ever overwritten and no
+      process is counted at all. Counting would also be wrong in practice:
+      the Codex desktop app runs a `codex.exe` app-server all day.
+    - an npm install replaces the package folder in place, so a codex.exe
+      running from inside it blocks the update (`lock_dirs`), found the way
+      `providers.codex_version` finds the package behind a shim. Every
+      package that lookup finds is locked, not just the first: a hand-written
+      shim may name a package elsewhere while an old one sits beside it, and
+      watching the wrong one would let the update run under a live codex.
+      The lock is each package's `node_modules\\@openai` folder, not the
+      package itself:
+      the codex.exe that runs lives in the platform package
+      (`@openai\\codex-win32-x64`), which npm may nest inside `codex` or
+      hoist beside it (`process_worker._in_npm_codex_package` knows both).
+    - any other `codex.exe` is counted by its exact path, like Claude Code.
+    """
+    from . import providers
+
+    common = dict(key="openai", label=LABELS["openai"], exe=exe,
+                  self_update=("update",))
+    if _CODEX_STANDALONE in _canonical(exe):
+        return Target(**common)
+    if _is_shim(exe):
+        found = [d for d in providers._codex_package_dirs(exe)
+                 if os.path.isdir(d)]
+        return Target(**common, process_names=("codex.exe",),
+                      lock_dirs=(tuple(os.path.dirname(d) for d in found)
+                                 or (os.path.dirname(exe),)))
+    return Target(**common, process_names=(_image_name(exe, "codex.exe"),))
+
+
+def _grok_target(exe: str) -> Target:
+    """The Grok CLI, which updates itself (`grok update`, and `[cli]
+    auto_update` checks on every launch by default). Its own installer
+    replaces `grok.exe` by renaming the running file aside (a `grok.exe.old`
+    sits beside it), which Windows allows, so a running grok blocks nothing
+    and no process is counted. A shim (an npm install) replaces its package
+    folder in place, so a grok.exe running from inside that folder does."""
+    common = dict(key="grok", label=LABELS["grok"], exe=exe,
+                  self_update=("update",))
+    if _is_shim(exe):
+        return Target(**common, process_names=("grok.exe",),
+                      lock_dirs=(os.path.dirname(exe),))
+    return Target(**common)
+
+
 def default_targets() -> list:
-    """The two updatable CLIs, resolved to the SAME binaries the agents launch.
+    """Every updatable CLI, resolved to the SAME binaries the agents launch.
 
     How Claude Code is updated now depends on how it is INSTALLED (see
     `_claude_target`): a winget package is upgraded through winget, a native
     install updates itself. `agy` is not a winget package at all
-    (Google.AntigravityIDE is the separate IDE), so it self-updates.
+    (Google.AntigravityIDE is the separate IDE), so it self-updates, and so
+    do Codex and Grok (`_codex_target`, `_grok_target`).
+
+    Muse is deliberately absent: its launcher writes each new binary beside
+    the running one and updates in the BACKGROUND
+    (`providers.start_muse_update`, started by `main.py` under the same
+    switch), so it needs neither the lock-free moment nor the splash, and a
+    400 MB download should not hold up the window.
     """
     from . import providers
 
@@ -814,7 +950,32 @@ def default_targets() -> list:
             key="gemini", label=LABELS["gemini"], exe=gemini,
             process_names=(_image_name(gemini, "agy.exe"),),
             self_update=("update",)))
+    # Same rule for the other two: only a binary that is recognisably the CLI
+    # gets a target, never a guessed `update` on something else. A bare name
+    # (resolve_program's not-found fallback) is no install at all. A winget
+    # package gets none either: a self-update over a winget-managed binary
+    # leaves two installs or a stale package record (`_claude_target`), and
+    # the gate has no winget id for these two.
+    codex = providers.resolve_program("openai") if \
+        providers.detected("openai") else ""
+    if _self_updatable(codex, "codex"):
+        targets.append(_codex_target(codex))
+    grok = providers.resolve_program("grok") if \
+        providers.detected("grok") else ""
+    if _self_updatable(grok, "grok"):
+        targets.append(_grok_target(grok))
     return targets
+
+
+def _self_updatable(exe: str, stem: str) -> bool:
+    """`exe` is an install of the `stem` CLI that its own `update` may
+    replace: an absolute path named like the CLI and not a winget package."""
+    if not (exe and os.path.isabs(exe)
+            and os.path.basename(exe).lower().startswith(stem)):
+        return False
+    from . import cli_install   # local: cli_install imports this module
+    return cli_install.classify_install(exe) is not \
+        cli_install.InstallKind.WINGET
 
 
 def _image_name(exe: str, fallback: str) -> str:

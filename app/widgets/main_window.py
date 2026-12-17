@@ -51,7 +51,7 @@ from .. import transcripts
 from .. import ui_theme
 from .. import usage_poll
 from ..process_worker import (AI_KINDS, PTY_ONLY_KINDS, TERMINAL_KINDS,
-                              AgentKind, build_spec,
+                              AgentKind, build_spec, clean_agent_default,
                               enable_ctrl_c_for_children, setup_template,
                               spec_from_template)
 from ..pty_worker import HAS_CONPTY, agent_environment
@@ -1770,10 +1770,12 @@ class TopBar(QFrame):
         # the app. The detected install state is on the tooltip of the
         # Manage button, on the row below (`note_install_state`).
         tip = (
-            "Startup check: ON. Next time AI Hive starts, it checks for a "
-            "newer Claude Code and Gemini (agy) CLI and installs it BEFORE "
-            "any agent launches, which is the only moment those files are "
-            "not locked.\nClick to turn off."
+            "Startup check: ON. Next time AI Hive starts, it checks every "
+            "installed CLI (Claude Code, Codex, Gemini (agy) and Grok) for a "
+            "newer version, all at the same time, and installs it BEFORE any "
+            "agent launches, which is the only moment those files are not "
+            "locked. Muse updates itself in the background.\n"
+            "Click to turn off."
             if self._auto_update else
             "Startup check: OFF. Startup is untouched, so you keep whatever "
             "CLI version is installed and may keep seeing Claude's own "
@@ -2253,6 +2255,12 @@ class AddTerminalDialog(QDialog):
     instead of a new one. A fresh conversation only: a picked past one
     resumes where it started, so it turns the choice off.
 
+    Make this the default (`agent_default`, process_worker.
+    clean_agent_default): ticked, OK saves this dialog's Type, Model,
+    Effort and Mode, and every later New Agent opens on them instead of the
+    built-in start pick (Claude on providers.CLAUDE_START_*). A saved
+    model the picked login doesn't offer falls back to that start pick.
+
     The picker's list is read on a worker thread: over a folder with a
     hundred transcripts the read took 60 ms warm and 230 ms cold, on every
     opening, before the dialog appeared. Until it arrives the picker says
@@ -2272,9 +2280,12 @@ class AddTerminalDialog(QDialog):
                  cwd: str = "", busy_ids=(),
                  max_count: int = MAX_AGENTS_PER_WORKSPACE,
                  lane_default: bool = False, repo_root: str = "",
-                 live_lane_roots=(), audit=None, join_lanes=()):
+                 live_lane_roots=(), audit=None, join_lanes=(),
+                 agent_default=None):
         super().__init__(parent)
         self.setWindowTitle("New Agent")
+        # the setup the user made the default ({} = the built-in start pick)
+        self._default = clean_agent_default(agent_default)
         self.setMinimumWidth(480)
         self._cwd = cwd
         self._audit = audit or (lambda _line: None)
@@ -2318,7 +2329,10 @@ class AddTerminalDialog(QDialog):
             for label, kind in entries:
                 # each provider's mark, so the one wanted stands out
                 self.kind_combo.addItem(kind_icon(kind), label, kind)
-        self.kind_combo.setCurrentIndex(0)  # Claude by default
+        # Claude, unless the user made another Type the default
+        self.kind_combo.setCurrentIndex(max(0, self.kind_combo.findData(
+            AgentKind(self._default["kind"]) if self._default
+            else AgentKind.CLAUDE)))
 
         # AI provider fields
         self.provider_note = QLabel(self)
@@ -2456,6 +2470,12 @@ class AddTerminalDialog(QDialog):
         self._args_label = QLabel("Args", self)
         form.addRow(self._args_label, self.args_edit)
         form.addRow("", self.pty_check)
+        self.default_check = QCheckBox(
+            "Make this the default for new agents", self)
+        self.default_check.setToolTip(
+            "New Agent opens on this Type, Model, Effort and Mode from now "
+            "on. Tick it again on another setup to change the default.")
+        form.addRow("", self.default_check)
         self._form = form
 
         self._ai_widgets = (self._model_label, self.model_combo,
@@ -2579,6 +2599,9 @@ class AddTerminalDialog(QDialog):
                     w.setVisible(True)
 
         if is_ai:
+            # a hand pick belongs to the Type it was made in: another
+            # provider starts on its own start pick or saved default
+            self._model_picked = self._effort_picked = False
             prov = providers.get(AI_KINDS[kind])
             detected = providers.detected(AI_KINDS[kind])
             if AI_KINDS[kind] == "gemini":
@@ -2593,6 +2616,12 @@ class AddTerminalDialog(QDialog):
                 self._populate_efforts(prov)
                 self._effort_label.setVisible(True)
                 self.effort_combo.setVisible(True)
+            if kind != AgentKind.CLAUDE:
+                # Claude's start pick is _follow_resume_pick's
+                default = self._default_for(kind)
+                if default:
+                    self._select_enabled(self.model_combo, default["model"])
+                    self._select_enabled(self.effort_combo, default["effort"])
             # template providers (and any undetected AI) expose an editable command
             if not prov.native_flags or not detected:
                 self._cmd_label.setVisible(True)
@@ -2657,14 +2686,17 @@ class AddTerminalDialog(QDialog):
 
     def _redraw_models(self, prov) -> None:
         """Fill the Model picker again, keeping the pick when the picked
-        login offers it."""
+        login offers it. A default model the first list greyed out wins
+        when this login offers it, unless the user picked by hand."""
         was = self.model_combo.currentData()
         picked = self._model_picked
+        default = self._default_for(self._kind())
         self.model_combo.blockSignals(True)
         self._populate_models(prov)
-        i = self.model_combo.findData(was) if was is not None else -1
-        if i >= 0 and self.model_combo.model().item(i).isEnabled():
-            self.model_combo.setCurrentIndex(i)
+        if ((picked or not default or prov is None or prov.key == "claude"
+                or not self._select_enabled(self.model_combo,
+                                            default["model"]))
+                and self._select_enabled(self.model_combo, was)):
             self._model_picked = picked
         self.model_combo.blockSignals(False)
         if prov is not None and prov.key == "claude":
@@ -2773,15 +2805,18 @@ class AddTerminalDialog(QDialog):
         self._gemini_check = "done"
         if self._kind() != AgentKind.GEMINI:
             return
-        # keep the user's pick unless their plan turned out not to have it
+        # keep the user's pick unless their plan turned out not to have it.
+        # A default model that waited for this answer wins when the plan has
+        # it and nothing was picked by hand.
         keep = self.model_combo.currentData()
+        default = self._default_for(AgentKind.GEMINI)
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
         self._populate_gemini_models()
-        i = self.model_combo.findData(keep) if keep is not None else -1
-        model = self.model_combo.model()
-        if i >= 0 and model.item(i).isEnabled():
-            self.model_combo.setCurrentIndex(i)
+        if (self._model_picked or not default
+                or not self._select_enabled(self.model_combo,
+                                            default["model"])):
+            self._select_enabled(self.model_combo, keep)
         self.model_combo.blockSignals(False)
 
     def _populate_gemini_models(self) -> None:
@@ -2853,26 +2888,67 @@ class AddTerminalDialog(QDialog):
             item.setEnabled(False)  # visible but non-selectable
 
     def _follow_resume_pick(self) -> None:
-        """Claude starts a fresh conversation on Opus 5.5 at High
-        (providers.CLAUDE_START_*): the CLI's own default on Opus 5.5 is
-        xhigh, more than most tasks need. A resumed conversation starts on
-        Default instead, so claude restores the model it was saved with
-        rather than being switched by a flag nobody asked for. A Model or
-        Effort the user picked by hand stays. High is the start effort for
-        Opus only: a model the user picked by hand starts on its own saved
+        """Claude starts a fresh conversation on its start pick
+        (`_claude_start`): Opus 5.5 at High unless the user made another
+        setup the default. The CLI's own default on Opus 5.5 is xhigh, more
+        than most tasks need. A resumed conversation starts on Default
+        instead, so claude restores the model it was saved with rather than
+        being switched by a flag nobody asked for. A Model or Effort the
+        user picked by hand stays. The start effort goes with the start
+        model only: a model the user picked by hand starts on its own saved
         effort (Default), since claude saves /effort per model."""
         if self._kind() != AgentKind.CLAUDE:
             return
         fresh = not self._resume_id()
+        start_model, start_effort = self._claude_start()
         if not self._model_picked:
             self.model_combo.setCurrentIndex(max(0, self.model_combo.findData(
-                providers.CLAUDE_START_MODEL if fresh else "")))
+                start_model if fresh else "")))
         if not self._effort_picked:
             on_start = (fresh and self.model_combo.currentData()
-                        == providers.CLAUDE_START_MODEL)
+                        == start_model)
             self.effort_combo.setCurrentIndex(max(0, self.effort_combo.findData(
-                providers.CLAUDE_START_EFFORT if on_start else "")))
+                start_effort if on_start else "")))
         self._name_effort_default()
+
+    def _default_for(self, kind) -> dict:
+        """The saved default when it is for `kind`, else {}."""
+        if self._default and kind is not None and \
+                self._default["kind"] == AgentKind(kind).value:
+            return self._default
+        return {}
+
+    def _claude_start(self) -> tuple:
+        """(model, effort) a fresh Claude agent starts on: the saved
+        default's, or Opus 5.5 at High (providers.CLAUDE_START_*) with no
+        default or when the picked login doesn't offer its model."""
+        default = self._default_for(AgentKind.CLAUDE)
+        if default and self.model_combo.findData(default["model"]) >= 0:
+            return default["model"], default["effort"]
+        return providers.CLAUDE_START_MODEL, providers.CLAUDE_START_EFFORT
+
+    @staticmethod
+    def _select_enabled(combo, value) -> bool:
+        """Select the row holding `value` when there is one the user could
+        pick (not greyed out). True when it did."""
+        i = combo.findData(value) if value is not None else -1
+        if i < 0 or not combo.model().item(i).isEnabled():
+            return False
+        combo.setCurrentIndex(i)
+        return True
+
+    def default_setup(self) -> dict:
+        """What OK makes the default for new agents, or {} when the box
+        is not ticked. A resume's automatic Default is saved as the fresh
+        start pick, like Ctrl+Shift+T repeats it (`repeat_pick`)."""
+        if not self.default_check.isChecked():
+            return {}
+        model, effort = self.repeat_pick() or ("", "")
+        mode = (self.mode_combo.currentData() or ""
+                if not self.mode_combo.isHidden() else "")
+        return clean_agent_default({
+            "kind": AgentKind(self._kind()).value, "model": model, "effort": effort,
+            "permission_mode": mode})
 
     def repeat_pick(self) -> tuple:
         """(model, effort) for Ctrl+Shift+T to repeat. That always starts a
@@ -2884,11 +2960,11 @@ class AddTerminalDialog(QDialog):
         effort = (self.effort_combo.currentData() or ""
                   if not self.effort_combo.isHidden() else "")
         if self._kind() == AgentKind.CLAUDE and self._resume_id():
+            start_model, start_effort = self._claude_start()
             if not self._model_picked:
-                model = providers.CLAUDE_START_MODEL
+                model = start_model
             if not self._effort_picked:
-                effort = (providers.CLAUDE_START_EFFORT
-                          if model == providers.CLAUDE_START_MODEL else "")
+                effort = start_effort if model == start_model else ""
         return model, effort
 
     def _name_effort_default(self) -> None:
@@ -2937,6 +3013,9 @@ class AddTerminalDialog(QDialog):
             return
         for label, value in prov.permission_modes:
             self.mode_combo.addItem(label, value)  # index 0 = "" = default
+        default = self._default_for(AgentKind(prov.key))
+        if default:
+            self._select_enabled(self.mode_combo, default["permission_mode"])
         # Default launches with no --permission-mode, which claude 2.1.316
         # starts in auto, not ask-each-time: name what it resolves to
         mode = providers.permission_mode_display(
@@ -4218,6 +4297,10 @@ class MainWindow(QMainWindow):
         # (process_worker.setup_template), which Ctrl+Shift+T repeats. {}
         # until the first one. Persisted.
         self._last_agent_setup: dict = {}
+        # what the New Agent dialog opens on, saved by its "Make this the
+        # default" box (process_worker.clean_agent_default). {} = the
+        # dialog's built-in start pick. Persisted.
+        self._agent_default: dict = {}
         # Options > Free up RAM (persisted user preferences)
         self._sleep_idle = False
         self._sleep_hours = SLEEP_HOURS_DEFAULT
@@ -9977,6 +10060,7 @@ class MainWindow(QMainWindow):
         self._last_agent_setup = (
             dict(saved) if spec_from_template(saved, "Agent", "") is not None
             else {})
+        self._agent_default = clean_agent_default(ui.get("agent_default"))
         # Free up RAM (default OFF: it stops processes the user started)
         self._sleep_idle = ui.get("sleep_idle") is True
         hours = ui.get("sleep_hours")
@@ -12132,9 +12216,15 @@ class MainWindow(QMainWindow):
                                    repo_root=repo,
                                    live_lane_roots=self._live_lane_roots,
                                    audit=self._store_audit,
-                                   join_lanes=self._joinable_lanes(ws))
+                                   join_lanes=self._joinable_lanes(ws),
+                                   agent_default=self._agent_default)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        default = dialog.default_setup()
+        if default:
+            # the user's tick: saved even if no agent could be added
+            self._agent_default = default
+            self._schedule_save()
         revive = dialog.revive_lane()
         join = dialog.join_lane()
         if join is not None and not any(
@@ -12948,6 +13038,8 @@ class MainWindow(QMainWindow):
             # what Ctrl+Shift+T repeats. Read with a check, so no
             # SESSION_VERSION bump.
             "last_agent_setup": dict(self._last_agent_setup),
+            # the New Agent dialog's default. Read with a check too.
+            "agent_default": dict(self._agent_default),
             "sleep_idle": self._sleep_idle,
             "sleep_hours": self._sleep_hours,
             "sleep_at_startup": self._sleep_at_startup,

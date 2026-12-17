@@ -188,6 +188,9 @@ switching projects never pauses anything.
 
 - **Keyboard first.** Ctrl+T new agent, Ctrl+Shift+T another one like the
   last, Ctrl+Tab next agent, Ctrl+Up maximize, F11 shows only the grid.
+- **Your own default agent.** Tick **Make this the default for new agents**
+  in the New Agent dialog and every new agent opens on that type, model,
+  effort and mode instead of Claude on Opus 5.5 at High.
 - **Layouts.** Auto tiling or any grid from 1x1 to 4x3. Drag cards to
   reorder them. Changing layout never restarts an agent.
 - **Find in a conversation** with Ctrl+F, and a scrollbar with a dot at
@@ -538,7 +541,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6495 checks drive the real app headlessly with real child processes, in up
+6542 checks drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
@@ -581,3 +584,8 @@ tools/                  render capture and replay for terminal bugs,
 
 [MIT](LICENSE). Built by Mario Molnar, mostly by agents running inside AI
 Hive itself.
+
+The provider logos in `app/assets/icons/providers/` come from
+[Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT). The logos are
+trademarks of their owners and only label which provider's CLI an agent
+runs; AI Hive is not affiliated with or endorsed by any of them.
