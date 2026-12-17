@@ -952,18 +952,30 @@ def default_targets() -> list:
             self_update=("update",)))
     # Same rule for the other two: only a binary that is recognisably the CLI
     # gets a target, never a guessed `update` on something else. A bare name
-    # (resolve_program's not-found fallback) is no install at all.
+    # (resolve_program's not-found fallback) is no install at all. A winget
+    # package gets none either: a self-update over a winget-managed binary
+    # leaves two installs or a stale package record (`_claude_target`), and
+    # the gate has no winget id for these two.
     codex = providers.resolve_program("openai") if \
         providers.detected("openai") else ""
-    if codex and os.path.isabs(codex) and \
-            os.path.basename(codex).lower().startswith("codex"):
+    if _self_updatable(codex, "codex"):
         targets.append(_codex_target(codex))
     grok = providers.resolve_program("grok") if \
         providers.detected("grok") else ""
-    if grok and os.path.isabs(grok) and \
-            os.path.basename(grok).lower().startswith("grok"):
+    if _self_updatable(grok, "grok"):
         targets.append(_grok_target(grok))
     return targets
+
+
+def _self_updatable(exe: str, stem: str) -> bool:
+    """`exe` is an install of the `stem` CLI that its own `update` may
+    replace: an absolute path named like the CLI and not a winget package."""
+    if not (exe and os.path.isabs(exe)
+            and os.path.basename(exe).lower().startswith(stem)):
+        return False
+    from . import cli_install   # local: cli_install imports this module
+    return cli_install.classify_install(exe) is not \
+        cli_install.InstallKind.WINGET
 
 
 def _image_name(exe: str, fallback: str) -> str:

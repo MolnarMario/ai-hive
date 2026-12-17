@@ -1285,6 +1285,17 @@ def test_cli_update_codex_grok_targets():
             keys = [t.key for t in cli_update.default_targets()]
             check("cli-update targets: every installed CLI is a target",
                   keys == ["claude", "gemini", "openai", "grok"], keys)
+            # a winget package is winget's to update, never `codex update`
+            paths["openai"] = str(tmp / "AppData" / "Local" / "Microsoft" /
+                                  "WinGet" / "Packages" /
+                                  "OpenAI.Codex_Microsoft.Winget.Source_x"
+                                  / "codex.exe")
+            paths["grok"] = str(tmp / "AppData" / "Local" / "Microsoft" /
+                                "WinGet" / "Packages" / "xAI.Grok_x" /
+                                "grok.exe")
+            keys = [t.key for t in cli_update.default_targets()]
+            check("cli-update targets: a winget Codex or Grok is no "
+                  "self-update target", keys == ["claude", "gemini"], keys)
             paths["openai"], paths["grok"] = "codex", "grok"
             keys = [t.key for t in cli_update.default_targets()]
             check("cli-update targets: a bare-name fallback is no install",
