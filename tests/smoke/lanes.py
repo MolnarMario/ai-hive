@@ -7662,6 +7662,78 @@ def test_repeat_after_resume_starts_on_opus_high():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_new_agent_default_saved():
+    """New Agent's "Make this the default for new agents": OK with the box
+    ticked saves the setup in the session, the next dialog opens on it, and
+    it survives a restart. OK without the tick keeps the default."""
+    from PySide6.QtWidgets import QApplication, QDialog
+    from app.session_store import SessionStore
+    from app.widgets.main_window import AddTerminalDialog
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-agent-default-"))
+    work = tmp / "plain"
+    work.mkdir()
+    store = SessionStore(path=tmp / "session.json")
+    win = create_main_window(store)
+    win._save_timer.stop()
+    mgr = win.manager
+    ws = mgr.create_workspace("Plain", str(work))
+    orig_exec = AddTerminalDialog.exec
+    opened = []
+
+    def fake_exec(dlg):
+        resume_list_loaded(dlg)
+        opened.append((dlg.model_combo.currentData(),
+                       dlg.effort_combo.currentData()))
+        if len(opened) == 1:
+            for combo, value in ((dlg.model_combo, "sonnet"),
+                                 (dlg.effort_combo, "max")):
+                combo.setCurrentIndex(combo.findData(value))
+                combo.activated.emit(combo.currentIndex())
+            dlg.default_check.setChecked(True)
+        return QDialog.DialogCode.Accepted
+
+    from app import providers as _providers
+    orig_detected = _providers.detected
+    _providers.detected = lambda key: True
+    AddTerminalDialog.exec = fake_exec
+    try:
+        with _stub_starts():
+            mgr.set_active(ws.id)
+            win._on_add_terminal_clicked(ws.id)
+            app.processEvents()
+            check("agent default: the ticked dialog's setup is saved",
+                  win._agent_default.get("model") == "sonnet"
+                  and win._agent_default.get("effort") == "max",
+                  win._agent_default)
+            saved = win._session_payload()["ui"]["agent_default"]
+            check("agent default: it goes into the session file",
+                  saved == win._agent_default, saved)
+            win._on_add_terminal_clicked(ws.id)
+            app.processEvents()
+            check("agent default: the next New Agent opens on it",
+                  opened[-1] == ("sonnet", "max"), opened)
+            check("agent default: OK without the tick keeps it",
+                  win._agent_default == saved, win._agent_default)
+            win._agent_default = {}
+            win._restore_ui_state({"ui": {"agent_default": saved}})
+            check("agent default: restore reads it back",
+                  win._agent_default == saved, win._agent_default)
+            win._restore_ui_state({"ui": {"agent_default": {"kind": 1}}})
+            check("agent default: restore drops a broken one",
+                  win._agent_default == {}, win._agent_default)
+            for agent in list(ws.agents):
+                win._close_agent(ws.id, agent.id)
+    finally:
+        AddTerminalDialog.exec = orig_exec
+        _providers.detected = orig_detected
+    win.close()
+    app.processEvents()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_lane_prompt():
     """What a laned agent is told. It commits finished work without asking
     (Claude Code commits only when asked, and lanes were left dirty), runs
