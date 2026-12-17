@@ -955,15 +955,9 @@ def test_cli_update_gate():
     check("cli-update: the check phase is bounded, so no upgrade followed",
           _upgrade_calls(runner) == [], runner.argvs())
 
-    # --- serial: two multi-hundred-MB installers never overlap ----------
+    # --- two targets, one gate ------------------------------------------
     runner = _FakeCli(versions=("2.1.224 (Claude Code)",), available="2.1.224")
     outs = cli_update.run_gate([claude, agy], runner)
-    first_agy = next(i for i, a in enumerate(runner.argvs())
-                     if "agy.exe" in a[0])
-    claude_after = [i for i, a in enumerate(runner.argvs())
-                    if a[0] == "winget" or "claude.exe" in a[0]]
-    check("cli-update: agy's commands never interleave with Claude's",
-          all(i < first_agy for i in claude_after), (first_agy, claude_after))
     check("cli-update: both targets are reported, in order",
           [o.target for o in outs] == ["claude", "gemini"], outs)
     # a self-updating CLI has no dry run, so `agy update` IS the check, and an
@@ -1095,6 +1089,196 @@ def test_cli_update_live_processes():
               "recognised as the same binary",
               out.status is Status.BLOCKED_PROCESSES, out)
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_cli_update_parallel():
+    """Every target is checked and installed AT ONCE (reported: startup paid
+    for each CLI in turn), the report keeps the targets' order whatever order
+    they finished in, and one target that blows up fails alone."""
+    import threading
+    from app import cli_update
+    from app.cli_update import Status
+
+    claude, agy, native = _gate_targets()
+    codex = cli_update.Target(key="openai", label="Codex CLI",
+                              exe=r"C:\fake\codex.exe", self_update=("update",))
+    grok = cli_update.Target(key="grok", label="Grok CLI",
+                             exe=r"C:\fake\grok.exe", self_update=("update",))
+    targets = [native, agy, codex, grok]
+
+    # every target's `--version` waits until all four are inside one: a gate
+    # that ran them one after another would break the barrier (timeout)
+    barrier = threading.Barrier(len(targets), timeout=5)
+    inner = _FakeCli(versions=("1.0.0",))
+
+    def meeting(argv, timeout):
+        if list(argv)[-1] == "--version" and not barrier.broken:
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+        return inner(argv, timeout)
+
+    outs = cli_update.run_gate(targets, meeting)
+    check("cli-update parallel: all four CLIs were in their checks at the "
+          "same time", not barrier.broken, [o.status for o in outs])
+    check("cli-update parallel: every target is reported, in the targets' "
+          "order", [o.target for o in outs]
+          == ["claude", "gemini", "openai", "grok"]
+          and all(o.status is Status.UP_TO_DATE for o in outs), outs)
+    check("cli-update parallel: Codex and Grok run their own `update`",
+          [r"C:\fake\codex.exe", "update"] in inner.argvs()
+          and [r"C:\fake\grok.exe", "update"] in inner.argvs(), inner.argvs())
+
+    # the FIRST target finishing LAST still comes back first
+    release = threading.Event()
+    events = []
+    inner = _FakeCli(versions=("1.0.0",))
+
+    def slow_first(argv, timeout):
+        if list(argv)[0] == native.exe and list(argv)[-1] == "update":
+            release.wait(5)
+        return inner(argv, timeout)
+
+    def note(kind, payload):
+        events.append((kind, payload))
+        if kind == "outcome" and payload.target == "gemini":
+            release.set()           # Claude's install ends only after agy's
+
+    outs = cli_update.run_gate([native, agy], slow_first, on_event=note)
+    done = [p.target for k, p in events if k == "outcome"]
+    check("cli-update parallel: a later target can finish first ...",
+          done == ["gemini", "claude"], done)
+    check("cli-update parallel: ... and the report keeps the targets' order",
+          [o.target for o in outs] == ["claude", "gemini"], outs)
+    audit_after = [i for i, (k, p) in enumerate(events) if k == "audit"
+                   and " claude " in f" {p} "]
+    claude_outcome = next(i for i, (k, p) in enumerate(events)
+                          if k == "outcome" and p.target == "claude")
+    check("cli-update parallel: a target's audit lines follow its outcome",
+          audit_after and all(i > claude_outcome for i in audit_after),
+          events)
+
+    # one runner that raises for one CLI: that CLI fails, the rest finish
+    inner = _FakeCli(versions=("1.0.0",))
+
+    def broken_grok(argv, timeout):
+        if list(argv)[0] == grok.exe:
+            raise RuntimeError("boom")
+        return inner(argv, timeout)
+
+    outs = cli_update.run_gate([agy, grok], broken_grok)
+    check("cli-update parallel: a target that raises is FAILED, alone",
+          [o.status for o in outs] == [Status.UP_TO_DATE, Status.FAILED]
+          and "boom" in outs[1].detail and outs[1].label == "Grok CLI", outs)
+    check("cli-update parallel: a disabled gate still runs nothing",
+          [o.status for o in cli_update.run_gate(targets, inner,
+                                                 enabled=False)]
+          == [Status.DISABLED] * 4)
+
+
+def test_cli_update_codex_grok_targets():
+    """Codex and Grok join the gate as self-updating targets. Their own
+    installers never overwrite a running binary (Codex: a new release folder;
+    Grok: renames the running file), so they count no process; an npm shim
+    replaces its package folder in place, so a process running from inside
+    THAT folder blocks it, and one outside does not (the Codex desktop app
+    runs a codex.exe all day)."""
+    from app import cli_update, providers
+    from app.cli_update import Status
+
+    tmp = Path(tempfile.mkdtemp(prefix="aihive-cliupd-cg-"))
+    try:
+        rel = tmp / ".codex" / "packages" / "standalone" / "releases" / \
+            "0.178.0-x86_64-pc-windows-msvc" / "bin"
+        rel.mkdir(parents=True)
+        (rel / "codex.exe").write_bytes(b"x")
+        standalone = cli_update._codex_target(str(rel / "codex.exe"))
+        check("cli-update targets: a standalone Codex updates itself and "
+              "counts no process",
+              standalone.key == "openai" and standalone.self_update
+              == ("update",) and standalone.process_names == ()
+              and standalone.winget_id is None, standalone)
+
+        npm = tmp / "npm"
+        pkg = npm / "node_modules" / "@openai" / "codex"
+        pkg.mkdir(parents=True)
+        (npm / "codex.cmd").write_text(
+            '@"%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n',
+            encoding="utf-8")
+        shim = cli_update._codex_target(str(npm / "codex.cmd"))
+        check("cli-update targets: an npm Codex is locked by its package "
+              "folder", shim.process_names == ("codex.exe",)
+              and cli_update._canonical(shim.lock_dir)
+              == cli_update._canonical(str(pkg)), shim)
+        inside = str(pkg / "vendor" / "x86_64" / "codex" / "codex.exe")
+        desktop = (r"C:\Program Files\WindowsApps\OpenAI.Codex_26_x64__p"
+                   r"\app\resources\codex.exe")
+        runner = _FakeCli(versions=("codex-cli 0.178.0",), alive=2,
+                          paths=[desktop, inside])
+        out = cli_update.run_gate([shim], runner)[0]
+        check("cli-update targets: a codex.exe running inside the npm "
+              "package blocks the update, and only that one is counted",
+              out.status is Status.BLOCKED_PROCESSES
+              and "1 codex.exe" in out.detail
+              and [str(npm / "codex.cmd"), "update"] not in runner.argvs(),
+              out)
+        runner = _FakeCli(versions=("codex-cli 0.178.0",), alive=1,
+                          paths=[desktop])
+        out = cli_update.run_gate([shim], runner)[0]
+        check("cli-update targets: the Codex desktop app's codex.exe does "
+              "not block it",
+              out.status is Status.UP_TO_DATE
+              and [str(npm / "codex.cmd"), "update"] in runner.argvs(), out)
+        check("cli-update targets: Codex's version line parses",
+              out.before == "0.178.0", out)
+        other = cli_update._codex_target(r"C:\tools\codex.exe")
+        check("cli-update targets: any other codex.exe is counted by its "
+              "exact path", other.process_names == ("codex.exe",)
+              and other.lock_dir == "", other)
+
+        grok = cli_update._grok_target(r"C:\Users\x\.grok\bin\grok.exe")
+        check("cli-update targets: Grok updates itself and counts no process",
+              grok.key == "grok" and grok.self_update == ("update",)
+              and grok.process_names == (), grok)
+        check("cli-update targets: Grok's version line parses",
+              cli_update.parse_version("grok 1.0.106 (f5c6f2a85b5a) [stable]")
+              == "1.0.106")
+        grok_shim = cli_update._grok_target(str(npm / "grok.cmd"))
+        check("cli-update targets: an npm Grok is locked by its folder",
+              grok_shim.process_names == ("grok.exe",)
+              and grok_shim.lock_dir == str(npm), grok_shim)
+
+        # default_targets offers every installed CLI, and never a guess
+        saved = (providers.detected, providers.resolve_program,
+                 providers.resolve_claude)
+        paths = {"claude": r"C:\fake\.local\bin\claude.exe",
+                 "gemini": r"C:\fake\agy\bin\agy.exe",
+                 "openai": str(rel / "codex.exe"),
+                 "grok": r"C:\fake\.grok\bin\grok.exe"}
+        try:
+            providers.detected = lambda key: key in paths
+            providers.resolve_program = lambda key: paths.get(key, "")
+            providers.resolve_claude = lambda: paths["claude"]
+            keys = [t.key for t in cli_update.default_targets()]
+            check("cli-update targets: every installed CLI is a target",
+                  keys == ["claude", "gemini", "openai", "grok"], keys)
+            paths["openai"], paths["grok"] = "codex", "grok"
+            keys = [t.key for t in cli_update.default_targets()]
+            check("cli-update targets: a bare-name fallback is no install",
+                  keys == ["claude", "gemini"], keys)
+            del paths["openai"], paths["grok"]
+            keys = [t.key for t in cli_update.default_targets()]
+            check("cli-update targets: an absent CLI gets no target",
+                  keys == ["claude", "gemini"], keys)
+        finally:
+            (providers.detected, providers.resolve_program,
+             providers.resolve_claude) = saved
+        check("cli-update targets: the pill names Codex and Grok by label",
+              cli_update.pill_text([], ("openai", "grok"))
+              == "↓ Codex CLI and Grok CLI agents held back")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_cli_update_pill_and_switch():
