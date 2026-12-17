@@ -8849,22 +8849,69 @@ class MainWindow(QMainWindow):
         page = self._pages.get(ws_id)
         for card in (page.cards if page is not None else []):
             card.refresh_lane()
+        ws = self.manager.workspace(ws_id)
+        if page is not None and ws is not None:
+            # the tip names the integrator's own reviewers, so it follows
+            # the role
+            page.set_reviewers_tip(self._reviewers_tip(ws))
 
     # Reviewers (app/reviewers.py). The user picks them: per workspace from
     # its header (implementers and integrator), per card from its tray or
     # lane chip. A change rewrites the agents' reviewers files, which
     # `aihive-review` reads at every run, so it needs no restart.
 
+    def _own_reviewers(self, ws) -> tuple:
+        """(integrator, [lane agents]) whose own reviewers win over the
+        workspace's list for their role (manager.effective_reviewers);
+        integrator is None when it runs the workspace's."""
+        integrator = self.manager.integrator(ws.id)
+        lane = [a for a in ws.agents
+                if a.spec.lane and a.spec.reviewers and a is not integrator]
+        if integrator is not None and not integrator.spec.reviewers:
+            integrator = None
+        return integrator, lane
+
+    def _reviewer_overrides(self, ws) -> dict:
+        """{role: line} for the workspace Reviewers dialog: which agents
+        run their own list instead of the one it edits. Without it, the
+        dialog's Integrator list read as what the integrator ran while its
+        card's own list was the one in use."""
+        integrator, lane = self._own_reviewers(ws)
+        out = {}
+        if integrator is not None:
+            out["integrator"] = (
+                f"{integrator.spec.name}, the integrator, uses its own "
+                f"reviewers instead: "
+                f"{reviewers.summary(integrator.spec.reviewers)}. Change "
+                f"that from its card's Reviewers.")
+        if len(lane) == 1:
+            out["lane"] = (
+                f"{lane[0].spec.name} uses its own reviewers instead: "
+                f"{reviewers.summary(lane[0].spec.reviewers)}. Change that "
+                f"from its card's Reviewers.")
+        elif lane:
+            names = [f"{a.spec.name} ({reviewers.summary(a.spec.reviewers)})"
+                     for a in lane]
+            out["lane"] = (
+                f"{', '.join(names[:-1])} and {names[-1]} use their own "
+                f"reviewers instead. Change that from their cards' "
+                f"Reviewers.")
+        return out
+
     def _reviewers_tip(self, ws) -> str:
-        own = sum(1 for a in ws.agents if a.spec.lane and a.spec.reviewers)
+        integrator, lane = self._own_reviewers(ws)
         tip = ("Who reviews this workspace's work before it ships.\n"
                "Implementers (lanes): "
                + reviewers.summary(ws.reviewers.get("lane"))
                + "\nIntegrator: "
                + reviewers.summary(ws.reviewers.get("integrator")))
-        if own:
-            tip += (f"\n{own} agent{'s' if own != 1 else ''} picked "
-                    f"reviewers of {'their' if own != 1 else 'its'} own.")
+        if integrator is not None:
+            tip += (f"\n{integrator.spec.name}, the integrator, uses its "
+                    f"own: {reviewers.summary(integrator.spec.reviewers)}")
+        if lane:
+            n = len(lane)
+            tip += (f"\n{n} agent{'s' if n != 1 else ''} picked "
+                    f"reviewers of {'their' if n != 1 else 'its'} own.")
         return tip + "\nClick to change."
 
     def _on_reviewers_changed(self, ws_id: str) -> None:
@@ -8938,16 +8985,18 @@ class MainWindow(QMainWindow):
         "next review, with no restart.")
 
     @staticmethod
-    def reviewer_sections(lists: dict) -> list:
+    def reviewer_sections(lists: dict, overridden=None) -> list:
         """The workspace Reviewers dialog's two sections, from its
-        {role: list}."""
+        {role: list}; `overridden` {role: line} names the agents that run
+        their own list instead (_reviewer_overrides)."""
+        overridden = overridden or {}
         return [
             ("lane", "Implementers", lists.get("lane"), None,
              "Every lane agent runs these on its work before it marks it "
-             "done."),
+             "done.", overridden.get("lane", "")),
             ("integrator", "Integrator", lists.get("integrator"), None,
              "The integrator runs these on its pull request before it "
-             "merges.")]
+             "merges.", overridden.get("integrator", ""))]
 
     def _edit_workspace_reviewers(self, ws_id: str) -> None:
         ws = self.manager.workspace(ws_id)
@@ -8955,7 +9004,8 @@ class MainWindow(QMainWindow):
             return
         got = self._ask_reviewers(
             f"Reviewers: {ws.name}", self.REVIEWERS_INTRO,
-            self.reviewer_sections(ws.reviewers))
+            self.reviewer_sections(ws.reviewers,
+                                   self._reviewer_overrides(ws)))
         if got is None:
             return
         for role in reviewers.ROLES:
