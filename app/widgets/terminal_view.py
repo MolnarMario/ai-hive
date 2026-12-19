@@ -222,15 +222,17 @@ elements and box-drawing lines as geometry so they meet at cell edges.
 
 import collections
 import math
+import operator
 import re
 import time
+from typing import NamedTuple
 
 import pyte
 from pyte import control as _ctrl
 from pyte import modes as _mo
 from PySide6.QtCore import QEvent, QPointF, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication,
-                           QPainter, QPainterPath, QPen, QStaticText,
+                           QPainter, QPainterPath, QPen, QPixmap, QStaticText,
                            QWheelEvent)
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
@@ -998,6 +1000,14 @@ _perf_feed_len = 0
 _perf_feed_view = None
 _perf_paint_s = 0.0
 _perf_paint_view = None
+
+
+class _PaintCache(NamedTuple):
+    key: tuple
+    cells: list[tuple]
+    texts: tuple[str, ...]
+    starts: list | None
+    pixmap: QPixmap
 
 
 class TerminalView(QWidget):
@@ -2400,6 +2410,7 @@ class TerminalView(QWidget):
         self._box_px = max(1, round(self._font.pixelSize() * 0.08))
         self._grid_glyph_cache.clear()
         self._style_fonts.clear()
+        self._paint_cache = None
         if not resize:
             return
         if resize == "now":
@@ -2680,6 +2691,7 @@ class TerminalView(QWidget):
         # focus, and the release then never reaches it
         self._mouse_selecting = False
         self._stop_drag_scroll()
+        self._paint_cache = None  # hidden cards need no backing pixmap
         super().hideEvent(event)
 
     def inputMethodQuery(self, query):
@@ -3917,7 +3929,13 @@ class TerminalView(QWidget):
     # rows over the view soft_wrap may read to place the top row
     _ABOVE_ROWS = 500
 
-    def _rescan_links(self, lines, hist=None, off: int = 0) -> None:
+    # _maybe_link requires a separator, tilde, dot before a word
+    # character, or "www.". A dot at either edge can be part of a
+    # wrapped token, and even a split "www." ends in "w." or a leading
+    # dot. Keep the whole wrapped line if any of its rows qualifies.
+    _LINK_HINT = re.compile(r"[/\\~]|\.\w|[wW]\.|^\s*\.|\.\s*$")
+
+    def _rescan_links(self, lines, texts, hist, off) -> None:
         """Recompute every clickable span on the visible screen. Called only
         when the content signature changed (see paintEvent), never per repaint.
         Paths whose answer is still out don't underline yet.
@@ -3932,7 +3950,7 @@ class TerminalView(QWidget):
         spans: list[tuple[int, int, int]] = []
         owner: list[int] = []
         groups: list = []
-        for flat in self._wrapped_lines(lines, hist, off):
+        for flat in self._wrapped_lines(lines, texts, hist, off):
             for lo, hi, rlo, rhi, _link in self._cells_links(flat):
                 pieces, _ = self._flat_pieces(flat, lo, hi)
                 raw, joins = self._flat_pieces(flat, rlo, rhi)
@@ -3945,8 +3963,8 @@ class TerminalView(QWidget):
         self._link_owner = owner
         self._link_groups = groups
 
-    def _wrapped_lines(self, lines, hist=None, off: int = 0) -> list:
-        """The visible rows as lines, each a list of (row, col, char) cells.
+    def _wrapped_lines(self, lines, texts, hist, off) -> list:
+        """Visible link candidates as lines of (row, col, char) cells.
         Rows join where a copy would join them (soft_wrap.joins), dropping
         the continuation's indent and the trailing blanks before the break;
         a break that wrapped at a space becomes one (None, -1, " ") cell. A
@@ -3955,7 +3973,10 @@ class TerminalView(QWidget):
         import itertools
 
         cols = self.screen.columns
-        n = min(self.screen.lines, len(lines))
+        candidates = [bool(self._LINK_HINT.search(t)) for t in texts]
+        if not any(candidates):
+            return []
+        n = len(lines)
         rows = [[lines[r][c].data for c in range(cols)] for r in range(n)]
         seps = [None] * max(0, n - 1)
         if n > 1 and self._unwraps():
@@ -3997,6 +4018,9 @@ class TerminalView(QWidget):
             first = r
             while r < n - 1 and seps[r] is not None:
                 r += 1
+            if not any(candidates[first:r + 1]):
+                r += 1
+                continue
             flat = []
             for k in range(first, r + 1):
                 cells = rows[k]
@@ -5338,35 +5362,56 @@ class TerminalView(QWidget):
             for start, t in strokes(x0, w, down):
                 painter.fillRect(start, jy0, t, y1 - jy0, color)
 
-    def paintEvent(self, event) -> None:
-        global _perf_paint_s, _perf_paint_view
-        t0 = time.perf_counter()
-        perf_c0 = _perf_charged()   # a gc inside is gc's, not ours
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        painter.fillRect(self.rect(), QColor(Palette.BG_CONSOLE))
-        painter.setFont(self._font)
+    def _paint_grid(self, painter, cells, texts, starts, rng):
+        """Cache only the grid. The cursor, find, links and reply stamps
+        are drawn fresh on top. A selection sits behind the text, so draw
+        directly while selecting and leave the unselected cache intact."""
+        rows = range(len(cells))
+        dpr = self.devicePixelRatioF()
+        key = (self.size(), dpr, Palette.BG_CONSOLE, Palette.CONSOLE_FG,
+               TerminalView._word_strength)
+        old = self._paint_cache
+        if rng is not None:
+            self._draw_rows(painter, cells, starts, rows, rng)
+            return
+        if old and old.key == key and len(old.cells) == len(cells):
+            _, previous, _, masks, pixmap = old
+            changed = [r for r in rows if cells[r] != previous[r]
+                       or (starts and starts[r]) != (masks and masks[r])]
+            if not changed:
+                painter.drawPixmap(0, 0, pixmap)
+                return
+            # Clear past either edge of the changed band for overflowing
+            # ink. Redraw the neighbouring rows into that clip as well.
+            first, last = changed[0], changed[-1]
+            rows = range(max(0, first - 2), min(len(cells), last + 3))
+            top = math.floor(CELL_PAD_Y + (first - 1) * self._cell_h)
+            bottom = math.ceil(CELL_PAD_Y + (last + 2) * self._cell_h)
+            clip = QRect(0, top, self.width(), bottom - top)
+        else:
+            pixmap = QPixmap(math.ceil(self.width() * dpr),
+                             math.ceil(self.height() * dpr))
+            if pixmap.isNull():
+                self._draw_rows(painter, cells, starts, rows, rng)
+                return
+            pixmap.setDevicePixelRatio(dpr)
+            clip = None
 
-        hist, off = self._view_state()
+        grid = QPainter(pixmap)
+        try:
+            if clip is not None:
+                grid.setClipRect(clip)
+            grid.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            self._draw_rows(grid, cells, starts, rows, rng)
+        finally:
+            grid.end()
+        self._paint_cache = _PaintCache(key, cells, texts, starts, pixmap)
+        painter.drawPixmap(0, 0, pixmap)
+
+    def _draw_rows(self, painter, lines, starts, rows, rng):
         cw, ch = self._cell_w, self._cell_h
-
-        # snapshot the visible lines once (used for both rendering and the link
-        # scan). Rescan clickable spans only when the content actually changed —
-        # a cheap per-row-text signature guards the (filesystem-touching) scan.
-        lines = [self._visible_line(row, hist, off)
-                 for row in range(self.screen.lines)]
-        _cols = self.screen.columns
-        sig = (off, _cols,
-               tuple("".join([ln[c].data or "" for c in range(_cols)])
-                     for ln in lines))
-        if sig != self._link_sig:
-            self._link_sig = sig
-            self._rescan_links(lines, hist, off)
-        # Bionic reading, after the link scan it leaves alone
-        starts = self._word_start_rows(lines, hist, off)
-
+        painter.fillRect(self.rect(), QColor(Palette.BG_CONSOLE))
         # selection highlight (drawn under the text)
-        rng = self._selection_range()
         if rng is not None:
             (r0, c0), (r1, c1) = rng
             sel = QColor(Palette.SELECTION)
@@ -5378,7 +5423,7 @@ class TerminalView(QWidget):
                 painter.fillRect(
                     int(CELL_PAD_X + sc * cw), int(CELL_PAD_Y + r * ch),
                     int((ec - sc + 1) * cw), int(ch) + 1, sel)
-        for row in range(self.screen.lines):
+        for row in rows:
             line = lines[row]
             row_starts = starts[row] if starts else None
             y = CELL_PAD_Y + row * ch
@@ -5429,6 +5474,12 @@ class TerminalView(QWidget):
                     # _BLOCK_RECTS / _BOX_ARMS / _is_grid_glyph). Ordinary
                     # text — virtually every run — still goes out in ONE
                     # drawText.
+                    if text.isascii():
+                        self._draw_piece(painter, line, col, run_end, y,
+                                         row_starts, italic, char.underscore,
+                                         text)
+                        col = run_end
+                        continue
                     i = col
                     while i < run_end:
                         data = line[i].data or " "
@@ -5457,6 +5508,48 @@ class TerminalView(QWidget):
                                          italic, char.underscore)
                         i = j
                 col = run_end
+
+    def paintEvent(self, event) -> None:
+        global _perf_paint_s, _perf_paint_view
+        t0 = time.perf_counter()
+        perf_c0 = _perf_charged()   # a gc inside is gc's, not ours
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setFont(self._font)
+
+        hist, off = self._view_state()
+        cw, ch = self._cell_w, self._cell_h
+
+        # snapshot the visible lines once (used for both rendering and the link
+        # scan). Rescan clickable spans only when the content actually changed —
+        # a cheap per-row-text signature guards the (filesystem-touching) scan.
+        lines = [self._visible_line(row, hist, off)
+                 for row in range(self.screen.lines)]
+        _cols = self.screen.columns
+        # Rows are mutable sparse dicts, but cells are immutable. Compare
+        # snapshots so even in-place edits, style-only changes and rows
+        # pulled from history are visible, without relying on pyte.dirty.
+        # itemgetter reads a whole row in C (one column returns a scalar).
+        if _cols > 1:
+            get = operator.itemgetter(*range(_cols))
+            cells = [get(ln) for ln in lines]
+        else:
+            cells = [(ln[0],) for ln in lines]
+        old = self._paint_cache
+        texts = tuple(
+            old.texts[r] if old and r < len(old.cells) and old.cells[r] == row
+            else "".join(ch.data or "" for ch in row)
+            for r, row in enumerate(cells))
+        # Reuse the text signature for links even on a style-only edit.
+        sig = (off, _cols, texts)
+        if sig != self._link_sig:
+            self._link_sig = sig
+            self._rescan_links(lines, texts, hist, off)
+        # Bionic reading, after the link scan it leaves alone
+        starts = self._word_start_rows(lines, hist, off)
+
+        rng = self._selection_range()
+        self._paint_grid(painter, cells, texts, starts, rng)
 
         # find matches (Ctrl+F) on Chrome's yellow, the active one orange.
         # Drawn OVER the text with the glyphs redrawn in dark ink, because
