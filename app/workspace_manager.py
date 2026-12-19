@@ -9,12 +9,13 @@ can drive the real app.
 import functools
 import os
 import re
+import threading
 import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Signal, Slot
 
 from . import accounts
 from . import auto_ship
@@ -176,11 +177,14 @@ class WorkspaceManager(QObject):
     # reply_finished). Transient like agentWaiting: only the reply chime uses it.
     agentReplied = Signal(str, str)          # ws_id, agent_id
     agentLimitBlocked = Signal(str, str)     # ws_id, agent_id (plan cut-off)
+    _shell_checked = Signal(object)
     dirty = Signal()                         # any persistable mutation
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
         self._workspaces: list[Workspace] = []
+        self._shell_poll_running = False
+        self._shell_checked.connect(self._apply_shell_checks)
         self._review_programs_cache = None   # _review_programs
         self._review_programs_at = 0.0
         # where agents' reviewers files go (_apply_reviewers); MainWindow
@@ -980,13 +984,46 @@ class WorkspaceManager(QObject):
 
     @perf_section("bg_shell")
     def poll_bg_shell_activity(self) -> None:
-        """Tick every agent's background-shell check (see
-        TerminalAgent.poll_bg_shell) -- cheap, one Job Object query per
-        running agent plus an image-path read per job member (and a
-        command-line read per python member, see is_job_tooling), so a
-        plain loop on a timer is enough."""
+        """Snapshot job membership here, read image paths, command lines
+        and parents off the GUI thread. One batch at a time even if a
+        Windows process query takes longer than the timer interval."""
+        if self._shell_poll_running:
+            return
+        jobs = [(agent.id, job) for agent in self.all_agents()
+                if (job := agent.bg_shell_sample()) is not None]
+        if not jobs:
+            return
+
+        def check():
+            results = {}
+            for aid, job in jobs:
+                try:
+                    results[aid] = (job, job.classify())
+                except Exception:
+                    continue  # a failed read leaves this agent for next tick
+            try:
+                self._shell_checked.emit(results)
+            except RuntimeError:
+                pass  # the manager has gone away
+
+        self._shell_poll_running = True
+        try:
+            threading.Thread(target=check, name="background-shell-check",
+                             daemon=True).start()
+        except RuntimeError:
+            self._shell_poll_running = False
+
+    @Slot(object)
+    @perf_section("bg_shell")
+    def _apply_shell_checks(self, results) -> None:
+        self._shell_poll_running = False
         for agent in self.all_agents():
-            agent.poll_bg_shell()
+            if agent.id in results:
+                job, result = results[agent.id]
+                # Drop a stale baseline after a restart, first submit,
+                # change in job membership or the end of settling.
+                if job == agent.bg_shell_sample():
+                    agent.apply_bg_shell_sample(job, *result)
 
     @perf_section("prompt_sync")
     def sync_prompt_events(self) -> None:

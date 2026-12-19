@@ -112,8 +112,7 @@ MODEL_SYNC_MS = 1500
 
 # how often to poll each running agent's Job Object process count, to notice
 # a background command still running after the agent itself has gone quiet
-# (drives the gear badge). A single cheap syscall per agent, so a short
-# interval is fine.
+# (drives the gear badge). The slower per-process reads run on a worker.
 BG_SHELL_POLL_MS = 2000
 
 # Options > Terminal font: the data of the dropdown's last item, which opens
