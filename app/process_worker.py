@@ -381,7 +381,7 @@ class AgentSpec:
         }
 
     @staticmethod
-    def from_dict(d: dict) -> "AgentSpec":
+    def from_dict(d: dict, *, resolve=None) -> "AgentSpec":
         spec = build_spec(
             AgentKind(d.get("kind", "powershell")),
             d.get("name", "Agent"), role=d.get("role", ""),
@@ -391,7 +391,7 @@ class AgentSpec:
             model=d.get("model", ""), effort=d.get("effort", ""),
             permission_mode=d.get("permission_mode", ""),
             custom_command=d.get("custom_command", ""),
-            font_px=int(d.get("font_px", 0) or 0),
+            font_px=int(d.get("font_px", 0) or 0), resolve=resolve,
         )
         # restored agents keep their pinned conversation ("" = legacy, which
         # resumes via --continue once and gets pinned on its next fresh start)
@@ -421,7 +421,7 @@ def build_spec(kind: AgentKind, name: str, role: str = "", cwd: str = "",
                program: str = "", args: list | None = None,
                pty: bool = False, model: str = "", effort: str = "",
                custom_command: str = "", font_px: int = 0,
-               permission_mode: str = "") -> AgentSpec:
+               permission_mode: str = "", *, resolve=None) -> AgentSpec:
     """Profile factory: fills in the verified per-shell invocation modes.
 
     When pty=True the shells launch in their INTERACTIVE form (real prompt,
@@ -465,7 +465,7 @@ def build_spec(kind: AgentKind, name: str, role: str = "", cwd: str = "",
         prog, prov_args = providers.build_invocation(
             spec.provider, model=model, effort=effort,
             custom_command=custom_command, extra_args=args,
-            permission_mode=permission_mode)
+            permission_mode=permission_mode, resolve=resolve)
         spec.program = prog
         spec.args = prov_args
         spec.role = role or (prov.display if prov else spec.provider)

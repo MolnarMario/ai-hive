@@ -6,6 +6,7 @@ emit signals the UI reacts to — the API is dialog-free so headless tests
 can drive the real app.
 """
 
+import functools
 import os
 import re
 import time
@@ -1914,6 +1915,9 @@ class WorkspaceManager(QObject):
         with_lanes = data.get("version", 1) >= LANES_SESSION_VERSION
         # ...and the integrator in v6
         with_integrator = data.get("version", 1) >= INTEGRATOR_SESSION_VERSION
+        # A PATH search can touch hundreds of files. Share it only within
+        # this restore so later installs and PATH changes are still picked up.
+        resolve = functools.cache(providers.resolve_program)
         for wd in data.get("workspaces", []):
             # a configured folder is kept even when it is missing right now
             # (a drive that mounts late, a folder renamed or moved): swapping
@@ -1948,7 +1952,7 @@ class WorkspaceManager(QObject):
                 if migrate_shells and td.get("kind") in _MIGRATE_KINDS:
                     td = {**td, "pty": True}
                 try:
-                    spec = AgentSpec.from_dict(td)
+                    spec = AgentSpec.from_dict(td, resolve=resolve)
                 except Exception:
                     continue
                 if not with_lanes:

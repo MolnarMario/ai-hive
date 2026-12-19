@@ -6,6 +6,7 @@ Every dialog lives here so the model API stays headless-testable.
 
 import contextlib
 import dataclasses
+import functools
 import os
 import json
 import re
@@ -564,19 +565,25 @@ class PageStack(QStackedWidget):
         if self._batching:
             self._layout_owed = True
             return
-        rect = self.contentsRect()
-        if rect.width() <= 0 or rect.height() <= 0:
-            return          # not laid out yet; the next resize does it
-        current = self.currentWidget()
         for i in range(self.count()):
-            page = self.widget(i)
-            if page is current or page.isVisible():
-                continue
-            page.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-            page.setGeometry(rect)
-            page.show()     # the layout pass — never reaches the screen
-            page.hide()
-            page.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
+            self.layout_hidden_page(self.widget(i))
+
+    def layout_hidden_page(self, page) -> None:
+        """A local edit resizes only its page. Leave any pending stack
+        resize armed so the other pages still get their new geometry."""
+        if self._batching:
+            self._layout_owed = True
+            return
+        if page is self.currentWidget() or page.isVisible():
+            return
+        rect = self.contentsRect()
+        if rect.isEmpty():
+            return          # not laid out yet; the next resize does it
+        page.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        page.setGeometry(rect)
+        page.show()     # the layout pass never reaches the screen
+        page.hide()
+        page.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, False)
 
 
 def usage_sources() -> tuple:
@@ -3276,7 +3283,7 @@ class AddTerminalDialog(QDialog):
         if path:
             self.program_edit.setText(path)
 
-    def result_spec(self, cwd: str):
+    def result_spec(self, cwd: str, *, resolve=None):
         kind = self._kind()
         name = self.name_edit.text().strip() or "Agent"
         if self._is_ai():
@@ -3291,7 +3298,7 @@ class AddTerminalDialog(QDialog):
                 if not self.args_edit.isHidden() else []
             spec = build_spec(kind, name, cwd=cwd, model=model, effort=effort,
                               permission_mode=mode,
-                              custom_command=custom, args=extra)
+                              custom_command=custom, args=extra, resolve=resolve)
             if not self.account_combo.isHidden():
                 spec.account = self.account_combo.currentData() or ""
             # resume a chosen past conversation: pin it and launch --resume <id>
@@ -3316,7 +3323,11 @@ class AddTerminalDialog(QDialog):
         """One fresh spec per agent the stepper asked for. The first keeps the
         typed name; the rest count on from it ("Agent 4" -> "Agent 5", 6...;
         "Reviewer" -> "Reviewer 2", 3...)."""
-        specs = [self.result_spec(cwd=cwd) for _ in range(self._count)]
+        if self._count == 1:
+            return [self.result_spec(cwd=cwd)]
+        resolve = functools.cache(providers.resolve_program)
+        specs = [self.result_spec(cwd=cwd, resolve=resolve)
+                 for _ in range(self._count)]
         m = re.fullmatch(r"(.*\S)\s+(\d+)", specs[0].name)
         base, first = (m.group(1), int(m.group(2))) if m else (specs[0].name, 1)
         for i, spec in enumerate(specs[1:], start=1):
@@ -4962,8 +4973,8 @@ class MainWindow(QMainWindow):
         with self.sidebar.rebuilds_batched(), self.stack.layout_batched():
             for ws in self.manager.workspaces:
                 self._on_workspace_added(ws)
+                self._pages[ws.id].add_agents(ws.agents)
                 for agent in ws.agents:
-                    self._pages[ws.id].add_agent(agent)
                     self._watch_agent_name(agent)
                 self.sidebar.set_stats(ws.id,
                                        self.manager.workspace_stats(ws.id))
@@ -10227,7 +10238,7 @@ class MainWindow(QMainWindow):
         # a page added while another one is current is added HIDDEN, and Qt
         # never lays a hidden page out — its cards would keep the terminal's
         # pre-layout default width (see PageStack)
-        self.stack.layout_hidden_pages()
+        self.stack.layout_hidden_page(page)
         self.sidebar.add_row(ws.id, ws.name, os.path.basename(ws.project_path)
                              or ws.project_path)
         self.sidebar.set_stats(ws.id, self.manager.workspace_stats(ws.id))
@@ -11390,7 +11401,7 @@ class MainWindow(QMainWindow):
                 # the retile changed every card's width on a page Qt will not
                 # lay out; without this the new card (and its siblings) keep a
                 # width their children would then paint at (see PageStack)
-                self.stack.layout_hidden_pages()
+                self.stack.layout_hidden_page(page)
             # add_terminal starts the agent the moment this returns, and the
             # child paints at the size it is spawned at (see settle_layout).
             # A window never shown has no size to give: the first-run agent
@@ -11413,7 +11424,7 @@ class MainWindow(QMainWindow):
                 self._focused_card = None
             page.remove_agent(agent_id)
             if not page.isVisible():
-                self.stack.layout_hidden_pages()   # the retile widened the rest
+                self.stack.layout_hidden_page(page)   # the retile widened the rest
             # a closed integrator takes its role, and its name, with it
             self._refresh_reviewers_tip(ws_id)
         # the last laned card closed: the service stops and says so

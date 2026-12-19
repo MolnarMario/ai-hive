@@ -1151,6 +1151,65 @@ def test_sidebar_categories():
           and all(n["type"] == "workspace" for n in mgr3.sidebar_layout()))
 
 
+def test_restore_and_add_layout_work():
+    """Only the changed hidden page needs layout. During a restore the
+    final grid is the only one needed, even for a fixed-size layout."""
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QApplication
+    from app import providers
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets.workspace_page import WorkspacePage
+    from app.workspace_manager import WorkspaceManager
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    src = WorkspaceManager()
+    for i in range(3):
+        ws = src.create_workspace(str(i), SCRATCH_CWD)
+        for k in range(3):
+            src.add_terminal(ws.id, build_spec(AgentKind.CMD, str(k)),
+                             autostart=False)
+    data = src.to_session_dict()
+    for record in data["workspaces"]:
+        record["layout"] = "2x2"
+        for agent in record["terminals"]:
+            agent["kind"] = "openai"
+    tiles = []
+    retile = WorkspacePage._retile
+
+    def track(page):
+        if page.cards:
+            tiles.append(len(page.cards))
+        retile(page)
+
+    store = SessionStore(path=Path(tempfile.mkdtemp()) / "session.json")
+    with patch.object(WorkspacePage, "_retile", track), patch.object(
+            providers, "resolve_program", return_value="codex") as find:
+        win = create_main_window(store, data)
+        check("restore: look up the CLI once across three workspaces",
+              find.call_count == 1 and len(win.manager.all_agents()) == 9,
+              find.call_count)
+        check("restore: tile each populated page once",
+              tiles == [3, 3, 3] and all(len(p._empty_slots) == 1
+                                          for p in win._pages.values()), tiles)
+    win.show()
+    win.settle_layout()
+    stack = win.stack
+    stack._hidden_layout_timer.start()
+    with patch.object(stack, "layout_hidden_page",
+                      wraps=stack.layout_hidden_page) as layout:
+        ws = win.manager.create_workspace("New", SCRATCH_CWD)
+        agent = win.manager.add_terminal(ws.id, build_spec(AgentKind.CMD, "A"),
+                                         autostart=False)
+        win.manager.remove_terminal(ws.id, agent.id)
+        check("add: each edit lays out just its own hidden page",
+              [c.args[0] for c in layout.call_args_list] == [win._pages[ws.id]] * 3)
+        check("add: a pending stack resize is still armed", stack.layout_pending())
+    win.close()
+
+
 def test_restore_builds_rows_once():
     """A restored session builds the sidebar once and lays the hidden pages out
     once (MainWindow._adopt_existing_model). Adding the workspaces one at a
@@ -2131,7 +2190,16 @@ def test_new_agent_count():
     check("count: stepper buttons are not autoDefault (Enter = OK)",
           not dlg.count_minus.autoDefault() and not dlg.count_plus.autoDefault())
 
-    specs = dlg.result_specs(cwd=str(SCRATCH_CWD))
+    from unittest.mock import patch
+    from app import providers
+    with patch.object(providers, "resolve_program", return_value="first") as find:
+        specs = dlg.result_specs(cwd=str(SCRATCH_CWD))
+        check("count: three agents share one provider lookup",
+              find.call_count == 1 and all(s.program == "first" for s in specs))
+        find.return_value = "updated"
+        again = dlg.result_specs(cwd=str(SCRATCH_CWD))
+        check("count: the next add picks up an updated CLI",
+              find.call_count == 2 and all(s.program == "updated" for s in again))
     check("count: one spec per agent", len(specs) == 3, len(specs))
     check("count: names count on from the default",
           [s.name for s in specs] == ["Agent 4", "Agent 5", "Agent 6"],
@@ -2188,7 +2256,7 @@ def test_new_agent_count():
     orig_exec = AddTerminalDialog.exec
     orig_result_spec = AddTerminalDialog.result_spec
     AddTerminalDialog.exec = accept_three
-    AddTerminalDialog.result_spec = lambda self, cwd="": build_spec(
+    AddTerminalDialog.result_spec = lambda self, cwd="", **kw: build_spec(
         AgentKind.CMD, "Shell 1", cwd=cwd, pty=True)
     try:
         win._on_add_terminal_clicked(ws.id)

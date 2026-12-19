@@ -1314,7 +1314,7 @@ def detected(key: str) -> bool:
 
 def build_invocation(key: str, model: str = "", effort: str = "",
                      custom_command: str = "", extra_args=None,
-                     permission_mode: str = "") -> tuple[str, list]:
+                     permission_mode: str = "", *, resolve=None) -> tuple[str, list]:
     """Return (program, args) for an AI provider.
 
     custom_command (if given) overrides the built-in template/base for
@@ -1327,8 +1327,10 @@ def build_invocation(key: str, model: str = "", effort: str = "",
     if p is None:
         return "", extra_args
 
+    # A restore or multi-add may supply a resolver cached for that batch.
+    resolve = resolve or resolve_program
     if p.native_flags:  # Claude: real flags
-        program = resolve_program(key)
+        program = resolve(key)
         args = []
         if model:
             args += ["--model", model]
@@ -1350,10 +1352,10 @@ def build_invocation(key: str, model: str = "", effort: str = "",
     # template provider (OpenAI/Grok/Muse/custom)
     if custom_command.strip():
         tokens = _split_command(custom_command)
-        program = tokens[0] if tokens else resolve_program(key)
+        program = tokens[0] if tokens else resolve(key)
         args = tokens[1:]
     else:
-        program = resolve_program(key)
+        program = resolve(key)
         args = []
         if model and p.model_flag:
             # substitute AFTER splitting the template: a multiword model value
