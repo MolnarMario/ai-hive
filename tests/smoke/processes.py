@@ -412,7 +412,8 @@ def _bg_rig(kind, name, *, root=None, started=1000.0, images=None,
 
 def test_bg_shell_async_poll():
     """A slow metadata read cannot hold up the GUI, overlap another
-    poll, or teach a replacement launch the old process tree."""
+    poll, or teach a replacement launch the old process tree. A job whose
+    processes come and go still gets its samples."""
     import threading
     from unittest.mock import patch
     from PySide6.QtWidgets import QApplication
@@ -463,18 +464,76 @@ def test_bg_shell_async_poll():
             check("async gear: an old launch cannot set a new baseline",
                   not applied and agent._bg_baseline_pids is None)
             mgr.poll_bg_shell_activity()
-            rig.pids.append(12)  # before the GUI applies this poll
+            agent._bg_submitted = True   # before the GUI applies this poll
             finish()
-            check("async gear: a changed job discards the stale sample",
+            check("async gear: a first submit discards the older sample",
                   not applied and agent._bg_baseline_pids is None)
             mgr.poll_bg_shell_activity()
             finish()
             check("async gear: current result applied on the GUI thread",
-                  applied == [gui] and agent._bg_baseline_pids == {11, 12})
+                  applied == [gui] and agent._bg_baseline_pids == {11})
+            # Settled, with a build whose one child is a new process on
+            # every poll and has gone again before the result arrives.
+            lit = []
+            for i in range(8):
+                rig.pids[:] = [11, 100 + i]
+                mgr.poll_bg_shell_activity()
+                rig.pids[:] = [11, 200 + i]
+                finish()
+                rig.now[0] += 2.0
+                lit.append(agent.is_bg_shell_busy())
+            check("async gear: a job that keeps changing still lights it",
+                  not lit[0] and lit[-1], lit)
+            applied.clear()
             mgr.poll_bg_shell_activity()
             mgr.remove_terminal(rig.ws.id, agent.id)
             finish()
-            check("async gear: a removed agent gets no callback", applied == [gui])
+            check("async gear: a removed agent gets no callback", not applied)
+
+
+def test_bg_shell_slow_agent_holds_back_no_other():
+    """One agent's slow process read leaves the results already read for
+    the others on time, not at the end of the batch."""
+    import threading
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import AgentStatus
+
+    QApplication.instance() or QApplication([])
+    release = threading.Event()
+
+    def image(pid):
+        if pid == 21:
+            release.wait(5)
+        return ""
+
+    with _bg_rig(AgentKind.OPENAI, "Quick", started=None, root=11) as rig:
+        mgr, quick = rig.mgr, rig.agent
+        rig.pids[:] = [11]
+        slow = mgr.add_terminal(rig.ws.id, build_spec(
+            AgentKind.OPENAI, "Slow", cwd=SCRATCH_CWD), autostart=False)
+        slow.status = AgentStatus.RUNNING
+        slow.worker.job_process_ids = lambda: [21]
+        slow.worker.pid = lambda: 21
+        with patch("app.process_worker.process_image_path", image):
+            try:
+                mgr.poll_bg_shell_activity()
+                deadline = time.monotonic() + 3
+                while (quick._bg_baseline_pids is None
+                       and time.monotonic() < deadline):
+                    pump(10)
+                check("async gear: a slow agent holds back no result "
+                      "already read", quick._bg_baseline_pids == {11}
+                      and slow._bg_baseline_pids is None
+                      and mgr._shell_poll_running)
+            finally:
+                release.set()
+            deadline = time.monotonic() + 5
+            while mgr._shell_poll_running and time.monotonic() < deadline:
+                pump(10)
+            check("async gear: ...and the slow one gets its own when ready",
+                  slow._bg_baseline_pids == {21})
 
 
 def test_bg_shell_workspace_stats():

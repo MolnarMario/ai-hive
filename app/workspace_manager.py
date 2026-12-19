@@ -177,14 +177,16 @@ class WorkspaceManager(QObject):
     # reply_finished). Transient like agentWaiting: only the reply chime uses it.
     agentReplied = Signal(str, str)          # ws_id, agent_id
     agentLimitBlocked = Signal(str, str)     # ws_id, agent_id (plan cut-off)
-    _shell_checked = Signal(object)
+    _shell_checked = Signal(str, object, object)  # agent_id, job, result
+    _shell_poll_done = Signal()
     dirty = Signal()                         # any persistable mutation
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
         self._workspaces: list[Workspace] = []
         self._shell_poll_running = False
-        self._shell_checked.connect(self._apply_shell_checks)
+        self._shell_checked.connect(self._apply_shell_check)
+        self._shell_poll_done.connect(self._end_shell_poll)
         self._review_programs_cache = None   # _review_programs
         self._review_programs_at = 0.0
         # where agents' reviewers files go (_apply_reviewers); MainWindow
@@ -986,7 +988,9 @@ class WorkspaceManager(QObject):
     def poll_bg_shell_activity(self) -> None:
         """Snapshot job membership here, read image paths, command lines
         and parents off the GUI thread. One batch at a time even if a
-        Windows process query takes longer than the timer interval."""
+        Windows process query takes longer than the timer interval. Each
+        agent's result goes out as it is ready, so one slow agent doesn't
+        hold back the ones read before it."""
         if self._shell_poll_running:
             return
         jobs = [(agent.id, job) for agent in self.all_agents()
@@ -995,16 +999,16 @@ class WorkspaceManager(QObject):
             return
 
         def check():
-            results = {}
-            for aid, job in jobs:
-                try:
-                    results[aid] = (job, job.classify())
-                except Exception:
-                    continue  # a failed read leaves this agent for next tick
             try:
-                self._shell_checked.emit(results)
-            except RuntimeError:
-                pass  # the manager has gone away
+                for aid, job in jobs:
+                    try:
+                        result = job.classify()
+                    except Exception:
+                        continue  # this agent waits for the next tick
+                    self._shell_checked.emit(aid, job, result)
+                self._shell_poll_done.emit()
+            except (RuntimeError, TypeError):
+                pass  # the manager has gone away (PySide raises either)
 
         self._shell_poll_running = True
         try:
@@ -1013,17 +1017,16 @@ class WorkspaceManager(QObject):
         except RuntimeError:
             self._shell_poll_running = False
 
-    @Slot(object)
+    @Slot(str, object, object)
     @perf_section("bg_shell")
-    def _apply_shell_checks(self, results) -> None:
-        self._shell_poll_running = False
+    def _apply_shell_check(self, agent_id, job, result) -> None:
         for agent in self.all_agents():
-            if agent.id in results:
-                job, result = results[agent.id]
-                # Drop a stale baseline after a restart, first submit,
-                # change in job membership or the end of settling.
-                if job == agent.bg_shell_sample():
-                    agent.apply_bg_shell_sample(job, *result)
+            if agent.id == agent_id and agent.owns_bg_shell_sample(job):
+                agent.apply_bg_shell_sample(job, *result)
+
+    @Slot()
+    def _end_shell_poll(self) -> None:
+        self._shell_poll_running = False
 
     @perf_section("prompt_sync")
     def sync_prompt_events(self) -> None:

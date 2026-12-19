@@ -3247,6 +3247,16 @@ class TerminalAgent(QObject):
                     or self._bg_baseline_pids is None)
         return self._shell_job(ids, settling)
 
+    def owns_bg_shell_sample(self, job: _ShellJob) -> bool:
+        """Whether a sample classified off the GUI thread still speaks for
+        this launch: not after a restart or exit, nor across the first
+        submit, which changes what may be learned as resting. Members that
+        came or went meanwhile don't matter. A build starts and ends
+        processes all the time, so asking for the same pids would drop every
+        sample and the gear would never light."""
+        return (self.status in (AgentStatus.RUNNING, AgentStatus.STARTING)
+                and job == self._shell_job(job.ids, job.settling))
+
     def poll_bg_shell(self) -> None:
         """Synchronous equivalent of the manager's two-stage timer poll."""
         job = self.bg_shell_sample()
