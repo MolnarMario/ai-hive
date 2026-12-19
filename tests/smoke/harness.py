@@ -207,6 +207,40 @@ def check(name, cond, detail=""):
     FAIL += not cond
 
 
+def run_stubbed_review(path, run_one):
+    """Run the account and limit fixtures against a fixed Git snapshot.
+
+    Probing the checkout for each fake review cost dozens of git launches,
+    failed in read-only lanes and could record a fake review in a real lane.
+    Keep the receipt on disk beside the fixture. The lane tests exercise
+    snapshot discovery and moving refs in real temporary repositories.
+    """
+    from unittest.mock import patch
+    from app import reviewers
+
+    git_dir = Path(path).parent
+    assert git_dir.resolve().is_relative_to(SANDBOX_HOME.resolve())
+
+    def git_out(args, cwd):
+        assert args[0] == "rev-parse"
+        return {
+            "--absolute-git-dir": str(git_dir),
+            "HEAD": "a" * 40,
+            "HEAD^{tree}": "b" * 40,
+            "origin/main^{commit}": "c" * 40,
+        }[args[-1]]
+
+    saved = {k: os.environ.get(k) for k in
+             (reviewers.REVIEWERS_ENV, "NoDefaultCurrentDirectoryInExePath")}
+    try:
+        os.environ[reviewers.REVIEWERS_ENV] = path
+        with (patch.object(reviewers, "_git_out", git_out),
+              patch.object(reviewers, "_run_one", run_one),
+              patch.object(reviewers, "_program", lambda p, programs: "fake-" + p)):
+            return reviewers.main(["--base", "origin/main"])
+    finally:
+        _set_env(saved)
+
 
 def pump(ms):
     """Run the Qt event loop for `ms` milliseconds: timers fire, queued

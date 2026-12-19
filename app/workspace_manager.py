@@ -6,14 +6,16 @@ emit signals the UI reacts to — the API is dialog-free so headless tests
 can drive the real app.
 """
 
+import functools
 import os
 import re
+import threading
 import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Signal, Slot
 
 from . import accounts
 from . import auto_ship
@@ -175,11 +177,16 @@ class WorkspaceManager(QObject):
     # reply_finished). Transient like agentWaiting: only the reply chime uses it.
     agentReplied = Signal(str, str)          # ws_id, agent_id
     agentLimitBlocked = Signal(str, str)     # ws_id, agent_id (plan cut-off)
+    _shell_checked = Signal(str, object, object)  # agent_id, job, result
+    _shell_poll_done = Signal()
     dirty = Signal()                         # any persistable mutation
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
         self._workspaces: list[Workspace] = []
+        self._shell_poll_running = False
+        self._shell_checked.connect(self._apply_shell_check)
+        self._shell_poll_done.connect(self._end_shell_poll)
         self._review_programs_cache = None   # _review_programs
         self._review_programs_at = 0.0
         # where agents' reviewers files go (_apply_reviewers); MainWindow
@@ -979,13 +986,47 @@ class WorkspaceManager(QObject):
 
     @perf_section("bg_shell")
     def poll_bg_shell_activity(self) -> None:
-        """Tick every agent's background-shell check (see
-        TerminalAgent.poll_bg_shell) -- cheap, one Job Object query per
-        running agent plus an image-path read per job member (and a
-        command-line read per python member, see is_job_tooling), so a
-        plain loop on a timer is enough."""
+        """Snapshot job membership here, read image paths, command lines
+        and parents off the GUI thread. One batch at a time even if a
+        Windows process query takes longer than the timer interval. Each
+        agent's result goes out as it is ready, so one slow agent doesn't
+        hold back the ones read before it."""
+        if self._shell_poll_running:
+            return
+        jobs = [(agent.id, job) for agent in self.all_agents()
+                if (job := agent.bg_shell_sample()) is not None]
+        if not jobs:
+            return
+
+        def check():
+            try:
+                for aid, job in jobs:
+                    try:
+                        result = job.classify()
+                    except Exception:
+                        continue  # this agent waits for the next tick
+                    self._shell_checked.emit(aid, job, result)
+                self._shell_poll_done.emit()
+            except (RuntimeError, TypeError):
+                pass  # the manager has gone away (PySide raises either)
+
+        self._shell_poll_running = True
+        try:
+            threading.Thread(target=check, name="background-shell-check",
+                             daemon=True).start()
+        except RuntimeError:
+            self._shell_poll_running = False
+
+    @Slot(str, object, object)
+    @perf_section("bg_shell")
+    def _apply_shell_check(self, agent_id, job, result) -> None:
         for agent in self.all_agents():
-            agent.poll_bg_shell()
+            if agent.id == agent_id and agent.owns_bg_shell_sample(job):
+                agent.apply_bg_shell_sample(job, *result)
+
+    @Slot()
+    def _end_shell_poll(self) -> None:
+        self._shell_poll_running = False
 
     @perf_section("prompt_sync")
     def sync_prompt_events(self) -> None:
@@ -1914,6 +1955,9 @@ class WorkspaceManager(QObject):
         with_lanes = data.get("version", 1) >= LANES_SESSION_VERSION
         # ...and the integrator in v6
         with_integrator = data.get("version", 1) >= INTEGRATOR_SESSION_VERSION
+        # A PATH search can touch hundreds of files. Share it only within
+        # this restore so later installs and PATH changes are still picked up.
+        resolve = functools.cache(providers.resolve_program)
         for wd in data.get("workspaces", []):
             # a configured folder is kept even when it is missing right now
             # (a drive that mounts late, a folder renamed or moved): swapping
@@ -1948,7 +1992,7 @@ class WorkspaceManager(QObject):
                 if migrate_shells and td.get("kind") in _MIGRATE_KINDS:
                     td = {**td, "pty": True}
                 try:
-                    spec = AgentSpec.from_dict(td)
+                    spec = AgentSpec.from_dict(td, resolve=resolve)
                 except Exception:
                     continue
                 if not with_lanes:

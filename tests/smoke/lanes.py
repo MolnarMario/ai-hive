@@ -40,31 +40,27 @@ def _make_repo(tmp: Path, name: str = "proj", remote: bool = True) -> Path:
     `build/`, a `sub/` folder and, with `remote`, an origin whose HEAD is
     main, the way a real clone looks.
 
-    Built once per worker process and copied after that: the build is five
-    git processes (about 400 ms) and the lane tests make 59 of them. A copy
-    is the same repo byte for byte, except that the clone's origin url is
-    absolute and still names the template's origin, so it is pointed at
-    the copy's own origin. Nothing else in the three folders holds a path:
-    a bare clone records no remote, and the seed has none."""
+    Build once per worker. Copy just the checkout and its bare origin,
+    without the seed or Git's sample hooks. Give each copy its own absolute
+    remote URL so pushes from a linked worktree reach the same origin."""
     key = (name, remote)
     template = _REPO_TEMPLATES.get(key)
     if template is None or not template.is_dir():
         template = Path(tempfile.mkdtemp(prefix="ai-hive-repo-template-"))
         _build_repo(template, name, remote)
         _REPO_TEMPLATES[key] = template
-    for entry in template.iterdir():
-        shutil.copytree(entry, tmp / entry.name, symlinks=True)
-    work = tmp / name
+    work = shutil.copytree(template / name, tmp / name, symlinks=True)
     if remote:
-        _git(work, "remote", "set-url", "origin",
-             str(tmp / f"{name}-origin.git"))
+        origin = f"{name}-origin.git"
+        shutil.copytree(template / origin, tmp / origin, symlinks=True)
+        _git(work, "remote", "set-url", "origin", str(tmp / origin))
     return work
 
 
 def _build_repo(tmp: Path, name: str, remote: bool) -> Path:
     seed = tmp / f"{name}-seed"
     seed.mkdir()
-    _git(seed, "init", "-q", "-b", "main")
+    _git(seed, "init", "-q", "--template=", "-b", "main")
     (seed / ".gitignore").write_text(".venv/\nnode_modules/\nbuild/\n")
     (seed / "a.txt").write_text("a\n")
     (seed / "sub").mkdir()
@@ -73,9 +69,9 @@ def _build_repo(tmp: Path, name: str, remote: bool) -> Path:
     _git(seed, "commit", "-q", "-m", "init")
     if remote:
         origin = tmp / f"{name}-origin.git"
-        _git(tmp, "clone", "-q", "--bare", str(seed), str(origin))
+        _git(tmp, "clone", "-q", "--template=", "--bare", str(seed), str(origin))
         work = tmp / name
-        _git(tmp, "clone", "-q", str(origin), str(work))
+        _git(tmp, "clone", "-q", "--template=", str(origin), str(work))
     else:
         work = tmp / name
         seed.rename(work)

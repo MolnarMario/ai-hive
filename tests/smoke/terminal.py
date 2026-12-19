@@ -1,11 +1,14 @@
 """The terminal view: ANSI rendering, keys, mouse, links, selection, the
 input editor, scrollback and the scrollbar."""
 
+import os
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, SHOTS, check, pump, skip
+from .harness import ROOT, SCRATCH_CWD, SHOTS, check, pump, skip
 
 
 def _settle_links(tv, timeout=5.0):
@@ -25,6 +28,133 @@ def _settle_links(tv, timeout=5.0):
         if not busy and not changed:
             return
         time.sleep(0.005)
+
+
+def test_terminal_paint_cache():
+    """An unchanged grid needs no text draws. Check the pixels against
+    a direct, full repaint after edits and changes outside the stream."""
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+    tv = TerminalView(rows=12, cols=36)
+    tv.resize(480, 320)
+    tv.feed("\r\n".join(f"row {i:02} \x1b[34mreading this line\x1b[0m "
+                        "\u2588\u2500\u2510" for i in range(15)))
+
+    def direct(painter, cells, texts, starts, rng):
+        tv._draw_rows(painter, cells, starts, range(len(cells)), rng)
+
+    def compare(name):
+        img = tv.grab().toImage()
+        with patch.object(tv, "_paint_grid", direct):
+            full = tv.grab().toImage()
+        check("paint cache: " + name + " matches direct draw", img == full)
+        return img
+
+    first = compare("first frame")
+    with patch.object(tv, "_draw_rows", wraps=tv._draw_rows) as draw:
+        tv.feed("\x1b[6;1H")
+        moved = tv.grab().toImage()
+        check("paint cache: moving the cursor draws only the overlay",
+              not draw.called and moved != first)
+        tv.feed("\x1b[1;41mrow\x1b[0m")
+        changed = tv.grab().toImage()
+        check("paint cache: a style-only edit redraws part of the grid",
+              draw.call_count == 1 and len(draw.call_args.args[3]) < 12
+              and changed != moved)
+    compare("style-only edit")
+    tv.feed("\x1b[6;1H\x1b[2K")
+    compare("erased row")
+    tv._sel_anchor, tv._sel_end = (1, 0), (3, 10)
+    tv.feed("\x1b[3;1Hselection")
+    compare("edit under selection")
+    tv._sel_anchor = tv._sel_end = None
+    compare("selection cleared")
+    tv.set_find_query("reading")
+    compare("find highlights")
+    tv.clear_find()
+    tv.scroll_by(2)
+    compare("scrollback")
+    tv.set_font_size(tv.font_size() + 2)
+    compare("new font size")
+    tv.resize(537, 363)
+    compare("larger widget")
+    tv.deleteLater()
+
+
+def test_terminal_paint_cache_fractional_scale():
+    """At 125% or 150% display scaling a card starts partway into a device
+    pixel. The cached grid must land where a direct draw puts it, or the
+    text jumps a pixel when a selection (drawn directly) starts. Scaling is
+    fixed per process, hence the child."""
+    code = r"""
+import sys
+from unittest.mock import patch
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication, QWidget
+QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+    Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+app = QApplication([])
+from app.widgets.terminal_view import TerminalView
+box = QWidget()
+box.resize(560, 400)
+tv = TerminalView(rows=12, cols=36, parent=box)
+tv.resize(480, 320)
+tv.feed("\r\n".join(f"row {i:02} \x1b[41mred\x1b[0m text" for i in range(12)))
+def direct(painter, cells, texts, starts, rng):
+    tv._draw_rows(painter, cells, starts, range(len(cells)), rng)
+bad = []
+for x, y in ((0, 0), (1, 0), (0, 1), (2, 2), (3, 3)):
+    tv.move(x, y)
+    for step in ("full", "one row"):
+        if step == "one row":
+            tv.feed(f"\x1b[6;1H\x1b[44medit {x}{y}\x1b[0m")
+        img = box.grab().toImage()
+        with patch.object(tv, "_paint_grid", direct):
+            if img != box.grab().toImage():
+                bad.append((x, y, step))
+print("DPR", tv.devicePixelRatioF(), "BAD", bad)
+"""
+    for scale in ("1.25", "1.5"):
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen",
+                   QT_SCALE_FACTOR=scale, PYTHONPATH=str(ROOT))
+        got = subprocess.run([sys.executable, "-c", code], env=env,
+                             cwd=str(ROOT), capture_output=True, text=True,
+                             timeout=60)
+        check(f"paint cache: matches direct draw at {scale}x scaling",
+              f"DPR {scale} BAD []" in got.stdout,
+              (got.stdout + got.stderr)[-600:])
+
+
+def test_terminal_link_prefilter():
+    """A dot alone at the wrap can be the only hint of a relative path."""
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+    tv = TerminalView(rows=4, cols=12)
+    tv.resize(220, 120)
+    with patch.object(tv, "_cells_links", wraps=tv._cells_links) as scan:
+        tv.feed("plain. text")
+        tv.grab()
+        check("link prefilter: plain prose skips tokenization", not scan.called)
+    with tempfile.TemporaryDirectory() as folder:
+        tv.set_base_dir(folder)
+        name = "abcdefghijk.py"
+        (Path(folder) / name).touch()
+        tv.feed("\r" + name)
+        _settle_links(tv)
+        check("link prefilter: a wrapped extension keeps both spans",
+              tv._link_spans == [(0, 0, 11), (1, 0, 1)], tv._link_spans)
+        tv.feed("\x1b[2J\x1b[Hplain text")
+        tv.grab()
+        check("link prefilter: plain screen drops old links",
+              not tv._link_spans and not tv._link_groups)
+    tv.deleteLater()
 
 
 def test_terminal_relative_link():

@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check
+from .harness import SCRATCH_CWD, check, run_stubbed_review
 
 
 def _clear_registry():
@@ -2122,18 +2122,13 @@ def test_review_retries_on_another_account():
         else:
             out["code"], out["text"] = answers.get(home, (0, "NO FINDINGS"))
 
-    saved = (reviewers._run_one, reviewers._program,
-             os.environ.get(reviewers.REVIEWERS_ENV),
-             os.environ.pop("CODEX_HOME", None))
-    reviewers._run_one = fake_run
-    reviewers._program = lambda provider, programs: "fake-" + provider
-    os.environ[reviewers.REVIEWERS_ENV] = path
+    old_home = os.environ.pop("CODEX_HOME", None)
     import contextlib
     import io
     try:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            code = reviewers.main(["--base", "origin/main"])
+            code = run_stubbed_review(path, fake_run)
         text = buf.getvalue()
         check("review retry: the review passes on the other login",
               code == 0 and runs == [("gpt-6.2-sol", ""),
@@ -2153,14 +2148,14 @@ def test_review_retries_on_another_account():
         answers[str(broken)] = (1, "Error: not logged in")
         runs.clear()
         with contextlib.redirect_stdout(io.StringIO()):
-            code = reviewers.main(["--base", "origin/main"])
+            code = run_stubbed_review(path, fake_run)
         check("review retry: a login that fails otherwise is passed over",
               code == 0 and [h for _m, h in runs]
               == ["", str(broken), str(work)], runs)
         answers[str(work)] = (1, "ERROR: You've hit your usage limit. "
                                  "Try again at Dec 9th, 2026 9:00 AM.")
         with contextlib.redirect_stdout(io.StringIO()):
-            code = reviewers.main(["--base", "origin/main"])
+            code = run_stubbed_review(path, fake_run)
         note = json.loads(Path(reviewers.limit_state_path(path)).read_text(
             encoding="utf-8"))
         check("review retry: with none finishing, the note waits for the "
@@ -2171,13 +2166,8 @@ def test_review_retries_on_another_account():
         check("review retry: one login is nothing to retry on",
               account_fallback.reviewer_accounts() == {})
     finally:
-        reviewers._run_one, reviewers._program = saved[0], saved[1]
-        if saved[2] is None:
-            os.environ.pop(reviewers.REVIEWERS_ENV, None)
-        else:
-            os.environ[reviewers.REVIEWERS_ENV] = saved[2]
-        if saved[3] is not None:
-            os.environ["CODEX_HOME"] = saved[3]
+        if old_home is not None:
+            os.environ["CODEX_HOME"] = old_home
         _clear_registry()
 
 
@@ -2363,9 +2353,7 @@ def test_picked_login_moves_pill_reviewers_and_models():
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-picked-login-"))
     win = create_main_window(SessionStore(path=tmp / "s.json"))
     real_fetch = accounts.fetch_usage
-    saved = (reviewers._run_one, reviewers._program,
-             os.environ.get(reviewers.REVIEWERS_ENV),
-             os.environ.pop("CODEX_HOME", None))
+    old_home = os.environ.pop("CODEX_HOME", None)
     try:
         reg = accounts.Registry.load()
         plus = reg.add("openai", "Plus")
@@ -2425,13 +2413,10 @@ def test_picked_login_moves_pill_reviewers_and_models():
         def fake_run(r, base, program, out, procs, env=None):
             runs.append((env or {}).get("CODEX_HOME", ""))
             out["code"], out["text"] = 0, "NO FINDINGS"
-        reviewers._run_one = fake_run
-        reviewers._program = lambda provider, programs: "fake-" + provider
-        os.environ[reviewers.REVIEWERS_ENV] = path
         import contextlib
         import io
         with contextlib.redirect_stdout(io.StringIO()):
-            code = reviewers.main(["--base", "origin/main"])
+            code = run_stubbed_review(path, fake_run)
         check("picked login: the runner applies the picked login",
               code == 0 and runs == [plus.home], runs)
         check("picked login: a file login can only set the folder variable",
@@ -2503,10 +2488,9 @@ def test_picked_login_moves_pill_reviewers_and_models():
         def fake_model_run(r, base, program, out, procs, env=None):
             models.append(r["model"])
             out["code"], out["text"] = 0, "NO FINDINGS"
-        reviewers._run_one = fake_model_run
         said = io.StringIO()
         with contextlib.redirect_stdout(said):
-            code = reviewers.main(["--base", "origin/main"])
+            code = run_stubbed_review(path, fake_model_run)
         check("picked login: a model the picked plan lacks runs as its "
               "strongest, and says so",
               code == 0 and models == ["gpt-6.2-sol"]
@@ -2533,13 +2517,8 @@ def test_picked_login_moves_pill_reviewers_and_models():
                   "openai", {}).get("id", "") == "")
     finally:
         accounts.fetch_usage = real_fetch
-        reviewers._run_one, reviewers._program = saved[0], saved[1]
-        if saved[2] is None:
-            os.environ.pop(reviewers.REVIEWERS_ENV, None)
-        else:
-            os.environ[reviewers.REVIEWERS_ENV] = saved[2]
-        if saved[3] is not None:
-            os.environ["CODEX_HOME"] = saved[3]
+        if old_home is not None:
+            os.environ["CODEX_HOME"] = old_home
         _clear_registry()
         win.close()
 
@@ -2577,19 +2556,14 @@ def test_review_codex_sandbox_per_login():
         runs.append(home)
         out["code"], out["text"] = answers.get(home, (0, "NO FINDINGS"))
 
-    saved = (reviewers._run_one, reviewers._program,
-             os.environ.get(reviewers.REVIEWERS_ENV),
-             os.environ.get("CODEX_HOME"))
-    reviewers._run_one = fake_run
-    reviewers._program = lambda provider, programs: "fake-" + provider
-    os.environ[reviewers.REVIEWERS_ENV] = path
+    old_home = os.environ.get("CODEX_HOME")
     os.environ["CODEX_HOME"] = str(own)
 
     def review():
         runs.clear()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            code = reviewers.main(["--base", "origin/main"])
+            code = run_stubbed_review(path, fake_run)
         return code, buf.getvalue()
     try:
         r = {"provider": "openai"}
@@ -2619,7 +2593,9 @@ def test_review_codex_sandbox_per_login():
               and "never set up for the account Plus" in text
               and str(plus) in text, (runs, text[-500:]))
         check("review sandbox: ...and that review counts",
-              code == 0, text[-300:])
+              code == 0 and "recorded this review" in text
+              and len(reviewers.read_receipts(str(Path(path).parent))) == 2,
+              text[-300:])
 
         (plus / reviewers.CODEX_SANDBOX_MARKER).write_text("{}")
         code, _text = review()
@@ -2694,13 +2670,10 @@ def test_review_codex_sandbox_per_login():
               code == 0 and runs == ["", str(work)]
               and "on the account Own" not in text, (runs, text[-500:]))
     finally:
-        reviewers._run_one, reviewers._program = saved[0], saved[1]
-        for var, value in ((reviewers.REVIEWERS_ENV, saved[2]),
-                           ("CODEX_HOME", saved[3])):
-            if value is None:
-                os.environ.pop(var, None)
-            else:
-                os.environ[var] = value
+        if old_home is None:
+            os.environ.pop("CODEX_HOME", None)
+        else:
+            os.environ["CODEX_HOME"] = old_home
 
 
 def test_accounts_dialog_starts_from_the_pill_reading():

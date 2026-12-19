@@ -927,7 +927,11 @@ def test_hook_prompt_events():
               sh.EV_TURN_CLEAR in kinds)
 
         # --- incremental read: offset advances, no line re-delivered ---
-        recs2, off2 = sh.read_prompt_events(events, off)
+        from unittest.mock import patch
+        with patch("builtins.open", wraps=open) as opened:
+            recs2, off2 = sh.read_prompt_events(events, off)
+        check("hook: an idle poll never reopens the events file",
+              not opened.called)
         check("hook: reading again from the offset yields nothing new",
               recs2 == [] and off2 == off, (recs2, off2, off))
         # a half-written trailing line is NOT consumed until it completes

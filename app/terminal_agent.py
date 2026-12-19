@@ -238,7 +238,7 @@ BG_SHELL_SETTLE_S = 10.0
 # it picks the work back up. Seconds.
 SLEEP_AFTER_COMMAND_S = 120.0
 
-# Where a job member came from (TerminalAgent._job_line)
+# Where a job member came from (_ShellJob._job_line)
 _LINE_CLI = "cli"
 _LINE_SHELL = "shell"
 _LINE_BROKEN = "broken"
@@ -547,6 +547,72 @@ def submits_a_line(data: str) -> bool:
             break
         data = data[:start] + data[end + len(PASTE_OFF):]
     return "\r" in data.replace(NEWLINE_KEY, "")
+
+
+@dataclass(frozen=True)
+class _ShellJob:
+    """A plain snapshot for the gear poll. Only the GUI thread touches
+    the agent and its job handle. Process metadata can take seconds to
+    read, so the timer hands these values to a worker."""
+    ids: tuple[int, ...]
+    root: int | None
+    claude: bool
+    submitted: bool
+    settling: bool
+    generation: int
+
+    def classify(self):
+        line = self._job_line()
+        tooling = self.overhead(line)
+        # During settle, before a first submit the agent hasn't run a
+        # command. Afterwards never adopt a shell or anything under one,
+        # even if a previous sample had already learned it as overhead.
+        adopted = None
+        if self.settling:
+            adopted = {p for p in self.ids
+                       if not self.submitted or line(p) != _LINE_SHELL}
+        return tooling, adopted
+
+    def _job_line(self):
+        """A function telling where a member of `ids` came from, walking up
+        its parents: _LINE_CLI when they reach the agent with no shell on the
+        way, _LINE_SHELL when one is on the way, _LINE_BROKEN when the walk
+        stops at a parent that can't be read or has left the job."""
+        root = self.root
+        members = set(self.ids)
+        verdict: dict[int, str] = {}
+
+        def line(pid: int, depth: int = 0) -> str:
+            if pid == root:
+                return _LINE_CLI
+            if pid not in verdict:
+                if is_shell_pid(pid):
+                    verdict[pid] = _LINE_SHELL
+                else:
+                    parent = process_parent_id(pid)
+                    verdict[pid] = (_LINE_BROKEN
+                                    if parent not in members or depth > 32
+                                    else line(parent, depth + 1))
+            return verdict[pid]
+
+        return line
+
+    def overhead(self, line=None) -> set[int]:
+        """The members of `ids` that are never work: tooling, and for Claude
+        whatever its parents reach it through with no shell on the way.
+        Claude runs every command through a shell (measured on 2.1.318:
+        bash, or cmd then PowerShell), so those are its own: an MCP server
+        that came up late or got replaced, a git it runs for itself. They
+        lit the gear for good and kept the agent awake. A broken line is not
+        overhead, since that can be a server whose shell has exited. The
+        other CLIs' commands aren't known to go through a shell (`cmd /c`
+        isn't one, see _SHELL_IMAGES), so nothing extra is theirs."""
+        overhead = TerminalAgent._job_tooling_pids(self.ids)
+        if self.claude:
+            line = line or self._job_line()
+            overhead |= {p for p in self.ids
+                         if p != self.root and line(p) == _LINE_CLI}
+        return overhead
 
 
 class TerminalAgent(QObject):
@@ -889,7 +955,7 @@ class TerminalAgent(QObject):
         # settle window, only ever intersected (never grown) after.
         self._bg_baseline_pids: set[int] | None = None
         # set by the launch's first submit: from then on the settle window
-        # adopts no shell and nothing under one (see _bg_adoptable)
+        # adopts no shell and nothing under one (see _ShellJob.classify)
         self._bg_submitted = False
         self._bg_extra_since: float | None = None
         self._bg_shell = False
@@ -3161,92 +3227,49 @@ class TerminalAgent(QObject):
             self._bg_shell = False
             self.bg_shell_changed.emit(False)
 
-    def _bg_adoptable(self, ids) -> set[int]:
-        """The members of `ids` the settle window may learn as resting
-        overhead. Before the launch's first submit that is all of them: the
-        agent has run nothing yet. After it, a shell (is_shell_pid) and
-        anything under one is a command the agent ran, so it stays out.
-        Before this, a background command started in the first 16 s was
-        learned as overhead, never lit the gear, and Free up RAM's sleep
-        ended it. A late MCP server is no shell and is still adopted. A
-        parent that can't be read, or that left the job, adopts its child,
-        as before. Every member is checked again on each poll, even one an
-        earlier sample learned: a shell that started before the submit is
-        still a command."""
-        if not self._bg_submitted:
-            return set(ids)
-        line = self._job_line(ids)
-        return {p for p in ids if line(p) != _LINE_SHELL}
+    def _shell_job(self, ids, settling=False) -> _ShellJob:
+        return _ShellJob(tuple(ids), self.worker.pid(),
+                         self.spec.provider == "claude", self._bg_submitted,
+                         settling, self.waiting_gen)
 
-    def _job_line(self, ids):
-        """A function telling where a member of `ids` came from, walking up
-        its parents: _LINE_CLI when they reach the agent with no shell on the
-        way, _LINE_SHELL when one is on the way, _LINE_BROKEN when the walk
-        stops at a parent that can't be read or has left the job."""
-        root = self.worker.pid()
-        members = set(ids)
-        verdict: dict[int, str] = {}
-
-        def line(pid: int, depth: int = 0) -> str:
-            if pid == root:
-                return _LINE_CLI
-            if pid not in verdict:
-                if is_shell_pid(pid):
-                    verdict[pid] = _LINE_SHELL
-                else:
-                    parent = process_parent_id(pid)
-                    verdict[pid] = (_LINE_BROKEN
-                                    if parent not in members or depth > 32
-                                    else line(parent, depth + 1))
-            return verdict[pid]
-
-        return line
-
-    def _job_overhead_pids(self, ids) -> set[int]:
-        """The members of `ids` that are never work: tooling, and for Claude
-        whatever its parents reach it through with no shell on the way.
-        Claude runs every command through a shell (measured on 2.1.318:
-        bash, or cmd then PowerShell), so those are its own: an MCP server
-        that came up late or got replaced, a git it runs for itself. They
-        lit the gear for good and kept the agent awake. A broken line is not
-        overhead, since that can be a server whose shell has exited. The
-        other CLIs' commands aren't known to go through a shell (`cmd /c`
-        isn't one, see _SHELL_IMAGES), so nothing extra is theirs."""
-        overhead = self._job_tooling_pids(ids)
-        if self.spec.provider == "claude":
-            root = self.worker.pid()
-            line = self._job_line(ids)
-            overhead |= {p for p in ids if p != root and line(p) == _LINE_CLI}
-        return overhead
-
-    def poll_bg_shell(self) -> None:
-        """Externally ticked (see WorkspaceManager.poll_bg_shell_activity):
-        notice a job whose live process count sits above this agent's
-        learned resting level while the agent ITSELF is quiet -- the
-        signature of a background command (a Bash tool call with
-        run_in_background, a shell's own `cmd &`) still running after the
-        agent returned to its prompt. Debounced like _mark_busy/idle so a
-        process that comes and goes quickly never flickers the indicator.
-        The count leaves out the CLI's own tooling (_job_tooling_pids), which
-        Codex starts at no fixed time after launch."""
+    def bg_shell_sample(self) -> _ShellJob | None:
+        """Take one membership snapshot after warmup. A failed job query
+        never counts as an empty job or lowers the learned resting level."""
         if self.status not in (AgentStatus.RUNNING, AgentStatus.STARTING):
-            return
+            return None
         elapsed = time.time() - self._session_started
-        # let the process tree settle before trusting any sample as the
-        # resting baseline (see BG_SHELL_WARMUP_S)
         if elapsed < BG_SHELL_WARMUP_S:
-            return
-        # one query for both the count and the identities: a process born
-        # between two queries would make the count one too low, and the
-        # baseline below only ever ratchets down
+            return None
         ids = self.worker.job_process_ids()
         if not ids:
-            return  # query unsupported/failed -- don't flap on missing data
-        tooling = self._job_overhead_pids(ids)
+            return None
+        settling = (elapsed < BG_SHELL_WARMUP_S + BG_SHELL_SETTLE_S
+                    or self._bg_baseline_pids is None)
+        return self._shell_job(ids, settling)
+
+    def owns_bg_shell_sample(self, job: _ShellJob) -> bool:
+        """Whether a sample classified off the GUI thread still speaks for
+        this launch: not after a restart or exit, nor across the first
+        submit, which changes what may be learned as resting. Members that
+        came or went meanwhile don't matter. A build starts and ends
+        processes all the time, so asking for the same pids would drop every
+        sample and the gear would never light."""
+        return (self.status in (AgentStatus.RUNNING, AgentStatus.STARTING)
+                and job == self._shell_job(job.ids, job.settling))
+
+    def poll_bg_shell(self) -> None:
+        """Synchronous equivalent of the manager's two-stage timer poll."""
+        job = self.bg_shell_sample()
+        if job is not None:
+            self.apply_bg_shell_sample(job, *job.classify())
+
+    def apply_bg_shell_sample(self, job: _ShellJob, tooling, adopted) -> None:
+        """A sustained count above the resting level while the agent is
+        quiet lights the gear. Apply on the GUI thread only."""
+        ids = job.ids
         count = len(ids) - len(tooling)
         self._note_conversation()
-        if (elapsed < BG_SHELL_WARMUP_S + BG_SHELL_SETTLE_S
-                or self._bg_baseline_pids is None):
+        if job.settling:
             # still settling, or a launch whose polls all missed the window
             # (a stalled GUI, a suspend): with no resting set the kill menu
             # lists nothing and the sleep reads what rests here as a command.
@@ -3256,8 +3279,7 @@ class TerminalAgent(QObject):
             # baseline instead of being locked in as "extra" forever. Same
             # replace-outright treatment for the PID identities behind it.
             # A command the agent already runs is never learned
-            # (_bg_adoptable).
-            adopted = self._bg_adoptable(ids)
+            # (_ShellJob.classify).
             self._bg_baseline = len(adopted - tooling)
             self._bg_baseline_pids = adopted
             self._bg_extra_since = None
@@ -3335,7 +3357,8 @@ class TerminalAgent(QObject):
             keep.add(root)
         if ids is None:
             ids = self.worker.job_process_ids()
-        return keep | self._job_overhead_pids(ids)
+        # A kill or sleep decision always checks the live job afresh.
+        return keep | self._shell_job(ids).overhead()
 
     def bg_shell_extra_pids(self) -> list[int]:
         """The actual extra processes behind the gear badge right now -- a

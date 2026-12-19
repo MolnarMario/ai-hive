@@ -2739,7 +2739,7 @@ def _bg_fixture(prefix):
         res = subprocess.run(
             ["git", "-c", "user.name=t", "-c", "user.email=t@t",
              "-c", "init.defaultBranch=main", "-c", "advice.detachedHead=0",
-             *args], cwd=cwd, capture_output=True, text=True)
+             *args], cwd=cwd, capture_output=True, text=True, check=True)
         return res.stdout.strip()
 
     def write(cwd, rel, text):
@@ -2752,17 +2752,22 @@ def _bg_fixture(prefix):
         git(cwd, "add", "-A")
         git(cwd, "commit", "-q", "-m", msg)
 
+    # Build the common starting point once. The clone's relative remote
+    # follows each copy, so even a push can only change that case's origin.
+    seed = root / "seed"
+    git(root, "init", "-q", "--template=", "-b", "main", "seed")
+    write(seed, "app/__init__.py", '__version__ = "0.1.0"\n')
+    write(seed, "requirements.txt", "pyte>=0.8\n")
+    commit(seed, "notes.txt", "a\n", "0.1.0")
+    git(root, "clone", "-q", "--template=", "--bare", "seed", "origin.git")
+    git(root, "clone", "-q", "--template=", "origin.git", "clone")
+    git(root / "clone", "remote", "set-url", "origin", "../origin.git")
+
     def setup(name):
         base = root / name
-        origin, user, dev = base / "origin.git", base / "user", base / "dev"
-        base.mkdir()
-        git(base, "init", "-q", "--bare", "-b", "main", str(origin))
-        git(base, "clone", "-q", str(origin), str(dev))
-        commit(dev, "app/__init__.py", '__version__ = "0.1.0"\n', "0.1.0")
-        commit(dev, "requirements.txt", "pyte>=0.8\n", "deps")
-        commit(dev, "notes.txt", "a\n", "notes")
-        git(dev, "push", "-q", "origin", "main")
-        git(base, "clone", "-q", str(origin), str(user))
+        origin = shutil.copytree(root / "origin.git", base / "origin.git")
+        user = shutil.copytree(root / "clone", base / "user")
+        dev = shutil.copytree(root / "clone", base / "dev")
         return origin, user, dev
 
     def merge_new_version(dev):
