@@ -8,6 +8,12 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.81.2
+
+- Agent cards draw much faster: a card now redraws only the rows that
+  changed instead of its whole screen each time, so typing, scrolling and
+  watching several busy agents at once takes less work.
+
 ## 0.81.1
 
 - The workspace Reviewers window now says when an agent runs reviewers of
