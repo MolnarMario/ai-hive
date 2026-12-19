@@ -410,6 +410,73 @@ def _bg_rig(kind, name, *, root=None, started=1000.0, images=None,
          worker.kill_pid) = saved
 
 
+def test_bg_shell_async_poll():
+    """A slow metadata read cannot hold up the GUI, overlap another
+    poll, or teach a replacement launch the old process tree."""
+    import threading
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind
+
+    QApplication.instance() or QApplication([])
+    gui = threading.get_ident()
+    started, release = threading.Event(), threading.Event()
+    reads, applied = [], []
+
+    def slow(pid):
+        reads.append(threading.get_ident())
+        started.set()
+        release.wait(5)
+        return ""
+
+    with _bg_rig(AgentKind.OPENAI, "Agent", started=None, root=11) as rig:
+        mgr, agent = rig.mgr, rig.agent
+        rig.pids[:] = [11]
+        apply = agent.apply_bg_shell_sample
+
+        def record(*args):
+            applied.append(threading.get_ident())
+            apply(*args)
+
+        def finish():
+            deadline = time.monotonic() + 5
+            while mgr._shell_poll_running and time.monotonic() < deadline:
+                pump(10)
+            check("async gear: poll delivered", not mgr._shell_poll_running)
+
+        with patch("app.process_worker.process_image_path", slow), patch.object(
+                agent, "apply_bg_shell_sample", record):
+            try:
+                mgr.poll_bg_shell_activity()
+                check("async gear: metadata reads run outside the GUI",
+                      started.wait(5) and reads[0] != gui)
+                mgr.poll_bg_shell_activity()
+                pump(20)
+                check("async gear: another tick skips a busy worker",
+                      len(reads) == 1 and not applied)
+                # Same pids, but a different launch.
+                agent._reset_waiting()
+                agent._reset_bg_shell()
+            finally:
+                release.set()
+            finish()
+            check("async gear: an old launch cannot set a new baseline",
+                  not applied and agent._bg_baseline_pids is None)
+            mgr.poll_bg_shell_activity()
+            rig.pids.append(12)  # before the GUI applies this poll
+            finish()
+            check("async gear: a changed job discards the stale sample",
+                  not applied and agent._bg_baseline_pids is None)
+            mgr.poll_bg_shell_activity()
+            finish()
+            check("async gear: current result applied on the GUI thread",
+                  applied == [gui] and agent._bg_baseline_pids == {11, 12})
+            mgr.poll_bg_shell_activity()
+            mgr.remove_terminal(rig.ws.id, agent.id)
+            finish()
+            check("async gear: a removed agent gets no callback", applied == [gui])
+
+
 def test_bg_shell_workspace_stats():
     """The gear (an idle agent with a background command): it lights once
     the job holds more processes than its learned resting level for

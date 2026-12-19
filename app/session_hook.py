@@ -328,6 +328,8 @@ def read_prompt_events(events_path: str, offset: int = 0):
         return records, offset
     if size < offset:      # file was truncated/rotated -> start over
         offset = 0
+    if size == offset:
+        return records, offset  # idle tick: no need to reopen the file
     try:
         with open(events_path, "rb") as fh:
             fh.seek(offset)

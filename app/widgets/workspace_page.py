@@ -798,13 +798,14 @@ class WorkspacePage(QWidget):
         if getattr(self, "_header_lay", None) is None:
             return
         if self._level_widths is None:
-            was = self._header_level
             widths = {b: [] for b in self._tight_buttons}
             for level in range(3):
-                self._set_header_level(level)
+                if level != self._header_level:
+                    self._set_header_level(level)
                 for b, w in widths.items():
                     w.append(b.sizeHint().width())
-            self._set_header_level(was)
+            # _header_need adjusts from the current level. Go straight to
+            # the one that fits instead of restyling the old level first.
             self._level_widths = widths
         need = [self._header_need(level) for level in range(3)]
         if self.header.minimumWidth() != need[2]:
@@ -849,6 +850,21 @@ class WorkspacePage(QWidget):
     # ------------------------------------------------------------- cards ---
 
     def add_agent(self, agent: TerminalAgent) -> TerminalCard:
+        return self.add_agents([agent])[0]
+
+    def add_agents(self, agents) -> list[TerminalCard]:
+        """Restore all the cards before laying out the grid. A fixed grid
+        would otherwise recreate every remaining empty slot on each add."""
+        cards = [self._make_card(agent) for agent in agents]
+        if cards:
+            self.cards.extend(cards)
+            # A new agent must never be invisible behind a maximized sibling.
+            self._exit_solo()
+            self._retile()
+            self._update_empty_state()
+        return cards
+
+    def _make_card(self, agent: TerminalAgent) -> TerminalCard:
         card = TerminalCard(agent, parent=self.grid_host)
         card.closeRequested.connect(self.closeRequested)
         card.focusGained.connect(self.focusGained)
@@ -860,12 +876,6 @@ class WorkspacePage(QWidget):
             lambda aid, action: self.laneActionRequested.emit(
                 self.workspace.id, aid, action))
         card.integration_info = self._integration_info_for
-        self.cards.append(card)
-        # a freshly added agent must never be born invisible behind a maximized
-        # sibling — adding one exits solo so the new card is seen
-        self._exit_solo()
-        self._retile()
-        self._update_empty_state()
         return card
 
     def _integration_info_for(self, agent):
