@@ -8,7 +8,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check, pump, skip
+from .harness import SCRATCH_CWD, check, pump, run_stubbed_review, skip
 
 # Claude's cut-off as the screen shows it. Successive 5-hour windows never
 # end at the same wall time, which is what makes the banner line the identity
@@ -3525,18 +3525,13 @@ def test_review_limit_note_from_the_runner():
     def fake_run(r, base, program, out, procs):
         out["code"], out["text"] = outputs[r["provider"]]
 
-    saved = (reviewers._run_one, reviewers._program,
-             os.environ.get(reviewers.REVIEWERS_ENV))
-    reviewers._run_one = fake_run
-    reviewers._program = lambda provider, programs: "fake-" + provider
-    os.environ[reviewers.REVIEWERS_ENV] = path
     codex_limit = (1, "ERROR: You've hit your usage limit. Upgrade to Pro "
                       "or try again at 3:42 PM.")
     claude_limit = (1, "You've hit your session limit \xb7 resets 5pm "
                        "(Europe/Budapest)")
     try:
         outputs.update(openai=codex_limit, claude=(0, "NO FINDINGS"))
-        code = reviewers.main(["--base", "origin/main"])
+        code = run_stubbed_review(path, fake_run)
         data = _json.loads(Path(note).read_text(encoding="utf-8"))
         check("review limit: a reviewer out of usage leaves a note with the "
               "base and only the limited reviewer",
@@ -3546,41 +3541,36 @@ def test_review_limit_note_from_the_runner():
               data)
         outputs.update(openai=(0, "NO FINDINGS"), claude=(0, "NO FINDINGS"))
         check("review limit: a clean run removes the note",
-              reviewers.main(["--base", "origin/main"]) == 0
+              run_stubbed_review(path, fake_run) == 0
               and not os.path.exists(note))
         outputs.update(openai=codex_limit, claude=(1, "Not logged in"))
         check("review limit: no note when another reviewer failed for a "
               "reason waiting won't fix",
-              reviewers.main(["--base", "origin/main"]) == 1
+              run_stubbed_review(path, fake_run) == 1
               and not os.path.exists(note))
         outputs.update(openai=(1, "+    check(\"You've hit your usage "
                                   "limit\")\n crash"),
                        claude=claude_limit)
         check("review limit: limit words quoted from the diff are not a "
-              "limit", reviewers.main(["--base", "origin/main"]) == 1
+              "limit", run_stubbed_review(path, fake_run) == 1
               and not os.path.exists(note))
         outputs.update(openai=codex_limit, claude=claude_limit)
-        reviewers.main(["--base", "origin/main"])
+        run_stubbed_review(path, fake_run)
         data = _json.loads(Path(note).read_text(encoding="utf-8"))
         check("review limit: both reviewers limited -> both in the note, "
               "with when they started", len(data["reviewers"]) == 2
               and data["started"] <= data["at"] and data["chain"] == 1, data)
-        reviewers.main(["--base", "origin/main"])
+        run_stubbed_review(path, fake_run)
         data = _json.loads(Path(note).read_text(encoding="utf-8"))
         check("review limit: a run that meets the limit again while a note "
               "is there continues its chain", data["chain"] == 2, data)
         check("review limit: a diff context line is not an error line",
               not reviewers.hit_limit(" Usage limit reached · wrapping up"))
         outputs.update(openai=(1, "crash"), claude=(0, "NO FINDINGS"))
-        reviewers.main(["--base", "origin/main"])
+        run_stubbed_review(path, fake_run)
         check("review limit: a run that is not a limit clears an older note",
               not os.path.exists(note))
     finally:
-        reviewers._run_one, reviewers._program = saved[0], saved[1]
-        if saved[2] is None:
-            os.environ.pop(reviewers.REVIEWERS_ENV, None)
-        else:
-            os.environ[reviewers.REVIEWERS_ENV] = saved[2]
         shutil.rmtree(tmp, ignore_errors=True)
     from app import review_limits as _rl
     mixed = ("+    \"Try again at 3:42 PM.\"\n"
@@ -3682,7 +3672,8 @@ def test_review_restarts_after_reviewer_limit_resets():
     from PySide6.QtWidgets import QApplication
     from app import claude_usage as cu
     from app import review_limits as rl
-    from app import reviewers
+    from app import reviewers, terminal_agent
+    from unittest.mock import patch
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from app.terminal_agent import TerminalAgent
@@ -3721,27 +3712,37 @@ def test_review_restarts_after_reviewer_limit_resets():
     def typed():
         return "".join(writes)
 
+    def tick(at):
+        # This test advances the retry clock by minutes at a time. Queue
+        # the stub CMD agent's Enter on the next event loop turn and wait
+        # only for a submit that actually started. test_task_submit_waits_for_echo
+        # covers the real delay.
+        with patch.object(terminal_agent, "TASK_SUBMIT_MS", 0):
+            win._check_review_limits(at)
+        if not _pump_until(lambda: not a.submit_in_flight(), 900):
+            raise AssertionError("review retry still waiting for Enter")
+
     want = "aihive-review --base origin/main"
     saved_usage = win._usage
     try:
         note(now - 600, "Try again in 5 minutes.")
         win._on_auto_continue(False)
-        win._check_review_limits(now)
+        tick(now)
         check("review restart: nothing typed while Resume on limit reset is "
               "off", typed() == "")
         win._on_auto_continue(True)
         note(now - 60, "Try again in 30 minutes.")
-        win._check_review_limits(now)
+        tick(now)
         check("review restart: a limit that has not reset yet waits",
               typed() == "")
         note(now - 600, "Try again in 5 minutes.")
         a._busy = True
-        win._check_review_limits(now)
+        tick(now)
         check("review restart: a busy agent is not typed into",
               typed() == "")
         a._busy = False
         a._waiting = True
-        win._check_review_limits(now)
+        tick(now)
         check("review restart: a non-Claude agent on an approval menu is not "
               "typed into (the Enter would answer it)", typed() == "")
         a._waiting = False
@@ -3750,53 +3751,48 @@ def test_review_restarts_after_reviewer_limit_resets():
             short=cu._SHORT["five_hour"], percent=100.0,
             resets_at=now + 3600),), fetched_at=now, plan="pro")
         note(now - 7200, "You've hit your session limit", provider="claude")
-        win._check_review_limits(now)
+        tick(now)
         check("review restart: a Claude reviewer whose account reading is "
               "still spent waits", typed() == "")
         win._usage = saved_usage
         note(now - 600, "Try again in 5 minutes.")
-        win._check_review_limits(now)
-        pump(900)
+        tick(now)
         check("review restart: the review command is typed once the limit "
               "is back", want in typed() and "usage limit has reset"
-              in typed(), typed())
+              in typed() and writes[-1:] == ["\r"], typed())
         writes.clear()
-        win._check_review_limits(now + 60)
+        tick(now + 60)
         check("review restart: not typed again a minute later",
               typed() == "")
         for i in range(1, rl.MAX_TRIES + 2):
-            win._check_review_limits(now + i * (rl.RETRY_S + 1))
-            pump(900)
+            tick(now + i * (rl.RETRY_S + 1))
         check("review restart: a note the agent never clears gets at most "
               "MAX_TRIES nudges",
-              typed().count(want) == rl.MAX_TRIES - 1, typed())
+              typed().count(want) == writes.count("\r") == rl.MAX_TRIES - 1,
+              typed())
         writes.clear()
         last = now + rl.MAX_TRIES * (rl.RETRY_S + 1)
         note(now, "Try again in 5 minutes.", chain=2)   # the retry hit it again
-        win._check_review_limits(last + rl.RETRY_S + 1)
+        tick(last + rl.RETRY_S + 1)
         check("review restart: a retry that meets the limit again does not "
               "start a fresh count", typed() == "")
         note_file.unlink()
-        win._check_review_limits(last + 3 * rl.RETRY_S)
+        tick(last + 3 * rl.RETRY_S)
         note(last + 3 * rl.RETRY_S, "Try again in 5 minutes.")
-        win._check_review_limits(last + 3 * rl.RETRY_S + 700)
-        pump(900)
+        tick(last + 3 * rl.RETRY_S + 700)
         check("review restart: once a note has been gone a while, a new "
               "stop gets its tries again", want in typed())
         for i in range(2, rl.MAX_TRIES + 1):
-            win._check_review_limits(last + 3 * rl.RETRY_S + 700
-                                     + i * (rl.RETRY_S + 1))
-            pump(900)
+            tick(last + 3 * rl.RETRY_S + 700 + i * (rl.RETRY_S + 1))
         writes.clear()
         fresh = last + 3 * rl.RETRY_S + 700 + (rl.MAX_TRIES + 1) * (
             rl.RETRY_S + 1)
         note(fresh - 600, "Try again in 5 minutes.")   # a fresh review, chain 1
-        win._check_review_limits(fresh)
-        pump(900)
+        tick(fresh)
         check("review restart: a fresh review stopped soon after the last "
               "try still gets its own tries", want in typed())
         note_file.unlink()
-        win._check_review_limits(fresh + 3 * rl.RETRY_S)
+        tick(fresh + 3 * rl.RETRY_S)
         check("review restart: a removed note forgets the agent",
               a.id not in win._review_retry)
     finally:
