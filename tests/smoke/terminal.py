@@ -1,11 +1,14 @@
 """The terminal view: ANSI rendering, keys, mouse, links, selection, the
 input editor, scrollback and the scrollbar."""
 
+import os
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, SHOTS, check, pump, skip
+from .harness import ROOT, SCRATCH_CWD, SHOTS, check, pump, skip
 
 
 def _settle_links(tv, timeout=5.0):
@@ -79,6 +82,51 @@ def test_terminal_paint_cache():
     tv.resize(537, 363)
     compare("larger widget")
     tv.deleteLater()
+
+
+def test_terminal_paint_cache_fractional_scale():
+    """At 125% or 150% display scaling a card starts partway into a device
+    pixel. The cached grid must land where a direct draw puts it, or the
+    text jumps a pixel when a selection (drawn directly) starts. Scaling is
+    fixed per process, hence the child."""
+    code = r"""
+import sys
+from unittest.mock import patch
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication, QWidget
+QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+    Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+app = QApplication([])
+from app.widgets.terminal_view import TerminalView
+box = QWidget()
+box.resize(560, 400)
+tv = TerminalView(rows=12, cols=36, parent=box)
+tv.resize(480, 320)
+tv.feed("\r\n".join(f"row {i:02} \x1b[41mred\x1b[0m text" for i in range(12)))
+def direct(painter, cells, texts, starts, rng):
+    tv._draw_rows(painter, cells, starts, range(len(cells)), rng)
+bad = []
+for x, y in ((0, 0), (1, 0), (0, 1), (2, 2), (3, 3)):
+    tv.move(x, y)
+    for step in ("full", "one row"):
+        if step == "one row":
+            tv.feed(f"\x1b[6;1H\x1b[44medit {x}{y}\x1b[0m")
+        img = box.grab().toImage()
+        with patch.object(tv, "_paint_grid", direct):
+            if img != box.grab().toImage():
+                bad.append((x, y, step))
+print("DPR", tv.devicePixelRatioF(), "BAD", bad)
+"""
+    for scale in ("1.25", "1.5"):
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen",
+                   QT_SCALE_FACTOR=scale, PYTHONPATH=str(ROOT))
+        got = subprocess.run([sys.executable, "-c", code], env=env,
+                             cwd=str(ROOT), capture_output=True, text=True,
+                             timeout=60)
+        check(f"paint cache: matches direct draw at {scale}x scaling",
+              f"DPR {scale} BAD []" in got.stdout,
+              (got.stdout + got.stderr)[-600:])
 
 
 def test_terminal_link_prefilter():

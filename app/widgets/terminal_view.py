@@ -218,6 +218,12 @@ shears the rest of its row: _run_font holds each style's font to the cell
 (synthetic bold is wider), _is_grid_glyph sends a glyph that still isn't
 one cell to its own drawText, and _paint_block / _paint_box draw block
 elements and box-drawing lines as geometry so they meet at cell edges.
+
+Painting: _paint_grid keeps the drawn text grid in a pixmap and redraws only
+the band of rows whose cells changed. The cursor, find boxes, link lines and
+reply stamps go on top fresh each paint, and a selection draws the whole grid
+directly. Anything else that changes how a cell looks belongs in the cache
+key or must clear _paint_cache, or the card shows old pixels.
 """
 
 import collections
@@ -5365,11 +5371,20 @@ class TerminalView(QWidget):
     def _paint_grid(self, painter, cells, texts, starts, rng):
         """Cache only the grid. The cursor, find, links and reply stamps
         are drawn fresh on top. A selection sits behind the text, so draw
-        directly while selecting and leave the unselected cache intact."""
+        directly while selecting and leave the unselected cache intact.
+
+        At 125% or 150% scaling a card mostly starts partway into a device
+        pixel, and glyphs round from there. The pixmap is drawn with that
+        same fraction and put down on a whole device pixel, or its text sits
+        a pixel off the direct draws and jumps when a selection starts."""
         rows = range(len(cells))
         dpr = self.devicePixelRatioF()
-        key = (self.size(), dpr, Palette.BG_CONSOLE, Palette.CONSOLE_FG,
-               TerminalView._word_strength)
+        dev = painter.deviceTransform()
+        fx = round(dev.dx() - math.floor(dev.dx()), 3)
+        fy = round(dev.dy() - math.floor(dev.dy()), 3)
+        at = QPointF(-fx / dpr, -fy / dpr)
+        key = (self.size(), dpr, fx, fy, Palette.BG_CONSOLE,
+               Palette.CONSOLE_FG, TerminalView._word_strength)
         old = self._paint_cache
         if rng is not None:
             self._draw_rows(painter, cells, starts, rows, rng)
@@ -5379,7 +5394,7 @@ class TerminalView(QWidget):
             changed = [r for r in rows if cells[r] != previous[r]
                        or (starts and starts[r]) != (masks and masks[r])]
             if not changed:
-                painter.drawPixmap(0, 0, pixmap)
+                painter.drawPixmap(at, pixmap)
                 return
             # Clear past either edge of the changed band for overflowing
             # ink. Redraw the neighbouring rows into that clip as well.
@@ -5389,16 +5404,18 @@ class TerminalView(QWidget):
             bottom = math.ceil(CELL_PAD_Y + (last + 2) * self._cell_h)
             clip = QRect(0, top, self.width(), bottom - top)
         else:
-            pixmap = QPixmap(math.ceil(self.width() * dpr),
-                             math.ceil(self.height() * dpr))
+            pixmap = QPixmap(math.ceil(self.width() * dpr + fx),
+                             math.ceil(self.height() * dpr + fy))
             if pixmap.isNull():
                 self._draw_rows(painter, cells, starts, rows, rng)
                 return
             pixmap.setDevicePixelRatio(dpr)
+            pixmap.fill(QColor(Palette.BG_CONSOLE))  # the part-pixel edges
             clip = None
 
         grid = QPainter(pixmap)
         try:
+            grid.translate(-at)
             if clip is not None:
                 grid.setClipRect(clip)
             grid.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
@@ -5406,7 +5423,7 @@ class TerminalView(QWidget):
         finally:
             grid.end()
         self._paint_cache = _PaintCache(key, cells, texts, starts, pixmap)
-        painter.drawPixmap(0, 0, pixmap)
+        painter.drawPixmap(at, pixmap)
 
     def _draw_rows(self, painter, lines, starts, rows, rng):
         cw, ch = self._cell_w, self._cell_h
