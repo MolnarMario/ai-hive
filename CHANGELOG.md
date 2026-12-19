@@ -13,6 +13,10 @@ em dashes: this text is shown in the app.
 - Agent cards draw much faster: a card now redraws only the rows that
   changed instead of its whole screen each time, so typing, scrolling and
   watching several busy agents at once takes less work.
+- Opening AI Hive with many agents is faster, and so is adding or closing an
+  agent or workspace: only the cards that changed are laid out again.
+- Checking agents for background commands no longer makes the window stutter
+  when Windows is slow to answer.
 
 ## 0.81.1
 
