@@ -1419,6 +1419,12 @@ class TerminalAgent(QObject):
     def is_asleep(self) -> bool:
         return self._asleep
 
+    def sleep_kept(self) -> bool:
+        """Asleep now, or asleep at the last close and held since the
+        restore (its folder missing), which shows the hold's banner instead
+        of the sleep screen. What a save records as "asleep"."""
+        return self._asleep or (self.restored_asleep and self.restore_held())
+
     def last_active_at(self) -> float:
         """Wall time of this agent's last activity: a reply it printed, a
         key the user typed, a line submitted, or a start. Reads the time an

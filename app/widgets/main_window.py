@@ -5404,7 +5404,7 @@ class MainWindow(QMainWindow):
             # One asleep since before this launch was not stopped by the
             # limit (a limit-blocked agent never sleeps): only the user
             # wakes it.
-            if agent.is_asleep() and agent.restored_asleep:
+            if agent.restored_asleep and agent.sleep_kept():
                 self._limit_audit(f"STARTUP-SKIP agent={name} (asleep)")
                 continue
             # A card the user left stopped IS started here: it was stopped BY
@@ -12896,8 +12896,8 @@ class MainWindow(QMainWindow):
     def _retry_folder_holds(self, ws: Workspace) -> None:
         """Opening a workspace tries again the agents the launch meant to
         start but held for a missing folder: a drive reconnected since then
-        starts them now. One the user left stopped stays stopped, one the
-        launch would have kept asleep waits for the user's key, and each
+        starts them now. One the user left stopped stays stopped, one that
+        was asleep at close waits for the user's key, and each
         agent's recheck interval keeps quick switching from looking at a
         dead share again and again. One whose CLI is still installing waits,
         as at launch (`autostart_active_workspace`): a half-written
@@ -12907,12 +12907,11 @@ class MainWindow(QMainWindow):
         the other agents in it: `isdir` on an offline share can block the GUI
         thread for seconds, once per look."""
         still_missing: set[str] = set()
-        now = time.time()
         for agent in list(ws.agents):
             if (agent.folder_missing() and agent.restore_held()
                     and agent.autostart_on_restore
                     and not agent.is_running()
-                    and not self._keeps_asleep_at_launch(agent, now)):
+                    and not agent.restored_asleep):
                 if agent.spec.provider in self._update_installing:
                     agent.notice("[not started: a CLI update is still "
                                  "installing]")

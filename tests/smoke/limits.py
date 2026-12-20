@@ -2176,14 +2176,18 @@ def test_startup_recovery_scan_races():
     # Free up RAM stopped it, not the limit: only the user wakes it. One this
     # launch put to sleep may have been cut off at close, so it is rescued.
     starts = []
-    for name in ("Slept", "Napped"):
+    for name in ("Slept", "Napped", "Held"):
         sid = f"sid-{name.lower()}"
         write_transcript(cwd, sid, [assistant(BANNER, moved_at)])
         a = agent_for(name, sid)
         a.worker.is_running = lambda: False
         a.worker.start = lambda n=name: starts.append(n)
-        a.restored_asleep = name == "Slept"
-        a.mark_asleep()
+        a.restored_asleep = name != "Napped"
+        if name == "Held":      # its folder was missing, and is back by now
+            a.hold_for_missing_folder()
+            a._folder_checked = ("", 0.0)
+        else:
+            a.mark_asleep()
     win.recover_blocked_at_startup()
     deadline = _time.monotonic() + 10
     while win.startup_scan_pending() and _time.monotonic() < deadline:

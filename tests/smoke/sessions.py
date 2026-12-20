@@ -577,6 +577,12 @@ def test_restore_missing_folder_sleepers():
     check("missing folder: ...and still saves as asleep and running",
           z["FolderSleeper"]["asleep"] is True
           and z["FolderSleeper"]["running"] is True, z["FolderSleeper"])
+    held = zs["FolderSleeper"]
+    held.spec.to_dict = lambda: 1 / 0
+    rec = win.manager._agent_dict_safe(held)
+    del held.spec.to_dict
+    check("missing folder: ...also in the degraded record",
+          rec["asleep"] is True, rec)
     check("missing folder: waking a held sleeper to type into it reports "
           "that nothing started", win._wake_agent(zs["LaneSleeper"]) is False
           and zs["LaneSleeper"].start_hold(), zs["LaneSleeper"].start_hold())

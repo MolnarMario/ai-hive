@@ -1755,8 +1755,7 @@ class WorkspaceManager(QObject):
                 "last_active": a.last_active_at() // 60 * 60,
                 # a restore hold wakes the card to show why it is held, but
                 # an agent that was asleep stays asleep for the next launch
-                "asleep": a.is_asleep() or (a.restore_held()
-                                            and a.restored_asleep),
+                "asleep": a.sleep_kept(),
                 "task": a.current_task,
                 "assignment": a.assignment.value,
                 # messages the user deferred (app/scheduled_send). Only the
@@ -1829,7 +1828,7 @@ class WorkspaceManager(QObject):
                         "task": getattr(a, "current_task", ""),
                         "scheduled": self._scheduled_safe(a),
                         # running at the next launch, unless it was asleep
-                        "asleep": bool(getattr(a, "_asleep", False)),
+                        "asleep": a.sleep_kept(),
                         "running": True}
             except Exception as exc2:
                 self._audit(f"SAVE-DROP agent (even the minimal record failed) "
