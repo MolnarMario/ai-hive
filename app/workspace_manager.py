@@ -1737,8 +1737,8 @@ class WorkspaceManager(QObject):
         # crashed/failed auto-agent silently goes dormant and never comes back.
         # User-created agents persist their live running state as before. One
         # the launch queue has not started yet was running, and still is. So
-        # is one asleep: the next launch decides whether it stays asleep
-        # (MainWindow.autostart_active_workspace). So is one the restore
+        # is one asleep: "asleep" below keeps it asleep at the next launch
+        # (MainWindow._keeps_asleep_at_launch). So is one the restore
         # held (its folder missing, its lane being repaired) and that has not
         # started since: a save while a drive is away must not turn its
         # autostart off for good.
@@ -1828,6 +1828,8 @@ class WorkspaceManager(QObject):
                         "switch_back": self._switch_back_safe(spec),
                         "task": getattr(a, "current_task", ""),
                         "scheduled": self._scheduled_safe(a),
+                        # running at the next launch, unless it was asleep
+                        "asleep": bool(getattr(a, "_asleep", False)),
                         "running": True}
             except Exception as exc2:
                 self._audit(f"SAVE-DROP agent (even the minimal record failed) "

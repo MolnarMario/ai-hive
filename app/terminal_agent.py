@@ -838,8 +838,8 @@ class TerminalAgent(QObject):
         # agent idle since yesterday reads as idle before it starts today
         self._active_floor = 0.0
         # stopped by Options > Free up RAM, to be resumed by a click (see
-        # put_to_sleep). Saved as running, so a launch that does not keep it
-        # asleep brings it back like any other running agent.
+        # put_to_sleep). Saved as running and asleep, and every later launch
+        # keeps it asleep until something starts it.
         self._asleep = False
         self._awaiting_reply = False  # a submitted turn is open (TURN_QUIET_S)
         # (session id, reply time) of each STAMP-MISS a card of this agent
@@ -1547,9 +1547,10 @@ class TerminalAgent(QObject):
 
     def put_to_sleep(self) -> None:
         """Stop the child to give its memory back. The next start of any
-        kind (a click on the card, a keystroke, a launch) resumes the same
+        kind (a click on the card, a keystroke) resumes the same
         conversation, verified the way a launch restore is, so an agent
-        nobody ever typed to starts fresh instead of failing its resume."""
+        nobody ever typed to starts fresh instead of failing its resume.
+        A launch never starts it (MainWindow._keeps_asleep_at_launch)."""
         if not self.can_sleep():
             return
         # armed the way main.py arms a launch restore
@@ -1572,7 +1573,7 @@ class TerminalAgent(QObject):
                                       in providers.RESUME_PROVIDERS)
 
     def mark_asleep(self) -> None:
-        """A launch that keeps idle agents asleep: this one stays stopped,
+        """A launch that keeps this agent asleep: it stays stopped,
         with the sleep screen instead of the stopped banner. main.py has
         already armed its resume."""
         if self.can_sleep() and not self.is_running():

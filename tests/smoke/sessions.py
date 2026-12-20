@@ -521,10 +521,12 @@ def test_restore_missing_folder_sleepers():
     """An agent asleep at close and held at launch: one held for a lane
     repair keeps its sleep (the repair's release then starts nothing), and
     one held for its folder is awake to show why but still saves as asleep
-    and running, so the next launch can sleep it again."""
+    and running, so the next launch can sleep it again. Its folder coming
+    back never starts it: only the user's key does."""
     import json as _json
     from PySide6.QtWidgets import QApplication
 
+    from app import terminal_agent
     from app.session_store import SessionStore
     from main import create_main_window, setup_application
 
@@ -547,12 +549,22 @@ def test_restore_missing_folder_sleepers():
              "asleep": True}]}]})
     win = create_main_window(store2)
     win.show(); pump(120)
-    win._sleep_idle = win._sleep_at_startup = True
+    win._sleep_idle = win._sleep_at_startup = False
     zs = {a.spec.name: a for a in win.manager.workspaces[0].agents}
+    started = []
     for a in zs.values():
-        a.worker.start = lambda: None
-    win.autostart_active_workspace()
-    pump(100)
+        a.worker.start = lambda n=a.spec.name: started.append(n)
+    old_recheck = terminal_agent.FOLDER_RECHECK_S
+    terminal_agent.FOLDER_RECHECK_S = 0.0
+    (tmp / "away2").mkdir()         # its folder is back before the launch looks
+    try:
+        win.autostart_active_workspace()
+        win._retry_folder_holds(win.manager.workspaces[0])
+        pump(100)
+    finally:
+        terminal_agent.FOLDER_RECHECK_S = old_recheck
+    check("missing folder: a sleeper whose folder came back waits for the "
+          "user", started == [], started)
     check("missing folder: an agent held for its lane repair keeps its sleep",
           zs["LaneSleeper"].is_asleep(), zs["LaneSleeper"].start_hold())
     check("missing folder: one held for its folder is awake to show why",
@@ -568,6 +580,13 @@ def test_restore_missing_folder_sleepers():
     check("missing folder: waking a held sleeper to type into it reports "
           "that nothing started", win._wake_agent(zs["LaneSleeper"]) is False
           and zs["LaneSleeper"].start_hold(), zs["LaneSleeper"].start_hold())
+    terminal_agent.FOLDER_RECHECK_S = 0.0
+    try:
+        zs["FolderSleeper"].start()
+    finally:
+        terminal_agent.FOLDER_RECHECK_S = old_recheck
+    check("missing folder: ...and a key starts it", started == ["FolderSleeper"],
+          started)
     win.close(); pump(150)
     shutil.rmtree(tmp, ignore_errors=True)
 
@@ -5588,7 +5607,9 @@ def test_scheduled_message_wakes_sleeping_agent():
 def test_sleep_at_launch():
     """With both Free up RAM switches on, a launch leaves an agent that was
     idle for the hours at close asleep. Either switch off, or a session with
-    no recorded activity, and it resumes as it always did."""
+    no recorded activity, and it resumes as it always did. One already
+    asleep at close stays asleep whatever the switches say: turning either
+    off once resumed every sleeping agent at the next launch."""
     import time
 
     from PySide6.QtWidgets import QApplication
@@ -5655,11 +5676,31 @@ def test_sleep_at_launch():
     check("sleep launch: its card shows the sleep screen",
           not card.sleep_screen.isHidden() and card.overlay.isHidden())
     got = launch(True, False)
-    check("sleep launch: startup switch off resumes every agent",
-          all(v == (False, ["start"]) for v in got.values()), got)
-    got = launch(False, True)
-    check("sleep launch: sleep switch off resumes every agent",
-          all(v == (False, ["start"]) for v in got.values()), got)
+    resumed = {n: (False, ["start"]) for n in ("Old", "Fresh", "Unknown")}
+    check("sleep launch: startup switch off resumes every running agent, "
+          "never one asleep at close",
+          got == {**resumed, "Slept": (True, [])}, got)
+    for startup_on in (True, False):
+        got = launch(False, startup_on)
+        check(f"sleep launch: sleep switch off, startup {startup_on}: the "
+              f"same", got == {**resumed, "Slept": (True, [])}, got)
+    slept = cases["Slept"][0]
+    rec = win.manager._agent_dict(slept)
+    check("sleep launch: ...and it saves as asleep for the launch after",
+          rec["asleep"] is True and rec["running"] is True, rec)
+    slept.spec.to_dict = lambda: 1 / 0
+    rec = win.manager._agent_dict_safe(slept)
+    del slept.spec.to_dict
+    check("sleep launch: ...also in the degraded record",
+          rec["asleep"] is True and rec["running"] is True, rec)
+    win.top_bar.sleep_idle_btn.click()
+    win.top_bar.sleep_idle_btn.click()
+    check("sleep launch: flipping the switch leaves it asleep",
+          slept.is_asleep() and cases["Slept"][1] == [])
+    slept.start()
+    check("sleep launch: waking it by hand ends that for good",
+          not slept.is_asleep()
+          and win.manager._agent_dict(slept)["asleep"] is False)
     win._sleep_idle = False
     for a in list(ws.agents):
         win._close_agent(ws.id, a.id)

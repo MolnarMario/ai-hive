@@ -182,7 +182,8 @@ switching projects never pauses anything.
   carry on from the Claude app or claude.ai/code while the card keeps
   running here.
 - **Keep the PC awake** while AI Hive is open, and **sleep inactive agents**
-  to free memory. A sleeping agent wakes into the same conversation.
+  to free memory. A sleeping agent stays asleep, also after a restart of AI
+  Hive, until you wake it into the same conversation.
 
 ### Get around fast
 
