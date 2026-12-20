@@ -8,6 +8,18 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.82.0
+
+- An agent that Free up RAM put to sleep now stays asleep until you wake it,
+  even after you close and reopen AI Hive or turn Sleep inactive agents off.
+  Before, turning either Free up RAM switch off made every sleeping agent
+  resume at the next start. As before, Ship finished lanes, a message you
+  scheduled and a review waiting on a usage limit still wake the agent they
+  are for.
+- "Keep them asleep at startup" in Options is now called "Sleep inactive at
+  startup". It decides only whether agents that were still running, but
+  inactive, start asleep.
+
 ## 0.81.2
 
 - Agent cards draw much faster: a card now redraws only the rows that

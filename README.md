@@ -182,7 +182,8 @@ switching projects never pauses anything.
   carry on from the Claude app or claude.ai/code while the card keeps
   running here.
 - **Keep the PC awake** while AI Hive is open, and **sleep inactive agents**
-  to free memory. A sleeping agent wakes into the same conversation.
+  to free memory. A sleeping agent stays asleep, also after a restart of AI
+  Hive, until you wake it into the same conversation.
 
 ### Get around fast
 
@@ -541,7 +542,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6599 checks drive the real app headlessly with real child processes, in up
+6608 checks drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

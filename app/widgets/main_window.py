@@ -711,7 +711,7 @@ class TopBar(QFrame):
     shipConfirmToggled = Signal(bool)
     # "Confirm Close merged agents": ask before closing them (True)
     closeMergedConfirmToggled = Signal(bool)
-    # Free up RAM: "Sleep inactive agents", its hours, and "Keep them asleep
+    # Free up RAM: "Sleep inactive agents", its hours, and "Sleep inactive
     # at startup" (MainWindow._sleep_tick, autostart_active_workspace)
     sleepIdleToggled = Signal(bool)
     sleepHoursChanged = Signal(int)
@@ -934,7 +934,7 @@ class TopBar(QFrame):
         # Free up RAM. "Sleep inactive agents" stops an agent that has been
         # idle for the hours below, and its card resumes the conversation
         # on a click. Default OFF: it stops processes the user started.
-        # "Keep them asleep at startup" only means something while the
+        # "Sleep inactive at startup" only means something while the
         # first is on, so it and the hours show only then.
         self._sleep_idle = False
         self._sleep_hours = SLEEP_HOURS_DEFAULT
@@ -1675,7 +1675,7 @@ class TopBar(QFrame):
         self._refresh_sleep_btns()
 
     def set_sleep_at_startup(self, on: bool) -> None:
-        """Reflect "Keep them asleep at startup" (no signal)."""
+        """Reflect "Sleep inactive at startup" (no signal)."""
         self._sleep_at_startup = bool(on)
         self._refresh_sleep_btns()
 
@@ -1702,8 +1702,8 @@ class TopBar(QFrame):
             "sleeping agent wakes on its own only "
             "when AI Hive has to type into it: Ship finished lanes into the "
             "integrator, or a message you scheduled for it.\nClick to turn "
-            "off. Agents asleep now stay asleep until you click them, and "
-            "resume when AI Hive opens again."
+            "off. Agents asleep now stay asleep until you click them, also "
+            "after AI Hive is closed and opened again."
             if self._sleep_idle else
             "Sleep inactive agents: OFF. Every agent keeps running, and "
             "using memory, until you stop or close it.\nClick to stop agents "
@@ -1715,17 +1715,18 @@ class TopBar(QFrame):
         self.sleep_hours_dec_btn.setEnabled(hours > 1)
         self.sleep_hours_inc_btn.setEnabled(hours < SLEEP_HOURS_MAX)
         self.sleep_startup_btn.setChecked(self._sleep_at_startup)
-        self.sleep_startup_label.setText("Keep them asleep at startup")
+        self.sleep_startup_label.setText("Sleep inactive at startup")
         tip = (
-            "Keep them asleep at startup: ON. When AI Hive opens, an agent "
-            "that was asleep when it closed, or had no activity for "
-            f"{span} before then, stays asleep instead of resuming. A click "
-            "on its card resumes it.\nClick to "
-            "resume every agent at startup, as before."
+            "Sleep inactive at startup: ON. When AI Hive opens, an agent "
+            f"that was running but had no activity for {span} starts asleep "
+            "instead of resuming. A click on its card resumes it.\nClick to "
+            "resume every agent that was running."
             if self._sleep_at_startup else
-            "Keep them asleep at startup: OFF. When AI Hive opens, every "
-            "agent that was running or asleep resumes.\nClick to keep the "
-            "inactive ones asleep.")
+            "Sleep inactive at startup: OFF. When AI Hive opens, every "
+            "agent that was running resumes.\nClick to start the inactive "
+            "ones asleep.")
+        tip += (" An agent already asleep when AI Hive closed stays asleep "
+                "either way, until you click it.")
         self.sleep_startup_btn.setToolTip(tip)
         self.sleep_startup_label.setToolTip(tip)
 
@@ -5400,6 +5401,12 @@ class MainWindow(QMainWindow):
                 self._limit_audit(f"STARTUP-SKIP agent={name} "
                                   f"(already resolved)")
                 continue
+            # One asleep since before this launch was not stopped by the
+            # limit (a limit-blocked agent never sleeps): only the user
+            # wakes it.
+            if agent.restored_asleep and agent.sleep_kept():
+                self._limit_audit(f"STARTUP-SKIP agent={name} (asleep)")
+                continue
             # A card the user left stopped IS started here: it was stopped BY
             # THE LIMIT, not by the user, so leaving it alone would silently
             # drop exactly the work this feature exists to rescue. Only agents
@@ -7074,8 +7081,10 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------- free up RAM ---
     # "Sleep inactive agents" stops an agent idle for `_sleep_hours`, and
-    # "Keep them asleep at startup" keeps one that was idle that long at
-    # close from resuming at launch. The agent decides whether it may sleep
+    # "Sleep inactive at startup" keeps one that was idle that long at
+    # close from resuming at launch. One already asleep stays asleep through
+    # any number of launches, whatever the switches say by then
+    # (_keeps_asleep_at_launch). The agent decides whether it may sleep
     # (TerminalAgent.sleep_due); these decide when. Both are UI preferences
     # under "ui", like the confirm switches above.
 
@@ -7155,17 +7164,17 @@ class MainWindow(QMainWindow):
 
     def _keeps_asleep_at_launch(self, agent, now: float) -> bool:
         """Should the launch restore leave this saved-running agent asleep?
-        Only with both switches on: the user asked for startup to resume
-        everything otherwise. Then an agent asleep at close stays asleep
-        (raising the hours since must not wake it), and so does one whose
-        saved last activity is old enough. A session written before this
-        feature has neither, and those agents resume as they always did."""
-        if not (self._sleep_idle and self._sleep_at_startup):
-            return False
+        One asleep at close always stays asleep: the user wakes it, never a
+        switch turned off or hours raised since. One that was running starts
+        asleep only with both switches on and a saved last activity that is
+        old enough. A session written before this feature has neither, and
+        those agents resume as they always did."""
         if not agent.can_sleep():
             return False
         if agent.restored_asleep:
             return True
+        if not (self._sleep_idle and self._sleep_at_startup):
+            return False
         last = agent.last_active_at()
         return last > 0 and now - last >= self._sleep_idle_s()
 
@@ -12747,9 +12756,9 @@ class MainWindow(QMainWindow):
         user skipped the update splash: its binary is being rewritten right
         now, so starting an agent could execute a half written file. Those wait
         for the user (the top-bar pill says so) rather than being started.
-        And with Options > Free up RAM keeping idle agents asleep at startup,
-        an agent idle for the chosen hours before the close stays asleep
-        (`_keeps_asleep_at_launch`).
+        And an agent Options > Free up RAM had put to sleep stays asleep,
+        as does, with its startup switch on, one idle for the chosen hours
+        before the close (`_keeps_asleep_at_launch`).
 
         The snapshots go BEFORE `settle_layout`. Its resize flush is what
         projects a restored screen at the settled width, a full replay
@@ -12777,16 +12786,18 @@ class MainWindow(QMainWindow):
             page = self._pages.get(ws.id)
             for agent in ws.agents:
                 if agent.autostart_on_restore and not agent.is_running():
-                    # an agent held for its missing folder shows why on its
-                    # stopped banner, never under a sleep screen. One held
-                    # for a lane repair keeps its sleep: the repair's release
-                    # then has no start to run
-                    if (not agent.folder_missing()
-                            and self._keeps_asleep_at_launch(agent, now)):
-                        # Options > Free up RAM: idle long enough at close
-                        # to stay asleep. Its card keeps last session's
-                        # screen under the sleep screen, and a click
-                        # resumes it.
+                    if self._keeps_asleep_at_launch(agent, now):
+                        # an agent held for its missing folder shows why on
+                        # its stopped banner, never under a sleep screen. It
+                        # gets no start either: that looks for the folder
+                        # again, and one back by then would wake it
+                        if agent.folder_missing():
+                            continue
+                        # Options > Free up RAM: asleep at close, or idle
+                        # long enough. Its card keeps last session's screen
+                        # under the sleep screen, and a click resumes it.
+                        # One held for a lane repair keeps its sleep too:
+                        # the repair's release then has no start to run.
                         agent.mark_asleep()
                         self._audit_install(
                             f"SLEEP-AT-LAUNCH agent={agent.spec.name!r} "
@@ -12885,7 +12896,8 @@ class MainWindow(QMainWindow):
     def _retry_folder_holds(self, ws: Workspace) -> None:
         """Opening a workspace tries again the agents the launch meant to
         start but held for a missing folder: a drive reconnected since then
-        starts them now. One the user left stopped stays stopped, and each
+        starts them now. One the user left stopped stays stopped, one that
+        was asleep at close waits for the user's key, and each
         agent's recheck interval keeps quick switching from looking at a
         dead share again and again. One whose CLI is still installing waits,
         as at launch (`autostart_active_workspace`): a half-written
@@ -12898,7 +12910,8 @@ class MainWindow(QMainWindow):
         for agent in list(ws.agents):
             if (agent.folder_missing() and agent.restore_held()
                     and agent.autostart_on_restore
-                    and not agent.is_running()):
+                    and not agent.is_running()
+                    and not agent.restored_asleep):
                 if agent.spec.provider in self._update_installing:
                     agent.notice("[not started: a CLI update is still "
                                  "installing]")
