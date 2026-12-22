@@ -1292,7 +1292,7 @@ def model_display(raw: str) -> str:
 
 def claude_model_label(raw: str) -> str:
     """A Claude --model value or saved /model pick as the New Agent picker
-    labels it: "opus" -> "Opus 5.5", where `model_display` says only "Opus".
+    labels it: "opus" -> "Opus 5.6", where `model_display` says only "Opus".
     The card seeds its chip with this, so a fresh card names the same model
     the dialog did and the transcript will. A "[1m]" pick names the same
     model as the bare alias, and a label's own note in brackets is left out.

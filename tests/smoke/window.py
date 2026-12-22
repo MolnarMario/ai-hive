@@ -180,7 +180,8 @@ def test_claude_model_display_and_picker():
               "opus", "sonnet", "fable", "haiku", "claude-haiku-4-5",
               "claude-sonnet-5", "claude-opus-5", "claude-fable-5",
               "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
-              "claude-sonnet-4-6", "opusplan"}, picker_values)
+              "claude-sonnet-4-6", "opusplan", "claude-opus-5-5",
+              "claude-sonnet-5-5", "claude-fable-5-1"}, picker_values)
     # the aliases' models run a native 1M window, so a [1m] entry was a
     # second name for the same model
     check("model picker: no [1m] duplicates and no repeated value",
@@ -416,7 +417,7 @@ def test_model_badge_on_agent_and_card():
     seen = []
     a.model_changed.connect(seen.append)
     check("model: badge seeded from the launch flags",
-          a.model_badge() == "Opus 5.5 · high · manual", a.model_badge())
+          a.model_badge() == "Opus 5.6 · high · manual", a.model_badge())
     a.set_live_model("Sonnet 5", "max")
     check("model: badge follows the live reading",
           a.model_badge() == "Sonnet 5 · max · manual"
@@ -648,7 +649,7 @@ def test_task_summary_fits_header():
 
 def test_new_agent_starts_on_opus_high():
     """+ Terminal opened on Default, which on Opus 5.5 is the CLI's xhigh:
-    more than most tasks need. A new Claude agent starts on Opus 5.5 at
+    more than most tasks need. A new Claude agent starts on Opus 5.6 at
     High, and Default is still one pick away."""
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind
@@ -659,7 +660,7 @@ def test_new_agent_starts_on_opus_high():
     try:
         dlg.kind_combo.setCurrentIndex(
             dlg.kind_combo.findData(AgentKind.CLAUDE))
-        check("new agent: starts on Opus 5.5 at High",
+        check("new agent: starts on Opus 5.6 at High",
               (dlg.model_combo.currentData(), dlg.effort_combo.currentData())
               == ("opus", "high"),
               (dlg.model_combo.currentData(), dlg.effort_combo.currentData()))
@@ -711,7 +712,7 @@ def test_new_agent_starts_on_opus_high():
 def test_new_agent_make_default():
     """New Agent's "Make this the default for new agents" box: ticked, OK
     saves the Type, Model, Effort and Mode, and later dialogs open on them
-    instead of the built-in Opus 5.5 at High. A saved model the login
+    instead of the built-in Opus 5.6 at High. A saved model the login
     doesn't offer falls back to that start pick, and a broken saved value
     is dropped."""
     from PySide6.QtWidgets import QApplication
@@ -878,8 +879,8 @@ def test_new_agent_default_names_saved_pick():
         # leftover "high" while Opus ran at xhigh, and Default said high
         per_model = {"model": "opus", "effortLevel": "high",
                      "modelSettings": {
-                         "claude-opus-5-5": {"effortLevel": "xhigh"},
-                         "claude-sonnet-5-5[1m]": {"effortLevel": "medium"},
+                         "claude-opus-5-6": {"effortLevel": "xhigh"},
+                         "claude-sonnet-5-6[1m]": {"effortLevel": "medium"},
                          "claude-haiku-5-5": {"effortLevel": "max"}}}
         _m, effort, _tip, _spec, picked = dialog_defaults(
             per_model, models=("sonnet", "claude-opus-4-8", "haiku", ""))
@@ -891,11 +892,11 @@ def test_new_agent_default_names_saved_pick():
                          "Default (high, saved by /effort)",
                          "Default (xhigh, saved by /effort)"], picked)
         check("default: per-model effort by full id, [1m] or not",
-              providers.user_default_effort("claude-opus-5-5[1m]") == "xhigh"
+              providers.user_default_effort("claude-opus-5-6[1m]") == "xhigh"
               and providers.user_default_effort("sonnet[1m]") == "medium"
               and providers.user_default_effort("opusplan") == "high",
               [providers.user_default_effort(x) for x in
-               ("claude-opus-5-5[1m]", "sonnet[1m]", "opusplan")])
+               ("claude-opus-5-6[1m]", "sonnet[1m]", "opusplan")])
 
         # no /model pick: claude runs the account's default model, so the
         # per-model levels count only when they all agree
@@ -961,7 +962,7 @@ def test_new_agent_default_names_saved_pick():
         model, effort, tip, spec, _p = dialog_defaults(
             {"model": "opus", "effortLevel": "high"})
         check("default: names the model /model saved",
-              model == "Default (Opus 5.5, saved by /model)", model)
+              model == "Default (Opus 5.6, saved by /model)", model)
         check("default: names the effort /effort saved",
               effort == "Default (high, saved by /effort)", effort)
         check("default: the tooltip says how to go back",
@@ -973,7 +974,7 @@ def test_new_agent_default_names_saved_pick():
         model, effort, _tip, _spec, _p = dialog_defaults(
             {"model": "sonnet[1m]", "effortLevel": "max"})
         check("default: a saved [1m] pick names the plain model",
-              model == "Default (Sonnet 5.5, saved by /model)", model)
+              model == "Default (Sonnet 5.6, saved by /model)", model)
         check("default: a level claude won't read from settings is ignored",
               effort == "Default (recommended)", effort)
         model, _effort, _tip, _spec, _p = dialog_defaults(
@@ -999,30 +1000,46 @@ def test_claude_model_table_lookups():
     of CLAUDE_MODELS (providers.claude_picker_label). The key parses the
     label, so a label renamed for display would lose the per-model effort;
     every alias here must still reach its full id."""
-    from app import providers, transcripts
+    from app import providers, reviewers, token_usage, transcripts
 
     labels = {v: transcripts.claude_model_label(v)
               for v in ("opus", "sonnet[1m]", "haiku", "opusplan",
                         "claude-opus-4-8", "default", "")}
     check("model table: the card label is the picker's, note left out",
-          labels == {"opus": "Opus 5.5", "sonnet[1m]": "Sonnet 5.5",
+          labels == {"opus": "Opus 5.6", "sonnet[1m]": "Sonnet 5.6",
                      "haiku": "Haiku 5.5", "opusplan": "Opus Plan",
                      "claude-opus-4-8": "Opus 4.8", "default": "",
                      "": ""}, labels)
     keys = {v: providers._claude_model_key(v)
             for v in ("opus", "Sonnet[1M]", "fable", "haiku", "opusplan",
-                      "claude-opus-5-5[1m]", "default", "")}
+                      "claude-opus-5-6[1m]", "default", "")}
     check("model table: each alias reaches the full id claude saves under",
-          keys == {"opus": "claude-opus-5-5",
-                   "Sonnet[1M]": "claude-sonnet-5-5",
-                   "fable": "claude-fable-5-1", "haiku": "claude-haiku-5-5",
-                   "opusplan": "", "claude-opus-5-5[1m]": "claude-opus-5-5",
+          keys == {"opus": "claude-opus-5-6",
+                   "Sonnet[1M]": "claude-sonnet-5-6",
+                   "fable": "claude-fable-5-2", "haiku": "claude-haiku-5-5",
+                   "opusplan": "", "claude-opus-5-6[1m]": "claude-opus-5-6",
                    "default": "", "": ""}, keys)
     unparsed = [label for label, value in providers.CLAUDE_MODELS
                 if value and value != "opusplan"
                 and not providers._claude_model_key(value)]
     check("model table: every single-model label still parses to an id",
           unparsed == [], unparsed)
+    # a refresh that moves an alias to a new model has to reach the
+    # reviewer list and the price table too, or a reviewer can't pick the
+    # model and its cost reads as unpriced
+    newest = {providers._claude_model_key(v)
+              for v in ("opus", "sonnet", "fable", "haiku")}
+    offered = {v for _label, v in reviewers.CLAUDE_FULL_IDS}
+    check("model table: reviewers offer the same newest models",
+          offered == newest
+          and reviewers.DEFAULT_MODELS["claude"] in newest,
+          (offered, newest))
+    unpriced = [label for label, value in providers.CLAUDE_MODELS
+                if value and value != "opusplan"
+                and token_usage.price_of(
+                    providers._claude_model_key(value)) is None]
+    check("model table: every single model has a price",
+          unpriced == [], unpriced)
 
 
 def test_gemini_settings_reader():
@@ -1085,7 +1102,7 @@ def test_new_card_names_what_claude_starts_on():
     try:
         settings.write_text(_json.dumps({
             "model": "opus", "effortLevel": "high",
-            "modelSettings": {"claude-opus-5-5": {"effortLevel": "xhigh"}}}),
+            "modelSettings": {"claude-opus-5-6": {"effortLevel": "xhigh"}}}),
             encoding="utf-8")
         state.write_text(_json.dumps({"hasSeenAutoDefaultNotice": True}),
                          encoding="utf-8")
@@ -1093,7 +1110,7 @@ def test_new_card_names_what_claude_starts_on():
         a = TerminalAgent(build_spec(AgentKind.CLAUDE, "Fresh",
                                      cwd=SCRATCH_CWD))
         check("seed: a Default card names model, saved effort and auto",
-              a.model_badge() == "Opus 5.5 · xhigh · auto", a.model_badge())
+              a.model_badge() == "Opus 5.6 · xhigh · auto", a.model_badge())
         check("seed: the launch flags stay off",
               not ({"--model", "--effort", "--permission-mode"}
                    & set(a.spec.args)), a.spec.args)
@@ -1102,12 +1119,12 @@ def test_new_card_names_what_claude_starts_on():
                                      permission_mode="plan"))
         check("seed: a picked model takes the top-level effort, a picked "
               "mode wins",
-              b.model_badge() == "Sonnet 5.5 · high · plan", b.model_badge())
+              b.model_badge() == "Sonnet 5.6 · high · plan", b.model_badge())
         c = TerminalAgent(build_spec(AgentKind.CLAUDE, "Manual",
                                      cwd=SCRATCH_CWD, effort="low",
                                      permission_mode="manual"))
         check("seed: an explicit manual launch reads as manual",
-              c.model_badge() == "Opus 5.5 · low · manual", c.model_badge())
+              c.model_badge() == "Opus 5.6 · low · manual", c.model_badge())
         for agent in (a, b, c):
             agent.deleteLater()
     finally:
@@ -3274,7 +3291,7 @@ def test_plan_gated_model_choices():
             combo = dlg.model_combo
             model = combo.model()
             fable = combo.findText(
-                f"Fable 5.1 ({providers.UNAVAILABLE_NOTE})")
+                f"Fable 5.2 ({providers.UNAVAILABLE_NOTE})")
             check("plan choices: New Agent greys out Fable on a Pro login "
                   "and still starts on Opus",
                   fable > 0 and not model.item(fable).isEnabled()
@@ -3290,7 +3307,7 @@ def test_plan_gated_model_choices():
     inh = [{"provider": "openai", "model": "gpt-6.2-sol", "effort": "high"}]
     choices = {"openai": [("GPT-6-Luna", "gpt-6-luna", True),
                           ("GPT-6.2-Sol", "gpt-6.2-sol", False)],
-               "claude": [("Opus 5.5", "claude-opus-5-5", True),
+               "claude": [("Opus 5.6", "claude-opus-5-6", True),
                           ("Fable 5.2", "claude-fable-5-2", False)]}
     dlg = ReviewersDialog("Reviewers: W", "intro",
                           [("lane", "Implementers", inh, None)], choices)
@@ -3309,7 +3326,7 @@ def test_plan_gated_model_choices():
           box.model().item(box.findData("gpt-6.2-sol")).isEnabled()
           and box.currentData() == "gpt-6.2-sol")
     lone = ReviewersDialog("Reviewers: W", "intro", [("lane", "I", [
-        {"provider": "claude", "model": "claude-opus-5-5",
+        {"provider": "claude", "model": "claude-opus-5-6",
          "effort": "high"}], None)], choices)
     other = lone.editors["lane"].rows[0]
     other.provider.setCurrentIndex(other.provider.findData("openai"))
@@ -3322,17 +3339,17 @@ def test_plan_gated_model_choices():
     check("plan choices: Add reviewer starts the new row on a model the "
           "login has",
           added.value()["provider"] == "claude"
-          and added.model.currentData() == "claude-opus-5-5",
+          and added.model.currentData() == "claude-opus-5-6",
           added.value())
     # a start pick the plan answer later greys out moves to one the login
     # has; a model the user picked by hand stays, greyed (code review)
     lone.editors["lane"].set_choices({
         "openai": choices["openai"],
-        "claude": [("Opus 5.5", "claude-opus-5-5", False),
-                   ("Sonnet 5.5", "claude-sonnet-5-5", True)]})
+        "claude": [("Opus 5.6", "claude-opus-5-6", False),
+                   ("Sonnet 5.6", "claude-sonnet-5-6", True)]})
     check("plan choices: a start pick the fresher rows grey out moves to "
           "a model the login has",
-          added.model.currentData() == "claude-sonnet-5-5",
+          added.model.currentData() == "claude-sonnet-5-6",
           added.model.currentData())
     other.model.setCurrentIndex(other.model.findData("gpt-6-luna"))
     other.model.activated.emit(other.model.currentIndex())

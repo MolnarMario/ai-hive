@@ -8,6 +8,18 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.82.1
+
+- The New Agent model picker lists Claude's current models: Opus 5.6,
+  Sonnet 5.6 and Fable 5.2. The entries called Opus 5.5, Sonnet 5.5 and
+  Fable 5.1 already started these newer models once Claude Code was up to
+  date; now the names match what runs.
+- Opus 5.5, Sonnet 5.5 and Fable 5.1 stay in the picker as entries of their
+  own, and each starts exactly that model.
+- Opus 5.6 and Sonnet 5.6 can be picked as reviewers, and a Claude reviewer
+  you add starts on Opus 5.6. Reviewers you already picked stay as they are.
+- Token usage now counts the cost of Opus 5.6 and Sonnet 5.6.
+
 ## 0.82.0
 
 - An agent that Free up RAM put to sleep now stays asleep until you wake it,
