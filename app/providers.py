@@ -20,8 +20,9 @@ from dataclasses import dataclass, field
 
 DEFAULT_MODEL = ""   # empty = omit the flag, use the CLI's own default
 DEFAULT_EFFORT = ""
-# What the New Agent dialog starts on for Claude. The CLI's own default on
-# Opus 5.5 is xhigh, more than most tasks need; Default stays in the picker.
+# What the New Agent dialog starts on for Claude. The CLI's own default can be
+# xhigh (it was on Opus 5.5), more than most tasks need; Default stays in the
+# picker.
 CLAUDE_START_MODEL = "opus"
 CLAUDE_START_EFFORT = "high"
 
@@ -118,21 +119,25 @@ def remote_control_command(key: str, name: str = "",
     return template.format(name=clean).strip()
 
 
-# The models claude's own /model menu lists, in its order (claude 2.1.309).
-# The newest of each family goes by the CLI's alias, which resolves
-# client-side to the newest model the installed CLI knows; the version in its
-# label is what the alias meant when this list was last refreshed, so update
-# the labels when a new model ships. Older models go by full id. There are no
+# The Claude models the picker offers, newest generation first. The newest of
+# each family goes by the CLI's alias, which resolves client-side to the
+# newest model the installed CLI knows; the version in its label is what the
+# alias meant when this list was last refreshed (measured on claude 2.1.355),
+# so update the labels when a new model ships, and give the model the alias
+# moved off a row of its own. Older models go by full id. There are no
 # "[1m]" entries: the fable, opus and sonnet aliases resolve to models with a
 # native 1M window, so "opus[1m]" launched the same model as "opus", and
 # claude's menu offers no 1M variant of Opus 4.6 or Sonnet 4.6 either. "opusplan" plans with Opus
 # and executes with Sonnet; the menu doesn't list it but --model takes it.
 CLAUDE_MODELS = (
     ("Default", ""),
-    ("Opus 5.5", "opus"),
-    ("Sonnet 5.5", "sonnet"),
-    ("Fable 5.1", "fable"),
+    ("Opus 5.6", "opus"),
+    ("Sonnet 5.6", "sonnet"),
+    ("Fable 5.2", "fable"),
     ("Haiku 5.5", "haiku"),
+    ("Opus 5.5", "claude-opus-5-5"),
+    ("Sonnet 5.5", "claude-sonnet-5-5"),
+    ("Fable 5.1", "claude-fable-5-1"),
     ("Haiku 4.5", "claude-haiku-4-5"),
     ("Sonnet 5", "claude-sonnet-5"),
     ("Opus 5", "claude-opus-5"),
@@ -642,8 +647,8 @@ def _saved_effort(level) -> str:
 
 def claude_picker_label(model: str) -> str:
     """The label CLAUDE_MODELS gives the --model value `model`, without the
-    label's own note in brackets: "opus" -> "Opus 5.5", "sonnet[1m]" ->
-    "Sonnet 5.5". "" when the table has no entry for it, or for "" and
+    label's own note in brackets: "opus" -> "Opus 5.6", "sonnet[1m]" ->
+    "Sonnet 5.6". "" when the table has no entry for it, or for "" and
     "default". transcripts.claude_model_label and _claude_model_key both
     read the table through this, so the card's label and the modelSettings
     key can't disagree."""
@@ -664,7 +669,7 @@ def _bare_claude_model(model: str) -> str:
 def _claude_model_key(model: str) -> str:
     """`model` as claude keys it under settings' "modelSettings": the full id,
     lowercase, without a "[1m]" window suffix. An alias resolves through the
-    label CLAUDE_MODELS gives it ("opus" -> "Opus 5.5" -> "claude-opus-5-5"),
+    label CLAUDE_MODELS gives it ("opus" -> "Opus 5.6" -> "claude-opus-5-6"),
     since the CLI saves the model the alias meant, not the alias. "" for a
     pick with no single model behind it ("opusplan") or no pick at all.
     This parses the label, so a picker label must stay "<Family> <version>"

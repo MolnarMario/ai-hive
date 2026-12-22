@@ -143,7 +143,7 @@ EXE_NAMES = {"openai": "codex", "claude": "claude"}
 EFFORTS = {"openai": ("low", "medium", "high", "xhigh"),
            "claude": ("low", "medium", "high", "xhigh", "max")}
 DEFAULT_EFFORT = "high"
-DEFAULT_MODELS = {"openai": "gpt-6.2-sol", "claude": "claude-opus-5-5"}
+DEFAULT_MODELS = {"openai": "gpt-6.2-sol", "claude": "claude-opus-5-6"}
 DEFAULT_REVIEWERS = ({"provider": "openai", "model": "gpt-6.2-sol",
                       "effort": "high"},)
 MAX_REVIEWERS = 4
@@ -230,8 +230,8 @@ def model_label(provider: str, model: str) -> str:
 # the Claude reviewer's choices name models by full id (an alias resolves
 # to whatever the INSTALLED CLI thinks is newest, so a label could lie)
 CLAUDE_FULL_IDS = (
-    ("Opus 5.5", "claude-opus-5-5"),
-    ("Sonnet 5.5", "claude-sonnet-5-5"),
+    ("Opus 5.6", "claude-opus-5-6"),
+    ("Sonnet 5.6", "claude-sonnet-5-6"),
     ("Fable 5.2", "claude-fable-5-2"),
     ("Haiku 5.5", "claude-haiku-5-5"),
 )

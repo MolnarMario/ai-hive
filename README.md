@@ -191,7 +191,7 @@ switching projects never pauses anything.
   last, Ctrl+Tab next agent, Ctrl+Up maximize, F11 shows only the grid.
 - **Your own default agent.** Tick **Make this the default for new agents**
   in the New Agent dialog and every new agent opens on that type, model,
-  effort and mode instead of Claude on Opus 5.5 at High.
+  effort and mode instead of Claude on Opus 5.6 at High.
 - **Layouts.** Auto tiling or any grid from 1x1 to 4x3. Drag cards to
   reorder them. Changing layout never restarts an agent.
 - **Find in a conversation** with Ctrl+F, and a scrollbar with a dot at

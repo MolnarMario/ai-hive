@@ -2896,9 +2896,9 @@ class AddTerminalDialog(QDialog):
 
     def _follow_resume_pick(self) -> None:
         """Claude starts a fresh conversation on its start pick
-        (`_claude_start`): Opus 5.5 at High unless the user made another
-        setup the default. The CLI's own default on Opus 5.5 is xhigh, more
-        than most tasks need. A resumed conversation starts on Default
+        (`_claude_start`): Opus 5.6 at High unless the user made another
+        setup the default. The CLI's own default can be xhigh, more than
+        most tasks need. A resumed conversation starts on Default
         instead, so claude restores the model it was saved with rather than
         being switched by a flag nobody asked for. A Model or Effort the
         user picked by hand stays. The start effort goes with the start
@@ -2927,7 +2927,7 @@ class AddTerminalDialog(QDialog):
 
     def _claude_start(self) -> tuple:
         """(model, effort) a fresh Claude agent starts on: the saved
-        default's, or Opus 5.5 at High (providers.CLAUDE_START_*) with no
+        default's, or Opus 5.6 at High (providers.CLAUDE_START_*) with no
         default or when the picked login doesn't offer its model."""
         default = self._default_for(AgentKind.CLAUDE)
         if default and self.model_combo.findData(default["model"]) >= 0:
