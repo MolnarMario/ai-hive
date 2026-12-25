@@ -8,6 +8,15 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.82.4
+
+- Closing an agent whose lane holds very long file paths, such as an Android
+  build leaves behind, now removes the whole lane. Before, Windows refused
+  to delete those files and half the folder stayed.
+- If a lane is still only partly removed, because another program holds a
+  file in it, the notice now says so and says what you can delete. It no
+  longer offers to resume the agent in that folder.
+
 ## 0.82.3
 
 - When a Claude agent shows you a question or a permission prompt to pick
