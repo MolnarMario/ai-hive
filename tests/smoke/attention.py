@@ -1182,7 +1182,12 @@ def test_tool_prompt_needs_transcript_call():
         pre_tool("toolu_stalled")
         mgr.sync_prompt_events()
         dark = not agent.is_waiting()
-        agent._on_pty_output("pty", menu)
+        # an answered menu with a short reply under it proves nothing
+        agent._on_pty_output("pty", menu + "\r\n\u25cf Done.\r\n")
+        mgr.sync_prompt_events()
+        check(f"phantom: an answered menu does not confirm a call ({mode})",
+              not agent.is_waiting())
+        agent._on_pty_output("pty", menu + "\x1b(B\x0f\x1b[?2004h")
         mgr.sync_prompt_events()
         check(f"phantom: a menu on screen confirms a stalled call ({mode})",
               dark and agent.is_waiting() and not mgr._unconfirmed_tools)

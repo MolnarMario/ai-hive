@@ -1118,9 +1118,9 @@ class WorkspaceManager(QObject):
         new line for minutes while its question was open, and the call was
         dropped as a phantom. What stalled the write is unknown (it did not
         reproduce on 2.1.353, 2.1.357 or 2.1.358). So a menu on the screen
-        (TerminalAgent.menu_on_screen) proves the call too. A phantom draws
-        none, and an answered menu is out of the scraped lines by the time
-        its turn ends.
+        (TerminalAgent.tool_menu_open) proves the call too. It must be the
+        last thing drawn: a phantom draws none, and an answered menu has the
+        reply under it.
 
         The same phantom came back on 2026-11-03 (Claude 2.1.317) 3 s after
         an integrator's Stop, this time marked as a sub-agent's call, which
@@ -1156,7 +1156,7 @@ class WorkspaceManager(QObject):
                 else:
                     seen = False    # no sub-agent transcript (yet)
                 # True, or None = unreadable
-                if seen is not False or agent.menu_on_screen():
+                if seen is not False or agent.tool_menu_open():
                     agent.set_tool_waiting(True)
                 elif now >= tool.give_up:
                     who = (f" of sub-agent {tool.sub_agent}"

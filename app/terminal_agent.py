@@ -323,6 +323,10 @@ _NUM_OPTION_RE = re.compile(r"(?m)^\s*[>❯❱│┃|]*\s*\d+\.\s+\S")
 # borders) — the highlighted row of a live menu, absent from plain prose lists
 _OPTION_CARET_RE = re.compile(r"(?m)^[\s│┃|]*[>❯❱]\s*\d+\.\s+\S")
 
+# How the footer under a question's and a plan's menu ends, despaced
+# ("enter to select · esc to cancel", Claude 2.1.353 to 2.1.358)
+_TOOL_MENU_FOOTER = "esctocancel"
+
 # Codex does say when it waits: the terminal title it sets (OSC 0) reads
 # "[ ! ] Action Required | <thread> | <folder>" while an approval or question
 # is open, and blinks to "[ . ] Action Required" once a second until the user
@@ -3600,14 +3604,23 @@ class TerminalAgent(QObject):
         # (_scan_codex_title).
         if getattr(self.spec, "permission_mode", "") == "bypassPermissions":
             return False
-        return self.menu_on_screen()
+        return self._menu_in_tail()
 
-    def menu_on_screen(self) -> bool:
-        """Whether the newest lines Claude drew are a live numbered menu, in
-        any permission mode: bypassPermissions skips permission prompts, but
-        a question still opens its menu. The manager takes this as proof
-        that a tool prompt's hook is real
-        (WorkspaceManager._confirm_tool_prompts)."""
+    def tool_menu_open(self) -> bool:
+        """Whether the last thing Claude drew is a question's or a plan's
+        menu, down to its footer. The manager takes this as proof that a
+        tool prompt's hook is real (WorkspaceManager._confirm_tool_prompts),
+        so it is stricter than `_screen_waiting`: the tail is a log of what
+        was drawn, and an answered menu with a short reply under it is still
+        in there. Any permission mode counts: bypassPermissions skips
+        permission prompts, but a question still opens its menu."""
+        # a focus-out's answer leaves a lone control byte behind the footer
+        drawn = "".join(c for c in self._screen_tail[-400:]
+                        if c.isprintable() or c.isspace())
+        return (_despace(drawn).endswith(_TOOL_MENU_FOOTER)
+                and self._menu_in_tail())
+
+    def _menu_in_tail(self) -> bool:
         if self.spec.provider != "claude":
             return False
         # raw lines on purpose — see _tail_lines
