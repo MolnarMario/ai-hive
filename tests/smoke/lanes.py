@@ -3458,6 +3458,108 @@ def test_lane_refresh_keeps_local_files():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _long_file(root: Path) -> str:
+    """An ignored file over 260 characters inside `root`, as an Android
+    build leaves. Its folder stays short enough to list, so the check does
+    not depend on Windows' own long path switch. Returns its \\\\?\\ path."""
+    folder = Path(root) / "build"
+    folder.mkdir(exist_ok=True)
+    path = "\\\\?\\" + str(folder / ("x" * 240 + ".dex"))
+    with open(path, "w") as fh:
+        fh.write("dex")
+    return path
+
+
+def test_lane_removal_long_paths():
+    """A lane with a path over 260 characters is removed whole. Git for
+    Windows can't delete one with core.longpaths off, its default: closing
+    an agent that had run an Android build left half a folder git no longer
+    knew. A removal that still stops halfway says so, and the notice does
+    not offer to resume the agent in a folder that is no checkout."""
+    from PySide6.QtWidgets import QApplication
+    from app import lanes
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-long-"))
+    work = _make_repo(tmp)
+    # off for this repo, whatever the machine's own git config says
+    _git(work, "config", "core.longpaths", "false")
+    lane = _lane_for(work, "Long", "10c9a7" + "0" * 26)
+    root = Path(lane["root"])
+    long_file = _long_file(root)
+    check("lanes-long: the test path is over the limit",
+          len(long_file) - 4 > 260, len(long_file))
+    res = lanes.retire_lane(lane)
+    check("lanes-long: a lane with an over-long path is removed whole",
+          res.removed and not root.exists()
+          and lane["branch"] not in _git(work, "branch", "--list", "hive/*"),
+          res)
+
+    fresh = _lane_for(work, "Fresh", "f4e540" + "0" * 26)
+    _long_file(Path(fresh["root"]))
+    why = lanes._discard_fresh_lane(fresh["root"], fresh["branch"],
+                                    fresh["repo"])
+    check("lanes-long: undoing a fresh lane removes one too",
+          why == "" and not os.path.exists(fresh["root"]), why)
+
+    # git refusing before it deletes anything (a locked worktree) is no
+    # half-removed lane
+    held = _lane_for(work, "Held", "4e1d00" + "0" * 26)
+    _git(work, "worktree", "lock", held["root"])
+    res = lanes.retire_lane(held)
+    check("lanes-long: a removal git refused outright is not 'partial'",
+          not res.removed and res.code == "git"
+          and os.path.exists(os.path.join(held["root"], ".git")), res)
+    _git(work, "worktree", "unlock", held["root"])
+
+    # a removal that stops halfway, through the window: the setting is
+    # taken off again, so the real git fails the way it did for the user
+    store = SessionStore(path=tmp / "session.json")
+    win = create_main_window(store)
+    win._save_timer.stop()
+    half = _lane_for(work, "Half", "4a1f00" + "0" * 26)
+    left = _long_file(Path(half["root"]))
+    orig = lanes.RUNNER
+
+    def runner(args, cwd, timeout):
+        if "remove" in args and args[:1] == ["-c"]:
+            args = args[2:]
+        return orig(args, cwd, timeout)
+
+    lanes.RUNNER = runner
+    try:
+        win._retire_lane(half, (), "Half")
+        win.lane_ops.drain(60)
+        app.processEvents()
+    finally:
+        lanes.RUNNER = orig
+    check("lanes-long: a removal that stops halfway leaves no checkout",
+          os.path.exists(left)
+          and not os.path.exists(os.path.join(half["root"], ".git")))
+    box = win._lane_boxes[-1] if win._lane_boxes else None
+    said = f"{box.text()} {box.informativeText()}" if box else ""
+    check("lanes-long: ...the notice says it was partly removed and merged",
+          box is not None and box.windowTitle() == "Lane partly removed"
+          and "only partly removed (git worktree remove: " in said
+          and "commits are all on main" in said, said)
+    check("lanes-long: ...names the folder and branch, and offers no resume",
+          half["root"] in said and half["branch"] in said
+          and "New Agent dialog" not in said and "--resume" not in said, said)
+    check("lanes-long: ...the branch is kept and the failure is audited",
+          half["branch"] in _git(work, "branch", "--list", "hive/*")
+          and "LANE-FAIL retire agent='Half'" in _log(store),
+          _log(store)[-400:])
+    for b in list(win._lane_boxes):
+        b.close()
+    win._save_timer.stop()
+    win.close()
+    app.processEvents()
+    os.remove(left)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_lane_link_scan_fails_closed():
     """A lane whose link scan could not finish is kept, naming the path.
     `directory_links` once swallowed an unreadable folder and reported "no
@@ -3486,7 +3588,7 @@ def test_lane_link_scan_fails_closed():
         return orig_scandir(path)
 
     def runner(args, cwd, timeout):
-        if args[:2] == ["worktree", "remove"]:
+        if "worktree" in args and "remove" in args:     # after its -c
             removes.append(args)
         return orig_runner(args, cwd, timeout)
 
