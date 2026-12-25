@@ -1415,6 +1415,13 @@ def test_codex_stamps_follow_the_alternate_screen():
         check("codex alt: the reply's words tell two dates apart",
               shown() == {4: _format_reply_stamp(first),
                           11: _format_reply_stamp(second)}, shown())
+        draw((1, "• Closing line of reply one."),
+             (3, "  Worked for 1s • 2:49 AM"),
+             (6, "• Done."),
+             (8, "  Worked for 1s • 2:49 AM"))
+        card._place_screen_stamps()
+        check("codex alt: ...and never the words of the reply before it",
+              shown() == {4: _format_reply_stamp(first)}, shown())
         draw((3, "  Worked for 1s • 2:49 AM"))
         card._place_screen_stamps()
         check("codex alt: ...and with no words to go by there is no stamp",
@@ -1471,6 +1478,14 @@ def test_codex_stamps_follow_the_alternate_screen():
         check("codex replies: a rollout written anew is read from the top",
               [x for _, x in transcripts.codex_reply_times(sid)]
               == ["Written anew."], transcripts.codex_reply_times(sid))
+        size = rollout.stat().st_size
+        rollout.write_text("", encoding="utf-8")
+        done(first, "Written over.")
+        os.utime(rollout, (first, first))
+        check("codex replies: ...even at the very same size",
+              rollout.stat().st_size == size
+              and [x for _, x in transcripts.codex_reply_times(sid)]
+              == ["Written over."], transcripts.codex_reply_times(sid))
     finally:
         if card is not None:
             card.detach()

@@ -1887,9 +1887,9 @@ def codex_reply_times(session_id: str) -> list[tuple[float, str]]:
     offset = 0
     try:
         with open(path, "rb") as fh:
-            if cached and 0 < cached[3] <= st.st_size:
-                # only a file still holding a line end where the last read
-                # stopped was appended to rather than written anew
+            if cached and cached[3] > 0 and cached[1] < st.st_size:
+                # only a file that grew and still holds a line end where the
+                # last read stopped was appended to rather than written anew
                 fh.seek(cached[3] - 1)
                 if fh.read(1) == b"\n":
                     out, offset = list(cached[2]), cached[3]

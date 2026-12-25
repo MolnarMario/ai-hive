@@ -3244,12 +3244,13 @@ class TerminalCard(QFrame):
         stamps = []
         replies = (transcripts.codex_reply_times(self.agent.spec.session_id)
                    if clocks else [])
+        top = 0     # where this footer's own turn can start: under the last one
         for row, clock in clocks:
+            start, top = max(top, row - _FOOTER_REPLY_ROWS), row + 1
             found = [(when, text) for when, text in replies
                      if clock in _clock_times(when)]
             if len({_format_reply_stamp(when) for when, _ in found}) > 1:
-                above = [_norm_reply_line(t) for t in
-                         rows[max(0, row - _FOOTER_REPLY_ROWS):row]]
+                above = [_norm_reply_line(t) for t in rows[start:row]]
                 found = [(when, text) for when, text in found
                          if (tail := _reply_tail(text))
                          and any(tail in t for t in above)]
