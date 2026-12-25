@@ -8,6 +8,15 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.82.2
+
+- In a Codex card, the date and time of a finished reply now sits under that
+  reply's own "Worked for" line and moves with it when Codex scrolls. Before,
+  it stayed on one row of the card, often around the input box, while the
+  conversation moved past it.
+- A Codex card no longer shows a reply time where no reply ended, such as
+  after picking a model in a menu or interrupting a turn.
+
 ## 0.82.1
 
 - The New Agent model picker lists Claude's current models: Opus 5.6,

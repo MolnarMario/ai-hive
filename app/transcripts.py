@@ -68,7 +68,8 @@ _GEMINI_PROMPT_CACHE: dict[str, tuple[float, int, list]] = {}
 
 # cache for gemini_reply_times: path -> (mtime, size, [(epoch, final text), ...]).
 _GEMINI_REPLY_CACHE: dict[str, tuple[float, int, list]] = {}
-_CODEX_REPLY_CACHE: dict[str, tuple[float, int, list]] = {}
+# codex_reply_times: path -> (mtime, size, replies, bytes read so far)
+_CODEX_REPLY_CACHE: dict[str, tuple[float, int, list, int]] = {}
 
 # cache for limit_cut_off: path -> (mtime, size, verdict dict). The launch's
 # limit scan reads on a worker thread (MainWindow.recover_blocked_at_startup)
@@ -1869,7 +1870,9 @@ def codex_reply_times(session_id: str) -> list[tuple[float, str]]:
     that carries the turn's last message and when it completed, which is the
     same fact claude's transcript gives reply_times(). A turn that ended with
     no message (an interrupt) has nothing on screen to anchor to and is
-    skipped. Cached by (mtime, size). Never raises."""
+    skipped. Cached by (mtime, size), and a rollout that grew is read from
+    where the last read stopped: a card asks for this while Codex works, and
+    a rollout runs to tens of MB. Never raises."""
     path = _codex_rollout_path(session_id)
     if not path:
         return []
@@ -1881,11 +1884,27 @@ def codex_reply_times(session_id: str) -> list[tuple[float, str]]:
     if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
         return list(cached[2])
     out: list[tuple[float, str]] = []
+    offset = 0
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if '"task_complete"' not in line:
+        with open(path, "rb") as fh:
+            if cached and cached[3] > 0 and cached[1] < st.st_size:
+                # only a file that grew and still holds a line end where the
+                # last read stopped was appended to rather than written anew
+                fh.seek(cached[3] - 1)
+                if fh.read(1) == b"\n":
+                    out, offset = list(cached[2]), cached[3]
+            fh.seek(offset)
+            for raw in fh:
+                if not raw.endswith(b"\n"):
+                    # half a record, still being written, unless it parses
+                    try:
+                        json.loads(raw)
+                    except ValueError:
+                        break
+                offset += len(raw)
+                if b'"task_complete"' not in raw:
                     continue
+                line = raw.decode("utf-8", "replace")
                 try:
                     rec = json.loads(line)
                 except ValueError:
@@ -1903,7 +1922,7 @@ def codex_reply_times(session_id: str) -> list[tuple[float, str]]:
                     out.append((when, text))
     except OSError:
         return list(cached[2]) if cached else []
-    _CODEX_REPLY_CACHE[path] = (st.st_mtime, st.st_size, list(out))
+    _CODEX_REPLY_CACHE[path] = (st.st_mtime, st.st_size, list(out), offset)
     return out
 
 
