@@ -1154,6 +1154,9 @@ class TerminalView(QWidget):
         # probe, set by the card to agent.is_waiting() (see set_waiting_probe).
         # Defaults to "never waiting" so the view works standalone/in tests.
         self._waiting_probe = lambda: False
+        # probe, set by the card to agent.repaint_in_flight() (see
+        # _check_input_gap)
+        self._repaint_probe = lambda: False
         # ((row, c0, c1), ...) of the link under the pointer, a span per row
         self._hover_link = None
         self._hover_cell = None  # last hovered (row, col), to skip re-scans
@@ -4282,6 +4285,10 @@ class TerminalView(QWidget):
         agent's working directory). Empty disables relative-path opening."""
         self._base_dir = path or ""
 
+    def set_repaint_probe(self, probe) -> None:
+        """Wire agent.repaint_in_flight() into _check_input_gap."""
+        self._repaint_probe = probe
+
     def set_waiting_probe(self, probe) -> None:
         """Wire the authoritative "agent is waiting on an interactive menu"
         signal (agent.is_waiting()) into _reposition_cursor's safety gate. See
@@ -4843,9 +4850,17 @@ class TerminalView(QWidget):
         legitimately has blank space below its footer gets checked once,
         finds nothing to fix next time (same row), and is never repainted
         again -- that edge guard plus the empty-history guard below are what
-        keep normal use free of any repeated resize blip."""
+        keep normal use free of any repeated resize blip.
+
+        While a repaint is in flight the check waits for it. The frame Claude
+        draws one row short leaves one blank row more than the tolerance, so
+        judged then it read as stranded again, and each repaint would have
+        asked for the next one, forever."""
         if self._scroll_offset or self._alt_screen:
             return  # only the live tail can be "stranded"
+        if self._repaint_probe():
+            self._gap_timer.start()
+            return
         if not len(self.screen.history.top):
             # A screen that has never scrolled a line off cannot have been
             # scrolled up by a dropdown. A fresh or freshly cleared

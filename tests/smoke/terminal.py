@@ -2922,6 +2922,22 @@ def test_input_gap_self_heal():
           fired5 == [] and view5._input_gap_row is None,
           (fired5, view5._input_gap_row))
 
+    # a repaint in flight: the frame drawn a row short leaves one blank row
+    # more than the tolerance, and judging it asked for the next repaint,
+    # each time, forever
+    view7, fired7 = stranded()
+    busy7 = [True]
+    view7.set_repaint_probe(lambda: busy7[0])
+    view7._gap_timer.stop()
+    view7._check_input_gap()
+    check("input-gap: a repaint in flight is not judged, only waited for",
+          fired7 == [] and view7._input_gap_row is None
+          and view7._gap_timer.isActive(), (fired7, view7._input_gap_row))
+    busy7[0] = False
+    view7._check_input_gap()
+    check("input-gap: ...and a box still stranded after it fires",
+          fired7 == [1], fired7)
+
     # the output path: a feed arms _gap_timer, so a menu closing with no
     # keystroke at all still gets checked
     view6, _ = stranded()
