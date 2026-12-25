@@ -323,6 +323,17 @@ _NUM_OPTION_RE = re.compile(r"(?m)^\s*[>❯❱│┃|]*\s*\d+\.\s+\S")
 # borders) — the highlighted row of a live menu, absent from plain prose lists
 _OPTION_CARET_RE = re.compile(r"(?m)^[\s│┃|]*[>❯❱]\s*\d+\.\s+\S")
 
+# The footers under a question's and a plan's menu, despaced (Claude 2.1.353 to
+# 2.1.358): "↑/↓ to navigate · enter to select · esc to cancel" and "ctrl+g to
+# edit in Notepad · <plan file> · esc to cancel". Both halves count: other
+# numbered dialogs (the plan-limit menu, folder trust, the model picker) also
+# end in "esc to cancel", under an "enter to confirm" or the like.
+_TOOL_MENU_FOOTER_RE = re.compile(
+    r"(?:entertoselect|ctrl\+gtoeditin).{0,300}esctocancel$")
+# How far above that footer the menu's caret can sit. A fresh question has it
+# on option 1, with every wrapped description below it.
+_TOOL_MENU_LINES = 60
+
 # Codex does say when it waits: the terminal title it sets (OSC 0) reads
 # "[ ! ] Action Required | <thread> | <folder>" while an approval or question
 # is open, and blinks to "[ . ] Action Required" once a second until the user
@@ -943,9 +954,10 @@ class TerminalAgent(QObject):
         # _emit_waiting): _scrape_waiting (the settled screen shows a numbered
         # menu + selection caret — a permission prompt), _tool_waiting (an
         # AskUserQuestion/ExitPlanMode prompt is open, reported by a Claude
-        # PreToolUse hook — the scrape CANNOT see these; confirmed no
-        # Notification fires either), _turn_waiting (the agent ended a turn
-        # on a plain free-text question, reported by the Stop hook), and
+        # PreToolUse hook; it outlasts the prompt's own output, which the
+        # scrape does not, and no Notification fires for these),
+        # _turn_waiting (the agent ended a turn on a plain free-text
+        # question, reported by the Stop hook), and
         # _title_waiting (Codex's title says "Action Required", see
         # _scan_codex_title). _waiting is the emitted effective value.
         self._scrape_waiting = False
@@ -3196,7 +3208,7 @@ class TerminalAgent(QObject):
     def _emit_waiting(self) -> None:
         """Recompute the effective waiting state from its four sources and emit
         only on a genuine change. No single source is complete: the screen
-        scrape misses AskUserQuestion (no numbered+caret menu) and plain
+        scrape loses a menu to any later output and never sees plain
         questions; the hook edges miss classic permission menus; Codex has
         neither hooks nor a screen the scrape can read, only its title.
         Together they cover every 'needs the user' case."""
@@ -3457,7 +3469,9 @@ class TerminalAgent(QObject):
             self.bg_shell_changed.emit(False)
         return killed
 
-    def _mark_busy(self) -> None:
+    def _mark_busy(self, drew: bool = True) -> None:
+        """Output arrived. `drew` is False when it put no text on the
+        screen."""
         # only a live agent can be working; guard on status (not worker state)
         # so this is unit-testable without a real child process
         if self.status not in (AgentStatus.RUNNING, AgentStatus.STARTING):
@@ -3486,7 +3500,17 @@ class TerminalAgent(QObject):
         # turn-question is resolved (the user engaged / the agent resumed). A
         # tool prompt (AskUserQuestion) renders its OWN output, so _tool_waiting
         # is deliberately NOT cleared here — only its PostToolUse/Stop hook does.
-        self._scrape_waiting = False
+        # A focus change is no answer to a menu either. Claude replies to a
+        # focus-out with 12 bytes that draw nothing (2.1.357 and 2.1.358), and
+        # inside the echo window no settle is armed to find the menu again, so
+        # clicking away from a card used to put out its "?" for good. Output
+        # that does draw text is the agent moving on, however close to a focus
+        # change it lands.
+        focus_only = (not drew
+                      and now - self._last_input_ts < INPUT_ECHO_S
+                      and now - self._last_key_ts >= INPUT_ECHO_S)
+        if not focus_only:
+            self._scrape_waiting = False
         self._turn_waiting = False
         self._emit_waiting()
         # Local echo of the user's own typing comes straight back through the
@@ -3590,12 +3614,29 @@ class TerminalAgent(QObject):
         # acceptEdits) still surface questions, so only bypass is suppressed.
         # Codex reports its prompts through its title instead
         # (_scan_codex_title).
-        if self.spec.provider != "claude":
-            return False
         if getattr(self.spec, "permission_mode", "") == "bypassPermissions":
             return False
+        return self._menu_in_tail()
+
+    def tool_menu_open(self) -> bool:
+        """Whether the last thing Claude drew is a question's or a plan's
+        menu, down to its footer. The manager takes this as proof that a
+        tool prompt's hook is real (WorkspaceManager._confirm_tool_prompts),
+        so it is stricter than `_screen_waiting`: the tail is a log of what
+        was drawn, and an answered menu with a short reply under it is still
+        in there. Any permission mode counts: bypassPermissions skips
+        permission prompts, but a question still opens its menu."""
+        # a focus-out's answer leaves a lone control byte behind the footer
+        drawn = "".join(c for c in self._screen_tail[-400:]
+                        if c.isprintable() or c.isspace())
+        return (bool(_TOOL_MENU_FOOTER_RE.search(_despace(drawn)))
+                and self._menu_in_tail(_TOOL_MENU_LINES))
+
+    def _menu_in_tail(self, lines: int = 18) -> bool:
+        if self.spec.provider != "claude":
+            return False
         # raw lines on purpose — see _tail_lines
-        region = self._tail_lines(18)
+        region = self._tail_lines(lines)
         if not region:
             return False
         # a live menu = 2+ numbered options AND a selection caret on one of
@@ -4315,7 +4356,8 @@ class TerminalAgent(QObject):
         # draws nothing would hold the pulse lit and the settle off for as
         # long as the question stays open.
         if not (self._title_waiting and not stripped.strip()):
-            self._mark_busy()
+            self._mark_busy(drew=any(
+                c.isprintable() and not c.isspace() for c in stripped))
         self._buffer_pty(text)
         # rolling escape-stripped tail for waiting-for-input detection (the idle
         # timer scans it once output settles — see _screen_waiting)

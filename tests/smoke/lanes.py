@@ -2551,9 +2551,12 @@ def test_lanes_retire_busy():
         proc.kill()
         proc.wait(10)
     # a loaded full run took 5 s for the first retire alone, and the retry
-    # missed a 15 s wait; the loop ends as soon as the lane is gone
+    # missed a 15 s wait. It waits for the audit line, not the folder: the
+    # folder goes first, and under load the callback that logs it came later
+    # than the drain below waits
     deadline = time.monotonic() + 60
-    while root.exists() and time.monotonic() < deadline:
+    while ("LANE-REMOVE" not in _log(store)
+           and time.monotonic() < deadline):
         pump(100)
         win.lane_ops.drain(5)
     check("lanes-busy: the retry removes the lane once the program exits",
