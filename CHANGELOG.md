@@ -8,6 +8,15 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.82.3
+
+- The "?" on a Claude agent that asked you a question now stays lit until you
+  answer. Before, it could go out when you clicked away from the card, for
+  permission prompts too.
+- A question also lights its "?" when Claude is late writing it to the
+  conversation file. Before, AI Hive took such a question for a false alarm
+  and never showed the "?".
+
 ## 0.82.2
 
 - In a Codex card, the date and time of a finished reply now sits under that
