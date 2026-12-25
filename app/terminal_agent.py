@@ -943,9 +943,10 @@ class TerminalAgent(QObject):
         # _emit_waiting): _scrape_waiting (the settled screen shows a numbered
         # menu + selection caret — a permission prompt), _tool_waiting (an
         # AskUserQuestion/ExitPlanMode prompt is open, reported by a Claude
-        # PreToolUse hook — the scrape CANNOT see these; confirmed no
-        # Notification fires either), _turn_waiting (the agent ended a turn
-        # on a plain free-text question, reported by the Stop hook), and
+        # PreToolUse hook; it outlasts the prompt's own output, which the
+        # scrape does not, and no Notification fires for these),
+        # _turn_waiting (the agent ended a turn on a plain free-text
+        # question, reported by the Stop hook), and
         # _title_waiting (Codex's title says "Action Required", see
         # _scan_codex_title). _waiting is the emitted effective value.
         self._scrape_waiting = False
@@ -3196,7 +3197,7 @@ class TerminalAgent(QObject):
     def _emit_waiting(self) -> None:
         """Recompute the effective waiting state from its four sources and emit
         only on a genuine change. No single source is complete: the screen
-        scrape misses AskUserQuestion (no numbered+caret menu) and plain
+        scrape loses a menu to any later output and never sees plain
         questions; the hook edges miss classic permission menus; Codex has
         neither hooks nor a screen the scrape can read, only its title.
         Together they cover every 'needs the user' case."""
@@ -3486,7 +3487,14 @@ class TerminalAgent(QObject):
         # turn-question is resolved (the user engaged / the agent resumed). A
         # tool prompt (AskUserQuestion) renders its OWN output, so _tool_waiting
         # is deliberately NOT cleared here — only its PostToolUse/Stop hook does.
-        self._scrape_waiting = False
+        # A focus change is no answer to a menu either. Claude replies to a
+        # focus-out with 12 bytes that draw nothing (2.1.357 and 2.1.358), and
+        # inside the echo window no settle is armed to find the menu again, so
+        # clicking away from a card used to put out its "?" for good.
+        focus_only = (now - self._last_input_ts < INPUT_ECHO_S
+                      and now - self._last_key_ts >= INPUT_ECHO_S)
+        if not focus_only:
+            self._scrape_waiting = False
         self._turn_waiting = False
         self._emit_waiting()
         # Local echo of the user's own typing comes straight back through the
@@ -3590,9 +3598,17 @@ class TerminalAgent(QObject):
         # acceptEdits) still surface questions, so only bypass is suppressed.
         # Codex reports its prompts through its title instead
         # (_scan_codex_title).
-        if self.spec.provider != "claude":
-            return False
         if getattr(self.spec, "permission_mode", "") == "bypassPermissions":
+            return False
+        return self.menu_on_screen()
+
+    def menu_on_screen(self) -> bool:
+        """Whether the newest lines Claude drew are a live numbered menu, in
+        any permission mode: bypassPermissions skips permission prompts, but
+        a question still opens its menu. The manager takes this as proof
+        that a tool prompt's hook is real
+        (WorkspaceManager._confirm_tool_prompts)."""
+        if self.spec.provider != "claude":
             return False
         # raw lines on purpose — see _tail_lines
         region = self._tail_lines(18)

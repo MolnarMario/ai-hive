@@ -5,13 +5,13 @@ Hive injects into every Claude agent. The original purpose (below) is live-
 conversation tracking via `SessionStart`. It ALSO carries the authoritative
 "the agent is waiting for the user" signal that drives the sidebar "?" and the
 notification chime: PreToolUse on AskUserQuestion/ExitPlanMode (the only
-reliable way to catch those — they render no numbered menu the screen scrape
-can see and fire no Notification hook, per claude-code#59908), PostToolUse to
+reliable way to catch those: the screen scrape loses their menu to any later
+output, and they fire no Notification hook, per claude-code#59908), PostToolUse to
 clear it, and Stop to close a lingering prompt and detect a plain free-text
 question the agent ended its turn on. A PreToolUse edge carries the call's
 tool_use_id and transcript_path, because Claude can fire that hook with no
 call in the conversation; the manager waits for the call to appear in the
-transcript before it lights the "?". A call from a sub-agent or fork also
+transcript, or its menu on the screen, before it lights the "?". A call from a sub-agent or fork also
 carries its agent_id, and the manager looks for it in that sub-agent's own
 transcript. These prompt events are EDGES appended to
 a separate events file and read incrementally by the manager; SessionStart
@@ -69,10 +69,10 @@ import time
 # env var carrying the AI Hive agent id (== TerminalAgent.id) into the hook
 AGENT_ID_ENV = "AIHIVE_AGENT_ID"
 
-# The interactive tools that pause a turn awaiting the user but render NO
-# numbered+caret menu the screen scrape can detect — and (confirmed against
-# claude-code#59908) fire NO Notification hook either. A PreToolUse hook on
-# these tool names is the ONLY reliable "the agent is now asking you" signal.
+# The interactive tools that pause a turn awaiting the user but (confirmed
+# against claude-code#59908) fire NO Notification hook. The screen scrape can
+# see their menu, but any later output puts its flag out. A PreToolUse hook on
+# these tool names is the only signal that lasts until the user answers.
 WAITING_TOOLS = "AskUserQuestion|ExitPlanMode"
 _WAITING_TOOL_SET = set(WAITING_TOOLS.split("|"))
 
