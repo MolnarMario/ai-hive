@@ -332,6 +332,23 @@ def is_reply_footer(text: str) -> bool:
     return bool(_REPLY_FOOTER_RE.match(text.strip()))
 
 
+# The time of day Codex ends its footer with: "Worked for 1s • 2:49 AM"
+_FOOTER_CLOCK_RE = re.compile(r"•\s*(\d{1,2}):(\d{2})(?:\s*([AP])M)?\b",
+                              re.I)
+
+
+def reply_footer_clock(text: str) -> tuple[int, int] | None:
+    """(hour, minute) a turn footer says its reply ended at, on the 24-hour
+    clock, or None for a row that is no footer or names no time."""
+    m = _FOOTER_CLOCK_RE.search(text) if is_reply_footer(text) else None
+    if m is None:
+        return None
+    hour, minute = int(m[1]), int(m[2])
+    if m[3]:
+        hour = hour % 12 + (12 if m[3].upper() == "P" else 0)
+    return hour, minute
+
+
 # The line Claude Code prints once an AskUserQuestion form is answered:
 # "● User answered Claude's questions:" (claude 2.1, read off a saved screen).
 # Anchored at the row start, past at most one bullet glyph, so a prompt the
@@ -1240,6 +1257,9 @@ class TerminalView(QWidget):
         # Claude's own "for Ns" footer) rather than on the scrollbar. Same
         # pure-VIEW-data contract as _marks. (absolute line, stamp text).
         self._reply_marks: list[tuple[int, str]] = []
+        # the stamps of an alternate screen, or None to paint _reply_marks
+        # there too (see set_screen_stamps)
+        self._screen_stamps: list[tuple[int, str, int, str]] | None = None
         # cached list(history.top) for _view_state, keyed on (pushed, len) --
         # without it, a user parked in scrollback copies up to HISTORY_LINES
         # items on EVERY repaint, which is precisely the state this feature
@@ -2091,6 +2111,39 @@ class TerminalView(QWidget):
         self._notify_view(immediate=True)
         self.update()
 
+    def on_alt_screen(self) -> bool:
+        return self._alt_screen
+
+    def screen_rows(self) -> list[str]:
+        """The live screen's text, one string per row."""
+        cols, blank = self.screen.columns, self.screen.default_char
+        return [_row_text(self.screen.buffer[r], cols, blank)
+                for r in range(self.screen.lines)]
+
+    def set_screen_stamps(self, stamps) -> None:
+        """Reply stamps for a child that scrolls its own conversation on the
+        alternate screen (Codex): (footer row, footer text, row to draw on,
+        stamp). Nothing is pushed to the scrollback there, so an absolute
+        line is only a screen row, and a stamp kept on one stays put while
+        the conversation moves past it, down onto the input box. These are
+        placed again after each redraw (TerminalCard._place_screen_stamps),
+        and one whose footer row has changed since is not painted. None
+        gives the alternate screen back to _reply_marks."""
+        stamps = None if stamps is None else list(stamps)
+        if stamps != self._screen_stamps:
+            self._screen_stamps = stamps
+            self.update()
+
+    def _stamps_by_line(self) -> dict[int, str]:
+        """Absolute line -> stamp, for the paint."""
+        if not self._alt_screen or self._screen_stamps is None:
+            return dict(self._reply_marks)
+        pushed, scr = self.history_pushed(), self.screen
+        return {pushed + row: text
+                for foot, seen, row, text in self._screen_stamps
+                if max(foot, row) < scr.lines and seen == _row_text(
+                    scr.buffer[foot], scr.columns, scr.default_char)}
+
     def reply_marks(self) -> list[tuple[int, str]]:
         return list(self._reply_marks)
 
@@ -2196,6 +2249,7 @@ class TerminalView(QWidget):
         self._marks = []
         self._answer_marks = []
         self._reply_marks = []
+        self._screen_stamps = None
         self._vs_cache = None
         self._vs_sig = None
         self._find_cache = {}
@@ -5656,8 +5710,9 @@ class TerminalView(QWidget):
         # close to the edge, so a long footer or a narrow terminal never
         # collides with it (better to miss a stamp than draw over real
         # output).
-        if self._reply_marks and TerminalView._reply_stamps_enabled:
-            stamp_map = {ln: txt for ln, txt in self._reply_marks}
+        stamp_map = (self._stamps_by_line()
+                     if TerminalView._reply_stamps_enabled else {})
+        if stamp_map:
             pushed = self.history_pushed()
             # the run font carries the letter spacing, so the stamp's
             # len(text) columns below are the cells it covers

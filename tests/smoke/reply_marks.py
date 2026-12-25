@@ -1305,6 +1305,202 @@ def test_codex_reply_times_from_rollout():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_codex_stamps_follow_the_alternate_screen():
+    """Codex scrolls its own conversation on the alternate screen, where
+    nothing is pushed to the scrollback, so a stamp kept on an absolute line
+    stayed on one screen row while the conversation moved on. Live report:
+    three stamps around the input box of a card whose first reply had not
+    ended, each minted by an Enter that asked nothing (a /model menu) or by
+    a turn the user interrupted. Stamps there go under the footer of a reply
+    the rollout has, and move with it."""
+    import datetime
+    import json
+
+    from PySide6.QtWidgets import QApplication
+
+    from app import transcripts
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import AgentStatus, TerminalAgent
+    from app.widgets.terminal_card import TerminalCard, _format_reply_stamp
+    from app.widgets.terminal_view import reply_footer_clock
+
+    QApplication.instance() or QApplication([])
+    for text, want in (("  Worked for 1s • 2:49 AM", (2, 49)),
+                       ("  Worked for 1h 2m 3s • 12:05 AM", (0, 5)),
+                       ("  Worked for 6m 55s • 12:05 PM", (12, 5)),
+                       ("  Worked for 6m 55s • 14:30", (14, 30)),
+                       ("• Working (6m 55s • esc to interrupt)", None),
+                       ("✻ Worked for 16m 36s", None)):
+        check(f"footer clock: {ascii(text.strip()[:36])}",
+              reply_footer_clock(text) == want, reply_footer_clock(text))
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-codexalt-"))
+    old = os.environ.get("CODEX_HOME")
+    os.environ["CODEX_HOME"] = str(tmp)
+    agent = card = None
+    try:
+        sid = "01a2aaad-0e93-74f1-8e3e-2273af394f94"
+        day = tmp / "sessions" / "2026" / "12" / "25"
+        day.mkdir(parents=True)
+        rollout = day / f"rollout-2026-12-25T02-49-00-{sid}.jsonl"
+
+        def done(when, text):
+            with open(rollout, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(
+                    {"type": "event_msg", "payload": {
+                        "type": "task_complete", "last_agent_message": text,
+                        "completed_at": when}}) + "\n")
+
+        first = datetime.datetime(2026, 12, 24, 2, 49, 10).timestamp()
+        second = datetime.datetime(2026, 12, 25, 2, 49, 10).timestamp()
+        third = datetime.datetime(2026, 12, 25, 3, 7, 10).timestamp()
+        done(first, "Closing line of reply one.")
+
+        agent = TerminalAgent(build_spec(AgentKind.OPENAI, "CodexAlt",
+                                         cwd=SCRATCH_CWD, pty=True))
+        agent.worker.start = lambda: None
+        agent.spec.session_id = sid
+        agent.status = AgentStatus.RUNNING
+        card = TerminalCard(agent)
+        card._apply_resize = lambda *a, **k: None
+        t = card.terminal
+
+        def draw(*rows, box=20):
+            """One full Codex frame: `rows` is {screen row: text}."""
+            out = "\x1b[?1049h\x1b[2J"
+            for r, text in dict(rows).items():
+                out += f"\x1b[{r + 1};1H{text}"
+            out += (f"\x1b[{box + 1};1H› Ask Codex to do anything"
+                    f"\x1b[{box + 1};3H")
+            agent._on_pty_output("pty", out)
+
+        def shown():
+            pushed = t.history_pushed()
+            return {ln - pushed: text
+                    for ln, text in t._stamps_by_line().items()}
+
+        # the report: an Enter in a menu, then quiet, three times over
+        for box in (19, 20, 21):
+            agent._note_submit()
+            draw((17, "• Working (6m 55s • esc to interrupt)"), box=box)
+            agent._on_idle_timeout()
+            card._rescan_recovery()
+        check("codex alt: Enters that no reply answered leave no stamp",
+              len(agent.reply_marks()) == 3 and shown() == {}, shown())
+
+        draw((4, "• Closing line of reply one."),
+             (6, "  Worked for 1s • 2:49 AM"))
+        check("codex alt: a redraw starts the check",
+              card._screen_stamp_timer.isActive())
+        card._place_screen_stamps()
+        check("codex alt: the stamp goes under the reply's footer",
+              shown() == {7: _format_reply_stamp(first)}, shown())
+
+        # Codex scrolled: painted again before the check ran, then after it
+        draw((1, "• Closing line of reply one."),
+             (3, "  Worked for 1s • 2:49 AM"))
+        check("codex alt: a stamp is not painted where its footer was",
+              shown() == {}, shown())
+        card._place_screen_stamps()
+        check("codex alt: ...and follows the footer to its new row",
+              shown() == {4: _format_reply_stamp(first)}, shown())
+
+        # the same time of day on two dates, the second just appended
+        done(second, "Closing line of reply two.")
+        draw((1, "• Closing line of reply one."),
+             (3, "  Worked for 1s • 2:49 AM"),
+             (8, "• Closing line of reply two."),
+             (10, "  Worked for 2s • 2:49 AM"))
+        card._place_screen_stamps()
+        check("codex alt: the reply's words tell two dates apart",
+              shown() == {4: _format_reply_stamp(first),
+                          11: _format_reply_stamp(second)}, shown())
+        draw((1, "• Closing line of reply one."),
+             (3, "  Worked for 1s • 2:49 AM"),
+             (6, "• Done."),
+             (8, "  Worked for 1s • 2:49 AM"))
+        card._place_screen_stamps()
+        check("codex alt: ...and never the words of the reply before it",
+              shown() == {4: _format_reply_stamp(first)}, shown())
+        draw((3, "  Worked for 1s • 2:49 AM"))
+        card._place_screen_stamps()
+        check("codex alt: ...and with no words to go by there is no stamp",
+              shown() == {}, shown())
+
+        # the footer is on screen before the rollout has the reply, and
+        # nothing is drawn after it: the quiet check finds it
+        draw((3, "  Worked for 9s • 3:07 AM"), (4, "right below"))
+        card._place_screen_stamps()
+        early = shown()
+        done(third, "Done.")
+        card._rescan_recovery()
+        check("codex alt: a reply recorded late, however short, is stamped, "
+              "beside a footer with no blank row under it",
+              early == {} and shown() == {3: _format_reply_stamp(third)},
+              (early, shown()))
+
+        # a rebuilt card, as after a workspace switch
+        again = TerminalCard(agent)
+        again._clear_for_projection()
+        again._replay_with_marks(agent.pty_replay())
+        check("codex alt: a rebuilt card stamps what it shows",
+              list(again.terminal._stamps_by_line().values())
+              == [_format_reply_stamp(third)],
+              again.terminal._stamps_by_line())
+        again.detach()
+        again.deleteLater()
+
+        # the rollout is read on from where the last read stopped
+        real_loads, parsed = transcripts.json.loads, []
+        transcripts.json.loads = lambda s, *a, **k: (
+            parsed.append(s), real_loads(s, *a, **k))[1]
+        try:
+            done(third + 60, "One more.")
+            got = transcripts.codex_reply_times(sid)
+            grown = len(parsed)
+            with open(rollout, "a", encoding="utf-8") as fh:
+                fh.write('{"type": "event_msg", "payl')
+            half = transcripts.codex_reply_times(sid)
+        finally:
+            transcripts.json.loads = real_loads
+        check("codex replies: a grown rollout parses only what was added",
+              len(got) == 4 and grown == 1, (got, grown))
+        check("codex replies: half a record is left for the next read",
+              half == got, half)
+        with open(rollout, "a", encoding="utf-8") as fh:
+            fh.write('oad": {"type": "task_complete", "last_agent_message": '
+                     '"Whole now.", "completed_at": 1798170000}}\n')
+        check("codex replies: ...and read once it is whole",
+              [x for _, x in transcripts.codex_reply_times(sid)][-1]
+              == "Whole now.", transcripts.codex_reply_times(sid))
+        rollout.write_text("", encoding="utf-8")
+        done(first, "Written anew.")
+        check("codex replies: a rollout written anew is read from the top",
+              [x for _, x in transcripts.codex_reply_times(sid)]
+              == ["Written anew."], transcripts.codex_reply_times(sid))
+        size = rollout.stat().st_size
+        rollout.write_text("", encoding="utf-8")
+        done(first, "Written over.")
+        os.utime(rollout, (first, first))
+        check("codex replies: ...even at the very same size",
+              rollout.stat().st_size == size
+              and [x for _, x in transcripts.codex_reply_times(sid)]
+              == ["Written over."], transcripts.codex_reply_times(sid))
+    finally:
+        if card is not None:
+            card.detach()
+            card.deleteLater()
+        if agent is not None:
+            agent.dispose()
+        if old is None:
+            os.environ.pop("CODEX_HOME", None)
+        else:
+            os.environ["CODEX_HOME"] = old
+        transcripts._CODEX_PATHS.clear()
+        transcripts._CODEX_MISSES.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_reply_times_option_toggle():
     """The "Reply times" switch in the Options panel hides or shows every
     stamp, defaults ON, persists under ui, and never discards a mark: the
