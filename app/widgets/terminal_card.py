@@ -30,7 +30,8 @@ from ..ui_theme import Palette, repolish
 from .header_icons import LaneChip
 from .options_panel import icon_family
 from .ornaments import BootVeil, ElidingLabel, close_on_anchor_press
-from .terminal_view import is_answer_echo, is_reply_footer
+from .terminal_view import (is_answer_echo, is_reply_footer,
+                            reply_footer_clock)
 from ..perf_sections import perf_section
 
 _LINE_BREAKS = re.compile(r"[\r\n]")
@@ -91,6 +92,12 @@ _RECOVER_RESCAN_TRIES = 6
 # than the agent's own settle (BUSY_IDLE_MS), so the live mark that settle
 # places is already on the card when the check looks.
 STAMP_CHECK_MS = BUSY_IDLE_MS + 500
+# how soon after a redraw a Codex card looks for the footers its stamps go
+# under (see _place_screen_stamps). A ceiling, not a debounce: Codex redraws
+# without a pause while it works.
+SCREEN_STAMP_MS = 150
+# how many rows above a footer hold the end of its reply
+_FOOTER_REPLY_ROWS = 8
 # how much of the END of a reply's last line must be found on a scrollback row
 # to call it that reply's last row (see _reply_end_row). Shorter than the
 # prompt window: a wrapped line's final row holds only what spilled onto it,
@@ -233,6 +240,13 @@ def _format_reply_stamp(ts: float) -> str:
     reads as "just now". Computed at REFRESH time rather than capture time,
     so a stamp minted today still says so once the day turns over."""
     return datetime.datetime.fromtimestamp(ts).strftime("%b %d, %H:%M")
+
+
+def _clock_times(ts: float) -> set[tuple[int, int]]:
+    """The (hour, minute) a footer may show for a reply that ended at `ts`:
+    Codex reads the clock again to draw it, up to a moment later."""
+    ends = (datetime.datetime.fromtimestamp(ts + late) for late in (0, 2))
+    return {(at.hour, at.minute) for at in ends}
 
 _GLYPH_STATE = {
     AgentStatus.IDLE: "idle",
@@ -961,6 +975,10 @@ class TerminalCard(QFrame):
         self._stamp_timer.setSingleShot(True)
         self._stamp_timer.setInterval(STAMP_CHECK_MS)
         self._stamp_timer.timeout.connect(self._rescan_recovery)
+        self._screen_stamp_timer = QTimer(self)
+        self._screen_stamp_timer.setSingleShot(True)
+        self._screen_stamp_timer.setInterval(SCREEN_STAMP_MS)
+        self._screen_stamp_timer.timeout.connect(self._place_screen_stamps)
         # runs it again when an open turn's TURN_QUIET_S runs out, the one
         # turn ending that emits no turn_closed
         self._turn_wait_timer = QTimer(self)
@@ -1554,6 +1572,7 @@ class TerminalCard(QFrame):
             pairs.append((self.agent.screen_reset, self._on_screen_reset))
             pairs.append((self.agent.turn_closed, self._on_turn_closed))
             self._stamp_timer.stop()
+            self._screen_stamp_timer.stop()
             self._turn_wait_timer.stop()
             # a card on its way out must not leave a throbber animating
             self._dismiss_boot_veil()
@@ -1574,6 +1593,9 @@ class TerminalCard(QFrame):
             self._answer_timer.start()
         if self.agent.spec.provider in _RECOVERABLE:
             self._stamp_timer.start()   # restarted by every chunk
+        if (self._stamps_on_screen()
+                and not self._screen_stamp_timer.isActive()):
+            self._screen_stamp_timer.start()
 
     def _on_turn_closed(self) -> None:
         """The turn's end came in after its output went quiet (Claude's Stop
@@ -3172,6 +3194,11 @@ class TerminalCard(QFrame):
         counted twice or absorb a neighbouring turn's."""
         if not self.is_pty:
             return
+        if self._stamps_on_screen():
+            self.terminal.set_reply_marks([])
+            self._place_screen_stamps()
+            return
+        self.terminal.set_screen_stamps(None)
         by_uid = {m.uid: m for m in self.agent.reply_marks()}
         recovered = dict(self._recovered_replies)
         claimed: set[int] = set()
@@ -3190,6 +3217,48 @@ class TerminalCard(QFrame):
                    if line not in claimed]
         self.terminal.set_reply_marks(
             sorted((line, _format_reply_stamp(when)) for line, when in merged))
+
+    def _stamps_on_screen(self) -> bool:
+        """Codex on the alternate screen, which it uses unless told not to:
+        it scrolls the conversation itself, so no line there keeps its id."""
+        return (self.is_pty and self.agent.spec.provider == "openai"
+                and self.terminal.on_alt_screen())
+
+    def _place_screen_stamps(self) -> None:
+        """Stamp the finished replies a Codex card shows right now.
+
+        A live mark is no use here. Its row means nothing once Codex scrolls,
+        and it is minted by any Enter that is followed by quiet, which the
+        Enter that picks a model in a menu is too: one card wore three stamps
+        around its input box before its first reply had ended. Codex prints
+        "Worked for 1s • 2:49 AM" under each finished reply, and its rollout
+        says when each one ended, so a stamp goes under a footer whose time
+        is a recorded reply's. Two days can share a time of day; then the
+        reply's own last words above the footer decide, and if they can't,
+        there is no stamp."""
+        if not self._stamps_on_screen():
+            return
+        rows = self.terminal.screen_rows()
+        clocks = [(r, clock) for r, clock in
+                  enumerate(map(reply_footer_clock, rows)) if clock]
+        stamps = []
+        replies = (transcripts.codex_reply_times(self.agent.spec.session_id)
+                   if clocks else [])
+        for row, clock in clocks:
+            found = [(when, text) for when, text in replies
+                     if clock in _clock_times(when)]
+            if len({_format_reply_stamp(when) for when, _ in found}) > 1:
+                above = [_norm_reply_line(t) for t in
+                         rows[max(0, row - _FOOTER_REPLY_ROWS):row]]
+                found = [(when, text) for when, text in found
+                         if (tail := _reply_tail(text))
+                         and any(tail in t for t in above)]
+            texts = {_format_reply_stamp(when) for when, _ in found}
+            if len(texts) != 1:
+                continue
+            under = row + 1 < len(rows) and not rows[row + 1]
+            stamps.append((row, rows[row], row + under, texts.pop()))
+        self.terminal.set_screen_stamps(stamps)
 
     def _on_reply_mark_added(self) -> None:
         """A reply-finished milestone was recorded on the agent (or the set
@@ -3366,6 +3435,10 @@ class TerminalCard(QFrame):
         self._stamp_timer.stop()
         self._turn_wait_timer.stop()
         if not self.is_pty or self.agent.spec.provider not in _RECOVERABLE:
+            return
+        if self._stamps_on_screen():
+            # the footer can be drawn before the rollout records the reply
+            self._place_screen_stamps()
             return
         left = self.agent.turn_pending_left()
         if left > 0:
