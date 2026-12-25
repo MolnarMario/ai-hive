@@ -7809,14 +7809,15 @@ class MainWindow(QMainWindow):
                     self.LANE_RETIRE_RETRY_MS, self,
                     lambda: self._retry_retire(lane, pids, name, attempt + 1))
                 return
-        elif result.code in ("git", "moved"):
-            # git itself refused: a process outside the agent (Explorer, an
-            # editor, a terminal) holds the folder. Never retried with --force.
+        elif result.code in ("git", "moved", "partial"):
+            # git itself refused, or stopped partway ("partial"): a process
+            # outside the agent (Explorer, an editor, a terminal) holds the
+            # folder. Never retried with --force.
             self._store_audit(f"LANE-FAIL retire {where}: {result.reason}")
         else:
             why = f" reason={result.reason!r}" if result.reason else ""
             self._store_audit(f"LANE-KEEP {where}{detail}{why}")
-        self._show_lane_kept(name, lane, st, result.reason)
+        self._show_lane_kept(name, lane, st, result.reason, result.code)
 
     def _retry_retire(self, lane, pids, name, attempt: int) -> None:
         self._lane_retiring.discard(lane["root"])
@@ -9403,14 +9404,34 @@ class MainWindow(QMainWindow):
                                             else "")
 
     def _show_lane_kept(self, name: str, lane: dict, status,
-                        reason: str) -> None:
+                        reason: str, code: str = "") -> None:
         """Non-blocking notice that a closed agent's lane was kept, because
         it holds work (or could not be checked). There is deliberately no
-        delete button: unmerged work is only ever removed by the user."""
+        delete button: unmerged work is only ever removed by the user.
+
+        `code` "partial" is a removal that stopped halfway: the folder is no
+        checkout any more, so the notice must not offer to go on there."""
+        title = "Lane kept"
         held = status.describe() if status is not None else ""
         kept = ("The lane folder is kept." if os.path.isdir(lane["root"])
                 else "Its branch is kept.")
-        if (status is not None and status.merged and status.dirty
+        advice = ("To keep working on it with Claude, pick its conversation "
+                  "under Conversation in the New Agent dialog. With Codex, "
+                  "run codex resume in that folder. With Gemini, resume its "
+                  "conversation with agy from that folder, and with Grok, "
+                  "with grok --resume from that folder.")
+        if code == "partial":
+            # remove_lane starts only on a clean lane whose head and branch
+            # are both in the base, so nothing here is unmerged
+            title = "Lane partly removed"
+            base = (lane.get("base") or getattr(status, "base_ref", "")
+                    or "the base branch")
+            text = (f"{name}'s lane was only partly removed ({reason}). Its "
+                    f"commits are all on {base}.")
+            advice = ("The folder is no longer a git checkout, so the agent "
+                      "can't be resumed there. Once no program is using it, "
+                      "you can delete the folder and the branch.")
+        elif (status is not None and status.merged and status.dirty
                 and not status.local):
             # kept only for uncommitted files: name them, so the user can
             # judge whether they matter now that the commits are in
@@ -9424,16 +9445,11 @@ class MainWindow(QMainWindow):
             text = f"{name}'s lane has {held}. {kept}"
         else:
             text = f"{name}'s lane could not be removed ({reason}). {kept}"
-        box = QMessageBox(QMessageBox.Icon.Information, "Lane kept", text,
+        box = QMessageBox(QMessageBox.Icon.Information, title, text,
                           parent=self)
         box.setTextFormat(Qt.TextFormat.PlainText)    # it holds file names
         box.setInformativeText(
-            f"Folder: {lane['root']}\nBranch: {lane['branch']}\n\nTo keep "
-            f"working on it with Claude, pick its conversation under "
-            f"Conversation in the New Agent dialog. With Codex, run codex "
-            f"resume in that folder. With Gemini, resume its conversation "
-            f"with agy from that folder, and with Grok, with grok "
-            f"--resume from that folder.")
+            f"Folder: {lane['root']}\nBranch: {lane['branch']}\n\n{advice}")
         keep = box.addButton("Keep", QMessageBox.ButtonRole.AcceptRole)
         open_btn = box.addButton("Open folder",
                                  QMessageBox.ButtonRole.ActionRole)

@@ -30,6 +30,14 @@ Step 0 findings, measured here on 2026-10-02 (git 2.51.2, Claude Code
   refuses while ANY directory link is left anywhere in the lane, or while
   any folder in it could not be read (`directory_links` fails closed).
 * `git worktree add` took about 70 ms on a small repo.
+* `git worktree remove` can't delete a path over about 260 characters
+  ("Filename too long") unless `core.longpaths` is on, and Git for Windows
+  leaves it off. An Android build's output reaches 295. By then git has
+  already deleted other files, and it unregisters the worktree anyway, so
+  what stays is a plain folder no git command can finish removing (measured
+  2026-12-25, git 2.56.0). Every removal goes through `_worktree_remove`,
+  which turns it on for that one command. A removal that still fails halfway
+  (a locked file) is LaneError("partial").
 * `claude --resume <id>` finds a conversation from ANY folder and keeps
   appending to its original transcript file, with the new cwd on the new
   records. So a lane's path stays fixed for AI Hive's own sake rather than
@@ -143,7 +151,7 @@ REFLOG_SCAN = 500
 class LaneError(Exception):
     """A lane operation that did not happen. `code` says why, for the audit
     line: exists, base, git, dirty, local, unmerged, links, missing,
-    location, moved."""
+    location, moved, partial."""
 
     def __init__(self, code: str, message: str = ""):
         super().__init__(message or code)
@@ -626,6 +634,28 @@ def _git_or_fail(args: list, cwd: str, timeout: float = WRITE_TIMEOUT) -> str:
     return r.out
 
 
+def _worktree_remove(root: str, repo: str) -> GitResult:
+    """`git worktree remove`, able to delete paths over 260 characters (see
+    the module docstring). Never `--force`. The caller has already unlinked
+    the lane's junctions and refused any other directory link."""
+    return git(["-c", "core.longpaths=true", "worktree", "remove", root],
+               repo, WRITE_TIMEOUT)
+
+
+def _half_removed(root: str, repo: str) -> bool:
+    """After a failed `_worktree_remove`: the folder is still there but is
+    no worktree any more. Its `.git` is gone, or git no longer lists it. A
+    list git could not print proves nothing, so that is False."""
+    if not os.path.isdir(root):
+        return False
+    if not os.path.lexists(os.path.join(root, ".git")):
+        return True
+    r = git(["worktree", "list", "--porcelain"], repo)
+    return r.ok and not any(
+        _same_dir(ln[len("worktree "):], root) for ln in _git_lines(r.out)
+        if ln.startswith("worktree "))
+
+
 def _same_dir(a: str, b: str) -> bool:
     """Two spellings of one folder: equal once normalized, or the same
     file on disk (a junction, a subst drive or a short name in one of them).
@@ -811,7 +841,7 @@ def _discard_fresh_lane(root: str, branch: str, repo: str) -> str:
         return str(exc)
     if links:
         return f"it contains links git would follow: {', '.join(links[:3])}"
-    if git(["worktree", "remove", root], repo, WRITE_TIMEOUT).ok and head.ok:
+    if _worktree_remove(root, repo).ok and head.ok:
         git(["update-ref", "-d", f"refs/heads/{branch}", head.out], repo)
     try:
         os.rmdir(os.path.dirname(root))     # only if it is now empty
@@ -1063,6 +1093,10 @@ def remove_lane(lane: dict) -> RemoveResult:
     have no upstream (see create_lane). If the branch moved meanwhile, git
     refuses, the branch is kept, and LaneError("moved") says so.
 
+    When git deletes only part of the folder, LaneError("partial") says so:
+    the lane is no checkout any more, and the leftovers and the branch stay
+    for the user to delete.
+
     Ignored files (`.env`, build output) go with the worktree. They are
     listed first, into RemoveResult.ignored, so nothing goes silently."""
     st = lane_status(lane)
@@ -1087,7 +1121,10 @@ def remove_lane(lane: dict) -> RemoveResult:
         if links:
             raise LaneError("links", "the lane contains links git would "
                                      f"follow: {', '.join(links[:3])}")
-        _git_or_fail(["worktree", "remove", root], repo)
+        r = _worktree_remove(root, repo)
+        if not r.ok:
+            raise LaneError("partial" if _half_removed(root, repo) else "git",
+                            f"git worktree remove: {r.err or r.out or r.rc}")
     else:
         git(["worktree", "prune"], repo, WRITE_TIMEOUT)
     if branch_head:
