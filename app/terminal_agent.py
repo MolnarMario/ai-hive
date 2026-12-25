@@ -176,6 +176,22 @@ def _home_prefix_len(text: str) -> int:
 # scrollback there, so it has nothing to reflow
 _ALT_SCREEN_RE = re.compile(r"\x1b\[\?(?:1049|1047|47)([hl])")
 
+# The private modes TerminalView acts on. A TUI sets them once, at startup, so
+# a replay of only the stream's tail has to be told them (see replay_modes).
+_VIEW_MODES = frozenset(("1", "47", "1000", "1002", "1003", "1004", "1006",
+                         "1047", "1049", "2004"))
+_MODE_SET_RE = re.compile(r"\x1b\[\?([0-9;]+)([hl])")
+_MODE_PARTIAL_RE = re.compile(r"\x1b(?:\[(?:\?[0-9;]{0,40})?)?\Z")
+
+
+def _note_modes(modes: dict, text: str) -> None:
+    """Take the mode switches in `text` into `modes`, the latest one last."""
+    for params, hl in _MODE_SET_RE.findall(text):
+        for mode in params.split(";"):
+            if mode in _VIEW_MODES:
+                modes.pop(mode, None)
+                modes[mode] = hl
+
 # While a submitted turn is open (`_awaiting_reply`: from the submit until
 # Claude's Stop hook or the finished-reply chime), output in a redraw window
 # counts as work, so a short reply, or a reply resuming after a tool's quiet
@@ -732,6 +748,10 @@ class TerminalAgent(QObject):
         # an offset within pty_replay() -- see replay_marks.
         self._pty_total = 0
         self._pty_dropped = 0
+        # the private modes set by those aged-out bytes, and the start of an
+        # escape the cut left at their end (see replay_modes)
+        self._dropped_modes: dict[str, str] = {}
+        self._dropped_tail = ""
         self._prompt_marks: list[PromptMark] = []
         self._mark_seq = 0     # monotonic; source of PromptMark.uid
         self._reply_marks: list[ReplyMark] = []
@@ -1693,6 +1713,8 @@ class TerminalAgent(QObject):
         self._pty_bytes = 0
         self._pty_total = 0
         self._pty_dropped = 0
+        self._dropped_modes = {}
+        self._dropped_tail = ""
         self.reflowed_at = 0
         self.clear_prompt_marks()
         self.clear_reply_marks()
@@ -1995,6 +2017,15 @@ class TerminalAgent(QObject):
         from before the buffer start is clamped to 0, not discarded: the
         bytes after it were still drawn at that size."""
         return [(max(0, g.pos - self._pty_dropped), g) for g in self._geometry]
+
+    def replay_modes(self, upto: int) -> str:
+        """The mode switches in force `upto` characters into pty_replay(), as
+        escapes to feed a view before it replays the stream from there. Codex
+        enters the alternate screen once, at startup, and a rebuilt card that
+        starts past that took it for a program on the normal screen."""
+        modes = dict(self._dropped_modes)
+        _note_modes(modes, self._dropped_tail + self.pty_replay()[:upto])
+        return "".join(f"\x1b[?{mode}{hl}" for mode, hl in modes.items())
 
     def request_repaint(self) -> bool:
         """Ask the child TUI to redraw its whole frame. False if it can't.
@@ -4210,6 +4241,10 @@ class TerminalAgent(QObject):
             dropped = self._pty_buffer.pop(0)
             self._pty_bytes -= len(dropped)
             self._pty_dropped += len(dropped)
+            seen = self._dropped_tail + dropped
+            _note_modes(self._dropped_modes, seen)
+            cut = _MODE_PARTIAL_RE.search(seen)
+            self._dropped_tail = cut.group(0) if cut else ""
         self._trim_geometry()
 
     def _append_stream(self, text: str) -> None:

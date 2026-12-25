@@ -1450,6 +1450,52 @@ def test_codex_stamps_follow_the_alternate_screen():
         again.detach()
         again.deleteLater()
 
+        # Codex enters the alternate screen once, at startup: a card rebuilt
+        # from the stream's tail starts past that, and past the buffer too
+        def rebuilt_after(size):
+            agent._forget_pty_screen()
+            t.reset()
+            agent._on_pty_output("pty", "\x1b[?1049h\x1b[?1000h\x1b[?10")
+            agent._on_pty_output("pty", "06h\x1b[2J")
+            for _ in range(3):
+                agent._note_submit()
+                agent._on_idle_timeout()
+            while agent._pty_total < size:
+                agent._on_pty_output("pty", "\x1b[12;1Hworking" * 400)
+            agent._on_pty_output(
+                "pty", "\x1b[2J\x1b[4;1H  Worked for 9s \u2022 3:07 AM"
+                       "\x1b[21;1H\u203a Ask Codex to do anything\x1b[21;3H")
+            card._place_screen_stamps()
+            view = TerminalCard(agent)
+            view._clear_for_projection()
+            view._replay_with_marks(agent.pty_replay())
+            v = view.terminal
+            out = (list(v._stamps_by_line().values()), v.on_alt_screen(),
+                   v._mouse_tracking, v._mouse_sgr)
+            view.detach()
+            view.deleteLater()
+            return out
+
+        for size, name in ((200 * 1024, "the projected tail"),
+                           (700 * 1024, "the whole buffer")):
+            got = rebuilt_after(size)
+            check(f"codex alt: a card rebuilt after output past {name} keeps "
+                  "the terminal modes and the stamps",
+                  got == ([_format_reply_stamp(third)], True, True, True)
+                  and (size < 512 * 1024 or agent._pty_dropped > 0), got)
+
+        # back on the normal screen, the stamps it had are still there
+        t.reset()
+        t.set_reply_marks([(t.history_pushed() + 2, "Dec 25, 03:07")])
+        kept = t.reply_marks()
+        t.feed("\x1b[?1049h")
+        card._refresh_reply_marks()
+        hidden = shown()
+        t.feed("\x1b[?1049l")
+        check("codex alt: a visit to the alternate screen keeps the normal "
+              "screen's stamps", hidden == {} and shown() == {2: kept[0][1]},
+              (hidden, shown()))
+
         # the rollout is read on from where the last read stopped
         real_loads, parsed = transcripts.json.loads, []
         transcripts.json.loads = lambda s, *a, **k: (

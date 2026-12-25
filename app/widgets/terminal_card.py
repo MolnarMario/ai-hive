@@ -2685,6 +2685,7 @@ class TerminalCard(QFrame):
         REPLAY_SEED_CAP because its projection is always redone at the settled
         width. The cut is moved to the next escape so the projection never
         starts mid-sequence and prints an orphan parameter string as text.
+        The terminal modes set before the cut are fed first (`replay_modes`).
 
         `recover=False` skips the transcript-backed milestone recovery, which
         the seed projection has no use for: it is replaced within ~120ms, and
@@ -2722,6 +2723,9 @@ class TerminalCard(QFrame):
         # mark left is one this replay is placing (_on_history_cleared)
         held, self._reprojecting = self._reprojecting, True
         try:
+            modes = self.agent.replay_modes(skip)
+            if modes:
+                self.terminal.feed(modes)
             for off, kind, mark in tagged:
                 off = max(0, min(len(replay), off))
                 if off < skip:
@@ -3195,7 +3199,7 @@ class TerminalCard(QFrame):
         if not self.is_pty:
             return
         if self._stamps_on_screen():
-            self.terminal.set_reply_marks([])
+            # the normal screen's marks stay for when Codex goes back to it
             self._place_screen_stamps()
             return
         self.terminal.set_screen_stamps(None)
