@@ -98,6 +98,12 @@ def test_agent_waiting():
     f.write("\x1b[O")
     f._on_pty_output("pty", "\x1b(B\x0f\x1b[?2004h")
     check("waiting: a focus change keeps a menu's '?'", f.is_waiting())
+    f.write("\x1b[O")
+    f._on_pty_output("pty", "Running it\r\n")
+    check("waiting: a reply right after a focus change still clears it",
+          not f.is_waiting())
+    f._on_pty_output("pty", "Proceed?\r\n\u276f 1. Yes\r\n  2. No\r\n")
+    f._on_idle_timeout()
     f.write("\r")
     f._on_pty_output("pty", "Running it\r\n")
     check("waiting: a key the user sends still clears it",
@@ -1197,6 +1203,32 @@ def test_tool_prompt_needs_transcript_call():
         hook({"hook_event_name": "PostToolUse",
               "tool_name": "AskUserQuestion"})
         mgr.sync_prompt_events()
+    agent.spec.permission_mode = "auto"
+    # which menus count: a question's however tall and a plan's, but no other
+    # numbered dialog that can be cancelled with esc
+    tall = ("  Which one?\r\n  \u276f 1. First\r\n"
+            + "       wrapped\r\n" * 6
+            + "".join(f"    {n}. Option\r\n" + "       wrapped\r\n" * 6
+                      for n in (2, 3, 4))
+            + "\r\n  \u2191/\u2193 to navigate \u00b7 enter to select "
+              "\u00b7 esc to cancel")
+    plan = (" Would you like to proceed?\r\n\r\n"
+            " \u276f 1. Yes, and use auto mode\r\n"
+            "   2. Yes, manually approve edits\r\n"
+            "   3. Tell Claude what to change\r\n"
+            "shift+tab to approve with this feedback\r\n\r\n"
+            " ctrl+g to edit in Notepad \u00b7 ~\\.claude\\plans\\do-no-"
+            "research-write-soft-turtle-of-7eed5f73.md \u00b7 esc to cancel")
+    limit = ("What do you want to do?\r\n"
+             "> 1. Stop and wait for limit to reset\r\n"
+             "  2. Upgrade your plan\r\n"
+             "Enter to confirm \u00b7 Esc to cancel\r\n")
+    for name, screen, want in (("a tall question", tall, True),
+                               ("a plan", plan, True),
+                               ("the plan-limit menu", limit, False)):
+        agent._screen_tail = screen
+        check(f"phantom: {name} {'confirms' if want else 'does not confirm'}"
+              " a call", agent.tool_menu_open() is want)
     agent._screen_tail = ""
 
     # a phantom on top of a real prompt that hasn't confirmed yet: the real

@@ -10,9 +10,8 @@ em dashes: this text is shown in the app.
 
 ## 0.82.3
 
-- The "?" on a Claude agent that asked you a question now stays lit until you
-  answer. Before, it could go out when you clicked away from the card, for
-  permission prompts too.
+- When a Claude agent shows you a question or a permission prompt to pick
+  from, its "?" no longer goes out because you clicked away from the card.
 - A question also lights its "?" when Claude is late writing it to the
   conversation file. Before, AI Hive took such a question for a false alarm
   and never showed the "?".
