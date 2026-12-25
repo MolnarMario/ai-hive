@@ -2313,10 +2313,17 @@ def test_request_repaint_takes_a_row_back():
     is in flight is queued and runs once; a size the view set meanwhile, a
     stop or a reflow inside the window cancels the marker and keeps the
     child at the right size (CLAUDE.md: one column narrower leaves a copy
-    of the top row in the scrollback)."""
+    of the top row in the scrollback).
+
+    The row stays away until Claude redraws without it, and the marker waits
+    for the redraw after it came back. Claude 2.1.353 to 2.1.358 redraw only
+    once the size has stood still for about 520 ms: a row given back after a
+    fixed 120 ms was no change at all, so /usage closed and the input box
+    stayed stranded."""
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind, build_spec
-    from app.terminal_agent import (REPAINT_DONE, REPAINT_QUIET_MS,
+    from app.terminal_agent import (REPAINT_DONE, REPAINT_HOLD_MAX_MS,
+                                    REPAINT_MAX_MS, REPAINT_QUIET_MS,
                                     REPAINT_RESTORE_MS, TerminalAgent)
 
     QApplication.instance() or QApplication([])
@@ -2337,17 +2344,33 @@ def test_request_repaint_takes_a_row_back():
         w.rows, w.cols = r, c
         return True
     f.worker.resize = took
+
+    def drawn():
+        f._on_pty_output("pty", "\x1b[?25l\x1b[Hredrawn\x1b[?25h")
+    check("repaint: nothing in flight before a request",
+          not f.repaint_in_flight())
     check("repaint: accepted for a live pty agent", f.request_repaint())
     # a row, never a column: one column narrower re-wraps Claude's rows and
     # its redraw pushes copies into the scrollback (request_repaint)
     check("repaint: takes a row first", resizes == [(29, 100)], resizes)
+    # a spinner redrawn in place is not the redraw, nor is a half-read home
+    f._on_pty_output("pty", "\x1b[2A\rspinner\x1b[2B")
+    f._on_pty_output("pty", "\x1b[?25l\x1b[")
+    pump(REPAINT_RESTORE_MS + 550)
+    check("repaint: the row stays away until the child redraws without it",
+          resizes == [(29, 100)] and f.repaint_in_flight(), resizes)
+    f._on_pty_output("pty", "Hredrawn\x1b[?25h")    # the rest of that home
     pump(REPAINT_RESTORE_MS + 120)
-    check("repaint: and gives the row straight back",
+    check("repaint: and comes back once it has, a home cut in two included",
           resizes == [(29, 100), (30, 100)], resizes)
-    check("repaint: (fixture) no marker before the redraw settles",
-          REPAINT_DONE not in f.pty_replay())
-    f._on_pty_output("pty", "\x1b[?25l\x1b[Hredrawn\x1b[?25h")
+    f._on_pty_output("pty", "\x1b[2A\rspinner\x1b[2B")
     pump(REPAINT_QUIET_MS + 150)
+    check("repaint: no marker before the second redraw, however quiet",
+          REPAINT_DONE not in f.pty_replay() and f.repaint_in_flight())
+    drawn()
+    pump(REPAINT_QUIET_MS + 150)
+    check("repaint: ...and then nothing is in flight",
+          not f.repaint_in_flight())
     check("repaint: once it settles, REPAINT_DONE follows the redraw",
           f.pty_replay().endswith("redrawn\x1b[?25h" + REPAINT_DONE),
           f.pty_replay()[-60:])
@@ -2358,12 +2381,21 @@ def test_request_repaint_takes_a_row_back():
     n = len(resizes)
     check("repaint: one asked while another is in flight is queued",
           f.request_repaint() and len(resizes) == n, resizes[-3:])
+    drawn()
     pump(REPAINT_RESTORE_MS + 60)
     f._end_repaint()                   # the quiet timer, without the wait
     check("repaint: the queued one starts once the first redraw is in",
           f.pty_replay().count(REPAINT_DONE) == 2
           and resizes[n:] == [(30, 100), (29, 100)], resizes[n - 1:])
-    pump(REPAINT_RESTORE_MS + 60)
+    # a child that never homes the cursor: the caps, without the wait
+    check("repaint: a child that never redraws still gets its row back",
+          f._repaint_restore.isActive()
+          and f._repaint_restore.interval() == REPAINT_HOLD_MAX_MS)
+    f._repaint_restore.stop()
+    f._restore_after_repaint()
+    check("repaint: ...and its marker",
+          f._repaint_cap.isActive() and not f._repaint_quiet.isActive()
+          and f._repaint_cap.interval() == REPAINT_MAX_MS)
     f._end_repaint()
     check("repaint: ...and runs once, not again",
           f.pty_replay().count(REPAINT_DONE) == 3
@@ -2371,6 +2403,7 @@ def test_request_repaint_takes_a_row_back():
           and not f._repaint_again, resizes[n - 1:])
     check("repaint: (fixture) a fourth starts", f.request_repaint())
     f.resize(30, 100)                  # the view sized the child meanwhile
+    drawn()
     pump(REPAINT_RESTORE_MS + REPAINT_QUIET_MS + 150)
     check("repaint: a size the view gave meanwhile stands, with no marker",
           resizes[-1] == (30, 100)
@@ -2379,6 +2412,7 @@ def test_request_repaint_takes_a_row_back():
     # size request_repaint gave it, so the worker's size alone can't tell
     check("repaint: (fixture) another starts", f.request_repaint())
     f.resize(29, 100)
+    drawn()
     pump(REPAINT_RESTORE_MS + REPAINT_QUIET_MS + 150)
     check("repaint: a view one row shorter meanwhile keeps the child there",
           resizes[-1] == (29, 100) and f.worker.rows == 29
@@ -2401,6 +2435,8 @@ def test_request_repaint_takes_a_row_back():
     f._reflow_due = False
     check("repaint: (fixture) the next one starts", f.request_repaint())
     f._begin_reflow()
+    check("repaint: (fixture) the reflow took it over",
+          not f.repaint_in_flight() and not f._repaint_restore.isActive())
     pump(REPAINT_RESTORE_MS + REPAINT_QUIET_MS + 150)
     check("repaint: a reflow that starts meanwhile cancels it, no marker",
           f._reflow_step == "tall" and resizes[-1][0] > 30

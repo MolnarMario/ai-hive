@@ -17,6 +17,8 @@ Scenarios, played after the reply:
            which left a copy of the top row each time)
   menu     the / menu and the @ menu, each opened, closed with Escape, then
            a one-row wiggle (the stranded input box and its heal)
+  usage    the /usage dialog opened and closed with Escape, then a one-row
+           wiggle, two times
   recap    two more prompts, then blur for 200 s and focus again (Claude's
            idle recap needs 3 prompts and 3 minutes blurred)
 
@@ -63,7 +65,8 @@ def main() -> int:
     ap.add_argument("cols", type=int)
     ap.add_argument("out", help="where to write the capture (JSON)")
     ap.add_argument("--scenario", default="ctrl-o",
-                    choices=("none", "ctrl-o", "rows", "cols", "menu", "recap"))
+                    choices=("none", "ctrl-o", "rows", "cols", "menu", "usage",
+                             "recap"))
     ap.add_argument("--model", default="haiku")
     ap.add_argument("--reply-file", help="markdown for Claude to print "
                     "instead of the built-in reply")
@@ -119,7 +122,8 @@ def main() -> int:
         proc.write("\r")
         time.sleep(settle)
 
-    time.sleep(4)
+    wait_for("folder?", 15)             # late on a busy machine
+    time.sleep(0.8)
     if "trust" in text().lower():       # the trust prompt defaults to "exit"
         proc.write("\x1b[B")
         time.sleep(0.3)
@@ -139,8 +143,14 @@ def main() -> int:
     mark("reply")
 
     def wiggle(r: int, c: int, n: int) -> None:
+        # hold the size until Claude redraws at it, as request_repaint does:
+        # since 2.1.353 at the latest it waits ~520 ms for the size to settle
+        start = len(text())
         proc.setwinsize(r, c)
-        time.sleep(0.12)
+        end = time.time() + 2.5
+        while time.time() < end and "\x1b[H" not in text()[start:]:
+            time.sleep(0.02)
+        time.sleep(0.05)
         proc.setwinsize(rows, cols)
         time.sleep(3)
         if r < rows:
@@ -167,6 +177,18 @@ def main() -> int:
             proc.write("\x7f")
             time.sleep(2.5)
             mark(f"{key} stranded")
+            wiggle(rows - 1, cols, n + 1)
+        elif args.scenario == "usage":
+            for ch in "/usage":
+                proc.write(ch)
+                time.sleep(0.1)
+            time.sleep(1)
+            proc.write("\r")
+            time.sleep(5)
+            mark(f"dialog open {n + 1}")
+            proc.write("\x1b")
+            time.sleep(2.5)
+            mark(f"dialog stranded {n + 1}")
             wiggle(rows - 1, cols, n + 1)
         mark(f"{args.scenario} {n + 1}")
     if args.scenario == "recap":
