@@ -153,8 +153,9 @@ class AgentSpec:
     # once when the lane is created and never recomputed from the name; while
     # it is set, `cwd` is inside `root` and must never be moved out of it.
     lane: dict = field(default_factory=dict)
-    # this card's own reviewers (app/reviewers.py), set only by the user
-    # from its tray or lane chip; [] = the workspace's list for its role.
+    # this implementer's own reviewers (app/reviewers.py), set only by the
+    # user from its card's tray or lane chip; [] = the workspace's list.
+    # Always [] on the integrator (WorkspaceManager.effective_reviewers).
     # Additive in the session file, read with a default (no version bump).
     reviewers: list = field(default_factory=list)
     # which login of its provider this agent runs on (app/accounts.py): an

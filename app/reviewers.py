@@ -4,8 +4,10 @@ and who reviews the integrator's pull request before it merges.
 A reviewer is {"provider", "model", "effort"}: Codex (`codex review`) or
 Claude (`claude -p`), the two CLIs with a review that is verified read-only
 headless. A workspace keeps one list for its implementers (lane agents) and
-one for its integrator; a card can override its own list (the user's choice,
-from the card's tray or lane chip). The default everywhere is GPT-6.2-Sol at
+one for its integrator, which its header and the integrator's card both
+edit. An implementer's card can pick a list of its own (the user's choice,
+from the card's tray or lane chip), until the user changes the implementers'
+list, which goes to all of them. The default everywhere is GPT-6.2-Sol at
 high effort (DEFAULT_REVIEWERS). More than one reviewer is allowed: each
 reviews the same diff.
 

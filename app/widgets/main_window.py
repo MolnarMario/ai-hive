@@ -8050,9 +8050,10 @@ class MainWindow(QMainWindow):
                 "Reviewers: " + reviewers.summary(
                     self.manager.effective_reviewers(ws, agent)),
                 True,
-                ("Picked for this agent. " if own else
-                 "The workspace's reviewers for "
-                 + ("its integrator. " if is_integrator else "its lanes. "))
+                ("The same list as Integrator under Reviewers in the "
+                 "workspace header. " if is_integrator else
+                 "Picked for this agent. " if own else
+                 "The workspace's reviewers for its lanes. ")
                 + "Click to change who reviews this agent's work. A change "
                   "applies at its next review, with no restart.")
         adopt = self._adopt_state(ws, agent)
@@ -8870,8 +8871,8 @@ class MainWindow(QMainWindow):
         page = self._pages.get(ws_id)
         for card in (page.cards if page is not None else []):
             card.refresh_lane()
-        # the tip names the integrator's own reviewers, so it follows the
-        # role
+        # the tip names the implementers with reviewers of their own, so it
+        # follows the integrator role
         self._refresh_reviewers_tip(ws_id)
 
     def _watch_agent_name(self, agent) -> None:
@@ -8884,7 +8885,7 @@ class MainWindow(QMainWindow):
                         for w in list(self._pages)])
 
     def _refresh_reviewers_tip(self, ws_id: str) -> None:
-        """The header Reviewers tip names agents (the integrator by name),
+        """The header Reviewers tip names the agents with their own list,
         so a close or a rename redraws it, or it named a closed card."""
         page = self._pages.get(ws_id)
         ws = self.manager.workspace(ws_id)
@@ -8893,62 +8894,39 @@ class MainWindow(QMainWindow):
 
     # Reviewers (app/reviewers.py). The user picks them: per workspace from
     # its header (implementers and integrator), per card from its tray or
-    # lane chip. A change rewrites the agents' reviewers files, which
+    # lane chip. The integrator's card edits the same list as the header's
+    # Integrator; an implementer's gives it a list of its own. A change rewrites the agents' reviewers files, which
     # `aihive-review` reads at every run, so it needs no restart.
 
-    def _own_reviewers(self, ws) -> tuple:
-        """(integrator, [lane agents]) whose own reviewers win over the
-        workspace's list for their role (manager.effective_reviewers);
-        integrator is None when it runs the workspace's."""
-        integrator = self.manager.integrator(ws.id)
-        lane = [a for a in ws.agents
-                if a.spec.lane and a.spec.reviewers and a is not integrator]
-        if integrator is not None and not integrator.spec.reviewers:
-            integrator = None
-        return integrator, lane
-
-    def _reviewer_overrides(self, ws) -> dict:
-        """{role: line} for the workspace Reviewers dialog: which agents
-        run their own list instead of the one it edits. Without it, the
-        dialog's Integrator list read as what the integrator ran while its
-        card's own list was the one in use."""
-        integrator, lane = self._own_reviewers(ws)
-        out = {}
-        if integrator is not None:
-            out["integrator"] = (
-                f"{integrator.spec.name}, the integrator, uses its own "
-                f"reviewers instead: "
-                f"{reviewers.summary(integrator.spec.reviewers)}. Change "
-                f"that from its card's Reviewers.")
-        if len(lane) == 1:
-            out["lane"] = (
-                f"{lane[0].spec.name} uses its own reviewers instead: "
-                f"{reviewers.summary(lane[0].spec.reviewers)}. Change that "
-                f"from its card's Reviewers.")
-        elif lane:
-            names = [f"{a.spec.name} ({reviewers.summary(a.spec.reviewers)})"
-                     for a in lane]
-            out["lane"] = (
-                f"{', '.join(names[:-1])} and {names[-1]} use their own "
-                f"reviewers instead. Change that from their cards' "
-                f"Reviewers.")
-        return out
+    @staticmethod
+    def _reviewer_overrides(ws) -> dict:
+        """{role: line} for the workspace Reviewers dialog: which
+        implementers run a list of their own instead of the one it edits,
+        and that a new one replaces theirs. Never the integrator: its list
+        is the workspace's."""
+        own = [a for a in ws.agents if a.spec.lane and a.spec.reviewers
+               and a.spec.uid != ws.integrator_uid]
+        if not own:
+            return {}
+        if len(own) == 1:
+            return {"lane": (
+                f"{own[0].spec.name} uses its own reviewers instead: "
+                f"{reviewers.summary(own[0].spec.reviewers)}. A change to "
+                f"this list replaces them.")}
+        names = [f"{a.spec.name} ({reviewers.summary(a.spec.reviewers)})"
+                 for a in own]
+        return {"lane": (
+            f"{', '.join(names[:-1])} and {names[-1]} use their own "
+            f"reviewers instead. A change to this list replaces them.")}
 
     def _reviewers_tip(self, ws) -> str:
-        integrator, lane = self._own_reviewers(ws)
         tip = ("Who reviews this workspace's work before it ships.\n"
                "Implementers (lanes): "
                + reviewers.summary(ws.reviewers.get("lane"))
                + "\nIntegrator: "
                + reviewers.summary(ws.reviewers.get("integrator")))
-        if integrator is not None:
-            tip += (f"\n{integrator.spec.name}, the integrator, uses its "
-                    f"own: {reviewers.summary(integrator.spec.reviewers)}")
-        if lane:
-            n = len(lane)
-            tip += (f"\n{n} agent{'s' if n != 1 else ''} picked "
-                    f"reviewers of {'their' if n != 1 else 'its'} own.")
-        return tip + "\nClick to change."
+        own = self._reviewer_overrides(ws).get("lane")
+        return tip + (f"\n{own}" if own else "") + "\nClick to change."
 
     def _on_reviewers_changed(self, ws_id: str) -> None:
         self._refresh_lane_cards(ws_id)
@@ -9029,10 +9007,11 @@ class MainWindow(QMainWindow):
         return [
             ("lane", "Implementers", lists.get("lane"), None,
              "Every lane agent runs these on its work before it marks it "
-             "done.", overridden.get("lane", "")),
+             "done. To give one agent others, use its card's Reviewers.",
+             overridden.get("lane", "")),
             ("integrator", "Integrator", lists.get("integrator"), None,
              "The integrator runs these on its pull request before it "
-             "merges.", overridden.get("integrator", ""))]
+             "merges. Its card's Reviewers shows the same list.", overridden.get("integrator", ""))]
 
     def _edit_workspace_reviewers(self, ws_id: str) -> None:
         ws = self.manager.workspace(ws_id)
@@ -9056,22 +9035,36 @@ class MainWindow(QMainWindow):
         ws = self.manager.workspace(ws_id)
         if ws is None:
             return
-        role = "integrator" if self.manager.is_integrator(agent) else "lane"
-        inherited = self.manager.workspace_reviewers(ws_id, role)
+        # the integrator's card edits the workspace's Integrator list, the
+        # one the header's dialog edits; an implementer's card picks between
+        # the workspace's and one of its own
+        integrates = self.manager.is_integrator(agent)
+        name = agent.spec.name
+        if integrates:
+            who = f"Who reviews {name}'s pull requests before it merges them."
+            section = ("agent", "Integrator",
+                       self.manager.workspace_reviewers(ws_id, "integrator"),
+                       None, "The same list as Integrator under Reviewers in "
+                             "the workspace header.")
+        else:
+            who = f"Who reviews {name}'s work before it marks it done."
+            section = ("agent", name, list(agent.spec.reviewers),
+                       self.manager.workspace_reviewers(ws_id, "lane"),
+                       f"Only {name} uses them, until you change the "
+                       "Implementers list in the workspace header.")
         got = self._ask_reviewers(
-            f"Reviewers: {agent.spec.name}",
-            (f"Who reviews {agent.spec.name}'s pull requests before it "
-             "merges them." if role == "integrator" else
-             f"Who reviews {agent.spec.name}'s work before it marks it "
-             "done.")
-            + " Several reviewers each review the same changes, at the "
+            f"Reviewers: {name}",
+            who + " Several reviewers each review the same changes, at the "
             "same time. A change applies at its next review, with no "
-            "restart.",
-            [("agent", agent.spec.name, list(agent.spec.reviewers),
-              inherited, f"Only {agent.spec.name} uses them.")])
+            "restart.", [section])
         if got is None or self.manager.agent(ws_id, agent.id) is None:
             return
-        self.manager.set_agent_reviewers(ws_id, agent.id, got.get("agent"))
+        if integrates:
+            self.manager.set_workspace_reviewers(ws_id, "integrator",
+                                                 got.get("agent"))
+        else:
+            self.manager.set_agent_reviewers(ws_id, agent.id,
+                                             got.get("agent"))
         self._store_audit(
             f"REVIEWERS agent={agent.spec.name!r} "
             f"own={bool(agent.spec.reviewers)} "
@@ -11449,7 +11442,7 @@ class MainWindow(QMainWindow):
             page.remove_agent(agent_id)
             if not page.isVisible():
                 self.stack.layout_hidden_page(page)   # the retile widened the rest
-            # a closed integrator takes its role, and its name, with it
+            # a closed agent with reviewers of its own leaves the tip
             self._refresh_reviewers_tip(ws_id)
         # the last laned card closed: the service stops and says so
         self._sync_lane_service()
