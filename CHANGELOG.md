@@ -8,6 +8,23 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.83.0
+
+- The integrator now has one list of reviewers. Reviewers on its card and
+  Integrator under Reviewers in the workspace header edit the same list, so
+  they can no longer disagree. If your integrator had reviewers of its own,
+  they become the workspace's Integrator list.
+- Changing the Implementers list in the workspace header now applies to
+  every lane agent, including those you had given reviewers of their own.
+  You can still give one agent others from its card afterwards.
+- Delete workspace always asks first. Before, one click deleted a workspace
+  at once when none of its agents was running.
+- Watching lanes takes less work: when an agent finishes a turn, AI Hive
+  checks only that agent's project, and a lane where nothing changed needs
+  about half the git calls.
+- A git command that times out no longer hides a lane's "Task done" check
+  mark until the next commit.
+
 ## 0.82.5
 
 - Closing /usage in a Claude card no longer leaves the input box stranded

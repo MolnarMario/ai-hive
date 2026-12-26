@@ -387,7 +387,9 @@ Lanes are for git projects where several agents change code at once.
 3. The other agents work as usual. When one finishes, it merges the newest
    `main`, gets a review from its reviewers (GPT-6.2-Sol at high effort
    unless you pick others: **Reviewers** beside the Lanes toggle for the
-   workspace, Reviewers in a card's `⋯` or its lane chip's menu for one agent),
+   workspace, Reviewers in a card's `⋯` or its lane chip's menu for one
+   agent, until you change the workspace's list; the integrator's card edits
+   the workspace's Integrator list),
    fixes what it finds, and commits `Task done`. Its chip gets a check mark
    and turns green, and **View changes** in the chip's menu shows the code
    it changed. AI Hive checks the flag itself: a `Task done` no
@@ -542,7 +544,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6669 checks drive the real app headlessly with real child processes, in up
+6718 checks drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and

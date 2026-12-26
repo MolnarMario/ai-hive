@@ -45,9 +45,10 @@ _ROWS = (
     ("Reviewers",
      "Who reviews: GPT-6.2-Sol at high effort unless you pick others. "
      "Reviewers beside the Lanes toggle sets them for the workspace's "
-     "lanes and its integrator; Reviewers in a card's ⋯ sets them for one "
-     "agent, say when a reviewer is out of usage. One or several, Codex or "
-     "Claude, "
+     "lanes and its integrator; Reviewers in a lane agent's ⋯ sets them "
+     "for that agent only, until you change the workspace's list. The "
+     "integrator's ⋯ edits the workspace's Integrator list. One or "
+     "several, Codex or Claude, "
      "with the model and effort you pick. A change applies at the next "
      "review."),
     ("Integrator",

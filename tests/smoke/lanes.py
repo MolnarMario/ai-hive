@@ -2332,7 +2332,8 @@ def test_lane_poll_folded_reads():
           lanes._worktree_head(str(foreign), str(work))[0] is False)
 
     check("poll fold: the remote base, as start_ref and rev-parse said",
-          lanes._base_ref_sha(str(work), "main") == old_base(str(work), "main")
+          lanes._base_ref_sha(str(work), "main")
+          == (*old_base(str(work), "main"), _git(work, "rev-parse", "main"))
           and lanes._base_ref_sha(str(work), "main")[0] == "origin/main")
     # no origin/solo, a local solo, and refs NESTED below both names
     _git(work, "branch", "solo")
@@ -2340,15 +2341,15 @@ def test_lane_poll_folded_reads():
     _git(work, "update-ref", "refs/remotes/origin/solo/x", sha)
     check("poll fold: a ref nested below the remote name is not the "
           "remote base, the local branch is",
-          lanes._base_ref_sha(str(work), "solo") == ("solo", sha)
-          == old_base(str(work), "solo"),
+          lanes._base_ref_sha(str(work), "solo") == ("solo", sha, sha)
+          and old_base(str(work), "solo") == ("solo", sha),
           lanes._base_ref_sha(str(work), "solo"))
     _git(work, "update-ref", "refs/heads/gone/x", sha)
     check("poll fold: a base with neither ref has none, as before",
-          lanes._base_ref_sha(str(work), "gone") == ("", "")
-          == old_base(str(work), "gone"))
+          lanes._base_ref_sha(str(work), "gone") == ("", "", "")
+          and old_base(str(work), "gone") == ("", ""))
     check("poll fold: no base, no ref", lanes._base_ref_sha(str(work), "")
-          == ("", ""))
+          == ("", "", ""))
 
     orig = lanes.RUNNER
 
@@ -2362,7 +2363,7 @@ def test_lane_poll_folded_reads():
     finally:
         lanes.RUNNER = orig
     check("poll fold: a failed for-each-ref falls back to the old reads",
-          failed == old_base(str(work), "main"), failed)
+          failed == (*old_base(str(work), "main"), None), failed)
 
     # and the poll itself: a flagged lane reads the same sha everywhere
     (lane_root / "a.txt").write_text("changed\n")
@@ -2378,6 +2379,295 @@ def test_lane_poll_folded_reads():
           and snap.ahead == 1 and snap.done == snap.head,
           (snap.error, snap.head, snap.base_ref, snap.base_head, snap.ahead,
            snap.done))
+
+
+def test_lane_poll_reuses_answers():
+    """A lane where nothing moved costs three git calls per poll (HEAD, the
+    base's commit, `status`), and everything that can move still shows on
+    the next poll: a commit, an uncommitted edit, either base tip, a commit
+    dropped by a reset. An answer git failed to give is never kept."""
+    from app import lanes
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lanes-reuse-"))
+    work = _make_repo(tmp)
+    a = _lane_for(work, "Agent A", "5eeded" + "0" * 26)
+    root, entry, cache = a["root"], _entry("A", "Agent A", a), {}
+
+    def read(kept=None):
+        with _record_git() as g:
+            snap = lanes.lane_snap(entry, cache if kept is None else kept)
+        return snap, [next(x for x in c if not x.startswith("-"))
+                      for c in g.calls]
+
+    def failing(verb, kept):
+        orig = lanes.RUNNER
+
+        def runner(args, cwd, timeout):
+            if verb in args[:2]:
+                return lanes.GitResult(-1, "", "TimeoutExpired: simulated")
+            return orig(args, cwd, timeout)
+        lanes.RUNNER = runner
+        try:
+            return lanes.lane_snap(entry, kept)
+        finally:
+            lanes.RUNNER = orig
+
+    live = ["rev-parse", "for-each-ref", "status"]
+    read()
+    check("poll reuse: an idle lane costs three live reads",
+          read()[1] == live, read()[1])
+
+    _commit(root, "mine.txt", "1\n")
+    _push_to_base(tmp, work, "theirs.txt", "1\n")
+    lanes.fetch_base(str(work), "main")
+    s, _ = read()
+    check("poll reuse: a new commit and a moved base show on the next poll",
+          (s.ahead, s.behind, s.committed, s.base_changed)
+          == (1, 1, ["mine.txt"], ["theirs.txt"]), s)
+    s.committed.append("not the cache's")
+    s, calls = read()
+    check("poll reuse: a lane ahead and behind costs the same three",
+          calls == live and s.committed == ["mine.txt"], (calls, s.committed))
+    (Path(root) / "draft.txt").write_text("x")
+    s, calls = read()
+    check("poll reuse: an uncommitted file shows with nothing else moving",
+          calls == live and s.dirty == ["draft.txt"], (calls, s.dirty))
+    (Path(root) / "draft.txt").unlink()
+
+    # a git call that failed is asked again, not remembered as "nothing"
+    kept: dict = {}
+    s = failing("diff", kept)
+    check("poll reuse: a failed diff reads as no files",
+          s.committed == [] and s.base_changed == [])
+    s, _ = read(kept)
+    check("poll reuse: ...and is read again on the next poll",
+          s.committed == ["mine.txt"] and s.base_changed == ["theirs.txt"], s)
+    kept = {}
+    failing("rev-list", kept)
+    s, _ = read(kept)
+    check("poll reuse: failed counts are read again",
+          (s.ahead, s.behind) == (1, 1), (s.ahead, s.behind))
+    _commit(root, "mine.txt", "2\n", "more\n\nTask done")
+    head = _git(root, "rev-parse", "HEAD")
+    kept = {}
+    check("poll reuse: a flag git could not look for reads as none",
+          failing("log", kept).done == "")
+    check("poll reuse: ...and shows on the next poll, with no new commit",
+          read(kept)[0].done == head)
+    kept = {}
+    failing("merge-base", kept)
+    check("poll reuse: a failed fork is read again",
+          read(kept)[0].fork == _git(root, "merge-base", "HEAD",
+                                     "origin/main"))
+
+    # landed: the LOCAL base can take the work while origin/main stays put
+    _git(root, "reset", "-q", "--hard", "origin/main")
+    _commit(root, "kept.txt", "kept\n")
+    own = _git(root, "rev-parse", "HEAD")
+    _git(root, "reset", "-q", "--hard", "origin/main")
+    read()
+    s, calls = read()
+    check("poll reuse: work in neither base is not landed, three reads",
+          s.landed == "" and calls == live, (s.landed, calls))
+    _git(work, "merge", "-q", "--ff-only", own)
+    s, _ = read()
+    check("poll reuse: a local base that takes the work shows it landed",
+          s.landed == own, s.landed)
+    s, calls = read()
+    check("poll reuse: ...kept after that", s.landed == own and calls == live,
+          calls)
+    # HEAD ends where it was, only the reflog says a commit came and went
+    _commit(root, "dropped.txt", "dropped\n")
+    _git(root, "reset", "-q", "--hard", "origin/main")
+    s, _ = read()
+    check("poll reuse: a commit dropped by a reset changes the answer though "
+          "HEAD is back where it was", s.landed == "", s.landed)
+
+    small = {("x", i): i for i in range(lanes.CACHE_MAX)}
+    lanes._remember(small, ("new",), lambda: 1)
+    check("poll reuse: the cache is bounded, with one lane too",
+          small == {("new",): 1}, len(small))
+    _drop_lane_folder(root)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_lane_direct_git():
+    """The poll's local reads run the git.exe behind Git for Windows'
+    launcher; everything else, and any layout we don't know, runs `git`."""
+    from app import lanes
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-direct-git-"))
+    launcher = tmp / "Git" / "cmd" / "git.exe"
+    real = tmp / "Git" / "mingw64" / "bin" / "git.exe"
+    for p in (launcher, real):
+        p.parent.mkdir(parents=True)
+        p.write_text("")
+    orig_which, orig_found = lanes.shutil.which, list(lanes._direct_git)
+    where = [str(launcher)]
+    lanes.shutil.which = lambda _name: where[0]
+    lanes._direct_git.clear()
+    try:
+        status = ["--no-optional-locks", "status"]
+        check("direct git: a local read skips the launcher",
+              lanes._git_exe(status) == str(real), lanes._git_exe(status))
+        check("direct git: fetches and writes keep it",
+              [lanes._git_exe(a) for a in (
+                  ["fetch", "origin"], ["-c", "core.longpaths=true",
+                                        "worktree", "remove"],
+                  ["merge", "--ff-only"], ["update-ref", "-d"])]
+              == ["git"] * 4)
+        real.unlink()
+        check("direct git: gone after a Git update, back to the launcher",
+              lanes._git_exe(status) == "git")
+        real.write_text("")
+        where[0] = str(real)
+        lanes._direct_git.clear()
+        check("direct git: a real git on PATH is left alone",
+              lanes._git_exe(status) == "git")
+        where[0] = None
+        lanes._direct_git.clear()
+        check("direct git: no git at all is not an error here",
+              lanes._git_exe(status) == "git")
+    finally:
+        lanes.shutil.which = orig_which
+        lanes._direct_git[:] = orig_found
+    direct = lanes._find_direct_git()
+    if direct:
+        def out(exe, *args):
+            return subprocess.run([exe, *args], capture_output=True,
+                                  creationflags=_NO_WINDOW).stdout
+        check("direct git: the installed one reads the same config",
+              out(direct, "config", "--list", "--show-origin")
+              == out("git", "config", "--list", "--show-origin"))
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_lane_poll_scope():
+    """A turn's end polls the repo it can have changed, not every repo, and
+    a poll asked for while a repo is being read repeats for that repo alone:
+    three repos in flight used to re-poll each other without end."""
+    import contextlib
+    from collections import Counter
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QApplication
+
+    from app import lane_service, lanes
+    app = QApplication.instance() or QApplication([])
+
+    class Agent(QObject):
+        reply_finished = Signal()
+
+        def __init__(self, repo, cwd="", lane=True):
+            super().__init__()
+            self.spec = SimpleNamespace(
+                uid=repo + cwd, name=repo, cwd=cwd or repo, lane={
+                    "repo": repo, "root": repo + ".lanes", "branch": "b",
+                    "base": "main"} if lane else None)
+
+    class Manager(QObject):
+        terminalAdded = Signal(str, object)
+
+        def __init__(self, agents):
+            super().__init__()
+            self.workspaces = [SimpleNamespace(id="ws", agents=agents,
+                                               board=None)]
+
+        def is_integrator(self, _agent):
+            return False
+
+    top = os.path.join(tempfile.gettempdir(), "scope")
+    repos = [os.path.join(top, n) for n in ("one", "two", "three")]
+    laned = [Agent(r) for r in repos]
+    plain = Agent(repos[1], os.path.join(repos[1], "sub"), lane=False)
+    # "one-more" only shares the first characters of "one"
+    outside = Agent(repos[0], repos[0] + "-more", lane=False)
+    reads, gate = Counter(), threading.Event()
+    gate.set()
+
+    def snapshot(repo, _entries, _cache, lock=None):
+        gate.wait(30)
+        reads[os.path.basename(repo)] += 1
+        return lanes.RepoSnapshot(repo=repo)
+
+    fetched = []
+    ops = SimpleNamespace(
+        lock_for=lambda _r: contextlib.nullcontext(),
+        submit=lambda repo, *a, callback=None, **k: fetched.append(
+            (repo, callback)))
+    orig = lanes.snapshot_repo
+    lanes.snapshot_repo = snapshot
+    svc = lane_service.LaneService(Manager(laned + [plain, outside]), ops)
+
+    def after(*agents):
+        reads.clear()
+        for x in agents:
+            x.reply_finished.emit()
+        if svc._poke_timer.isActive():
+            svc._poke_timer.stop()
+            svc._poll_poked()
+        svc.drain(30)
+        return dict(reads)
+    try:
+        svc.start()
+        svc._poll_timer.stop()
+        svc.drain(30)
+        check("poll scope: the service's own poll reads every repo",
+              dict(reads) == {"one": 1, "two": 1, "three": 1}, dict(reads))
+        check("poll scope: a turn's end reads its agent's repo only",
+              after(laned[0]) == {"one": 1}, dict(reads))
+        check("poll scope: ...and the others keep their snapshot",
+              all(svc.snapshot(r) is not None for r in repos))
+        check("poll scope: two turns ending together read both repos",
+              after(laned[0], laned[2]) == {"one": 1, "three": 1},
+              dict(reads))
+        check("poll scope: an agent in a main checkout reads that repo",
+              after(plain) == {"two": 1}, dict(reads))
+        check("poll scope: an agent in no laned repo reads none",
+              after(outside) == {}, dict(reads))
+        reads.clear()
+        svc.poke()
+        svc._poke_timer.stop()
+        laned[0].reply_finished.emit()
+        svc._poke_timer.stop()
+        svc._poll_poked()
+        svc.drain(30)
+        check("poll scope: a full poke is not narrowed by a turn's end",
+              len(reads) == 3, dict(reads))
+
+        svc.fetch()
+        reads.clear()
+        fetched[1][1](True, None)
+        svc._poke_timer.stop()
+        svc._poll_poked()
+        svc.drain(30)
+        check("poll scope: a fetch reads the repo it fetched",
+              len(fetched) == 3 and dict(reads) == {"two": 1}, dict(reads))
+
+        reads.clear()
+        gate.clear()
+        svc.poll()
+        svc.poll()              # asked for while all three are in flight
+        gate.set()
+        svc.drain(30)
+        app.processEvents()
+        check("poll scope: a poll asked for in flight repeats once per repo, "
+              "then stops", dict(reads) == {"one": 2, "two": 2, "three": 2}
+              and not svc.busy(), dict(reads))
+
+        reads.clear()
+        gate.clear()
+        svc.poll()
+        svc.poll({lane_service._repo_key(repos[0])})
+        gate.set()
+        svc.drain(30)
+        check("poll scope: ...and only for the repo it was asked for",
+              dict(reads) == {"one": 2, "two": 1, "three": 1}, dict(reads))
+    finally:
+        gate.set()
+        svc.shutdown()
+        svc.drain(30)
+        lanes.snapshot_repo = orig
 
 
 def _commit_on(repo, parent: str, message: str) -> str:
@@ -8836,15 +9126,16 @@ def test_reviewers_dialog_choice_grays_and_keeps_values():
         d.deleteLater()
 
 
-def test_workspace_reviewers_dialog_names_own_lists():
-    """The workspace Reviewers dialog edits the workspace's list for each
-    role, but a card's own list wins (manager.effective_reviewers). The
-    user set the integrator's own reviewers from its card, opened the
-    workspace's dialog and saw the other model under Integrator, with no
-    word that the integrator ran its own. Each section now names the
-    agents that run their own list instead, and so does the header tip."""
+def test_reviewers_header_and_cards_are_linked():
+    """The integrator has one list: its card's Reviewers and the workspace
+    header's Integrator section edit the same one (a card's own list used
+    to win, so the header showed one model while the integrator ran
+    another). A new Implementers list in the header goes to every
+    implementer. Only an implementer's card can unlink it from that list,
+    and the header then names it."""
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
+    from app import reviewers
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from app.widgets.reviewers_dialog import ReviewersDialog
@@ -8857,9 +9148,29 @@ def test_workspace_reviewers_dialog_names_own_lists():
     win = create_main_window(store)
     win._save_timer.stop()
     ws = win.manager.create_workspace("Repo", str(work))
-    asked = []
-    win._ask_reviewers = lambda title, intro, sections: (
-        asked.append(sections) or None)
+    asked, answer = [], []
+
+    def ask(title, intro, sections):
+        """The dialog, saved with `answer`'s changes on top of what it
+        shows, or cancelled without one."""
+        asked.append(sections)
+        if not answer:
+            return None
+        dlg = ReviewersDialog(title, intro, sections)
+        got = {**dlg.values(), **answer.pop()}
+        dlg.deleteLater()
+        return got
+
+    def pick(model):
+        return [{"provider": "openai", "model": model, "effort": "high"}]
+
+    def runs(agent):
+        path = agent.spec.env.get(reviewers.REVIEWERS_ENV, "")
+        return reviewers.read_file(path)[0]
+
+    win._ask_reviewers = ask
+    astra, luna = pick("gpt-6.3-astra"), pick("gpt-6-luna")
+    default = list(reviewers.DEFAULT_REVIEWERS)
     try:
         with _stub_starts():
             made = []
@@ -8873,107 +9184,136 @@ def test_workspace_reviewers_dialog_names_own_lists():
                                                      autostart=False))
             app.processEvents()
             integ, lane_a, lane_b = made
-            check("reviewers own: the integrator role is given",
-                  win.manager.set_integrator(ws.id, integ.id))
-            win._edit_workspace_reviewers(ws.id)
-            plain = {sec[0]: sec[5] for sec in asked[-1]}
-            check("reviewers own: no own lists, no override line",
-                  plain == {"lane": "", "integrator": ""}, plain)
-            astra = [{"provider": "openai", "model": "gpt-6.3-astra",
-                      "effort": "high"}]
             win.manager.set_agent_reviewers(ws.id, integ.id, astra)
-            win.manager.set_agent_reviewers(ws.id, lane_a.id, astra)
+            check("reviewers linked: the integrator role is given",
+                  win.manager.set_integrator(ws.id, integ.id))
+            check("reviewers linked: a new integrator runs the workspace's "
+                  "Integrator list, not its pick as an implementer",
+                  runs(integ) == default and integ.spec.reviewers == [])
+
+            # the integrator's card and the header, one list both ways
+            answer.append({"agent": luna})
+            win._edit_agent_reviewers(ws.id, integ)
+            check("reviewers linked: the integrator's card has one list, "
+                  "with no choice of its own",
+                  len(asked[-1]) == 1 and asked[-1][0][3] is None, asked[-1])
+            check("reviewers linked: a pick on the integrator's card is the "
+                  "workspace's Integrator list",
+                  ws.reviewers == {"integrator": luna}
+                  and runs(integ) == luna and integ.spec.reviewers == []
+                  and runs(lane_a) == default, ws.reviewers)
+            win._edit_workspace_reviewers(ws.id)
+            shown = {sec[0]: sec for sec in asked[-1]}
+            check("reviewers linked: the header shows that list and names "
+                  "no override",
+                  shown["integrator"][2] == luna
+                  and not shown["integrator"][5] and not shown["lane"][5],
+                  shown)
+            answer.append({"integrator": astra})
+            win._edit_workspace_reviewers(ws.id)
+            win._edit_agent_reviewers(ws.id, integ)
+            check("reviewers linked: a pick in the header reaches the "
+                  "integrator and its card",
+                  runs(integ) == astra and asked[-1][0][2] == astra,
+                  asked[-1])
+            check("reviewers linked: the integrator can't get a list of "
+                  "its own",
+                  not win.manager.set_agent_reviewers(ws.id, integ.id, luna)
+                  and runs(integ) == astra)
+
+            # implementers: unlinked from the card, relinked by the header
+            answer.append({"agent": luna})
+            win._edit_agent_reviewers(ws.id, lane_a)
+            check("reviewers linked: an implementer's card unlinks only "
+                  "that agent",
+                  asked[-1][0][3] == default and runs(lane_a) == luna
+                  and runs(lane_b) == default
+                  and "lane" not in ws.reviewers)
+            tip = win._pages[ws.id].reviewers_btn.toolTip()
+            check("reviewers linked: the header tip names the unlinked "
+                  "implementer", "Agent L uses its own" in tip, tip)
+            lane_a.set_name("Agent R")
+            app.processEvents()
+            tip = win._pages[ws.id].reviewers_btn.toolTip()
+            check("reviewers linked: a rename redraws the header tip",
+                  "Agent R uses its own" in tip, tip)
+            answer.append({"integrator": luna})
             win._edit_workspace_reviewers(ws.id)
             lines = {sec[0]: sec[5] for sec in asked[-1]}
-            check("reviewers own: the Integrator section names the "
-                  "integrator's own list",
-                  "Agent I" in lines["integrator"]
-                  and "gpt-6.3-astra" in lines["integrator"].lower(), lines)
-            check("reviewers own: the Implementers section names a laned "
-                  "agent's own list, never the integrator",
-                  "Agent L" in lines["lane"]
-                  and "Agent I" not in lines["lane"]
-                  and "Agent M" not in lines["lane"], lines)
+            check("reviewers linked: the dialog names the unlinked "
+                  "implementer under Implementers only",
+                  "Agent R" in lines["lane"]
+                  and "Agent M" not in lines["lane"]
+                  and not lines["integrator"], lines)
+            check("reviewers linked: saving a new Integrator list keeps an "
+                  "implementer's own",
+                  runs(integ) == luna and runs(lane_a) == luna
+                  and lane_a.spec.reviewers == luna
+                  and runs(lane_b) == default)
             win.manager.set_agent_reviewers(ws.id, lane_b.id, astra)
             win._edit_workspace_reviewers(ws.id)
             two = {sec[0]: sec[5] for sec in asked[-1]}["lane"]
-            check("reviewers own: two laned agents are both named",
-                  "Agent L" in two and "Agent M" in two
+            check("reviewers linked: two unlinked implementers are both "
+                  "named",
+                  "Agent R" in two and "Agent M" in two
                   and "their own" in two, two)
-            dlg = ReviewersDialog("Reviewers: Repo", win.REVIEWERS_INTRO,
-                                  asked[-1])
-            check("reviewers own: the dialog shows the line, the list it "
-                  "edits stays the workspace's",
-                  set(dlg.overridden) == {"lane", "integrator"}
-                  and "Agent I" in dlg.overridden["integrator"].text()
-                  and dlg.values()["integrator"][0]["model"]
-                  != "gpt-6.3-astra")
-            dlg_format = dlg.overridden["integrator"].textFormat()
-            dlg.deleteLater()
-            tip = win._reviewers_tip(ws)
-            check("reviewers own: the header tip names the integrator's own",
-                  "Agent I, the integrator, uses its own" in tip
-                  and "2 agents picked" in tip, tip)
-            page = win._pages[ws.id]
-            win._refresh_reviewers_tip(ws.id)
-            integ.set_name("Agent J")
-            app.processEvents()
-            check("reviewers own: renaming the integrator redraws the "
-                  "header tip",
-                  "Agent J, the integrator" in page.reviewers_btn.toolTip(),
-                  page.reviewers_btn.toolTip())
-            integ.set_name("Agent I")
-            app.processEvents()
-            win.manager.set_integrator(ws.id, "")
+            answer.append({"lane": astra})
             win._edit_workspace_reviewers(ws.id)
-            after = {sec[0]: sec[5] for sec in asked[-1]}
-            check("reviewers own: once it is no longer the integrator, its "
-                  "own list counts with the implementers",
-                  after["integrator"] == "" and "Agent I" in after["lane"],
-                  after)
-            check("reviewers own: the override line is plain text (agent "
-                  "names are the user's)",
-                  dlg_format == Qt.TextFormat.PlainText, dlg_format)
-            win.manager.set_integrator(ws.id, integ.id)
-            win._refresh_reviewers_tip(ws.id)
-            win.manager.remove_terminal(ws.id, integ.id)
+            check("reviewers linked: a new Implementers list goes to every "
+                  "implementer, not the integrator",
+                  runs(lane_a) == astra and runs(lane_b) == astra
+                  and not lane_a.spec.reviewers
+                  and not lane_b.spec.reviewers
+                  and runs(integ) == luna)
+            tip = win._pages[ws.id].reviewers_btn.toolTip()
+            check("reviewers linked: the header tip drops them",
+                  "own" not in tip, tip)
+            win.manager.set_agent_reviewers(ws.id, lane_a.id, luna)
+            check("reviewers linked: a card can unlink again after that",
+                  runs(lane_a) == luna and runs(lane_b) == astra)
+            win.manager.remove_terminal(ws.id, lane_a.id)
             app.processEvents()
-            check("reviewers own: closing the integrator drops it from the "
-                  "header tip",
-                  "Agent I" not in page.reviewers_btn.toolTip()
-                  and "the integrator, uses" not in
-                  page.reviewers_btn.toolTip(),
-                  page.reviewers_btn.toolTip())
+            tip = win._pages[ws.id].reviewers_btn.toolTip()
+            check("reviewers linked: closing an unlinked agent drops it "
+                  "from the header tip", "Agent R" not in tip, tip)
+            win.manager.set_integrator(ws.id, "")
+            check("reviewers linked: a former integrator follows the "
+                  "implementers' list", runs(integ) == astra)
+            win.manager.set_integrator(ws.id, integ.id)
+
             marked = ReviewersDialog(
                 "Reviewers: Repo", win.REVIEWERS_INTRO,
-                [("integrator", "Integrator", None, None, "",
-                  "<b>Agent X</b>, the integrator, uses its own")])
-            label = marked.overridden["integrator"]
-            check("reviewers own: a name with markup stays literal in the "
-                  "override line and its tooltip",
-                  label.text().startswith("<b>Agent X</b>")
+                [("lane", "Implementers", None, None, "",
+                  "<b>Agent X</b> uses its own")])
+            label = marked.overridden["lane"]
+            check("reviewers linked: a name with markup stays literal in "
+                  "the override line and its tooltip",
+                  label.textFormat() == Qt.TextFormat.PlainText
+                  and label.text().startswith("<b>Agent X</b>")
                   and "&lt;b&gt;Agent X&lt;/b&gt;" in label.toolTip(),
                   label.toolTip())
             marked.deleteLater()
-            # a restored integrator: its card is adopted, not added
-            with _stub_starts():
-                win2 = create_main_window(
-                    SessionStore(path=tmp / "session2.json"),
-                    session=win.manager.to_session_dict())
+
+            # a session from when the integrator's card had its own list
+            data = win.manager.to_session_dict()
+            wd = next(w for w in data["workspaces"] if w["name"] == "Repo")
+            old = next(t for t in wd["terminals"]
+                       if t["uid"] == integ.spec.uid)
+            old["reviewers"] = pick("gpt-6.2-astra")
+            win2 = create_main_window(
+                SessionStore(path=tmp / "session2.json"), session=data)
             win2._save_timer.stop()
             try:
                 ws2 = next(w for w in win2.manager.workspaces
                            if w.name == "Repo")
-                back = next(a for a in ws2.agents
-                            if a.spec.uid == lane_a.spec.uid)
-                win2.manager.set_integrator(ws2.id, back.id)
-                win2._refresh_reviewers_tip(ws2.id)
-                back.set_name("Agent R")
-                app.processEvents()
-                tip2 = win2._pages[ws2.id].reviewers_btn.toolTip()
-                check("reviewers own: renaming a restored integrator "
-                      "redraws the header tip",
-                      "Agent R, the integrator" in tip2, tip2)
+                back = win2.manager.integrator(ws2.id)
+                check("reviewers linked: an old session's integrator keeps "
+                      "its reviewers, now as the workspace's list",
+                      ws2.reviewers == {"lane": astra,
+                                        "integrator": pick("gpt-6.2-astra")}
+                      and back.spec.reviewers == []
+                      and runs(back) == pick("gpt-6.2-astra"),
+                      ws2.reviewers)
             finally:
                 win2.close()
                 app.processEvents()

@@ -5,11 +5,12 @@ are in git history under .scratch/agent-lanes/, removed in 0.35.0). Lanes keep a
 tree; this service keeps them aware of each other without every agent
 reading the whole board:
 
-* every POLL_MS (and soon after any agent's turn ends) it reads every lane
-  of every repository with `lanes.snapshot_repo`: head, ahead/behind,
-  committed and uncommitted files, and the overlaps (two lanes changed one
-  file; a lane changed a file its base also changed; a real in-memory merge
-  says which of those CONFLICT);
+* every POLL_MS it reads every lane of every repository, and soon after an
+  agent's turn ends every lane of that agent's repository, with
+  `lanes.snapshot_repo`: head, ahead/behind, committed and uncommitted
+  files, and the overlaps (two lanes changed one file; a lane changed a file
+  its base also changed; a real in-memory merge says which of those
+  CONFLICT);
 * it writes `lanes.json` into each workspace's own `.aihive` folder, which
   the overlap hook (app/session_hook.py, PostToolUse on the edit tools)
   reads to warn an agent the moment it edits a file someone else changed;
@@ -40,7 +41,9 @@ nothing here marks the session dirty.
 Polls are read-only and lock-free (see the awareness section of
 app/lanes.py), so they run on their own daemon thread per repository, one
 at a time per repo (an in-flight guard; a poll asked for meanwhile runs
-right after), and never through the LaneOps queue, which would make every
+right after, for that repo ALONE: when it re-polled every repo, three repos
+whose reads overlapped kept marking each other and never stopped polling),
+and never through the LaneOps queue, which would make every
 lane create wait behind a status read.
 """
 
@@ -101,9 +104,11 @@ class LaneService(QObject):
         self._audit = audit
         self._running = False
         self._snaps: dict[str, lanes.RepoSnapshot] = {}   # repo key -> last
-        self._caches: dict[str, dict] = {}       # repo key -> merge cache
+        self._caches: dict[str, dict] = {}       # repo key -> _remember's
         self._inflight: set[str] = set()
         self._again: set[str] = set()            # asked for while in flight
+        self._poked: set[str] = set()            # repo keys _poke_timer polls
+        self._poked_all = False                  # ...or every repo
         self._repos: dict[str, tuple] = {}       # repo key -> (repo, base)
         self._ws_views: dict[str, dict] = {}     # ws_id -> {uid: LaneView}
         self._written: dict[str, str] = {}       # index path -> last content
@@ -126,7 +131,7 @@ class LaneService(QObject):
         self._poke_timer = QTimer(self)
         self._poke_timer.setSingleShot(True)
         self._poke_timer.setInterval(POKE_MS)
-        self._poke_timer.timeout.connect(self.poll)
+        self._poke_timer.timeout.connect(self._poll_poked)
         self._fetch_timer = QTimer(self)
         self._fetch_timer.setInterval(FETCH_MS)
         self._fetch_timer.timeout.connect(self.fetch)
@@ -180,6 +185,8 @@ class LaneService(QObject):
         self._retry_disable()
         self._snaps.clear()
         self._again.clear()
+        self._poked.clear()
+        self._poked_all = False
         for ws_id in list(self._ws_views):
             self._ws_views[ws_id] = {}
             self.lanesChanged.emit(ws_id, {})
@@ -222,9 +229,23 @@ class LaneService(QObject):
             t.stop()
 
     def poke(self) -> None:
-        """Something probably changed (an agent finished a turn): poll soon."""
+        """Something probably changed: poll every repo soon."""
         if self._running:
+            self._poked_all = True
             self._poke_timer.start()
+
+    def _poke_repo(self, key: str) -> None:
+        """Something probably changed in this one repo: poll it soon. Repos
+        poked within the same POKE_MS are all polled."""
+        if self._running:
+            self._poked.add(key)
+            self._poke_timer.start()
+
+    def _poll_poked(self) -> None:
+        only = None if self._poked_all else set(self._poked)
+        self._poked.clear()
+        self._poked_all = False
+        self.poll(only)
 
     def views(self, ws_id: str) -> dict:
         return dict(self._ws_views.get(ws_id, {}))
@@ -254,7 +275,27 @@ class LaneService(QObject):
     # -------------------------------------------------------------- poll ---
 
     def _wire(self, agent) -> None:
-        agent.reply_finished.connect(self.poke)
+        # a bound slot for the reason in __init__, so the agent is sender()
+        agent.reply_finished.connect(self._on_reply_finished)
+
+    def _on_reply_finished(self) -> None:
+        agent = self.sender()
+        if agent is None:
+            self.poke()
+            return
+        for key in self._repo_keys_of(agent):
+            self._poke_repo(key)
+
+    def _repo_keys_of(self, agent) -> list:
+        """The laned repos an agent's turn can have changed: its lane's, or
+        for an agent without one, those whose main checkout it works in (it
+        may have moved the local base). Compared as text: this runs on the
+        GUI thread, where a stat on a dead share would hang."""
+        if agent.spec.lane:
+            return [_repo_key(agent.spec.lane["repo"])]
+        cwd = _repo_key(agent.spec.cwd)
+        return [k for k in self._repos
+                if cwd == k or cwd.startswith(k.rstrip(os.sep) + os.sep)]
 
     def _on_terminal_added(self, _ws_id: str, agent) -> None:
         self._wire(agent)
@@ -276,7 +317,8 @@ class LaneService(QObject):
                      "ws_id": ws.id, "lane": dict(lane), "role": role})
         return groups
 
-    def poll(self) -> None:
+    def poll(self, only=None) -> None:
+        """Read every laned repo, or just those whose key is in `only`."""
         if not self._running:
             return
         groups = self._collect()
@@ -288,6 +330,8 @@ class LaneService(QObject):
         self._publish_views()
         for key, (repo, entries) in groups.items():
             self._repos[key] = (repo, entries[0]["lane"].get("base", ""))
+            if only is not None and key not in only:
+                continue
             if key in self._inflight:
                 self._again.add(key)
                 continue
@@ -341,7 +385,7 @@ class LaneService(QObject):
                                     f"{type(exc).__name__}: {exc}")
         if key in self._again:
             self._again.discard(key)
-            self.poll()
+            self.poll({key})
 
     # ------------------------------------------------------------ output ---
 
@@ -485,12 +529,13 @@ class LaneService(QObject):
 
     def fetch(self) -> None:
         """Fetch each laned repo's base (through LaneOps: it writes refs),
-        then poll, so a base that moved shows up as notices."""
+        then poll that repo, so a base that moved shows up as notices."""
         if not self._running:
             return
-        for repo, base in list(self._repos.values()):
+        for key, (repo, base) in list(self._repos.items()):
             # queued (a fetch writes refs) but not exclusive: it never
             # touches a lane folder, and a slow network must not stall polls
             self.lane_ops.submit(repo, lanes.fetch_base, repo, base,
                                  label="fetch", exclusive=False,
-                                 callback=lambda _ok, _err: self.poke())
+                                 callback=lambda _ok, _err, key=key:
+                                 self._poke_repo(key))
