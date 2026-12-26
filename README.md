@@ -123,7 +123,9 @@ switching projects never pauses anything.
   branch, so it can't reset, restage or commit anyone else's work. A chip on
   each card shows commits ahead and uncommitted files, turns amber when two
   lanes touch the same file and red when they would conflict. Its
-  **View changes** shows what the lane changed, file by file, as a diff.
+  **View changes** shows what the lane changed the way a GitHub pull request
+  does: a file tree, line numbers, syntax colours, the changed words marked,
+  unified or side by side, with search and a Viewed tick per file.
   Several agents can share one lane when they work on the same thing.
 - **Ship finished lanes.** A laned agent marks finished work with a
   `Task done` commit after its own code review. You pick the reviewers

@@ -4179,6 +4179,8 @@ class MainWindow(QMainWindow):
         self._map_window: AgentFileMapWindow | None = None  # lazy, reused
         self._event_log_window: EventLogWindow | None = None  # lazy, reused
         self._diff_windows: dict = {}   # agent uid -> DiffWindow (View changes)
+        self._diff_viewed: dict = {}    # agent uid -> its files ticked Viewed
+        self._diff_split = False        # side by side (user pref, persisted)
         self._diff_reads = 0            # View changes read counter
         self._event_log_state: dict = {}  # its filters/size (persisted)
         self.event_hub: EventHub | None = None
@@ -7957,8 +7959,13 @@ class MainWindow(QMainWindow):
         uid = agent.spec.uid
         win = self._diff_windows.get(uid)
         if win is None:
-            win = DiffWindow(agent.spec.name, self, open_folder=lambda: (
-                self._on_lane_action(ws_id, agent.id, "open")))
+            win = DiffWindow(
+                agent.spec.name, self,
+                open_folder=lambda: self._on_lane_action(
+                    ws_id, agent.id, "open"),
+                reload=lambda: self._on_lane_action(ws_id, agent.id, "diff"),
+                viewed=self._diff_viewed.setdefault(uid, {}),
+                split=self._diff_split, on_split=self._on_diff_split)
             win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             win.destroyed.connect(
                 lambda _o=None, u=uid: self._diff_windows.pop(u, None))
@@ -7976,6 +7983,10 @@ class MainWindow(QMainWindow):
             lane["repo"], lanes.lane_diff, lane, label="diff",
             callback=lambda res, err: self._on_lane_diff(
                 uid, token, res, err))
+
+    def _on_diff_split(self, on: bool) -> None:
+        self._diff_split = bool(on)
+        self._schedule_save()
 
     def _on_lane_diff(self, uid: str, token: int, result, error) -> None:
         win = self._diff_windows.get(uid)
@@ -10143,6 +10154,7 @@ class MainWindow(QMainWindow):
         self.top_bar.set_agent_lanes(self._agent_lanes)
         self._refresh_workspace_lane_toggles()
         self._ship_skip_confirm = bool(ui.get("ship_skip_confirm", False))
+        self._diff_split = bool(ui.get("diff_split", False))
         self.top_bar.set_ship_confirm(not self._ship_skip_confirm)
         self._close_merged_skip_confirm = bool(
             ui.get("close_merged_skip_confirm", False))
@@ -13145,6 +13157,7 @@ class MainWindow(QMainWindow):
             "keep_awake": self._keep_awake,
             "agent_lanes": self._agent_lanes,
             "ship_skip_confirm": self._ship_skip_confirm,
+            "diff_split": self._diff_split,
             "close_merged_skip_confirm": self._close_merged_skip_confirm,
             # what Ctrl+Shift+T repeats. Read with a check, so no
             # SESSION_VERSION bump.

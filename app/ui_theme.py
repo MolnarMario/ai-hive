@@ -1430,6 +1430,16 @@ QTableWidget#UsageBreakdown QHeaderView::section {{
     font-size: 11px; font-weight: 600;
 }}
 
+/* --------------------------------------- View changes (diff_view.py) --- */
+QWidget#DiffWindow {{ background: {p.BG_PANEL}; }}
+QLabel#DiffProgress {{ color: {p.TEXT_DIM}; }}
+QTreeWidget#DiffFiles {{
+    background: {p.BG_INPUT}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 4px; outline: 0; color: {p.TEXT_DIM};
+}}
+QTreeWidget#DiffFiles::item {{ border: none; color: {p.TEXT_DIM}; }}
+QTreeWidget#DiffFiles::item:hover {{ background: {p.BG_HOVER}; }}
+
 /* ------------------------------------------------ reviewers dialog --- */
 QLabel#ReviewersIntro {{ color: {p.TEXT_DIM}; }}
 QScrollArea#ReviewersScroll, QWidget#ReviewersBody {{ background: transparent; }}
