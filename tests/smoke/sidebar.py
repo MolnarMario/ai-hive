@@ -2890,6 +2890,66 @@ def test_new_workspace_creates_missing_folder():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_delete_workspace_always_asks():
+    """Delete workspace asks first whatever the workspace holds. It used to
+    ask only while an agent was running, so one click on an empty workspace
+    deleted it."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window
+    import app.widgets.main_window as mw
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="aihive_delws_"))
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    buttons = mw.QMessageBox.StandardButton
+    asked, answer = [], [buttons.Cancel]
+    orig_question = mw.QMessageBox.question
+
+    def fake_question(_parent, _title, text, _buttons, default):
+        asked.append((text, default))
+        return answer[0]
+
+    mw.QMessageBox.question = staticmethod(fake_question)
+    try:
+        for label, states, says in (
+                ("no agents", [], "It has no agents."),
+                ("one stopped agent", [False], "Its agent will be closed."),
+                ("one running agent", [True],
+                 "Its agent (running) will be closed."),
+                ("a mix", [True, False],
+                 "Its 2 agents (1 running) will be closed.")):
+            ws = win.manager.create_workspace(label, str(tmp))
+            for i, running in enumerate(states):
+                agent = win.manager.add_terminal(
+                    ws.id, build_spec(AgentKind.CMD, f"A{i}",
+                                      cwd=SCRATCH_CWD), autostart=False)
+                agent.is_running = lambda running=running: running
+            app.processEvents()
+            asked.clear()
+            answer[0] = buttons.Cancel
+            win._pages[ws.id].delete_btn.click()
+            check(f"delete workspace: {label}: asks, with Cancel the default",
+                  len(asked) == 1 and says in asked[0][0]
+                  and label in asked[0][0] and asked[0][1] == buttons.Cancel,
+                  asked)
+            check(f"delete workspace: {label}: Cancel keeps it",
+                  win.manager.workspace(ws.id) is ws
+                  and len(ws.agents) == len(states))
+            answer[0] = buttons.Yes
+            win._pages[ws.id].delete_btn.click()
+            check(f"delete workspace: {label}: Yes deletes it",
+                  len(asked) == 2 and win.manager.workspace(ws.id) is None)
+    finally:
+        mw.QMessageBox.question = orig_question
+        win._save_timer.stop()
+        win.close()
+        app.processEvents()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_new_workspace_clone_creates_missing_folder():
     """The GitHub page's Clone into folder may not exist yet either: the
     button says it will create it, the window makes the chain and clones
