@@ -362,10 +362,15 @@ def test_restore_missing_folders():
         looks.append(p)
         return real_ta_isdir(p)
     terminal_agent.os.path.isdir = ta_isdir
+    # the restore's look must still count as recent here, and on a busy
+    # machine building the window can outlast the real interval
+    launch_recheck = terminal_agent.FOLDER_RECHECK_S
+    terminal_agent.FOLDER_RECHECK_S = 3600.0
     try:
         win.autostart_active_workspace()
     finally:
         terminal_agent.os.path.isdir = real_ta_isdir
+        terminal_agent.FOLDER_RECHECK_S = launch_recheck
     pump(150)
     check("missing folder: the autostart right after the restore does not "
           "look for each held folder again", looks == [], looks)

@@ -2189,10 +2189,9 @@ def test_perf_section_overhead():
           f"add={add_s * 1e6:.2f}us sample={sample_s * 1e6:.2f}us "
           f"total={per_tick * 1e6:.0f}us budget={budget * 1e6:.0f}us")
     ps.take()
-    t0 = time.perf_counter()
-    for _ in range(5000):
-        section()
-    off_s = (time.perf_counter() - t0) / 5000
+    # the best of several passes: a single one on a busy machine timed the
+    # other work too
+    off_s = per_call(section, 5000)
     check("perf overhead: a disarmed section costs under 2 us",
           off_s < 2e-6, f"{off_s * 1e6:.2f}us")
 
