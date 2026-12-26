@@ -8,6 +8,11 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.83.2
+
+- No change you will notice in the app: two of AI Hive's own checks no longer
+  fail when the PC is busy.
+
 ## 0.83.1
 
 - No change you will notice in the app: a recommendation was removed from the
