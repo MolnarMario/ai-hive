@@ -2429,6 +2429,41 @@ def test_request_repaint_takes_a_row_back():
     check("repaint: ...once, with no marker",
           resizes[-1] == (30, 100) and resizes[-2] == (29, 100)
           and f.pty_replay().count(REPAINT_DONE) == 3, resizes[-3:])
+    # a long conversation's redraw comes in several reads, each with its own
+    # home: given back 50 ms after the first one, the row returned mid-redraw
+    # and the leftovers passed for the redraw after it
+    check("repaint: (fixture) one starts before a long redraw",
+          f.request_repaint())
+    restarts: list = []
+    start = f._repaint_restore.start
+    f._repaint_restore.start = lambda ms: (restarts.append(ms), start(ms))
+    drawn()
+    f._on_pty_output("pty", "more of the same frame")
+    drawn()
+    check("repaint: every read of the redraw restarts the wait for its end",
+          restarts == [REPAINT_RESTORE_MS] * 3 and f.worker.rows == 29,
+          restarts)
+    f._repaint_hold_until = 0.0
+    drawn()
+    check("repaint: ...but never past the hold's cap", restarts[-1] == 0,
+          restarts)
+    del f._repaint_restore.start
+    f._cancel_reflow()
+    # a submit or a typed task inside the hold gets the row back first
+    for what, send in (("submit", f._note_submit),
+                       ("typed task", lambda: f._write_task_to_pty("go on"))):
+        check(f"repaint: (fixture) one starts before a {what}",
+              f.request_repaint() and f.worker.rows == 29)
+        wrote_at: list = []
+        f.worker.write = lambda _t: (wrote_at.append(f.worker.rows), True)[1]
+        send()
+        check(f"repaint: a {what} gives the row back at once, marker pending",
+              f.worker.rows == 30 and f._repaint_settling
+              and not f._repaint_restore.isActive()
+              and set(wrote_at) <= {30}, (resizes[-3:], wrote_at))
+        f._cancel_reflow()
+    f._drop_pending_submits()
+    f._awaiting_reply = f._turn_open = False
     # a reflow that starts meanwhile owns the child's size and replaces the
     # scrollback the marker would have tidied
     f._reflow_timer.stop()

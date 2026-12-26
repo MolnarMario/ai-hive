@@ -263,8 +263,10 @@ _LINE_SHELL = "shell"
 _LINE_BROKEN = "broken"
 
 # `request_repaint` holds the child one row shorter until its redraw for that
-# size starts (it homes the cursor, _REPAINT_HOME), then this long for the
-# rest of the frame. Never a fixed hold from the resize: Claude redraws only
+# size starts (it homes the cursor, _REPAINT_HOME), then until it has been
+# quiet this long. A long conversation's redraw comes in several reads, and a
+# home left over from it would pass for the redraw after the row came back.
+# Never a fixed hold from the resize: Claude redraws only
 # once the size has stood still for about half a second (520 to 600 ms, at
 # times over a second, on claude 2.1.353 to 2.1.358; 2.1.316 took ~100 ms).
 # The row used to come back after a fixed 120 ms, so Claude saw no change,
@@ -272,7 +274,8 @@ _LINE_BROKEN = "broken"
 # output that scrolls the shorter child meanwhile scrolls the card a row
 # less. ms.
 REPAINT_RESTORE_MS = 50
-# ...and a child that never homes the cursor gets its row back after this. ms.
+# ...and a child that never homes the cursor, or never goes quiet, gets its
+# row back this long after it was taken. ms.
 REPAINT_HOLD_MAX_MS = 2500
 # Claude's redraw for the row that came back is in once it has started and the
 # child is this quiet. Then REPAINT_DONE goes into the stream. ms.
@@ -1061,6 +1064,7 @@ class TerminalAgent(QObject):
         self._repaint_again = False
         self._repaint_drawn = False
         self._repaint_tail = ""
+        self._repaint_hold_until = 0.0   # monotonic: REPAINT_HOLD_MAX_MS's end
         self._repaint_restore = QTimer(self)
         self._repaint_restore.setSingleShot(True)
         self._repaint_restore.timeout.connect(self._restore_after_repaint)
@@ -1846,8 +1850,10 @@ class TerminalAgent(QObject):
         self._turn_mark_final = False
         self._turn_announced = False  # ...and this turn has not chimed yet
         # the reply must not stream into the reflow's extra rows, which the
-        # card does not have (see _end_reflow)
+        # card does not have (see _end_reflow), nor into a child still short
+        # of the row a repaint took
         self._end_reflow()
+        self._end_repaint_hold()
 
     def resize(self, rows: int, cols: int) -> None:
         if not self.is_pty:
@@ -2110,6 +2116,8 @@ class TerminalAgent(QObject):
         self._repaint_view = self._view_size
         self._repaint_drawn = False
         self._repaint_tail = ""
+        self._repaint_hold_until = (time.monotonic()
+                                    + REPAINT_HOLD_MAX_MS / 1000)
         self._repaint_restore.start(REPAINT_HOLD_MAX_MS)
         return True
 
@@ -2132,10 +2140,20 @@ class TerminalAgent(QObject):
                 return
             self._repaint_drawn = True
             self._repaint_tail = ""
-            if self._repaint_size is not None:
-                self._repaint_restore.start(REPAINT_RESTORE_MS)
+        if self._repaint_size is not None:
+            left = int((self._repaint_hold_until - time.monotonic()) * 1000)
+            self._repaint_restore.start(max(0, min(REPAINT_RESTORE_MS, left)))
         if self._repaint_settling:
             self._repaint_quiet.start()
+
+    def _end_repaint_hold(self) -> None:
+        """Give the row back now: text is about to go to the child. The reply
+        must not scroll a child one row shorter than its card, and a redraw
+        still to come could show the typed words again and release a task's
+        Enter early (_watch_task_echo). The marker still follows."""
+        if self._repaint_size is not None:
+            self._repaint_restore.stop()
+            self._restore_after_repaint()
 
     def _repaint_owes_row(self, size) -> bool:
         """The child is still one row short of `size` and the view asked for
@@ -3021,7 +3039,9 @@ class TerminalAgent(QObject):
         # A reflow's reprint of the whole conversation can hold the same
         # words, and the echo watch would read them as the task drawn and
         # release the Enter early. The child gets the card's rows back first.
+        # A repaint's redraw can hold them too.
         self._end_reflow()
+        self._end_repaint_hold()
         # counted even when the write fails: part of it may have gone in, and
         # Ship's emptying must not Backspace over that (`typed_tasks`)
         self._typed_tasks += 1
