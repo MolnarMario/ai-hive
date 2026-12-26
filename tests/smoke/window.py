@@ -1742,10 +1742,10 @@ def test_perf_stall_probe():
 def test_perf_hang_stack():
     """PERF hang (app/perf_audit.py): the 95 s "Not Responding" after a
     0.48.0 launch left only `PERF stall gap=95517` with feed and paint near
-    20 ms, so nothing said where the GUI thread was. faulthandler now dumps
+    20 ms, so nothing said where the GUI thread was. the Python sampler dumps
     every stack while the thread is still stuck, and the tick that ends the
     stall writes the GUI thread's frames to session.log."""
-    import faulthandler
+    from unittest.mock import patch
     import threading
     from types import SimpleNamespace
 
@@ -1838,19 +1838,21 @@ def test_perf_hang_stack():
     real_max = perf_audit.HANG_DUMP_MAX
     probes = []
     try:
-        # live: a real block, a real faulthandler dump, a real fold
+        # live: a real block, a real sampler dump, a real fold
         dump_path.write_text("a dump from a run that was killed\n",
                              encoding="utf-8")
         lines = []
         probe = perf_audit.StallProbe(SimpleNamespace(audit=lines.append),
                                       lambda v: "", dump_path=str(dump_path),
-                                      hang_s=0.6, rearm_s=0.1)
+                                      hang_s=0.6)
         probes.append(probe)
-        probe.start()
+        with patch("faulthandler.dump_traceback_later") as native:
+            probe.start()
+            check("perf hang: never arm the native watchdog", not native.called)
         check("perf hang: a start keeps an unfolded dump as hang.log.1",
               (tmp / "hang.log.1").read_text(encoding="utf-8")
               == "a dump from a run that was killed\n"
-              and dump_path.stat().st_size == 0)
+              and not dump_path.exists())
 
         def stuck_in_test_hang():
             time.sleep(1.2)
@@ -1870,8 +1872,10 @@ def test_perf_hang_stack():
               and frames[0].startswith("tests/smoke/window.py:")
               and frames[0].endswith(" stuck_in_test_hang")
               and any(f.endswith(" pump") for f in frames), line)
-        check("perf hang: the full dump stays in hang.log",
-              "stuck_in_test_hang" in dump_path.read_text(encoding="utf-8"))
+        text = dump_path.read_text(encoding="utf-8")
+        check("perf hang: one snapshot includes GUI and sampler stacks",
+              text.count("Timeout (") == 1 and "stuck_in_test_hang" in text
+              and "_thread_dump" in text)
         pump(200)
         check("perf hang: a dump is folded once",
               len([ln for ln in lines if ln.startswith("PERF hang")]) == 1,
@@ -1905,7 +1909,7 @@ def test_perf_hang_stack():
             fake = (f"Thread 0x{me:08x} (most recent call first):\n"
                     f'  File "{perf_audit._ROOT}{os.sep}app{os.sep}x.py",'
                     f" line {i} in f\n").encode() + b"#" * 300 + b"\n"
-            os.write(capped._dump.fileno(), fake)
+            capped._record_hang(capped._last, fake.decode())
             now[0] += 2.0
             capped._tick()
         # the same ticks write PERF stall lines too
@@ -1927,35 +1931,22 @@ def test_perf_hang_stack():
         check("perf hang: stopping reports what the limit held back",
               lines[-1] == "PERF hang suppressed=2", lines[-1:])
 
-        # a re-arm that fails ends the dump, and the fold it makes still
-        # carries the stall's gap: the tick has already moved its clock on
+        # Losing the dump file cannot cost the summary or the next sample.
         lines.clear()
-        now[0] = 900.0
         failing = perf_audit.StallProbe(SimpleNamespace(audit=lines.append),
                                         lambda v: "", clock=lambda: now[0],
-                                        dump_path=str(dump_path), hang_s=60)
+                                        dump_path=str(tmp), hang_s=0.2)
         probes.append(failing)
         failing.start()
         failing._timer.stop()
-        me = failing._gui_ident
-        os.write(failing._dump.fileno(), (
-            f"Thread 0x{me:08x} (most recent call first):\n"
-            f'  File "{perf_audit._ROOT}{os.sep}app{os.sep}y.py",'
-            " line 7 in g\n").encode())
-        real_later = faulthandler.dump_traceback_later
-
-        def no_watchdog(*a, **kw):
-            raise RuntimeError("can't start new thread")
-        faulthandler.dump_traceback_later = no_watchdog
-        try:
-            now[0] += 40.0
-            failing._tick()
-        finally:
-            faulthandler.dump_traceback_later = real_later
+        now[0] += 40
+        time.sleep(0.2)
+        failing._tick()
         hangs = [ln for ln in lines if ln.startswith("PERF hang gap=")]
-        check("perf hang: a failed re-arm folds with the real gap",
-              hangs == ["PERF hang gap=40000 stack=app/y.py:7 g"]
-              and failing._dump is None, lines)
+        check("perf hang: unavailable file still reports the gap",
+              len(hangs) == 1 and "gap=40000" in hangs[0]
+              and "test_perf_hang_stack" in hangs[0], lines)
+        failing.stop()
 
         # the window passes the dump file beside its session file
         win = create_main_window(SessionStore(path=tmp / "s.json"))
@@ -1963,11 +1954,11 @@ def test_perf_hang_stack():
         probes.append(win._stall_probe)
         check("perf hang: the window's probe dumps to hang.log",
               win._stall_probe._dump_path == str(tmp / "hang.log")
-              and win._stall_probe._dump is not None)
+              and win._stall_probe._sampler.is_alive())
         win.close()
         pump(50)
-        check("perf hang: closing the window closes the dump file",
-              win._stall_probe._dump is None)
+        check("perf hang: closing the window stops the sampler",
+              win._stall_probe._sampler is None)
     finally:
         perf_audit.HANG_DUMP_MAX = real_max
         for p in probes:
@@ -1975,7 +1966,6 @@ def test_perf_hang_stack():
                 p.stop()
             except RuntimeError:        # its window took it along
                 pass
-        faulthandler.cancel_dump_traceback_later()
         shutil.rmtree(tmp, ignore_errors=True)
 
 def test_perf_sections():
