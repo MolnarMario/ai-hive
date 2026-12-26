@@ -2,7 +2,7 @@
 
 Review of `PC-and-AI-Hive-performance.md` from 26 December 2026, checked against AI Hive `1a7e789` and Git for Windows 2.56.0.windows.4.
 
-**Restore Defender coverage for the project folder.** Then change AI Hive in two steps. Limit event-driven polls to the affected repository and cache repeated comparisons between commits. Both reduce work while keeping the 15-second check for edits made outside AI Hive. Test the Git launcher separately after those changes.
+**Change AI Hive in two steps.** Limit event-driven polls to the affected repository and cache repeated comparisons between commits. Both reduce work while keeping the 15-second check for edits made outside AI Hive. Test the Git launcher separately after those changes.
 
 ## What the numbers support
 
@@ -36,12 +36,11 @@ Keep `--no-optional-locks`. Defer enabling [Git's filesystem monitor](https://gi
 
 ## Agent and PC settings
 
-- **Undo the broad Defender exclusion** for `Downloads\AI Projects` in Windows Security under Virus & threat protection → Manage settings → Exclusions. It covers newly fetched code and dependencies across projects. Avoid process exclusions too. [Microsoft explains the loss of protection](https://learn.microsoft.com/en-us/defender-endpoint/defender-endpoint-exclusions-common-mistakes) and provides a [performance analyzer](https://learn.microsoft.com/en-us/defender-endpoint/tune-performance-defender-antivirus) to identify expensive scans.
 - **Batch phone steps** and reuse a screen dump until the screen changes. Stagger browser and device tests when they compete for resources. Compare total time to finish the same work. Retire lanes once their work has landed and local edits are accounted for.
 - **Keep the other changes optional.** Leave project folders out of Windows Search if losing indexed results is acceptable. Disable unused startup apps and close Task Manager between measurements. With SupportAssist removed, schedule periodic Dell update checks. Leave Windows AI features alone unless memory pressure is measurable. Investigate sustained interrupt load at idle separately from short bursts during tests.
 
 ## How to verify a change
 
-Repeat the same idle and active workloads for several minutes each with Defender enabled, fixed repo and lane counts, and the same sequence of turns. Record Git calls per repo, process starts, CPU time, median and 95th-percentile poll duration, and the longest gap between successful index writes.
+Repeat the same idle and active workloads for several minutes each with the same Defender settings, fixed repo and lane counts, and the same sequence of turns. Record Git calls per repo, process starts, CPU time, median and 95th-percentile poll duration, and the longest gap between successful index writes.
 
 Extend [the lane smoke tests](../tests/smoke/lanes.py) with a moved local base while the remote stays fixed, a new head, a dirty file, a failed diff followed by success, and simultaneous turn endings while a poll is running. Require zero extra Git calls in an unrelated repo from a targeted refresh, unchanged overlap and shipping decisions, and a fresh read for Auto-ship after its wait.
