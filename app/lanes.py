@@ -103,8 +103,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass, field, replace
 
 LANES_SUFFIX = ".lanes"
@@ -169,6 +171,46 @@ class GitResult:
         return self.rc == 0
 
 
+# The lane poll's own commands. Each only reads this repository (merge-tree
+# adds loose objects), so it needs nothing the launcher sets up.
+_LOCAL_READS = frozenset((
+    "rev-parse", "for-each-ref", "status", "rev-list", "merge-base", "log",
+    "diff", "merge-tree", "show-ref"))
+_direct_git: list = []          # [path or ""], found once
+
+
+def _find_direct_git() -> str:
+    """The git.exe behind Git for Windows' launcher, or "". `Git\\cmd\\git.exe`
+    (and `Git\\bin\\git.exe`) only starts a second git.exe and waits, so each
+    call costs two processes, and a timeout kills the launcher alone. The
+    real one reads the same config and finds its own helpers and `sh`
+    (compared on 2.56.0: `config --list --show-origin`, `--exec-path` and a
+    child's environment). Fetches and every write keep the launcher."""
+    if sys.platform != "win32":
+        return ""
+    folder = os.path.dirname(shutil.which("git") or "")
+    if os.path.basename(folder).lower() not in ("cmd", "bin"):
+        return ""
+    for build in ("ucrt64", "mingw64", "clangarm64"):
+        exe = os.path.join(os.path.dirname(folder), build, "bin", "git.exe")
+        if os.path.isfile(exe):
+            return exe
+    return ""
+
+
+def _git_exe(args: list) -> str:
+    """What to run for `args`: the real git.exe for a local read, else the
+    `git` on PATH. A Git update can move the real one, so it is looked up
+    again when it is gone."""
+    verb = next((a for a in args if not a.startswith("-")), "")
+    if verb not in _LOCAL_READS:
+        return "git"
+    if not _direct_git or (_direct_git[0]
+                           and not os.path.isfile(_direct_git[0])):
+        _direct_git[:] = [_find_direct_git()]
+    return _direct_git[0] or "git"
+
+
 def _subprocess_git(args: list, cwd: str, timeout: float) -> GitResult:
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"     # never wait on a credential prompt
@@ -177,7 +219,8 @@ def _subprocess_git(args: list, cwd: str, timeout: float) -> GitResult:
     env["GCM_INTERACTIVE"] = "never"
     try:
         proc = subprocess.run(
-            ["git", *args], cwd=cwd or None, capture_output=True, text=True,
+            [_git_exe(args), *args], cwd=cwd or None,
+            capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=timeout, env=env,
             creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -189,8 +232,15 @@ def _subprocess_git(args: list, cwd: str, timeout: float) -> GitResult:
 RUNNER = _subprocess_git
 
 
+# .failed: calls on this thread that gave no answer (see _remember)
+_calls = threading.local()
+
+
 def git(args: list, cwd: str, timeout: float = READ_TIMEOUT) -> GitResult:
-    return RUNNER(list(args), cwd, timeout)
+    r = RUNNER(list(args), cwd, timeout)
+    if r.rc not in (0, 1):      # 1 is an answer: "no", or "conflicts"
+        _calls.failed = getattr(_calls, "failed", 0) + 1
+    return r
 
 
 def _norm(path: str) -> str:
@@ -726,33 +776,34 @@ def _worktree_head(root: str, repo: str) -> tuple:
 
 
 def _base_ref_sha(repo: str, base: str) -> tuple:
-    """(start_ref(repo, base), the commit it names) in one git call where
-    the poll used to take up to three (`show-ref` per candidate, then
-    `rev-parse`). for-each-ref prints only the refs that exist and never
-    fails for a missing one. Its patterns also match below a name
-    (refs/heads/main matches refs/heads/main/x), so only exact names
-    count. Branch names can't hold the glob characters `*?[`. A failed
-    call falls back to the separate reads."""
+    """(start_ref(repo, base), the commit it names, the commit the LOCAL
+    base branch names) in one git call where the poll used to take up to
+    three (`show-ref` per candidate, then `rev-parse`). The local one is ""
+    with no such branch and None when it wasn't read. for-each-ref prints
+    only the refs that exist and never fails for a missing one. Its patterns
+    also match below a name (refs/heads/main matches refs/heads/main/x), so
+    only exact names count. Branch names can't hold the glob characters
+    `*?[`. A failed call falls back to the separate reads."""
     if not base:
-        return "", ""
+        return "", "", ""
     remote, local = f"refs/remotes/origin/{base}", f"refs/heads/{base}"
     r = git(["for-each-ref", "--format=%(objectname) %(refname)",
              remote, local], repo)
     if not r.ok:
         ref = start_ref(repo, base)
         if not ref:
-            return "", ""
+            return "", "", None
         s = git(["rev-parse", ref], repo)
-        return ref, (s.out if s.ok else "")
+        return ref, (s.out if s.ok else ""), None
     found = {}
     for line in _git_lines(r.out):
         sha, _, name = line.partition(" ")
         found[name] = sha
     if remote in found:
-        return f"origin/{base}", found[remote]
+        return f"origin/{base}", found[remote], found.get(local, "")
     if local in found:
-        return base, found[local]
-    return "", ""
+        return base, found[local], found[local]
+    return "", "", ""
 
 
 def _foreign_checkout(root: str, repo: str) -> bool:
@@ -1450,19 +1501,23 @@ def status_paths(root: str) -> list:
     return out
 
 
-def committed_paths(root: str, base_ref: str) -> list:
-    """Paths the lane's own commits changed since it forked from the base."""
+def changed_paths(root: str, since: str, commit: str):
+    """Paths `commit` changed since it forked from `since`, or None when git
+    can't say. (base, head) is what the lane's own commits changed, (head,
+    base) what a merge of the base into the lane would bring in."""
     r = git(["--no-optional-locks", "diff", "--name-only", "-z",
-             f"{base_ref}...HEAD"], root)
-    return _z_list(r.out) if r.ok else []
+             f"{since}...{commit}"], root)
+    return _z_list(r.out) if r.ok else None
 
 
-def base_paths(root: str, base_ref: str) -> list:
-    """Paths the BASE changed since the lane forked from it: what a merge of
-    the base into the lane would bring in."""
-    r = git(["--no-optional-locks", "diff", "--name-only", "-z",
-             f"HEAD...{base_ref}"], root)
-    return _z_list(r.out) if r.ok else []
+def _ahead_behind(root: str, base: str, head: str):
+    """(behind, ahead) of `head` against `base`, or None when git can't say."""
+    r = git(["rev-list", "--left-right", "--count", f"{base}...{head}"], root)
+    try:
+        behind, ahead = (int(x) for x in r.out.split())
+    except ValueError:
+        return None
+    return (behind, ahead) if r.ok else None
 
 
 # The lane chip's View changes (app/widgets/diff_view.py): what the lane
@@ -1812,10 +1867,34 @@ class RepoSnapshot:
         return out
 
 
+CACHE_MAX = 500         # answers kept per repo; heads move on, old ones die
+
+
+def _remember(cache, key: tuple, read):
+    """`read()`, kept in `cache` under `key`, which must name everything the
+    answer depends on (commits, never a ref that moves). An answer git could
+    not give is returned but never kept, so the next poll asks again: a None,
+    or anything `read` made up while some git call in it failed. One timeout
+    kept here used to hide a lane's "Task done" until a commit moved."""
+    if cache is None:
+        return read()
+    if key in cache:
+        return cache[key]
+    failed = getattr(_calls, "failed", 0)
+    value = read()
+    if value is not None and getattr(_calls, "failed", 0) == failed:
+        if len(cache) >= CACHE_MAX:
+            cache.clear()
+        cache[key] = value
+    return value
+
+
 def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
     """Read one lane for a poll. Never raises: a lane that can't be read
     comes back with `exists` False or an `error`. `cache` (the poller's, per
-    repo) keeps each lane's fork by (head, base sha)."""
+    repo) keeps every answer that depends only on commits (`_remember`), so a
+    lane where nothing moved costs three git calls: its HEAD, the base's
+    commit and `status`, which are always read live."""
     import time
     lane = entry["lane"]
     root, repo = lane["root"], lane["repo"]
@@ -1833,7 +1912,7 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
             snap.exists = False
             return snap
         snap.base = snap.base or default_base(repo)
-        snap.base_ref, base_sha = _base_ref_sha(repo, snap.base)
+        snap.base_ref, base_sha, local_sha = _base_ref_sha(repo, snap.base)
         if head is None:
             r = git(["rev-parse", "HEAD"], root)
             if not r.ok:
@@ -1843,17 +1922,21 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
         snap.head = head
         snap.dirty = status_paths(root)
         if snap.base_ref:
-            r = git(["rev-list", "--left-right", "--count",
-                     f"{snap.base_ref}...HEAD"], root)
-            if r.ok:
-                try:
-                    snap.behind, snap.ahead = (int(x) for x in r.out.split())
-                except ValueError:
-                    pass
+            # by commit, not by ref name: a branch that moves halfway through
+            # this read can't put its answer under the old commit's key
+            base = base_sha or snap.base_ref
+            kept = cache if base_sha else None
+            snap.behind, snap.ahead = _remember(
+                kept, ("counts", head, base),
+                lambda: _ahead_behind(root, base, head)) or (0, 0)
             if snap.ahead:
-                snap.committed = committed_paths(root, snap.base_ref)
+                snap.committed = list(_remember(
+                    kept, ("paths", base, head),
+                    lambda: changed_paths(root, base, head)) or ())
             if snap.behind:
-                snap.base_changed = base_paths(root, snap.base_ref)
+                snap.base_changed = list(_remember(
+                    kept, ("paths", head, base),
+                    lambda: changed_paths(root, head, base)) or ())
             snap.base_head = base_sha
             snap.fork = _fork(root, snap.head, snap.base_head, cache)
             if snap.ahead and snap.role != INTEGRATOR_ROLE:
@@ -1863,13 +1946,15 @@ def lane_snap(entry: dict, cache: dict | None = None) -> LaneSnap:
                 if snap.done == snap.head:      # the usual case
                     snap.done_paths = list(snap.committed)
                 elif snap.done:
-                    snap.done_paths = _done_paths(root, snap.done,
-                                                  snap.base_ref, cache)
+                    snap.done_paths = list(_remember(
+                        kept, ("paths", base, snap.done),
+                        lambda: changed_paths(root, base, snap.done)) or ())
                 if snap.done:
                     snap.done_issues = _done_issues(root, snap, cache)
             elif snap.role != INTEGRATOR_ROLE:
-                snap.landed = _landed_commit(root, snap.branch, snap.base,
-                                             snap.base_ref, cache)
+                snap.landed = _landed_commit(root, repo, snap.branch,
+                                             snap.base, base_sha, local_sha,
+                                             cache)
     except LaneError as exc:
         snap.error = str(exc)
     return snap
@@ -1880,14 +1965,11 @@ def _fork(root: str, head: str, base_sha: str, cache) -> str:
     commits, so the answer never changes for it."""
     if not base_sha:
         return ""
-    key = ("fork", head, base_sha)
-    if cache is not None and key in cache:
-        return cache[key]
-    m = git(["merge-base", head, base_sha], root)
-    fork = m.out if m.ok else ""
-    if cache is not None:
-        cache[key] = fork
-    return fork
+
+    def read():
+        m = git(["merge-base", head, base_sha], root)
+        return m.out if m.ok else ""
+    return _remember(cache, ("fork", head, base_sha), read)
 
 
 def _reflog_moves(root: str, branch: str) -> tuple:
@@ -1978,25 +2060,20 @@ def _done_commit(root: str, head: str, base_ref: str, cache,
         if not r.ok:
             return ""
         base_sha = r.out
-    key = ("done", head, branch, base_sha)
-    if cache is not None and key in cache:
-        return cache[key]
-    # the cheap read first: most lanes have no flag at all, and only a
-    # flagged one is worth the reflog, patch ids and merge _landed computes
-    # --topo-order: a child before its parents even within one second, so
-    # the first flag that passes is the newest
-    m = git(["log", "--topo-order", "--format=%H", "-i", "-E",
-             f"--grep={DONE_GREP}",
-             f"{base_sha}..{head}"], root)
-    flags = m.out.split() if m.ok else []
-    done = ""
-    if flags:
+
+    def read():
+        # the cheap read first: most lanes have no flag at all, and only a
+        # flagged one is worth the reflog, patch ids and merge _landed
+        # computes. --topo-order: a child before its parents even within one
+        # second, so the first flag that passes is the newest
+        m = git(["log", "--topo-order", "--format=%H", "-i", "-E",
+                 f"--grep={DONE_GREP}", f"{base_sha}..{head}"], root)
+        flags = m.out.split() if m.ok else []
+        if not flags:
+            return ""
         done = _own_flag(root, flags, _reflog_moves(root, branch), base_sha)
-    if done and _landed(root, done, base_sha):
-        done = ""
-    if cache is not None:
-        cache[key] = done
-    return done
+        return "" if done and _landed(root, done, base_sha) else done
+    return _remember(cache, ("done", head, branch, base_sha), read)
 
 
 def _done_issues(root: str, snap: LaneSnap, cache) -> list:
@@ -2015,91 +2092,80 @@ def _done_issues(root: str, snap: LaneSnap, cache) -> list:
     Cached by (flag, receipt file's mtime); "dirty" is read fresh."""
     from . import reviewers
     issues = ["dirty"] if snap.done == snap.head and snap.dirty else []
-    gkey = ("gitdir", _norm(root))
-    git_dir = cache.get(gkey, "") if cache is not None else ""
-    if not git_dir:
+
+    def read_git_dir():
         r = git(["rev-parse", "--absolute-git-dir"], root)
-        git_dir = r.out if r.ok else ""
-        if git_dir and cache is not None:
-            cache[gkey] = git_dir
+        return r.out if r.ok and r.out else None
+    git_dir = _remember(cache, ("gitdir", _norm(root)), read_git_dir) or ""
     try:
         stamp = os.stat(reviewers.receipt_path(git_dir)).st_mtime_ns
     except (OSError, ValueError):
         stamp = 0
-    key = ("done_issues", snap.done, git_dir, stamp, snap.base_ref)
-    if cache is not None and key in cache:
-        return issues + cache[key]
-    found = []
-    t = git(["rev-parse", f"{snap.done}^{{tree}}"], root)
-    # only a review against the lane's own base ref counts: `--base HEAD`
-    # reviews an empty diff, and a stale local main passes for merged
-    # while origin/main has moved on (base_ref is the local branch only
-    # in a repo with no remote one)
-    seen = [r for r in reviewers.read_receipts(git_dir)
-            if t.ok and r.get("tree") == t.out and snap.base_ref
-            and r.get("base") == snap.base_ref]
-    if not seen:
-        found.append("unreviewed")
-    else:
+
+    def verify():
+        t = git(["rev-parse", f"{snap.done}^{{tree}}"], root)
+        # only a review against the lane's own base ref counts: `--base HEAD`
+        # reviews an empty diff, and a stale local main passes for merged
+        # while origin/main has moved on (base_ref is the local branch only
+        # in a repo with no remote one)
+        seen = [r for r in reviewers.read_receipts(git_dir)
+                if t.ok and r.get("tree") == t.out and snap.base_ref
+                and r.get("base") == snap.base_ref]
+        if not seen:
+            return ["unreviewed"]
         base_sha = seen[-1].get("base_sha")
         # passes only when git confirms the flag holds that base
-        if not (isinstance(base_sha, str) and base_sha and git(
-                ["merge-base", "--is-ancestor", base_sha, snap.done],
-                root).rc == 0):
-            found.append("base")
-    if cache is not None:
-        cache[key] = found
-    return issues + found
+        held = isinstance(base_sha, str) and base_sha and git(
+            ["merge-base", "--is-ancestor", base_sha, snap.done], root).rc == 0
+        return [] if held else ["base"]
+    return issues + _remember(
+        cache, ("done_issues", snap.done, git_dir, stamp, snap.base_ref),
+        verify)
 
 
-def _done_paths(root: str, done: str, base_ref: str, cache) -> list:
-    """Paths the flagged commit changed since its fork from the base, what
-    shipping it brings in. Cached by (commit, base sha) like `_fork`."""
-    r = git(["rev-parse", base_ref], root)
-    if not r.ok:
-        return []
-    key = ("done_paths", done, r.out)
-    if cache is not None and key in cache:
-        return cache[key]
-    d = git(["--no-optional-locks", "diff", "--name-only", "-z",
-             f"{r.out}...{done}"], root)
-    paths = _z_list(d.out) if d.ok else []
-    if cache is not None:
-        cache[key] = paths
-    return paths
+def _newest_own(root: str, repo: str, branch: str, cache) -> str:
+    """The newest commit the branch's reflog says was made in the lane, or
+    "". Kept while the reflog file is the same: git appends to it on every
+    move of the branch, so a commit followed by a reset shows even though
+    HEAD is back where it was. With no such file (a reftable repo) it is
+    read every time."""
+    def read():
+        r = git(["log", "-g", "--max-count=200", "--format=%H%x09%gs",
+                 f"refs/heads/{branch}"], root)
+        for line in r.out.splitlines() if r.ok else ():
+            sha, _tab, action = line.partition("\t")
+            if action.startswith(OWN_COMMIT_ACTIONS):
+                return sha
+        return ""
+    try:
+        # stat BEFORE the read: a commit in between then only means one
+        # more read, never an old answer under the new stamp
+        st = os.stat(os.path.join(read_common_dir(repo), "logs", "refs",
+                                  "heads", *branch.split("/")))
+    except (OSError, ValueError):
+        return read()
+    return _remember(cache, ("own", branch, st.st_mtime_ns, st.st_size), read)
 
 
-def _landed_commit(root: str, branch: str, base: str, base_ref: str,
-                   cache) -> str:
+def _landed_commit(root: str, repo: str, branch: str, base: str,
+                   base_sha: str, local_sha, cache) -> str:
     """The newest commit made in the lane, when the base has it (by ancestry
     or as other commits, _in_base), or "". The branch's reflog says which
     commits were made there: after the integrator merges a lane, the idle
     lane is fast-forwarded to the base, and its head alone can no longer
     tell its agent's work from a lane that never committed anything. A
     newer commit the agent dropped again (a reset) counts as its newest,
-    so the lane doesn't qualify. Cached by (commit, base sha)."""
-    r = git(["log", "-g", "--max-count=200", "--format=%H%x09%gs",
-             f"refs/heads/{branch}"], root)
-    if not r.ok:
-        return ""
-    own = ""
-    for line in r.out.splitlines():
-        sha, _tab, action = line.partition("\t")
-        if action.startswith(OWN_COMMIT_ACTIONS):
-            own = sha
-            break
+    so the lane doesn't qualify. Work merged into the LOCAL base counts too,
+    even while the remote one stays put, so both tips are in the cache key;
+    a local tip that wasn't read (None) is asked for by name, uncached."""
+    own = _newest_own(root, repo, branch, cache) if base_sha else ""
     if not own:
         return ""
-    b = git(["rev-parse", base_ref], root)
-    if not b.ok:
-        return ""
-    key = ("landed", own, b.out)
-    if cache is not None and key in cache:
-        return cache[key]
-    landed = own if _in_base(root, own, base, base_ref) else ""
-    if cache is not None:
-        cache[key] = landed
-    return landed
+    known = local_sha is not None
+    return _remember(
+        cache if known else None, ("landed", own, base_sha, local_sha),
+        lambda: own if _in_base(root, own, local_sha if known else base,
+                                base_sha) else "")
 
 
 def _related(cache, cwd: str, a: str, b: str) -> bool:
@@ -2107,26 +2173,15 @@ def _related(cache, cwd: str, a: str, b: str) -> bool:
     Cached like the merge results: commits never change."""
     if a == b:
         return True
-    key = ("related",) + ((a, b) if a <= b else (b, a))
-    if cache is not None and key in cache:
-        return cache[key]
-    found = (git(["merge-base", "--is-ancestor", a, b], cwd).ok
-             or git(["merge-base", "--is-ancestor", b, a], cwd).ok)
-    if cache is not None:
-        cache[key] = found
-    return found
+    return _remember(
+        cache, ("related",) + ((a, b) if a <= b else (b, a)),
+        lambda: (git(["merge-base", "--is-ancestor", a, b], cwd).ok
+                 or git(["merge-base", "--is-ancestor", b, a], cwd).ok))
 
 
 def _cached_conflicts(cache, cwd: str, a: str, b: str):
-    key = (a, b) if a <= b else (b, a)
-    if cache is not None and key in cache:
-        return cache[key]
-    found = merge_conflicts(cwd, a, b)
-    if cache is not None:
-        if len(cache) > 500:            # heads move on; old pairs are dead
-            cache.clear()
-        cache[key] = found
-    return found
+    return _remember(cache, (a, b) if a <= b else (b, a),
+                     lambda: merge_conflicts(cwd, a, b))
 
 
 def snapshot_repo(repo: str, entries: list, cache: dict | None = None,
@@ -2142,8 +2197,8 @@ def snapshot_repo(repo: str, entries: list, cache: dict | None = None,
     same overlaps judged by its flagged commit. `cache` maps a head pair to
     its merge result
     (commits are immutable, so a result never goes stale); the poller keeps
-    one per repo. The base is compared by its ref name, which moves, so that
-    pair is cached under the base's resolved sha. `lock` (LaneOps.lock_for)
+    one per repo. The base is compared by the commit each lane's read found
+    (`base_head`). `lock` (LaneOps.lock_for)
     is held around each lane read, so no git process sits inside a lane
     folder while a queued job removes it. Never raises for one bad lane."""
     import contextlib
@@ -2201,19 +2256,14 @@ def snapshot_repo(repo: str, entries: list, cache: dict | None = None,
                                         CONFLICTS if hot
                                         else files[a.uid][path],
                                         b.fork, a.fork), a.root)
-    base_heads: dict = {}
     for s in live:
         shared = set(files[s.uid]) & set(s.base_changed)
         if not shared or not s.base_ref:
             continue
         conflicts = set()
-        if snap.merge_tree and set(s.committed) & shared:
-            if s.base_ref not in base_heads:
-                r = git(["rev-parse", s.base_ref], repo)
-                base_heads[s.base_ref] = r.out if r.ok else ""
-            if base_heads[s.base_ref]:
-                conflicts = set(_cached_conflicts(
-                    cache, repo, s.head, base_heads[s.base_ref]) or ())
+        if snap.merge_tree and s.base_head and set(s.committed) & shared:
+            conflicts = set(_cached_conflicts(cache, repo, s.head,
+                                              s.base_head) or ())
         for path in sorted(shared):
             add(s.uid, Overlap(path, "", s.base_ref, s.base_ref,
                                CONFLICTS if path in conflicts else "committed",
@@ -2235,7 +2285,6 @@ def _ship_overlaps(repo: str, live: list, files: dict, ovs: dict,
     after the flag is still worth knowing about. Where git can't say (a
     merge-tree error), the head's level stands."""
     out: dict = {}
-    base_shas: dict = {}
     by_uid = {s.uid: s for s in live}
     for a in live:
         if not a.done:
@@ -2252,14 +2301,9 @@ def _ship_overlaps(repo: str, live: list, files: dict, ovs: dict,
             if mine & set(paths) and ship != a.done:
                 found = _cached_conflicts(cache, repo, a.done, ship)
                 hot[b.uid] = None if found is None else set(found)
-        if mine and a.base_ref:
-            if a.base_ref not in base_shas:
-                r = git(["rev-parse", a.base_ref], repo)
-                base_shas[a.base_ref] = r.out if r.ok else ""
-            if base_shas[a.base_ref]:
-                found = _cached_conflicts(cache, repo, a.done,
-                                          base_shas[a.base_ref])
-                hot[""] = None if found is None else set(found)
+        if mine and a.base_head:
+            found = _cached_conflicts(cache, repo, a.done, a.base_head)
+            hot[""] = None if found is None else set(found)
         result, seen = [], set()
         for o in ovs.get(a.uid, []):
             seen.add((o.peer_uid, o.path))
