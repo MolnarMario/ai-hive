@@ -12472,20 +12472,30 @@ class MainWindow(QMainWindow):
         self._reveal_agent(ws.id, agent.id)
 
     def _confirm_delete_workspace(self, ws_id: str) -> None:
+        """The header's Delete workspace. It always asks first, an empty
+        workspace included: the button sits among everyday ones and there is
+        no undo."""
         ws = self.manager.workspace(ws_id)
-        page = self._pages.get(ws_id)
         if ws is None:
             return
-        running = page.running_count() if page else 0
-        if running:
-            answer = QMessageBox.question(
-                self, "Delete workspace",
-                f"Workspace “{ws.name}” has {running} running terminal(s).\n"
-                "Deleting it will terminate them. Delete anyway?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel)
-            if answer != QMessageBox.StandardButton.Yes:
-                return
+        count = len(ws.agents)
+        running = sum(1 for a in ws.agents if a.is_running())
+        if not count:
+            agents = "It has no agents."
+        else:
+            agents = ("Its agent" if count == 1 else f"Its {count} agents")
+            if running:
+                agents += (" (running)" if count == 1
+                           else f" ({running} running)")
+            agents += " will be closed."
+        answer = QMessageBox.question(
+            self, "Delete workspace",
+            f"Delete the workspace “{ws.name}”?\n"
+            f"{agents} The project folder stays on disk.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
         # the workspace's laned agents retire their lanes like a closed card
         retiring: dict = {}
         for a in ws.agents:
