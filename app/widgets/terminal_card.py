@@ -1418,6 +1418,7 @@ class TerminalCard(QFrame):
             # see TerminalView._reposition_cursor for why. is_waiting() is the
             # same authoritative signal _on_prompt_submitted already trusts.
             self.terminal.set_waiting_probe(self.agent.is_waiting)
+            self.terminal.set_repaint_probe(self.agent.repaint_in_flight)
             # Ctrl+Shift+Enter in the terminal: "send this, but later". The view
             # hands up what is currently typed; the window turns it into the
             # countdown dialog and, only on confirm, clears the input box.

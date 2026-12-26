@@ -8,6 +8,13 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.82.5
+
+- Closing /usage in a Claude card no longer leaves the input box stranded
+  high on the card with blank rows below it, or the lines above it doubled in
+  the scrollback. Recent Claude Code versions redraw later after a size
+  change, and AI Hive now waits for that redraw.
+
 ## 0.82.4
 
 - Closing an agent whose lane holds very long file paths, such as an Android

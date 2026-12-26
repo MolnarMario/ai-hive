@@ -116,8 +116,11 @@ FOCUS_REPORTS = ("\x1b[I", "\x1b[O")
 # which used to light every idle workspace amber for the 2 s idle window.
 # Output within this long of the last size change to the child does not start
 # the "working" pulse. A pulse already running is untouched, and real work that
-# outlasts the window still lights it, at most this much late. Seconds.
-RESIZE_REDRAW_S = 1.0
+# outlasts the window still lights it, at most this much late. Claude waits
+# about 520 ms for the size to settle before it redraws, and on a long
+# conversation the redraw took up to 1.12 s to arrive (measured on claude
+# 2.1.353 to 2.1.358). Seconds.
+RESIZE_REDRAW_S = 1.5
 
 # A resize leaves a Claude card's scrollback at the old size. Claude reprints
 # the WHOLE conversation on every resize, but ConPTY forwards only what fits
@@ -259,16 +262,27 @@ _LINE_CLI = "cli"
 _LINE_SHELL = "shell"
 _LINE_BROKEN = "broken"
 
-# How long `request_repaint` holds the child one row shorter before giving
-# the row back. Long enough that ConPTY delivers two distinct size changes
-# rather than coalescing them into nothing, short enough that no one sees it.
-REPAINT_RESTORE_MS = 120
-# Claude's redraw for that row has arrived once the child is this quiet after
-# the row came back (it lands within ~100 ms, measured on claude 2.1.316).
-# Then REPAINT_DONE goes into the stream. ms.
+# `request_repaint` holds the child one row shorter until its redraw for that
+# size starts (it homes the cursor, _REPAINT_HOME), then until it has been
+# quiet this long. A long conversation's redraw comes in several reads, and a
+# home left over from it would pass for the redraw after the row came back.
+# Never a fixed hold from the resize: Claude redraws only
+# once the size has stood still for about half a second (520 to 600 ms, at
+# times over a second, on claude 2.1.353 to 2.1.358; 2.1.316 took ~100 ms).
+# The row used to come back after a fixed 120 ms, so Claude saw no change,
+# drew nothing, and a stranded input box stayed where it was. Short, because
+# output that scrolls the shorter child meanwhile scrolls the card a row
+# less. ms.
+REPAINT_RESTORE_MS = 50
+# ...and a child that never homes the cursor, or never goes quiet, gets its
+# row back this long after it was taken. ms.
+REPAINT_HOLD_MAX_MS = 2500
+# Claude's redraw for the row that came back is in once it has started and the
+# child is this quiet. Then REPAINT_DONE goes into the stream. ms.
 REPAINT_QUIET_MS = 300
-# ...and a child that never goes quiet gets the marker after this long. ms.
-REPAINT_MAX_MS = 2000
+# ...and a child that never redraws, or never goes quiet, gets the marker this
+# long after the row came back. ms.
+REPAINT_MAX_MS = 2500
 # At most one RENDER-DUP line and dump per agent this often
 # (see note_render_dup). Seconds.
 RENDER_DUP_REPORT_S = 600.0
@@ -1041,14 +1055,18 @@ class TerminalAgent(QObject):
         # `request_repaint`: the size the child gets back while it is one row
         # short and the view's size when it asked, then True while its redraw
         # settles (see REPAINT_DONE), and whether another was asked for
-        # meanwhile
+        # meanwhile. `_repaint_drawn`: the redraw for the size the child has
+        # now has started; `_repaint_tail`: the start of a home sequence the
+        # last read cut short
         self._repaint_size = None
         self._repaint_view = None
         self._repaint_settling = False
         self._repaint_again = False
+        self._repaint_drawn = False
+        self._repaint_tail = ""
+        self._repaint_hold_until = 0.0   # monotonic: REPAINT_HOLD_MAX_MS's end
         self._repaint_restore = QTimer(self)
         self._repaint_restore.setSingleShot(True)
-        self._repaint_restore.setInterval(REPAINT_RESTORE_MS)
         self._repaint_restore.timeout.connect(self._restore_after_repaint)
         self._repaint_quiet = QTimer(self)
         self._repaint_quiet.setSingleShot(True)
@@ -1832,8 +1850,10 @@ class TerminalAgent(QObject):
         self._turn_mark_final = False
         self._turn_announced = False  # ...and this turn has not chimed yet
         # the reply must not stream into the reflow's extra rows, which the
-        # card does not have (see _end_reflow)
+        # card does not have (see _end_reflow), nor into a child still short
+        # of the row a repaint took
         self._end_reflow()
+        self._end_repaint_hold()
 
     def resize(self, rows: int, cols: int) -> None:
         if not self.is_pty:
@@ -2046,7 +2066,9 @@ class TerminalAgent(QObject):
         on demand, and it is what an ordinary terminal emitter does whenever its
         window is dragged. Sending one row shorter and back is a no-op for
         the user (the card re-sends its true size on the next `sizeChanged`
-        anyway) but forces a fresh frame.
+        anyway) but forces a fresh frame. The row stays away until Claude has
+        redrawn without it: given back sooner, Claude sees no change and draws
+        nothing (REPAINT_RESTORE_MS).
 
         This exists because a card in a workspace the user has not opened never
         gets one. Qt gives a QStackedWidget page NO resizeEvent until it is made
@@ -2092,8 +2114,46 @@ class TerminalAgent(QObject):
             return False
         self._repaint_size = (rows, cols)
         self._repaint_view = self._view_size
-        self._repaint_restore.start()
+        self._repaint_drawn = False
+        self._repaint_tail = ""
+        self._repaint_hold_until = (time.monotonic()
+                                    + REPAINT_HOLD_MAX_MS / 1000)
+        self._repaint_restore.start(REPAINT_HOLD_MAX_MS)
         return True
+
+    def repaint_in_flight(self) -> bool:
+        """A `request_repaint` whose redraw is not in yet. The screen is
+        between two frames until then: the one drawn a row short leaves a
+        blank row more under the input box than Claude's own layout does, so
+        the view doesn't judge the box now (TerminalView._check_input_gap)."""
+        return self._repaint_size is not None or self._repaint_settling
+
+    def _note_repaint_output(self, text: str) -> None:
+        """A chunk of output while a repaint is in flight. The first home
+        sequence starts the redraw it waits for; a spinner or hint redrawn in
+        place never homes the cursor, so it doesn't count."""
+        if not self._repaint_drawn:
+            seen = self._repaint_tail + text
+            if _REPAINT_HOME not in seen:
+                keep = _home_prefix_len(seen)
+                self._repaint_tail = seen[-keep:] if keep else ""
+                return
+            self._repaint_drawn = True
+            self._repaint_tail = ""
+        if self._repaint_size is not None:
+            left = int((self._repaint_hold_until - time.monotonic()) * 1000)
+            self._repaint_restore.start(max(0, min(REPAINT_RESTORE_MS, left)))
+        if self._repaint_settling:
+            self._repaint_quiet.start()
+
+    def _end_repaint_hold(self) -> None:
+        """Give the row back now: text is about to go to the child. The reply
+        must not scroll a child one row shorter than its card, and a redraw
+        still to come could show the typed words again and release a task's
+        Enter early (_watch_task_echo). The marker still follows."""
+        if self._repaint_size is not None:
+            self._repaint_restore.stop()
+            self._restore_after_repaint()
 
     def _repaint_owes_row(self, size) -> bool:
         """The child is still one row short of `size` and the view asked for
@@ -2106,7 +2166,7 @@ class TerminalAgent(QObject):
 
     def _restore_after_repaint(self) -> None:
         """Give the child back the row `request_repaint` took, then wait for
-        its redraw to settle (REPAINT_DONE)."""
+        its redraw to start and settle (REPAINT_DONE)."""
         size, self._repaint_size = self._repaint_size, None
         # a reflow started meanwhile or the view resized the child: either
         # one owns its size and redraws it, a queued request included
@@ -2116,7 +2176,8 @@ class TerminalAgent(QObject):
             self._repaint_again = False
             return
         self._repaint_settling = True
-        self._repaint_quiet.start()
+        self._repaint_drawn = False
+        self._repaint_tail = ""
         self._repaint_cap.start()
 
     def _end_repaint(self) -> None:
@@ -2142,7 +2203,7 @@ class TerminalAgent(QObject):
         """Forget a repaint in flight: a new child, or a reflow taking over
         the child's size and the scrollback. `give_back` returns the row the
         child is still short of. The next spawn takes the worker's size, so
-        without it a Restart inside REPAINT_RESTORE_MS started Claude one row
+        without it a Restart before the row came back started Claude one row
         shorter than its card. A reflow passes False, since it resizes the
         child itself."""
         size, self._repaint_size = self._repaint_size, None
@@ -2978,7 +3039,9 @@ class TerminalAgent(QObject):
         # A reflow's reprint of the whole conversation can hold the same
         # words, and the echo watch would read them as the task drawn and
         # release the Enter early. The child gets the card's rows back first.
+        # A repaint's redraw can hold them too.
         self._end_reflow()
+        self._end_repaint_hold()
         # counted even when the write fails: part of it may have gone in, and
         # Ship's emptying must not Backspace over that (`typed_tasks`)
         self._typed_tasks += 1
@@ -4326,8 +4389,8 @@ class TerminalAgent(QObject):
                 self._append_stream(REFLOW_BEGIN)
         if self._reflow_step == "reprint":
             self._reflow_quiet.start()
-        if self._repaint_settling:
-            self._repaint_quiet.start()
+        if self.repaint_in_flight():
+            self._note_repaint_output(text)
         self._read_pty(text)
 
     def _read_pty(self, text: str) -> None:

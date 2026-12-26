@@ -34,6 +34,7 @@ is Claude's doing and not an emulation bug.
 | A redraw that leaves the screen as it was | Claude's misplaced redraw after the recap. | `_drop_repeated_push`, the older rule. |
 | A redraw at another width | Any column change. Claude erases the screen from the home position and draws the lines that filled it, picked by the old layout and wrapped at the new width. One column narrower, a row that reached the last column takes two rows, the redraw writes past the bottom, and the screen's top row scrolls off as a copy. | `request_repaint` takes a row away and gives it back, never a column (fixed 2026-11-03, claude 2.1.316). A real resize goes through the reflow (`REFLOW_BEGIN`/`REFLOW_END`), which replaces the scrollback with Claude's full reprint. |
 | A redraw that pulls scrollback rows back on screen | The `/` or `@` menu scrolls the screen to make room, closing it strands the input box above blank rows, and the redraw that heals it shows the scrolled-off rows again while they are still in the scrollback. | `REPAINT_DONE`: once `request_repaint`'s redraw settles, the view takes out of the scrollback the rows that now start the screen (`_pull_back_redrawn`). A run that repeats once more on either side is real output and stays. A request that comes in while one is in flight runs after it. |
+| The input box left stranded, and the rows above it doubled | Since some release between 2.1.316 and 2.1.353, Claude redraws only once a new size has stood still for about 520 ms (up to 1.1 s seen). `request_repaint` gave its row back after 120 ms, so Claude saw no change and drew nothing. Closing `/usage` on a tall card showed it: the dialog scrolls the screen, then closes above blank rows. | `request_repaint` waits for the redraw itself, which homes the cursor, to start and go quiet before it gives the row back and again before `REPAINT_DONE`, with a cap on each wait (fixed 2026-12-25). A submit or a typed task gets the row back at once. `_check_input_gap` waits while a repaint is in flight. |
 | A replay at the wrong size | Rebuilding a card from the raw stream at its current width. Claude's erase counts rows at the old width. | The agent records every view size with its stream offset (`ScreenSize`), and a replay feeds each part at its size. |
 
 Two limits of Claude that the defenses lean on:
@@ -93,6 +94,7 @@ costs a little usage.
 .venv\Scripts\python.exe tools\render_capture.py 30 155 rows.json --scenario rows
 .venv\Scripts\python.exe tools\render_capture.py 30 155 menu.json --scenario menu
 .venv\Scripts\python.exe tools\render_capture.py 30 155 cols.json --scenario cols
+.venv\Scripts\python.exe tools\render_capture.py 68 140 usage.json --scenario usage
 .venv\Scripts\python.exe tools\render_replay.py rows.json --conhost
 ```
 
@@ -114,6 +116,12 @@ Changes in a release that would break the take-back rules without an error:
   as clearing the screen to print new text, and is left alone on purpose.
 - How a resize redraws. The capture above is the check: one row shorter must
   push nothing.
+- When a resize redraws. `request_repaint` finds the redraw by its `ESC[H`. A
+  redraw without one leaves both waits to their caps
+  (`REPAINT_HOLD_MAX_MS`, `REPAINT_MAX_MS`), and one that takes longer than
+  they allow heals nothing. Run the `usage` scenario on a card of 60 rows or
+  more: the bytes between its `dialog stranded` and `repaint done` marks must
+  hold a full redraw.
 - The full-width row. pyte keeps a pending wrap (cursor past the last column)
   through a line feed, a cursor move up or down, and an erase, where conhost
   drops it. Claude 2.1.316 always sends a carriage return after a row that
