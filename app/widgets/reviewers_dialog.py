@@ -3,10 +3,11 @@ or one card's own work (app/reviewers.py).
 
 One dialog for both. The workspace's opens from its header's Reviewers
 button (and from the New Workspace dialog, before there is a workspace)
-with two sections, implementers and integrator, each saying which agents
-run reviewers of their own instead of its list. A card's opens from its
-Reviewers tray button or its lane chip's menu with one section and a choice between
-the workspace's list for its role and a list of its own. A row is one
+with two sections, implementers and integrator, the first saying which
+agents run reviewers of their own instead of its list. A card's opens from
+its Reviewers tray button or its lane chip's menu with one section: for an
+implementer a choice between the workspace's list and one of its own, for
+the integrator the workspace's Integrator list itself. A row is one
 reviewer: the CLI, the model and the effort, under column labels. Rows can
 be added up to reviewers.MAX_REVIEWERS, and the last one has no remove
 button: a lane always has a reviewer.
@@ -302,10 +303,9 @@ class ReviewersDialog(QDialog):
     `inherited` is the list the section falls back to (a card's workspace
     list) or None for a workspace section. `note`, optional, is one line
     under the heading. `overridden`, optional and only on a workspace
-    section, says which agents run their own list instead of this one:
-    without it the workspace's integrator list read as what the integrator
-    runs while its card's own list won. `values()` gives {key: list}, with None for a card section left
-    on the workspace's list.
+    section, says which agents run their own list instead of this one.
+    `values()` gives {key: list}, with None for a card section left on the
+    workspace's list.
 
     A section with an `inherited` list shows two choices instead of a
     heading: the workspace's list, or one of its own. `self.inherit[key]`
@@ -433,7 +433,8 @@ class ReviewersDialog(QDialog):
             "Reset to default", QDialogButtonBox.ButtonRole.ResetRole)
         self.reset_btn.setToolTip(
             "Back to the workspace's reviewers" if self.inherit
-            else "Back to " + reviewers.summary(None) + " for both")
+            else "Back to " + reviewers.summary(None)
+            + (" for both" if len(self.editors) > 1 else ""))
         self.reset_btn.clicked.connect(self.reset)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)

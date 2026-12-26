@@ -84,7 +84,9 @@ This file holds only the rules that protect user data or fail silently.
   Every review, lane or integrator, is the one command
   `aihive-review --base <ref>` (`app/reviewers.py`, pre-approved exactly by
   `session_hook.LANE_REVIEW_COMMANDS`). It runs the reviewers the user
-  picked for that agent (workspace lists per role, a card's own override;
+  picked for that agent (workspace lists per role; an implementer's card may
+  hold its own, dropped when the user changes the "lane" list, while the
+  integrator's card edits the workspace's "integrator" list;
   default GPT-6.2-Sol at high effort), read from a file AI Hive rewrites on
   every change, so a change needs no restart. Reviewers run read-only from
   argv lists: Codex with `sandbox_mode=read-only`, Claude with `--tools`,

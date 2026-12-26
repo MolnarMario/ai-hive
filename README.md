@@ -387,7 +387,9 @@ Lanes are for git projects where several agents change code at once.
 3. The other agents work as usual. When one finishes, it merges the newest
    `main`, gets a review from its reviewers (GPT-6.2-Sol at high effort
    unless you pick others: **Reviewers** beside the Lanes toggle for the
-   workspace, Reviewers in a card's `⋯` or its lane chip's menu for one agent),
+   workspace, Reviewers in a card's `⋯` or its lane chip's menu for one
+   agent, until you change the workspace's list; the integrator's card edits
+   the workspace's Integrator list),
    fixes what it finds, and commits `Task done`. Its chip gets a check mark
    and turns green, and **View changes** in the chip's menu shows the code
    it changed. AI Hive checks the flag itself: a `Task done` no

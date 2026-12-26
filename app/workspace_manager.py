@@ -146,7 +146,8 @@ class Workspace:
     lanes: bool = False
     # the reviewers the user picked for this workspace (app/reviewers.py),
     # by role: "lane" (every implementer) and "integrator". A role that is
-    # missing uses reviewers.DEFAULT_REVIEWERS. A card may override its own.
+    # missing uses reviewers.DEFAULT_REVIEWERS. An implementer's card may
+    # pick its own; the integrator has none but this one.
     reviewers: dict = field(default_factory=dict)
     # auto-ship (app/auto_ship.py): the integrator ships on its own once the
     # lanes the user named are done. Only the user sets it; it goes off
@@ -393,6 +394,12 @@ class WorkspaceManager(QObject):
     # Picked only by the USER (the workspace header's Reviewers, a card's
     # tray or lane chip). No bridge op can change them: an agent choosing
     # its own reviewer would be grading its own homework.
+    #
+    # The integrator has ONE list, its workspace's "integrator" one: the
+    # header and its card both edit that, so they can't disagree. An
+    # implementer follows its workspace's "lane" list until the user gives
+    # its card a list of its own, and picking a new "lane" list puts every
+    # implementer back on it.
 
     def workspace_reviewers(self, ws_id: str, role: str) -> list:
         """The reviewers `role` ("lane" or "integrator") gets in this
@@ -401,11 +408,13 @@ class WorkspaceManager(QObject):
         return reviewers.resolve(ws.reviewers.get(role) if ws else None)
 
     def effective_reviewers(self, ws: Workspace, agent: TerminalAgent) -> list:
-        """Who reviews `agent`'s work: its own list, else its workspace's
-        for its role, else the default."""
-        role = ("integrator" if ws.integrator_uid
-                and ws.integrator_uid == agent.spec.uid else "lane")
-        return reviewers.resolve(agent.spec.reviewers, ws.reviewers.get(role))
+        """Who reviews `agent`'s work: for the integrator its workspace's
+        "integrator" list, for anyone else its own list, else the
+        workspace's "lane" one. The default when that is empty."""
+        if ws.integrator_uid and ws.integrator_uid == agent.spec.uid:
+            return reviewers.resolve(ws.reviewers.get("integrator"))
+        return reviewers.resolve(agent.spec.reviewers,
+                                 ws.reviewers.get("lane"))
 
     def review_providers(self) -> set:
         """The providers some laned agent's `aihive-review` runs on: its
@@ -422,25 +431,40 @@ class WorkspaceManager(QObject):
     def set_workspace_reviewers(self, ws_id: str, role: str, value) -> bool:
         """Set a workspace's reviewers for `role`; None or the default
         clears it. Every laned agent's reviewers file follows at once, so
-        running agents use the new list at their next review."""
+        running agents use the new list at their next review.
+
+        A new "lane" list goes to every implementer: the cards' own lists
+        are dropped. The same list again changes nothing, own lists
+        included: the header's dialog saves both roles at once, and a change
+        to the integrator's must not undo the cards' picks."""
         ws = self.workspace(ws_id)
         if ws is None or role not in reviewers.ROLES:
             return False
-        got = reviewers.clean(value)
-        if got is None or reviewers.is_default(got):
-            changed = ws.reviewers.pop(role, None) is not None
-        else:
-            changed = ws.reviewers.get(role) != got
-            ws.reviewers[role] = got
-        if changed:
+        if self._store_reviewers(ws, role, value):
+            if role == "lane":
+                for agent in ws.agents:
+                    agent.spec.reviewers = []
             self._reviewers_changed(ws)
         return True
 
+    @staticmethod
+    def _store_reviewers(ws: Workspace, role: str, value) -> bool:
+        """Put a role's list on the workspace, the default as no entry.
+        True when that changed it."""
+        got = reviewers.clean(value)
+        if got is None or reviewers.is_default(got):
+            return ws.reviewers.pop(role, None) is not None
+        changed = ws.reviewers.get(role) != got
+        ws.reviewers[role] = got
+        return changed
+
     def set_agent_reviewers(self, ws_id: str, agent_id: str, value) -> bool:
-        """A card's own reviewers; None or [] goes back to the workspace's."""
+        """An implementer's own reviewers; None or [] goes back to the
+        workspace's. False for the integrator, which has no list of its own
+        (set_workspace_reviewers with "integrator" is its list)."""
         ws = self.workspace(ws_id)
         agent = self.agent(ws_id, agent_id) if ws is not None else None
-        if agent is None:
+        if agent is None or self.is_integrator(agent):
             return False
         got = reviewers.clean(value) or []
         if got != agent.spec.reviewers:
@@ -723,7 +747,9 @@ class WorkspaceManager(QObject):
     def set_integrator(self, ws_id: str, agent_id: str) -> bool:
         """Make `agent_id` the workspace's one integrator, or clear the role
         with "". The old and new integrator's system prompts change at their
-        next launch, like every other launch flag."""
+        next launch, like every other launch flag. The new one's own
+        reviewers go: they were its pick as an implementer, and the
+        integrator runs its workspace's "integrator" list."""
         ws = self.workspace(ws_id)
         if ws is None:
             return False
@@ -736,6 +762,8 @@ class WorkspaceManager(QObject):
         if uid == ws.integrator_uid:
             return True
         ws.integrator_uid = uid
+        if uid:
+            agent.spec.reviewers = []
         # armed for one integrator, never handed to the next; what was
         # already asked for stays asked for
         ws.auto_ship = auto_ship.disarmed(ws.auto_ship)
@@ -1875,13 +1903,21 @@ class WorkspaceManager(QObject):
 
     def _restore_integrator(self, ws: Workspace, wd: dict) -> None:
         """The integrator from a v6+ record. An integrator whose card did
-        not come back loses the role. A v6 file's queue is not read."""
+        not come back loses the role. A v6 file's queue is not read.
+
+        Up to 0.82.5 the integrator's card could hold a list of its own,
+        which won over the workspace's: it becomes the workspace's
+        "integrator" list, so the same reviewers keep running."""
         uid = wd.get("integrator")
         if isinstance(uid, str) and uid and any(
                 a.spec.uid == uid and a.spec.lane for a in ws.agents):
             ws.integrator_uid = uid
             for agent in ws.agents:
                 if agent.spec.uid == uid:
+                    if agent.spec.reviewers:
+                        self._store_reviewers(ws, "integrator",
+                                              agent.spec.reviewers)
+                        agent.spec.reviewers = []
                     self._apply_coordination(ws, agent)
 
     def _restore_auto_ship(self, ws: Workspace, wd: dict) -> None:
