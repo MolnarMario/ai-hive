@@ -9838,6 +9838,16 @@ def test_lane_diff_reads_what_the_lane_adds():
               and "+more" not in d.uncommitted_text)
         check("lane-diff: untracked files by name",
               d.untracked == ["loose.txt"], d.untracked)
+        check("lane-diff: each file carries its own patch",
+              all(f.patch.startswith("diff --git ")
+                  and f.path in f.patch.split("\n")[0]
+                  for f in d.committed + d.uncommitted)
+              and "".join(f.patch for f in d.committed) == d.committed_text)
+        check("lane-diff: an untracked file reads as a new file",
+              [f.path for f in d.new_files] == ["loose.txt"]
+              and d.new_files[0].added == 1
+              and "+untracked" in d.new_files[0].patch,
+              d.new_files)
         check("lane-diff: base_ref is the review's base",
               d.base_ref == "origin/main", d.base_ref)
         check("lane-diff: the patch keeps its final newline",
@@ -9858,9 +9868,155 @@ def test_lane_diff_reads_what_the_lane_adds():
               and small.committed_text.count("diff --git ") == 1
               and len(small.committed) == 4 and small.uncommitted_text == "",
               small.committed_text[-200:])
+        check("lane-diff: a file past the cap has no patch, the rest do",
+              [bool(f.patch) for f in small.committed]
+              == [True, False, False, False])
+        # the runner strips the output, and with it a hunk's blank last
+        # context lines: a copied patch must still be one git applies
+        _commit(root, "blank.txt", "one\ntwo\n\n\n", "blank tail")
+        Path(root, "blank.txt").write_text("ONE\ntwo\n\n\n")
+        d = lanes.lane_diff(lane)
+        _git(root, "checkout", "-q", "--", "blank.txt")
+        patch = tmp / "copied.patch"
+        patch.write_bytes(d.uncommitted_text.encode("utf-8"))
+        r = subprocess.run(["git", "apply", "--check", str(patch)], cwd=root,
+                           capture_output=True, text=True)
+        check("lane-diff: a patch ending in blank lines still applies",
+              r.returncode == 0, r.stderr)
     finally:
         _drop_lane_folder(root)
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_diff_model_parses_a_patch():
+    """The viewer's parser: line numbers, paired lines, the words that
+    changed, a removed line that looks like a header, a tail the git runner
+    stripped, and the raw text behind a selection."""
+    from app import code_lexer, diff_model
+    patch = ("diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n"
+             "@@ -3,5 +3,5 @@ def f():\n keep\n--- old header\n"
+             "-\tvalue = 1\n+++ new header\n+\tvalue = 22\n last\n")
+    d = diff_model.parse_patch(patch)
+    h = d.hunks[0]
+    check("diff-model: numbers and kinds",
+          [(x.kind, x.old, x.new) for x in h.lines] == [
+              (" ", 3, 3), ("-", 4, None), ("-", 5, None), ("+", None, 4),
+              ("+", None, 5), (" ", 6, 6), (" ", 7, 7)],
+          [(x.kind, x.old, x.new, x.raw) for x in h.lines])
+    check("diff-model: a removed line that starts with dashes is a line",
+          h.lines[1].raw == "-- old header")
+    check("diff-model: changed words only",
+          [h.lines[4].text[a:b] for a, b in h.words(4)] == ["22"]
+          and [h.lines[2].text[a:b] for a, b in h.words(2)] == ["1"])
+    check("diff-model: side by side rows",
+          h.split_rows() == [(0, 0), (1, 3), (2, 4), (5, 5), (6, 6)],
+          h.split_rows())
+    check("diff-model: a copy has the tab back",
+          diff_model.raw_slice(h.lines[4].raw, 0, None) == "\tvalue = 22"
+          and diff_model.raw_slice(h.lines[4].raw, 4, 9) == "value")
+    long = diff_model.shown_text("x" * 900_000)
+    check("diff-model: a huge line is cut for display",
+          len(long) < 2100 and "more characters" in long)
+    for head, note in (("Binary files a/x and b/x differ", "Binary"),
+                       ("similarity index 100%", "renamed")):
+        got = diff_model.parse_patch(
+            f"diff --git a/x b/y\n{head}\n", "x" if "sim" in head else "")
+        check(f"diff-model: no lines, a note ({note})",
+              not got.hunks and note in got.note, got.note)
+    py, html = code_lexer.language("a.py"), code_lexer.language("i.html")
+    check("diff-model: a hunk that starts inside a docstring",
+          py.start_state(["prose", 'ends."""', "x = 1"]) == 0
+          and py.start_state(['x = """', "prose"]) is None)
+    check("diff-model: a hunk that starts inside a script",
+          html.start_state(["go();", "</script>"]) == ("script", None)
+          and html.start_state(["<p>a</p>", "<b>b</b>"]) is None)
+
+
+def test_diff_canvas():
+    """The painted diff: only the monospace grid decides where text is, one
+    huge file never hides the others, a selection copies the code without
+    signs, find goes to a match in a collapsed file, and a header stays on
+    top of its lines."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QFontInfo
+    from PySide6.QtWidgets import QApplication
+    from app import lanes, ui_theme
+    from app.widgets import diff_view
+    app = QApplication.instance() or QApplication([])
+
+    def new(path, lines):
+        return lanes.DiffFile(path, len(lines), 0, patch=(
+            f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+            f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n"
+            + "".join(f"+{x}\n" for x in lines)))
+    wide = "\u65e5\u672c\u8a9e \u26a0\ufe0f end"
+    d = lanes.LaneDiff(base="main", base_ref="origin/main", head="a" * 40)
+    d.committed = [
+        new("src/a.py", ["def f():", "\treturn 1", wide, "w " * 400]
+            + [f"line {i}" for i in range(200)]),
+        new("data.js", ["x" * (diff_view.AUTO_LOAD_CHARS + 10)]),
+        new("src/z.py", ["needle = 1"])]
+    d.committed_text = "".join(f.patch for f in d.committed)
+    seen = {}
+    old_sheet = app.styleSheet()
+    app.setStyleSheet(ui_theme.build_qss("Segoe UI"))
+    win = diff_view.DiffWindow("T", viewed=seen)
+    try:
+        win.show()
+        win.set_diff(d)
+        app.processEvents()
+        v = win.view
+        a, big, z = v.sections
+        check("diff-view: code is in a fixed-width font under the app's "
+              "stylesheet", QFontInfo(v.code_font).fixedPitch())
+        check("diff-view: a huge file waits, the ones after it show",
+              big.diff is None and "Click to show" in big.note
+              and z.diff is not None)
+        check("diff-view: a long line wraps inside its card",
+              a.tops[5] - a.tops[4] > 3 * v.lh)
+        v.load(1)
+        check("diff-view: a click loads the huge file",
+              big.diff is not None and not big.note)
+        for split in (False, True):
+            v.set_split(split)
+            v.jump(0)
+            side = v._columns(a)[1]
+            y = HEAD = diff_view.HEAD_H
+            y += a.tops[1] + v.lh // 2
+            v.anchor = v._hit(QPoint(int(side[1]), y))
+            v.caret = v._hit(QPoint(int(side[1] + 6 * v.cw),
+                                    y + 2 * v.lh), 1)
+            check(f"diff-view: a selection copies the code (split={split})",
+                  v.selected_text() == "def f():\n\treturn 1\n"
+                  + wide[:3], repr(v.selected_text()))
+            v.verticalScrollBar().setValue(a.top + 900)
+            check(f"diff-view: the header stays on top (split={split})",
+                  v._head_y(0, v.verticalScrollBar().value()) == 0
+                  and v._target(QPoint(200, HEAD // 2)) == ("head", 0))
+            check(f"diff-view: it paints (split={split})",
+                  not v.viewport().grab().isNull())
+        v.set_viewed(2, True)
+        check("diff-view: Viewed collapses and is counted",
+              z.collapsed and "1 / 3" in win.progress.text() and len(seen) == 1)
+        win.find_edit.setText("NEEDLE")
+        win._find()
+        check("diff-view: find opens the file it finds",
+              win.find_count.text() == "1 of 1" and not z.collapsed,
+              win.find_count.text())
+        win.find_edit.setText("")
+        d.committed[2] = new("src/z.py", ["needle = 2"])
+        win.set_loading()
+        win.set_diff(d)
+        check("diff-view: a file that changed is not Viewed any more",
+              not v.sections[2].viewed)
+        win.filter_edit.setText("src z")
+        check("diff-view: the filter keeps matching files",
+              [i.isHidden() for i in win.files.items] == [True, True, False])
+    finally:
+        win.close()
+        win.deleteLater()
+        app.setStyleSheet(old_sheet)
+        app.processEvents()
 
 
 def test_view_changes_from_lane_chip():
@@ -9870,7 +10026,7 @@ def test_view_changes_from_lane_chip():
     from PySide6.QtWidgets import QApplication
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
-    from app.widgets.diff_view import AnchorRole, DiffWindow
+    from app.widgets.diff_view import DiffWindow
     from main import create_main_window
 
     app = QApplication.instance() or QApplication([])
@@ -9903,20 +10059,23 @@ def test_view_changes_from_lane_chip():
               isinstance(dw, DiffWindow) and dw.isVisible()
               and "Reading" in dw.summary.text())
         win.lane_ops.drain(60)
-        rows = [dw.files.item(i) for i in range(dw.files.count())]
-        files = [r for r in rows if r.data(AnchorRole) is not None]
-        check("view-changes: the files listed with counts",
-              [r.text() for r in files] == ["a.txt   +300 -0",
-                                             "z.txt   +1 -0"],
-              [r.text() for r in rows])
+        view = dw.view
+        check("view-changes: the files listed in the tree",
+              [i.text(0) for i in dw.files.items] == ["a.txt", "z.txt"])
+        check("view-changes: the totals beside the summary",
+              "+301" in dw.progress.text() and "0 / 2" in dw.progress.text(),
+              dw.progress.text())
         check("view-changes: the summary counts them",
               "2 files committed since origin/main" in dw.summary.text(),
               dw.summary.text())
-        dw.files.setCurrentItem(files[1])
-        block = dw.view.document().findBlock(files[1].data(AnchorRole))
+        bar = view.verticalScrollBar()
+        dw.files.setCurrentItem(dw.files.items[1])
         check("view-changes: a file click scrolls to its diff",
-              block.text().startswith("diff --git a/z.txt")
-              and dw.view.verticalScrollBar().value() > 0)
+              0 < bar.value() == min(view.sections[1].top, bar.maximum()))
+        dw.mode._pick(True)
+        check("view-changes: the layout is a saved preference",
+              view.split and win._session_payload()["ui"]["diff_split"])
+        view.set_viewed(0, True)
         check("view-changes: Copy diff copies a patch git can apply",
               dw._text.endswith("\n") and dw.copy_btn.isEnabled())
         act.trigger()
@@ -9927,6 +10086,9 @@ def test_view_changes_from_lane_chip():
         check("view-changes: an older read never fills the window",
               "Reading" in dw.summary.text(), dw.summary.text())
         win.lane_ops.drain(60)
+        check("view-changes: a file ticked Viewed stays so on a new read",
+              [(s.viewed, s.collapsed) for s in view.sections]
+              == [(True, True), (False, False)])
         dw.close()
         app.processEvents()
         from PySide6.QtCore import QCoreApplication, QEvent

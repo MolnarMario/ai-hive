@@ -1523,11 +1523,17 @@ def _ahead_behind(root: str, base: str, head: str):
 # The lane chip's View changes (app/widgets/diff_view.py): what the lane
 # adds, the same `<base>...HEAD` range `aihive-review --base` reviews, so
 # the user reads what was reviewed and what would ship. Read-only, run on
-# the LaneOps queue (it holds the lane's folder lock). Past DIFF_MAX_CHARS
-# the text is cut at a file boundary: a lane that vendored a library must
-# not freeze the window that shows it.
-DIFF_MAX_CHARS = 2_000_000
+# the LaneOps queue (it holds the lane's folder lock). Each file carries its
+# own patch, and the window decides which ones to draw at once
+# (diff_view.AUTO_LOAD_CHARS). DIFF_MAX_CHARS only bounds the memory: past
+# it the text is cut at a file boundary. At 2M chars it hid whole files
+# behind one with baked data in it.
+DIFF_MAX_CHARS = 30_000_000
 DIFF_TIMEOUT = 60.0
+# files not added to git: read by AI Hive itself, since git diff leaves them
+# out. The rest past either cap are listed without their text.
+NEW_FILES_MAX = 300
+NEW_FILE_MAX_BYTES = 2_000_000
 
 
 @dataclass
@@ -1536,6 +1542,7 @@ class DiffFile:
     added: int | None = None        # None: a binary file
     removed: int | None = None
     old_path: str = ""              # a rename's old name
+    patch: str = ""                 # its part of the diff, "" when left out
 
 
 @dataclass
@@ -1548,6 +1555,7 @@ class LaneDiff:
     uncommitted: list = field(default_factory=list)     # [DiffFile]
     uncommitted_text: str = ""
     untracked: list = field(default_factory=list)       # [path]
+    new_files: list = field(default_factory=list)       # untracked, DiffFile
     truncated: bool = False
     base_missing: bool = False      # no ref for the base: commits not read
 
@@ -1589,12 +1597,80 @@ def _cap_diff(text: str, room: int) -> tuple:
     return (text[:cut + 1] if cut > 0 else ""), True
 
 
+_PATCH_START = re.compile(r"^(?=diff --git )", re.MULTILINE)
+_HUNK_HEAD = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@",
+                        re.MULTILINE)
+
+
+def _mend_tail(patch: str) -> str:
+    """`patch` with the blank context lines at its very end put back: the
+    runner strips the output, and `git apply` calls a hunk shorter than its
+    header says corrupt."""
+    heads = list(_HUNK_HEAD.finditer(patch))
+    if not heads:
+        return patch
+    m = heads[-1]
+    left = int(m[1]) if m[1] is not None else 1
+    for line in patch[m.end():].split("\n")[1:]:
+        if line[:1] in (" ", "-"):
+            left -= 1
+    return patch + " \n" * max(0, left)
+
+
+def _give_patches(files: list, text: str, total: int) -> None:
+    """Hand each file its patch out of `text`, which holds the first of the
+    `total` patches git printed. git lists both in the same order; when the
+    counts differ (an unmerged path has a row and no patch), by name."""
+    chunks = _PATCH_START.split(text)[1:]
+    if total == len(files):
+        for f, chunk in zip(files, chunks):
+            f.patch = chunk
+        return
+    named = {}
+    for chunk in chunks:
+        head = chunk.split("\n@@", 1)[0].split("\n")
+        for f in files:
+            if head[0].endswith(f" b/{f.path}") or f"+++ b/{f.path}" in head:
+                named[f.path] = chunk
+    for f in files:
+        f.patch = named.get(f.path, "")
+
+
+def _new_file(root: str, path: str) -> DiffFile:
+    """An untracked file as the patch git would show once it is added."""
+    full = os.path.join(root, path)
+    try:
+        # never through a link: it can point anywhere, or at a device
+        if os.path.islink(full) or not os.path.isfile(full):
+            return DiffFile(path)
+        with open(full, "rb") as fh:
+            data = fh.read(NEW_FILE_MAX_BYTES + 1)
+    except OSError:
+        return DiffFile(path)
+    if len(data) > NEW_FILE_MAX_BYTES:
+        return DiffFile(path)
+    head = (f"diff --git a/{path} b/{path}\nnew file mode 100644\n")
+    if b"\0" in data[:8000]:
+        return DiffFile(path, patch=head + f"Binary files /dev/null and "
+                                           f"b/{path} differ\n")
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n")
+    if not text:
+        return DiffFile(path, 0, 0, patch=head)
+    lines = text.split("\n")
+    tail = "\\ No newline at end of file\n"
+    if not lines[-1]:
+        lines.pop()
+        tail = ""
+    return DiffFile(path, len(lines), 0, patch=(
+        f"{head}--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n"
+        + "".join(f"+{line}\n" for line in lines) + tail))
+
+
 def lane_diff(lane: dict) -> LaneDiff:
     """What the lane adds over its base: the committed diff of
     `<base>...HEAD` (the fork point to HEAD, so what a merge of the base
     brought in is left out), the uncommitted diff against HEAD and the
-    untracked files by name. Raises LaneError when the lane can't be
-    read."""
+    untracked files. Raises LaneError when the lane can't be read."""
     root, repo = lane["root"], lane["repo"]
     if not os.path.isdir(root):
         raise LaneError("missing", f"the lane folder is missing: {root}")
@@ -1605,8 +1681,8 @@ def lane_diff(lane: dict) -> LaneDiff:
         raise LaneError("git", f"could not read the lane's HEAD: {r.err}")
     out = LaneDiff(base=base, base_ref=base_ref, head=r.out,
                    base_missing=not base_ref)
-    # one patch header per file, whatever diff.submodule says: the window
-    # pairs the numstat rows with the "diff --git" lines in order
+    # one patch header per file, whatever diff.submodule says:
+    # _give_patches pairs the numstat rows with them in order
     opts = ["--no-optional-locks", "-c", "core.quotePath=false", "diff",
             "--no-color", "--no-ext-diff", "--find-renames",
             "--submodule=short"]
@@ -1630,14 +1706,22 @@ def lane_diff(lane: dict) -> LaneDiff:
             raise LaneError("git", f"could not read the lane's diff: {r.err}")
         # the runner strips the patch's final newline: a copied patch
         # without it is one `git apply` rejects
-        text, cut = _cap_diff(r.out + "\n", room)
+        full = _mend_tail(r.out + "\n")
+        text, cut = _cap_diff(full, room)
         room -= len(text)
+        _give_patches(getattr(out, files_attr), text,
+                      len(_PATCH_START.findall(full)))
         out.truncated = out.truncated or cut
         setattr(out, text_attr, text)
     r = git(["--no-optional-locks", "-c", "core.quotePath=false",
              "ls-files", "--others", "--exclude-standard", "-z"], root)
     if r.ok:
         out.untracked = _z_list(r.out)
+    for i, path in enumerate(out.untracked):
+        f = _new_file(root, path) if i < NEW_FILES_MAX and room > 0 \
+            else DiffFile(path)
+        room -= len(f.patch)
+        out.new_files.append(f)
     return out
 
 
