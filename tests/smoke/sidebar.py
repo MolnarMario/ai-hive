@@ -2059,10 +2059,11 @@ def test_sidebar_header_fit():
     sb.deleteLater()
 
 
-def test_workspace_click_focuses_lead_agent():
-    """A click on a workspace row opens it with keyboard focus in its top-left
-    agent, or in the maximized one while a card is soloed, so typing needs no
-    second click. Revealing an agent (the map, the dropdown) switches to its
+def test_workspace_switch_keeps_selected_agent():
+    """Opening a workspace (a click on its row, Ctrl+Shift+Tab, the event log)
+    puts keyboard focus in the agent the user was last on there, in its
+    top-left one the first time or once that agent is closed, or in the
+    maximized one while a card is soloed, so typing needs no second click. Revealing an agent (the map, the dropdown) switches to its
     workspace and focuses its card. A double-click still renames: the rename
     box keeps focus."""
     from PySide6.QtCore import Qt
@@ -2125,6 +2126,28 @@ def test_workspace_click_focuses_lead_agent():
     win._reveal_agent(ws1.id, a1.id)
     pump(60)
 
+    # coming back returns to the agent the user was on, not the top-left one
+    click_row(ws2.id)
+    check("ws focus: clicking back returns to the agent last used there",
+          in_card(ws2, second), win.focusWidget())
+    # no reveal: the user's own click into a terminal is what is remembered
+    page2.card_for(first.id).terminal.setFocus()
+    pump(30)
+    page2.card_for(second.id).terminal.setFocus()
+    pump(30)
+    ids = [w.id for w in mgr.workspaces]
+    for _ in ids:
+        win._cycle_workspace()
+        pump(30)
+    check("ws focus: Ctrl+Shift+Tab all the way round returns to it too",
+          mgr.active_id == ws2.id and in_card(ws2, second), win.focusWidget())
+    click_row(ws1.id)
+    win._reveal_workspace(ws2.id)
+    pump(60)
+    check("ws focus: opening it from the event log returns to it too",
+          in_card(ws2, second), win.focusWidget())
+    click_row(ws1.id)
+
     # only the clicked row's own rename box keeps focus, not any sidebar edit
     search = win.sidebar.search_edit
     search.show()
@@ -2132,9 +2155,11 @@ def test_workspace_click_focuses_lead_agent():
     pump(30)
     click_row(ws2.id)
     check("ws focus: a click leaves the sidebar search for the agent",
-          in_card(ws2, first), win.focusWidget())
+          in_card(ws2, second), win.focusWidget())
     search.hide()
 
+    win._reveal_agent(ws2.id, first.id)
+    click_row(ws1.id)
     page2.toggle_solo(page2.card_for(second.id))
     click_row(ws2.id)
     check("ws focus: a soloed workspace focuses its maximized agent",
@@ -2151,6 +2176,15 @@ def test_workspace_click_focuses_lead_agent():
     check("ws focus: the rename box keeps focus",
           win.focusWidget() is row.rename_edit, win.focusWidget())
     row._end_rename()
+
+    # the agent last used there is closed while another workspace is open
+    win._reveal_agent(ws2.id, second.id)
+    click_row(ws1.id)
+    mgr.remove_terminal(ws2.id, second.id)
+    pump(60)
+    click_row(ws2.id)
+    check("ws focus: with that agent closed, the top-left one gets focus",
+          in_card(ws2, first), win.focusWidget())
     win.close()
 
 

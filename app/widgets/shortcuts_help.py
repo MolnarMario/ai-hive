@@ -25,7 +25,8 @@ WINDOW_ROWS = (
      "Next agent: left to right along a row, then the next row down, "
      "back to the first after the last"),
     ("Ctrl+Shift+Tab",
-     "Next workspace: top to bottom, back to the first after the last"),
+     "Next workspace: top to bottom, back to the first after the last. "
+     "It opens on the agent you last used there"),
     ("Ctrl+Up", "Maximize the selected agent"),
     ("Ctrl+Down", "Show every agent again"),
     ("Ctrl+Shift+B", "Show or hide the sidebar"),
