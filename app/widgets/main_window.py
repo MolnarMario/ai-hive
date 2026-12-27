@@ -11398,28 +11398,33 @@ class MainWindow(QMainWindow):
     def _reveal_workspace(self, ws_id: str) -> None:
         if self.manager.workspace(ws_id) is None:
             return
-        self.manager.set_active(ws_id)
-        self._focus_lead_card(ws_id)
+        self._open_workspace(ws_id)
         self.raise_()
         self.activateWindow()
 
     def _on_sidebar_workspace_selected(self, ws_id: str) -> None:
         """A click on a workspace (row or collapsed rail) opens it ready to
-        type in its top-left agent. Qt gives click focus before the row sees
-        the press, so nothing takes it back afterwards."""
-        self.manager.set_active(ws_id)
-        self._focus_lead_card(ws_id)
+        type in the agent the user was last on there. Qt gives click focus
+        before the row sees the press, so nothing takes it back afterwards."""
+        self._open_workspace(ws_id)
 
-    def _focus_lead_card(self, ws_id: str) -> None:
+    def _open_workspace(self, ws_id: str) -> None:
+        """Switch to a workspace and focus the agent the user was last on
+        there (`WorkspacePage.return_card`)."""
+        page = self._pages.get(ws_id)
+        # read before the switch: the stack moves focus into the new page by
+        # itself, and that can land on another card
+        card = page.return_card() if page is not None else None
+        self.manager.set_active(ws_id)
         if self.sidebar.is_renaming(ws_id):
             return    # a double-click opened the inline rename, keep it
-        page = self._pages.get(ws_id)
-        card = page.lead_card() if page is not None else None
         if card is not None:
             self._focus_card(page, card)
 
     def _focus_card(self, page: WorkspacePage, card: TerminalCard) -> None:
         page.scroll.ensureWidgetVisible(card)
+        # an inactive window delivers no FocusIn to record it
+        page.remember_card(card)
         target = card.terminal or card.input or card
         target.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -12840,8 +12845,7 @@ class MainWindow(QMainWindow):
         nxt = ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else ids[0]
         if nxt == cur:
             return
-        self.manager.set_active(nxt)
-        self._focus_lead_card(nxt)
+        self._open_workspace(nxt)
 
     def _restore_card_tiling(self) -> None:
         """Ctrl+Down: show every agent of the active workspace again."""

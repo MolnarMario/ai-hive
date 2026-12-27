@@ -328,6 +328,9 @@ class WorkspacePage(QWidget):
         # and hides its siblings (view only — their processes keep running).
         # Never persisted; restore is free (layout is derived from cards+layout).
         self._solo_card: "TerminalCard | None" = None
+        # the card that last had focus here, so coming back to this workspace
+        # returns to it (see return_card). Never persisted.
+        self._last_card: "TerminalCard | None" = None
         # drag-to-reorder state (transient): the card being dragged, the point
         # it was dropped at (start of the snap animation), and a handle on the
         # in-flight reflow animation so it isn't garbage-collected mid-flight.
@@ -867,6 +870,7 @@ class WorkspacePage(QWidget):
     def _make_card(self, agent: TerminalAgent) -> TerminalCard:
         card = TerminalCard(agent, parent=self.grid_host)
         card.closeRequested.connect(self.closeRequested)
+        card.focusGained.connect(self.remember_card)
         card.focusGained.connect(self.focusGained)
         card.scheduleRequested.connect(self.scheduleRequested)
         card.maximizeRequested.connect(self.toggle_solo)
@@ -888,6 +892,8 @@ class WorkspacePage(QWidget):
             return
         card.detach()
         self.cards.remove(card)
+        if card is self._last_card:
+            self._last_card = None
         # closing the maximized card auto-restores the tiling (never strand a
         # blank workspace pinned to a card that no longer exists)
         if card is self._solo_card:
@@ -992,6 +998,17 @@ class WorkspacePage(QWidget):
         if self._solo_card is not None and self._solo_card in self.cards:
             return self._solo_card
         return self.cards[0] if self.cards else None
+
+    def remember_card(self, card: TerminalCard) -> None:
+        self._last_card = card
+
+    def return_card(self) -> TerminalCard | None:
+        """The card to focus when the user opens this workspace: the one they
+        were last on, or the lead card before any had focus. A maximized card
+        wins, since it's the only one shown."""
+        if self._solo_card is None and self._last_card in self.cards:
+            return self._last_card
+        return self.lead_card()
 
     def step_card(self, card: "TerminalCard | None",
                   step: int) -> "TerminalCard | None":
