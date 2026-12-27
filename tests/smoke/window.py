@@ -6804,6 +6804,7 @@ def test_fullscreen_f11():
     from PySide6.QtWidgets import QApplication
 
     from app.session_store import SessionStore
+    from app.ui_theme import Palette
     from app.widgets import fullscreen
     from app.widgets.sidebar import WorkspaceRail
     from app.widgets.terminal_view import TerminalView
@@ -6891,6 +6892,10 @@ def test_fullscreen_f11():
               and fs.top.height() == win.top_bar.height()
               + page_a.header.height(),
               (win.stack.geometry(), grid, fs.top.geometry()))
+        shot = fs.top.grab().toImage()
+        edge = shot.pixelColor(shot.width() // 2, shot.height() - 1).name()
+        check("fullscreen: a gold line parts the floating header from the "
+              "cards", edge == Palette.ACCENT_GOLD.lower(), edge)
 
         mgr.set_active(wb.id)
         check("fullscreen: switching workspace lends the new header",
