@@ -5194,11 +5194,11 @@ def test_reflow_keeps_scrollback_until_the_reprint_starts():
 
     # a hint's frame that ended before the home is not the reprint's frame
     lead = "\x1b[?25lhint\x1b[?25h"
+    bare = paint[len("\x1b[?25l"):]
     check("tall-reflow: a frame that ended before the home stays before "
-          "the cut", TerminalAgent._reprint_start(lead + "\x1b[Hpaint")
-          == len(lead)
-          and TerminalAgent._reprint_start(lead + "\x1b[?25l\x1b[H")
-          == len(lead))
+          "the cut", TerminalAgent._reprint_start(lead + bare)
+          == (len(lead), 0)
+          and TerminalAgent._reprint_start(lead + paint) == (len(lead), 0))
 
     # a child that stops mid-reflow still finishes the escape it cut
     size(card, rows_n, 74)
@@ -5212,6 +5212,165 @@ def test_reflow_keeps_scrollback_until_the_reprint_starts():
           and agent.pty_replay().endswith("\x1b[?25l\x1b[?25h"),
           repr(agent.pty_replay()[-20:]))
     card.detach(); card2.detach(); agent.dispose()
+
+
+def test_reflow_tells_a_late_resize_answer_from_the_reprint():
+    """A Claude card keeps its scrollback when Claude answers its resize late.
+
+    Live-reported: after a card changed size its scrollbar filled the track,
+    a long conversation cut to about one screenful, until the next resize.
+    Claude 2.1.358 answers a resize 530 to 560 ms later and the tall size
+    goes out after REFLOW_DELAY_MS (600), so on a busy machine the answer to
+    the card's own resize came in after it. That frame homes the cursor, so
+    it passed for the reprint: the scrollback went, the child went quiet, and
+    REFLOW_QUIET_MS later it lost the tall size before the real reprint was
+    due. The reprint is now known by the rows it erases, one per row of the
+    size it answers."""
+    from PySide6.QtWidgets import QApplication
+
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import (REFLOW_BEGIN, REFLOW_END,
+                                    REFLOW_EXTRA_ROWS, AgentStatus,
+                                    TerminalAgent)
+    from app.widgets.terminal_card import TerminalCard
+
+    QApplication.instance() or QApplication([])
+    rows_n = 10
+
+    class Worker:
+        def __init__(self):
+            self.rows, self.cols, self.exit_info = rows_n, 40, None
+
+        def is_running(self):
+            return True
+
+        def resize(self, rows, cols):
+            if (rows, cols) == (self.rows, self.cols):
+                return False
+            self.rows, self.cols = rows, cols
+            return True
+
+        def write(self, data):
+            return True
+
+        def flush(self):
+            pass
+
+        def dispose(self):
+            pass
+
+    def size(rows, cols):              # what TerminalView._apply_resize does
+        view.screen.resize(rows, cols)
+        view.sizeChanged.emit(rows, cols)
+
+    def text_rows():
+        scr = view.screen
+        lines = list(scr.history.top) + [scr.buffer[r]
+                                         for r in range(scr.lines)]
+        return ["".join(ln[c].data for c in range(scr.columns)).rstrip()
+                for ln in lines]
+
+    def begins():
+        return agent.pty_replay().count(REFLOW_BEGIN)
+
+    def go_tall():
+        agent._busy = False
+        agent._reflow_tick()
+        return agent._reflow_step == "tall"
+
+    tall = rows_n + REFLOW_EXTRA_ROWS
+    agent = TerminalAgent(build_spec(AgentKind.CLAUDE, "Late answer",
+                                     cwd=SCRATCH_CWD, pty=True))
+    card = TerminalCard(agent)
+    card._proj_cols = card.terminal.screen.columns
+    view = card.terminal
+    agent.worker = worker = Worker()
+    size(rows_n, 40)
+    agent._set_status(AgentStatus.RUNNING)
+    agent._prompt_ready = True
+    agent._on_pty_output("pty", "\r\n".join(_reflow_render(40)))
+    wide = _reflow_render(80)
+    late = _conhost_paint(wide[-rows_n:], rows_n)
+    reprint = _conhost_paint(wide, tall)
+
+    # the tall size goes out before Claude has answered the card's own resize
+    size(rows_n, 80)
+    hist = len(view.screen.history.top)
+    check("late-answer: (fixture) a scrollback, and the child is tall",
+          go_tall() and hist > rows_n, (agent._reflow_step, hist))
+    agent._on_pty_output("pty", late)
+    check("late-answer: the answer to the card's resize drops nothing",
+          begins() == 0 and len(view.screen.history.top) >= hist,
+          (begins(), len(view.screen.history.top), hist))
+    check("late-answer: ...and the child keeps the tall size for the reprint",
+          agent._reflow_step == "tall" and worker.rows == tall
+          and not agent._reflow_quiet.isActive(),
+          (agent._reflow_step, worker.rows))
+    agent._on_pty_output("pty", reprint)
+    agent._on_reflow_quiet()
+    agent._on_pty_output("pty", late)
+    want = [t.rstrip() for t in wide] + [""]
+    check("late-answer: the reprint then replaces the scrollback, whole",
+          text_rows() == want and begins() == 1 and worker.rows == rows_n,
+          (len(text_rows()), len(want)))
+
+    # both in one read, and one byte or a few at a time
+    for what, step in (("in one read", 0), ("cut anywhere", 7)):
+        n = begins()
+        size(rows_n, 70)
+        go_tall()
+        size(rows_n, 80)
+        agent._reflow_due = False
+        both = late + reprint
+        for i in range(0, len(both), step or len(both)):
+            agent._on_pty_output("pty", both[i:i + (step or len(both))])
+        replay = agent.pty_replay()
+        check(f"late-answer: {what}, the marker goes before the reprint",
+              begins() == n + 1
+              and "\x1b[?25h" in replay[-len(reprint) - len(REFLOW_BEGIN)
+                                        - 12:-len(reprint)]
+              and replay.replace(REFLOW_BEGIN, "").endswith(both),
+              (begins(), n))
+        agent._on_reflow_quiet()
+        agent._on_pty_output("pty", late)
+        check(f"late-answer: {what}, each row is there once",
+              text_rows() == want, (len(text_rows()), len(want)))
+
+    # a pause inside the reprint's frame is not its end
+    size(rows_n, 70)
+    go_tall()
+    size(rows_n, 80)
+    agent._reflow_due = False
+    half = len(reprint) - 400
+    ends = agent.pty_replay().count(REFLOW_END)
+    agent._on_pty_output("pty", reprint[:half])
+    agent._on_reflow_quiet()
+    check("late-answer: a pause mid-reprint keeps the child tall",
+          agent._reflow_step == "reprint" and worker.rows == tall
+          and agent._reflow_quiet.isActive()
+          and agent.pty_replay().count(REFLOW_END) == ends)
+    agent._on_pty_output("pty", reprint[half:-3])
+    agent._on_pty_output("pty", reprint[-3:])
+    agent._on_reflow_quiet()
+    agent._on_pty_output("pty", late)
+    check("late-answer: ...and its end, cut in two, ends it",
+          agent._reflow_step == "" and text_rows() == want,
+          (agent._reflow_step, len(text_rows()), len(want)))
+
+    # a prompt sent before the reprint came: the reflow is owed again
+    size(rows_n, 70)
+    go_tall()
+    agent._note_submit()
+    check("late-answer: a submit before the reprint owes another reflow",
+          agent._reflow_step == "" and worker.rows == rows_n
+          and agent._reflow_due and agent._reflow_timer.isActive())
+    agent._awaiting_reply = agent._turn_open = False
+    go_tall()
+    agent._on_pty_output("pty", _conhost_paint(_reflow_render(70), tall))
+    agent._note_submit()
+    check("late-answer: ...one after it does not",
+          agent._reflow_step == "" and not agent._reflow_due)
+    card.detach(); agent.dispose()
 
 
 def test_history_screen_wrapper_removed():
