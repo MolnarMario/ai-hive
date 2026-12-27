@@ -4659,6 +4659,86 @@ def test_scrollback_stays_anchored_past_history_cap():
     v.deleteLater()
 
 
+def test_codex_submit_waits_for_echo():
+    """Auto-continue typed its line into Codex 0.180 and the Enter became a
+    new line in the box: Codex reads typed text as a paste until it has drawn
+    it, 690-805 ms after the write, and the Enter came at 350 ms. Reproduced
+    live 2/2 before the fix, 0/6 after."""
+    from PySide6.QtWidgets import QApplication
+    from app import terminal_agent as ta
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+    from app.widgets.main_window import AUTO_CONTINUE_TEXT
+
+    QApplication.instance() or QApplication([])
+
+    def agent():
+        writes = []
+        a = TerminalAgent(build_spec(AgentKind.OPENAI, "Codex",
+                                     cwd=SCRATCH_CWD, pty=True))
+        a.worker = type("W", (), {
+            "write": lambda s, d: (writes.append(d), True)[1],
+            "is_running": lambda s: True, "start": lambda s: None,
+            "restart": lambda s: None, "dispose": lambda s: None})()
+        a._prompt_ready = True
+        return a, writes
+
+    drawn = ("\x1b[?2026h\x1b[?25l\x1b[63;1H\u203a\x1b[63;3H"
+             + AUTO_CONTINUE_TEXT + "\x1b[?2026l")
+    floor = ta.TASK_SUBMIT_MS + 150
+
+    a, writes = agent()
+    a.nudge(AUTO_CONTINUE_TEXT)
+    pump(floor)
+    check("codex-submit: no Enter while Codex has not drawn the text",
+          writes == [AUTO_CONTINUE_TEXT], writes)
+    a._on_pty_output("", drawn)
+    check("codex-submit: ...nor in the same instant it does, its paste "
+          "window is still open", "\r" not in writes, writes)
+    a.write("\r")
+    check("codex-submit: the user's own Enter in that window does not cancel "
+          "AI Hive's", a.submit_in_flight())
+    del writes[1:]
+    pump(ta.CODEX_ECHO_BEAT_MS + 150)
+    check("codex-submit: one Enter follows a beat later",
+          writes == [AUTO_CONTINUE_TEXT, "\r"], writes)
+    check("codex-submit: ...and nothing is left in flight",
+          not a.submit_in_flight())
+
+    a, writes = agent()
+    a.nudge("line one\n" + "more\n" * 400)
+    pump(floor)
+    a._on_pty_output("", "\x1b[63;3H[Pasted Content 2008 chars]")
+    pump(ta.CODEX_ECHO_BEAT_MS + 150)
+    check("codex-submit: Codex's collapsed-paste placeholder counts as the "
+          "echo", writes[-1:] == ["\r"], writes[1:])
+
+    a, writes = agent()
+    a.nudge(AUTO_CONTINUE_TEXT)
+    a._on_pty_output("", drawn)
+    a.restart()
+    pump(floor + ta.CODEX_ECHO_BEAT_MS)
+    check("codex-submit: a restart inside the beat drops the Enter",
+          "\r" not in writes, writes)
+
+    import time as _time
+    a, writes = agent()
+    check("codex-submit: nothing is typed when its Enter might miss the "
+          "deadline", not a.nudge("late", deadline=_time.time() + 3)
+          and not writes, writes)
+
+    saved = ta.TASK_ECHO_TIMEOUT_MS
+    ta.TASK_ECHO_TIMEOUT_MS = 600
+    try:
+        a, writes = agent()
+        a.nudge(AUTO_CONTINUE_TEXT)
+        pump(600 + ta.CODEX_ECHO_BEAT_MS + 200)
+        check("codex-submit: with no echo at all the Enter still goes",
+              writes.count("\r") == 1, writes)
+    finally:
+        ta.TASK_ECHO_TIMEOUT_MS = saved
+
+
 def test_task_submit_waits_for_echo():
     """A task delivered at launch in a fresh git folder was typed but never
     submitted (agent lanes, Phase 2 finding). Claude stalled ~570 ms after its
