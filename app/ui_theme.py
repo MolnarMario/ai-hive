@@ -1498,6 +1498,8 @@ QScrollArea {{ background: transparent; border: none; }}
 #WorkspaceHeader {{
     background: {p.BG_PANEL}; border-bottom: 1px solid {p.BORDER};
 }}
+/* floating over the cards in fullscreen it needs a clearer edge than BORDER */
+#FullscreenOverlay #WorkspaceHeader {{ border-bottom: 2px solid {p.ACCENT_GOLD}; }}
 /* the path takes the buttons' ink and size so the row reads as one weight
    (#HeaderPath stays the dim caption the map and event log use) */
 #WsHeaderPath {{ color: {p.TEXT}; }}
