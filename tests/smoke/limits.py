@@ -204,7 +204,8 @@ def _drain(win, ceiling_ms=SETTLE_MS):
     an empty set is the end of the pass. The Esc beat after it is insurance:
     a write some future path makes without a claim still lands inside it."""
     from app.widgets import main_window as mw
-    _pump_until(lambda: not win._resume_pending, ceiling_ms)
+    _pump_until(lambda: win._limit_scan is None and not win._resume_pending,
+                ceiling_ms)
     pump(mw.AUTO_CONTINUE_ESC_MS + 50)
 
 
@@ -1348,6 +1349,7 @@ def test_auto_continue_waits_for_claude_own_timer():
 def test_limit_blocked_agent_does_not_chime():
     """The limit banner never rings the chime: nothing a sleeping user can
     answer. An ordinary prompt still does."""
+    from app.event_hub import QUESTION_SETTLE_MS
     from app.session_store import SessionStore
     from main import create_main_window
     from PySide6.QtWidgets import QApplication
@@ -1369,9 +1371,11 @@ def test_limit_blocked_agent_does_not_chime():
         settle(loud, "1. Yes\n❯ 2. No\n")
         w3.agents.extend([quiet, loud])
         win3._on_agent_waiting(w3.id, quiet.id)
+        pump(QUESTION_SETTLE_MS + 200)
         check("limit-chime: a limit-blocked agent does not ring the chime",
               rung["n"] == 0)
         win3._on_agent_waiting(w3.id, loud.id)
+        pump(QUESTION_SETTLE_MS + 200)
         check("limit-chime: an ordinary prompt still rings the chime",
               rung["n"] == 1)
         win3.close()
@@ -2799,6 +2803,177 @@ def test_limit_latch_on_the_pty():
     check("limit-latch: 'press enter to continue' latches as due now",
           stale.is_limit_blocked()
           and (stale.limit_resets_at() or 1e18) <= _time.time() + 1)
+
+
+def test_transcript_incremental_reads():
+    """An append must match a cold read across split UTF-8, grace turns
+    and compaction boundaries. No historical records should be parsed."""
+    import json
+    from unittest.mock import patch
+    from app import transcripts as tx
+
+    def read(path):
+        return (tx._read_latest_ai_title(str(path)),
+                tx._read_latest_token_usage(str(path)),
+                tx._read_limit_cut_off(str(path)),
+                tx._read_latest_cache_reading(str(path)))
+
+    def row(record):
+        return json.dumps(record, ensure_ascii=False).encode() + b"\n"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "live"
+        title = {"type": "ai-title", "aiTitle": "First"}
+        usage = {"type": "assistant", "message": {"usage": {"input_tokens": 70}}}
+        cached = _reply("cached", 105)
+        cached["message"].update(id="turn", model="claude-opus-5-6", usage={
+            "input_tokens": 100, "cache_creation_input_tokens": 900,
+            "cache_creation": {"ephemeral_1h_input_tokens": 900}})
+        path.write_bytes(row(title) + row(usage) * 100)
+        read(path)
+        split = row(dict(title, aiTitle="caf\u00e9"))
+        chunks = [
+            row(_user("wrap up", 100, usageLimitNote="wrap_up", isMeta=True)),
+            row(_reply("checkpoint", 101)),
+            row({"type": "system", "subtype": "compact_boundary"}),
+            row(_user("summary text", 102, isCompactSummary=True))[:-1],
+            b"\n" + split[:-4],
+            split[-4:],
+            row(_user("continue", 103)) + row(_reply("done", 104)),
+            # the prompt cache reading resumes from the same checkpoint
+            row(cached),
+            row(_user("<local-command-stdout>Set model to `Sonnet 5.6`"
+                      "</local-command-stdout>", 106)),
+            row({"type": "system", "subtype": "compact_boundary"}),
+        ]
+        for n, data in enumerate(chunks):
+            with path.open("ab") as fh:
+                fh.write(data)
+            with patch.object(json, "loads", wraps=json.loads) as parse:
+                got = read(path)
+            # Use a fresh path for each reference scan.
+            reference = Path(tmp) / f"reference-{n}"
+            reference.write_bytes(path.read_bytes())
+            check(f"incremental: append {n} matches a full scan without "
+                  "reparsing history", got == read(reference)
+                  and parse.call_count <= 5, (got, parse.call_count))
+        check("incremental: the cache reading carries the turn, the pick and "
+              "the compaction across appends",
+              got[3] and (got[3].at, got[3].ttl, got[3].pick, got[3].pick_at,
+                          got[3].compacted)
+              == (105.0, 3600, "Sonnet 5.6", 106.0, True), got[3])
+        path.write_bytes(row(dict(title, aiTitle="New")) + b"\n" * 20000)
+        check("incremental: a longer rewrite drops the old reading",
+              read(path)[:2] == ("New", (0, 0)))
+        path.write_bytes(row(usage))
+        check("incremental: truncation resets all reader state",
+              read(path)[:2] == ("", (70, 200000)))
+
+
+def test_title_poll_survives_a_bad_transcript():
+    """One conversation that can't be read costs its own card the update,
+    never the others, and is logged once. A null token count is no error."""
+    from unittest.mock import patch
+    from app import transcripts
+
+    with _resume_window("ai-hive-badtitle-") as (win, ws, tmp):
+        cwd = str(tmp)
+        make = _running_agents(ws, cwd, {})
+        bad, good = make("Bad", "bad"), make("Good", "good")
+        for sid in ("bad", "good"):
+            _write_records(cwd, sid, [
+                {"type": "ai-title", "aiTitle": sid},
+                {"type": "assistant", "message": {"usage": {
+                    "input_tokens": 70000, "output_tokens": None,
+                    "cache_creation_input_tokens": None,
+                    "cache_read_input_tokens": None}}}])
+        audit = []
+        real = transcripts.latest_token_usage
+
+        def usage(folder, sid):
+            if sid == "bad":
+                raise TypeError("broken")
+            return real(folder, sid)
+
+        with patch.object(win.manager, "audit", audit.append), \
+                patch.object(transcripts, "latest_token_usage", usage):
+            win.manager.refresh_ai_titles()
+            win.manager.refresh_ai_titles()
+        check("title poll: a bad transcript doesn't stop the other cards, and "
+              "a null token count reads as 0",
+              good.summary() == "good" and good.token_badge() == "35% of 200K",
+              (good.summary(), good.token_badge()))
+        check("title poll: ...and is logged once",
+              [m for m in audit if m.startswith("TITLE-READ-FAIL")]
+              == ["TITLE-READ-FAIL agent='Bad': TypeError('broken')"], audit)
+        win.manager.refresh_ai_titles()
+        check("title poll: ...and the card updates once it reads again",
+              bad.summary() == "bad" and bool(bad.token_badge()))
+
+
+def test_periodic_transcript_workers():
+    """Hold both polls away from Qt, repin a card and let another
+    conversation carry on before applying their results."""
+    import threading
+    import time
+    from unittest.mock import patch
+    from app import transcripts
+
+    with _resume_window("ai-hive-periodic-") as (win, ws, tmp):
+        cwd = str(tmp)
+        make = _running_agents(ws, cwd, {})
+        moved = make("Moving", "moving")
+        live = make("Live", "live")
+        parked = make("Parked", "parked")
+        now = time.time()
+        rows = [{"type": "ai-title", "aiTitle": "Original"},
+                {"type": "assistant", "message": {"usage": {"input_tokens": 70000}}},
+                _real_429(SESSION_BANNER, now - 5, now + 3600)]
+        for agent in (moved, live, parked):
+            _write_records(cwd, agent.spec.session_id, rows)
+        gui = threading.get_ident()
+        owners = []
+        gate = threading.Event()
+        reading, scanned = threading.Event(), threading.Event()
+
+        def held(fn, ready):
+            def call(folder, sid):
+                owners.append(threading.get_ident())
+                result = fn(folder, sid)
+                if sid == "live":
+                    ready.set()
+                    if threading.get_ident() != gui:
+                        gate.wait(10)
+                return result
+            return call
+
+        with patch.object(win.manager, "sync_live_sessions", return_value=[]), \
+                patch.object(transcripts, "latest_ai_title",
+                             held(transcripts.latest_ai_title, reading)), \
+                patch.object(transcripts, "limit_cut_off",
+                             held(transcripts.limit_cut_off, scanned)):
+            try:
+                win._sync_live_sessions()
+                win._check_limit_resets()
+                check("periodic: title and limit scans can both run while "
+                      "the GUI is busy", reading.wait(5) and scanned.wait(5))
+                moved.spec.session_id = "different"
+                _write_records(cwd, "live", rows + [_reply("continued", now)])
+            finally:
+                gate.set()
+            check("periodic: both jobs return to Qt",
+                  _pump_until(lambda: win._limit_scan is win._title_scan is None,
+                              5000))
+        check("periodic: polls never read transcripts on the GUI thread",
+              owners and gui not in owners, owners)
+        check("periodic: repinning discards stale title, usage and limit",
+              not moved.summary() and not moved.token_badge()
+              and not moved.is_limit_blocked())
+        check("periodic: a later reply invalidates a worker's cut-off",
+              not live.is_limit_blocked())
+        check("periodic: unchanged pins get the title and usage and a "
+              "current cut-off is adopted", parked.summary() == "Original"
+              and parked.token_badge() and parked.is_limit_blocked())
 
 
 def test_transcript_sweep_adopts_missed_cut_off():

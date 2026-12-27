@@ -1,6 +1,7 @@
 """Line icons for the workspace header: the folder, terminal and trash beside
 the path,
-and Layout, Map, Activity and Lanes, plus the card header's lane chip, the
+and Layout, Map, Activity and Lanes, plus the card header's lane chip and
+prompt cache icon, the
 terminal find bar's arrows and close button, and the sidebar header's
 search, add category, sync and add workspace buttons.
 
@@ -27,9 +28,9 @@ from PySide6.QtGui import (QColor, QImage, QPainter, QPainterPath, QPalette,
                            QPen, QPolygonF)
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QLabel, QStyle, QStyleOptionToolButton,
-                               QStylePainter, QToolButton)
+                               QStylePainter, QToolButton, QWidget)
 
-from .. import ui_theme
+from .. import prompt_cache, ui_theme
 from ..ui_theme import Palette
 
 ICON_SIZE = 14   # px, square
@@ -93,6 +94,17 @@ _BODIES = {
               "<path d='M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2'/>"
               "<line x1='10' x2='10' y1='11' y2='17'/>"
               "<line x1='14' x2='14' y1='11' y2='17'/>"),
+    # the card's prompt cache icon (CacheMark): Lucide's archive box, whose
+    # own marks are redrawn. At 16px its dash and its X were a few pixels
+    # each and the two boxes looked alike, so the dash is faint, and the X
+    # is larger, heavier and painted on its own in a brighter ink
+    "cached": ("<rect width='20' height='5' x='2' y='3' rx='1'/>"
+               "<path d='M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8'/>"
+               "<path d='M10 12h4' stroke-opacity='.4'/>"),
+    "uncached": ("<rect width='20' height='5' x='2' y='3' rx='1'/>"
+                 "<path d='M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8'/>"),
+    "uncached_x": ("<path stroke-width='2.5' d='M8.6 11.1l6.8 6.8"
+                   "M15.4 11.1l-6.8 6.8'/>"),
 }
 
 
@@ -103,10 +115,10 @@ def _renderer(name: str, ink: str) -> QSvgRenderer:
 
 
 def _paint(widget, name: str, ink: str, left: float,
-           size: int = ICON_SIZE) -> None:
+           size: int = ICON_SIZE, down: int = 0) -> None:
     # a whole-pixel top: a half-pixel one (a 27px button, a 14px icon) blurs
     # the strokes and sits the icon visibly off its neighbours' centre line
-    box = QRectF(left, (widget.height() - size) // 2, size, size)
+    box = QRectF(left, (widget.height() - size) // 2 + down, size, size)
     p = QPainter(widget)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     _renderer(name, ink).render(p, box)
@@ -515,6 +527,56 @@ class LaneChip(QToolButton):
                else Palette.CARDHEAD_FG if state == "merged"
                else Palette.TEXT)
         _paint(self, self._icon_name, ink, left, size)
+
+
+class CacheMark(QWidget):
+    """Whether the card's conversation is still in Claude's prompt cache
+    (app/prompt_cache.py), beside the context badge. A plain box while it
+    is, a box with a bright X once it is not. Hidden when nothing says.
+
+    The tooltip counts minutes, so it is asked for (`tip`) as the pointer
+    arrives instead of being kept up to date while nobody looks."""
+
+    SIZE = 16   # px, the smallest the X reads at
+
+    def __init__(self, tip, parent=None):
+        super().__init__(parent)
+        self._tip = tip
+        self._state = ""
+        self.setFixedSize(self.SIZE + 4, 24)
+        self.hide()
+
+    def state(self) -> str:
+        return self._state
+
+    def set_state(self, state: str) -> None:
+        """"" hides it. The caller tells the header its width changed."""
+        self._state = state
+        self.refresh_tip()
+        self.setVisible(bool(state))
+        self.update()
+
+    def refresh_tip(self) -> None:
+        text = self._tip() if self._state else ""
+        self.setToolTip(text)
+        self.setAccessibleName(text.split(":")[0])
+
+    def enterEvent(self, event):
+        self.refresh_tip()
+        super().enterEvent(event)
+
+    def paintEvent(self, event):
+        if not self._state:
+            return
+        layers = ([("cached", Palette.CARDHEAD_SUB)]
+                  if self._state == prompt_cache.CACHED else
+                  [("uncached", Palette.CARDHEAD_SUB),
+                   ("uncached_x", Palette.CARDHEAD_FG)])
+        for name, ink in layers:
+            # a pixel down: text sits below the middle of its line, and the
+            # box read as floating above the percentage
+            _paint(self, name, ink, (self.width() - self.SIZE) // 2,
+                   self.SIZE, down=1)
 
 
 class IconLabel(QLabel):

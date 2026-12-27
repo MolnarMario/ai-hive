@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -1742,10 +1743,10 @@ def test_perf_stall_probe():
 def test_perf_hang_stack():
     """PERF hang (app/perf_audit.py): the 95 s "Not Responding" after a
     0.48.0 launch left only `PERF stall gap=95517` with feed and paint near
-    20 ms, so nothing said where the GUI thread was. faulthandler now dumps
+    20 ms, so nothing said where the GUI thread was. the Python sampler dumps
     every stack while the thread is still stuck, and the tick that ends the
     stall writes the GUI thread's frames to session.log."""
-    import faulthandler
+    from unittest.mock import patch
     import threading
     from types import SimpleNamespace
 
@@ -1838,19 +1839,21 @@ def test_perf_hang_stack():
     real_max = perf_audit.HANG_DUMP_MAX
     probes = []
     try:
-        # live: a real block, a real faulthandler dump, a real fold
+        # live: a real block, a real sampler dump, a real fold
         dump_path.write_text("a dump from a run that was killed\n",
                              encoding="utf-8")
         lines = []
         probe = perf_audit.StallProbe(SimpleNamespace(audit=lines.append),
                                       lambda v: "", dump_path=str(dump_path),
-                                      hang_s=0.6, rearm_s=0.1)
+                                      hang_s=0.6)
         probes.append(probe)
-        probe.start()
+        with patch("faulthandler.dump_traceback_later") as native:
+            probe.start()
+            check("perf hang: never arm the native watchdog", not native.called)
         check("perf hang: a start keeps an unfolded dump as hang.log.1",
               (tmp / "hang.log.1").read_text(encoding="utf-8")
               == "a dump from a run that was killed\n"
-              and dump_path.stat().st_size == 0)
+              and not dump_path.exists())
 
         def stuck_in_test_hang():
             time.sleep(1.2)
@@ -1870,8 +1873,10 @@ def test_perf_hang_stack():
               and frames[0].startswith("tests/smoke/window.py:")
               and frames[0].endswith(" stuck_in_test_hang")
               and any(f.endswith(" pump") for f in frames), line)
-        check("perf hang: the full dump stays in hang.log",
-              "stuck_in_test_hang" in dump_path.read_text(encoding="utf-8"))
+        text = dump_path.read_text(encoding="utf-8")
+        check("perf hang: one snapshot includes GUI and sampler stacks",
+              text.count("Timeout (") == 1 and "stuck_in_test_hang" in text
+              and "_thread_dump" in text)
         pump(200)
         check("perf hang: a dump is folded once",
               len([ln for ln in lines if ln.startswith("PERF hang")]) == 1,
@@ -1905,7 +1910,7 @@ def test_perf_hang_stack():
             fake = (f"Thread 0x{me:08x} (most recent call first):\n"
                     f'  File "{perf_audit._ROOT}{os.sep}app{os.sep}x.py",'
                     f" line {i} in f\n").encode() + b"#" * 300 + b"\n"
-            os.write(capped._dump.fileno(), fake)
+            capped._record_hang(capped._last, fake.decode())
             now[0] += 2.0
             capped._tick()
         # the same ticks write PERF stall lines too
@@ -1927,35 +1932,22 @@ def test_perf_hang_stack():
         check("perf hang: stopping reports what the limit held back",
               lines[-1] == "PERF hang suppressed=2", lines[-1:])
 
-        # a re-arm that fails ends the dump, and the fold it makes still
-        # carries the stall's gap: the tick has already moved its clock on
+        # Losing the dump file cannot cost the summary or the next sample.
         lines.clear()
-        now[0] = 900.0
         failing = perf_audit.StallProbe(SimpleNamespace(audit=lines.append),
                                         lambda v: "", clock=lambda: now[0],
-                                        dump_path=str(dump_path), hang_s=60)
+                                        dump_path=str(tmp), hang_s=0.2)
         probes.append(failing)
         failing.start()
         failing._timer.stop()
-        me = failing._gui_ident
-        os.write(failing._dump.fileno(), (
-            f"Thread 0x{me:08x} (most recent call first):\n"
-            f'  File "{perf_audit._ROOT}{os.sep}app{os.sep}y.py",'
-            " line 7 in g\n").encode())
-        real_later = faulthandler.dump_traceback_later
-
-        def no_watchdog(*a, **kw):
-            raise RuntimeError("can't start new thread")
-        faulthandler.dump_traceback_later = no_watchdog
-        try:
-            now[0] += 40.0
-            failing._tick()
-        finally:
-            faulthandler.dump_traceback_later = real_later
+        now[0] += 40
+        time.sleep(0.2)
+        failing._tick()
         hangs = [ln for ln in lines if ln.startswith("PERF hang gap=")]
-        check("perf hang: a failed re-arm folds with the real gap",
-              hangs == ["PERF hang gap=40000 stack=app/y.py:7 g"]
-              and failing._dump is None, lines)
+        check("perf hang: unavailable file still reports the gap",
+              len(hangs) == 1 and "gap=40000" in hangs[0]
+              and "test_perf_hang_stack" in hangs[0], lines)
+        failing.stop()
 
         # the window passes the dump file beside its session file
         win = create_main_window(SessionStore(path=tmp / "s.json"))
@@ -1963,11 +1955,11 @@ def test_perf_hang_stack():
         probes.append(win._stall_probe)
         check("perf hang: the window's probe dumps to hang.log",
               win._stall_probe._dump_path == str(tmp / "hang.log")
-              and win._stall_probe._dump is not None)
+              and win._stall_probe._sampler.is_alive())
         win.close()
         pump(50)
-        check("perf hang: closing the window closes the dump file",
-              win._stall_probe._dump is None)
+        check("perf hang: closing the window stops the sampler",
+              win._stall_probe._sampler is None)
     finally:
         perf_audit.HANG_DUMP_MAX = real_max
         for p in probes:
@@ -1975,7 +1967,6 @@ def test_perf_hang_stack():
                 p.stop()
             except RuntimeError:        # its window took it along
                 pass
-        faulthandler.cancel_dump_traceback_later()
         shutil.rmtree(tmp, ignore_errors=True)
 
 def test_perf_sections():
@@ -4659,6 +4650,86 @@ def test_scrollback_stays_anchored_past_history_cap():
     v.deleteLater()
 
 
+def test_codex_submit_waits_for_echo():
+    """Auto-continue typed its line into Codex 0.180 and the Enter became a
+    new line in the box: Codex reads typed text as a paste until it has drawn
+    it, 690-805 ms after the write, and the Enter came at 350 ms. Reproduced
+    live 2/2 before the fix, 0/6 after."""
+    from PySide6.QtWidgets import QApplication
+    from app import terminal_agent as ta
+    from app.process_worker import AgentKind, build_spec
+    from app.terminal_agent import TerminalAgent
+    from app.widgets.main_window import AUTO_CONTINUE_TEXT
+
+    QApplication.instance() or QApplication([])
+
+    def agent():
+        writes = []
+        a = TerminalAgent(build_spec(AgentKind.OPENAI, "Codex",
+                                     cwd=SCRATCH_CWD, pty=True))
+        a.worker = type("W", (), {
+            "write": lambda s, d: (writes.append(d), True)[1],
+            "is_running": lambda s: True, "start": lambda s: None,
+            "restart": lambda s: None, "dispose": lambda s: None})()
+        a._prompt_ready = True
+        return a, writes
+
+    drawn = ("\x1b[?2026h\x1b[?25l\x1b[63;1H\u203a\x1b[63;3H"
+             + AUTO_CONTINUE_TEXT + "\x1b[?2026l")
+    floor = ta.TASK_SUBMIT_MS + 150
+
+    a, writes = agent()
+    a.nudge(AUTO_CONTINUE_TEXT)
+    pump(floor)
+    check("codex-submit: no Enter while Codex has not drawn the text",
+          writes == [AUTO_CONTINUE_TEXT], writes)
+    a._on_pty_output("", drawn)
+    check("codex-submit: ...nor in the same instant it does, its paste "
+          "window is still open", "\r" not in writes, writes)
+    a.write("\r")
+    check("codex-submit: the user's own Enter in that window does not cancel "
+          "AI Hive's", a.submit_in_flight())
+    del writes[1:]
+    pump(ta.CODEX_ECHO_BEAT_MS + 150)
+    check("codex-submit: one Enter follows a beat later",
+          writes == [AUTO_CONTINUE_TEXT, "\r"], writes)
+    check("codex-submit: ...and nothing is left in flight",
+          not a.submit_in_flight())
+
+    a, writes = agent()
+    a.nudge("line one\n" + "more\n" * 400)
+    pump(floor)
+    a._on_pty_output("", "\x1b[63;3H[Pasted Content 2008 chars]")
+    pump(ta.CODEX_ECHO_BEAT_MS + 150)
+    check("codex-submit: Codex's collapsed-paste placeholder counts as the "
+          "echo", writes[-1:] == ["\r"], writes[1:])
+
+    a, writes = agent()
+    a.nudge(AUTO_CONTINUE_TEXT)
+    a._on_pty_output("", drawn)
+    a.restart()
+    pump(floor + ta.CODEX_ECHO_BEAT_MS)
+    check("codex-submit: a restart inside the beat drops the Enter",
+          "\r" not in writes, writes)
+
+    import time as _time
+    a, writes = agent()
+    check("codex-submit: nothing is typed when its Enter might miss the "
+          "deadline", not a.nudge("late", deadline=_time.time() + 3)
+          and not writes, writes)
+
+    saved = ta.TASK_ECHO_TIMEOUT_MS
+    ta.TASK_ECHO_TIMEOUT_MS = 600
+    try:
+        a, writes = agent()
+        a.nudge(AUTO_CONTINUE_TEXT)
+        pump(600 + ta.CODEX_ECHO_BEAT_MS + 200)
+        check("codex-submit: with no echo at all the Enter still goes",
+              writes.count("\r") == 1, writes)
+    finally:
+        ta.TASK_ECHO_TIMEOUT_MS = saved
+
+
 def test_task_submit_waits_for_echo():
     """A task delivered at launch in a fresh git folder was typed but never
     submitted (agent lanes, Phase 2 finding). Claude stalled ~570 ms after its
@@ -6316,6 +6387,11 @@ def test_keep_awake():
         check("keep-awake: the machine facts read as bools",
               isinstance(keep_awake.modern_standby(), bool)
               and isinstance(keep_awake.on_battery(), bool))
+        watch = keep_awake.DisplayWatch(lambda state: None)
+        started = watch.start()
+        watch.stop()
+        check("keep-awake: Windows accepts the display watch and ends it",
+              started and watch._handle is None)
 
     # -- the window, with Windows stubbed -------------------------------------
     calls = []
@@ -6325,7 +6401,20 @@ def test_keep_awake():
         calls.append((system, display))
         return fake["ok"]
 
-    saved = (keep_awake.hold, keep_awake.modern_standby, keep_awake.on_battery)
+    class FakeWatch:
+        def __init__(self, on_state):
+            self.fire, self.running = on_state, False
+
+        def start(self):
+            self.running = True
+            return True
+
+        def stop(self):
+            self.running = False
+
+    saved = (keep_awake.hold, keep_awake.modern_standby,
+             keep_awake.on_battery, keep_awake.DisplayWatch)
+    keep_awake.DisplayWatch = FakeWatch
     keep_awake.hold = fake_hold
     keep_awake.modern_standby = lambda: fake["standby"]
     keep_awake.on_battery = lambda: fake["battery"]
@@ -6361,9 +6450,34 @@ def test_keep_awake():
         check("keep-awake: an unchanged need makes no second call",
               calls == [(True, False)], calls)
 
+        # closing the lid ends the hold without a word, so waking up (the
+        # display turns on) must ask again. It once stayed lost until a
+        # restart, with the switch still on.
+        watch = win._display_watch
+        del calls[:]
+        # from a foreign thread, as Windows calls it
+        t = threading.Thread(target=watch.fire, args=(1,))
+        t.start(); t.join()
+        check("keep-awake: the display thread itself calls nothing",
+              watch.running and calls == [], calls)
+        pump(30)
+        check("keep-awake: the display coming on asks for the hold afresh",
+              calls == [(False, False), (True, False)]
+              and win._keep_awake_held == (True, False), calls)
+        fake["ok"] = False
+        watch.fire(1); pump(30)
+        check("keep-awake: a failed re-ask is not taken for a hold",
+              win._keep_awake_held == (False, False))
+        fake["ok"] = True
+        win._apply_keep_awake()
+
         tb.keep_awake_btn.click()
         check("keep-awake: off releases", not win._keep_awake
               and calls[-1] == (False, False), calls)
+        del calls[:]
+        watch.fire(1); pump(30)
+        check("keep-awake: off, the display coming on holds nothing",
+              not watch.running and calls == [], calls)
 
         fake["standby"] = True
         del calls[:]
@@ -6380,6 +6494,30 @@ def test_keep_awake():
         fake["battery"] = False
         win._keep_awake_timer.timeout.emit()
         check("keep-awake: plugged back in, it lets the screen go",
+              calls[-1] == (True, False), calls)
+
+        # lid closed, then unplugged: a new request here would hold a shut
+        # laptop awake in its bag
+        del calls[:]
+        watch.fire(0); pump(30)
+        fake["battery"] = True
+        win._keep_awake_timer.timeout.emit()
+        check("keep-awake: with the display off nothing new is asked, "
+              "unplugged or not", calls == [], calls)
+        watch.fire(1); pump(30)
+        check("keep-awake: the display back on, it asks for what is needed",
+              calls[-1] == (True, True), calls)
+        fake["battery"] = False
+        win._keep_awake_timer.timeout.emit()
+
+        # switched off with the display off still releases, and a stale
+        # "off" does not block the next switch-on
+        watch.fire(0); pump(30)
+        tb.keep_awake_btn.click()
+        check("keep-awake: off releases with the display off too",
+              calls[-1] == (False, False), calls)
+        tb.keep_awake_btn.click()
+        check("keep-awake: ...and on again holds",
               calls[-1] == (True, False), calls)
 
         fake["ok"] = False
@@ -6417,11 +6555,12 @@ def test_keep_awake():
               and calls == [(True, False)], calls)
         win.close(); pump(30)
         check("keep-awake: closing the window releases it",
-              calls[-1] == (False, False), calls)
+              calls[-1] == (False, False)
+              and not win._display_watch.running, calls)
         win.deleteLater(); pump(30)
     finally:
         (keep_awake.hold, keep_awake.modern_standby,
-         keep_awake.on_battery) = saved
+         keep_awake.on_battery, keep_awake.DisplayWatch) = saved
         shutil.rmtree(tmp, ignore_errors=True)
 
 

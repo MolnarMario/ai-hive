@@ -1494,6 +1494,119 @@ def _lane_for(work: Path, name: str, uid: str) -> dict:
     return lanes.create_lane(plan.lane_dict())
 
 
+def test_reviews_are_pragmatic_and_remember():
+    """Reviews went up to 13 rounds on one task: Codex had no brief from AI
+    Hive, and each run started from zero, raising ignored findings again.
+    Every reviewer now gets the bar for what matters and the commit
+    messages that say what was ignored, and one that finished a review of
+    this work is pointed at what changed since. The prompt goes to stdin,
+    and a finished review prints how to act on it."""
+    import contextlib
+    import io
+    import subprocess as sp
+    from unittest.mock import patch
+    from app import reviewers
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-pragmatic-"))
+    work = _make_repo(tmp)
+    lane = _lane_for(work, "Agent A", "d0e7a2" + "0" * 26)
+    root = lane["root"]
+    base = "origin/main"
+    codex = {"provider": "openai", "model": "gpt-6.2-sol", "effort": "high"}
+    claude = {"provider": "claude", "model": "claude-opus-5-6",
+              "effort": "high"}
+    asked, prompts = [], {}
+
+    class FakeProc:
+        pid = 0
+
+        def __init__(self, argv, stdin=None, stdout=None, **_kw):
+            asked.append(argv)
+            prompts[argv[0]] = stdin.read().decode("utf-8")
+            # as Codex does, print the prompt back first
+            stdout.write(prompts[argv[0]].encode("utf-8") + b"\nNO FINDINGS")
+
+        def wait(self):
+            return 0
+
+        def poll(self):
+            return 0
+
+    def review(rs):
+        """One aihive-review in the lane, its CLIs faked."""
+        path = tmp / "r.json"
+        path.write_text(json.dumps({"version": reviewers.FILE_VERSION,
+                                    "reviewers": rs}))
+        prompts.clear()
+        out, here = io.StringIO(), os.getcwd()
+        real = sp.Popen
+
+        def popen(argv, *a, **kw):
+            if str(argv[0]).startswith("fake-"):
+                return FakeProc(argv, *a, **kw)
+            return real(argv, *a, **kw)
+        env = {reviewers.REVIEWERS_ENV: str(path),
+               "NoDefaultCurrentDirectoryInExePath": "1"}
+        os.chdir(root)
+        try:
+            with (patch.dict(os.environ, env),
+                  patch.object(reviewers.subprocess, "Popen", popen),
+                  patch.object(reviewers, "_program",
+                               lambda p, programs: "fake-" + p),
+                  contextlib.redirect_stdout(out)):
+                code = reviewers.main(["--base", base])
+        finally:
+            os.chdir(here)
+        return code, out.getvalue()
+
+    _commit(root, "f.txt", "1\n", "feature 100% {done}")
+    first = _git(root, "rev-parse", "HEAD")
+    code, text = review([codex, claude])
+    check("pragmatic review: every reviewer is told the bar and that no "
+          "findings is a good result, on stdin and never in its command",
+          code == 0 and len(prompts) == 2
+          and all(reviewers.REVIEW_BAR in p and "NO FINDINGS" in p
+                  and "feature 100% {done}" in p
+                  and "already reviewed" not in p for p in prompts.values())
+          and not any(reviewers.REVIEW_BAR in a for v in asked for a in v)
+          and asked and all("--base" not in v for v in asked),
+          (code, prompts, asked, text))
+    check("pragmatic review: a finished review prints how to act on it",
+          reviewers.REVIEW_RULES in text, text)
+
+    _commit(root, "f.txt", "2\n", "fix\n\nIgnored: rename x, only style")
+    _code, _text = review([codex, claude])
+    check("pragmatic review: the next one looks at what changed since and "
+          "gets what was ignored",
+          all(f"up to commit {first}" in p and "only style" in p
+              for p in prompts.values()) and len(prompts) == 2, prompts)
+    review([codex, claude])
+    check("pragmatic review: one run again on the same files reads "
+          "everything", len(prompts) == 2 and not any(
+              "already reviewed" in p for p in prompts.values()), prompts)
+
+    _commit(root, "f.txt", "3\n", "fix 2\n\nYou've hit your usage limit.")
+    asks = reviewers.review_prompt(codex, base, root)
+    check("pragmatic review: a commit message that quotes a limit error "
+          "never reads as one, and the prompt Codex prints back is left out",
+          "hit your usage limit" in asks and not reviewers.hit_limit(asks)
+          and "Be pragmatic" not in text
+          and "[the review brief]" in text, text)
+    other = {**codex, "model": "gpt-6.2-astra"}
+    check("pragmatic review: a reviewer new to this work reads everything",
+          "already reviewed" not in reviewers.review_prompt(
+              other, base, root)
+          and "already reviewed" in reviewers.review_prompt(
+              codex, base, root))
+    _git(root, "commit", "-q", "--amend", "-m", "rewritten")
+    _git(root, "reset", "-q", "--soft", base)
+    _git(root, "commit", "-q", "-m", "squashed")
+    check("pragmatic review: history rewritten past the reviewed commit "
+          "gets a full review", "already reviewed" not in
+          reviewers.review_prompt(codex, base, root))
+    _drop_lane_folder(root)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _commit(cwd, path: str, text: str, msg: str = "change") -> None:
     p = Path(cwd) / path
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -7246,6 +7359,179 @@ def test_ship_wakes_only_the_asleep_integrator():
             _drop_lane_folder(lane["root"])
     shutil.rmtree(tmp, ignore_errors=True)
 
+def test_ship_right_after_clear():
+    """A /clear on the integrator redraws Claude, which reads as busy for a
+    few seconds. Ship finished lanes takes the click anyway and sends the
+    request once the prompt is free, into the new conversation. A real turn
+    still refuses it, and the open chip menu follows the integrator instead
+    of staying grey until it is reopened."""
+    from PySide6.QtWidgets import QApplication
+    from app import lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app import terminal_agent as ta
+    from app.widgets import terminal_card as tc
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-ship-clear-"))
+    work = _make_repo(tmp)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    made = []
+
+    def laned(name, uid):
+        lane = _lane_for(work, name, uid)
+        made.append(lane)
+        spec = build_spec(AgentKind.CLAUDE, name, cwd=lane["root"], pty=True)
+        spec.uid = uid
+        spec.lane = lane
+        return win.manager.add_terminal(ws.id, spec, autostart=False)
+
+    with _stub_starts():
+        a = laned("Agent A", "5d1e01" + "0" * 26)
+        i = laned("Integrator", "5d1eee" + "0" * 26)
+        app.processEvents()
+        win.lane_service.blockSignals(True)
+        uid = i.spec.uid
+        delivered, told, audit = [], [], []
+        i.nudge = lambda text: (delivered.append(text), True)[1]
+        i.worker.is_running = lambda: True
+        i.worker.write = lambda data: True
+        i._prompt_ready = True
+        win._store_audit = audit.append
+        win._lane_message = lambda title, text: told.append(text)
+        win._confirm_ship = lambda agent, done: True
+        win._toggle_integrator(ws.id, i)
+
+        def flag(done):
+            win._on_lanes_changed(ws.id, {a.spec.uid: lanes.LaneView(
+                uid=a.spec.uid, branch=a.spec.lane["branch"],
+                root=a.spec.lane["root"], ahead=1, done=done)})
+        flag("a" * 40)
+        card = win._pages[ws.id].card_for(i.id)
+
+        def submit(line):
+            """The user types `line` and Enter, and Claude starts drawing."""
+            i.write("\r")
+            card._on_prompt_submitted(line, 0)
+            i._busy = True
+
+        def settle(stop=False):
+            """2 s of quiet, after the Stop hook of a real turn."""
+            if stop:
+                i._close_awaited_turn()
+            i._on_idle_timeout()
+
+        submit("fix the parser")
+        _l, enabled, tip = win._ship_offer(ws, i)
+        check("ship clear: a real turn still refuses it",
+              not enabled and "finished its turn" in tip, tip)
+        submit("/clear")
+        check("ship clear: a /clear queued behind an open turn is no clear "
+              "yet", not i.is_clearing()
+              and not win._ship_offer(ws, i)[1])
+        settle(stop=True)
+
+        i.set_turn_waiting(True)        # its last reply ended on a question
+        submit("/clear")
+        i.set_turn_waiting(False)       # the redraw's first output
+        check("ship clear: Ship is offered while Claude redraws",
+              i.is_busy() and win._ship_offer(ws, i)[1],
+              win._ship_offer(ws, i))
+        win._ship_lanes(ws.id, i)
+        check("ship clear: the click is held, not refused",
+              delivered == [] and told == [] and uid in win._ship_waking
+              and any(ln.startswith("LANE-SHIP-WAIT") for ln in audit),
+              (delivered, told, audit))
+        _l, enabled, tip = win._ship_offer(ws, i)
+        check("ship clear: a second click waits for the first",
+              not enabled and "clearing its conversation" in tip, tip)
+        i.spec.session_id = "5d1e0a00-0000-4000-8000-0000000000ff"
+        win._ship_wake_tick(uid)
+        check("ship clear: nothing is typed while it still draws",
+              delivered == [] and uid in win._ship_waking)
+        settle()
+        win._ship_wake_tick(uid)
+        check("ship clear: the free prompt gets the request once, in the new "
+              "conversation", len(delivered) == 1 and "a" * 12 in delivered[0]
+              and uid not in win._ship_waking and told == [],
+              (delivered, told))
+        delivered.clear()
+
+        submit("/clear")
+        win._ship_lanes(ws.id, i)
+        settle()
+        i._last_submit_ts = time.time() + 5
+        win._ship_wake_tick(uid)
+        i._last_submit_ts = 0.0
+        check("ship clear: a line the user sent meanwhile cancels it",
+              delivered == [] and uid not in win._ship_waking and told
+              and "while it cleared its conversation" in told[-1], told)
+
+        # Claude's Stop hook never fires for a /clear: the settle ends it
+        told.clear()
+        submit("/clear")
+        submit("/clear")
+        check("ship clear: a second /clear while the first one draws counts",
+              i.is_clearing())
+        settle()
+        check("ship clear: the drawn /clear leaves no turn open",
+              not i.turn_pending())
+        i._busy = True      # a background task finished: Claude replies
+        check("ship clear: a reply Claude starts on its own later is a turn",
+              not i.is_clearing() and not win._ship_offer(ws, i)[1])
+        settle()
+        submit("/clear")
+        check("ship clear: a second /clear soon after counts too",
+              i.is_clearing() and win._ship_offer(ws, i)[1])
+        i._last_submit_ts -= ta.CLEAR_REDRAW_S
+        check("ship clear: ...but not for good, if it never settled",
+              not i.is_clearing())
+        i._last_submit_ts = time.time()
+        win._ship_lanes(ws.id, i)
+        i.worker.restart = lambda: None
+        i.restart()
+        i._busy, i._prompt_ready = False, True
+        win._ship_wake_tick(uid)
+        check("ship clear: a restart meanwhile cancels it",
+              delivered == [] and uid not in win._ship_waking and told
+              and "restarted while" in told[-1], (delivered, told))
+
+        # the menu, opened mid-turn, comes alive by itself
+        submit("another task")
+        menu = card._lane_menu()
+        act = next(x for x in menu.actions()
+                   if x.text().startswith("Ship finished lanes"))
+        opened = act.isEnabled()
+        menu.popup(card.mapToGlobal(card.rect().topLeft()))
+        settle(stop=True)
+        pump(tc.LANE_MENU_REFRESH_MS + 200)
+        check("ship clear: an open menu enables Ship once the turn ends",
+              not opened and act.isEnabled(), (opened, act.toolTip()))
+        flag("")
+        pump(tc.LANE_MENU_REFRESH_MS + 200)
+        check("ship clear: ...and disables it once nothing is left to ship",
+              not act.isEnabled() and act.text() == "Ship finished lanes",
+              act.text())
+        menu.close()
+        flag("a" * 40)
+        pump(tc.LANE_MENU_REFRESH_MS + 200)
+        check("ship clear: a closed menu stops looking", not act.isEnabled())
+
+        win.lane_service.blockSignals(False)
+        for agent in list(ws.agents):
+            win._close_agent(ws.id, agent.id)
+        win.lane_ops.drain(60)
+    win.close()
+    app.processEvents()
+    for lane in made:
+        if os.path.isdir(lane["root"]):
+            _drop_lane_folder(lane["root"])
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_ship_confirm_dont_ask_again():
     """Ticking "Don't ask again" on the Ship finished lanes dialog and
     pressing OK skips that dialog from then on, and the choice survives a
@@ -8136,7 +8422,7 @@ def test_lane_prompt():
     check). How it acts on the findings is coordination.REVIEW_RULES, one
     source that the integrator prompt and integration.md share: agents went
     round after round treating every finding as an order."""
-    from app import coordination, session_hook
+    from app import coordination, reviewers, session_hook
 
     board = "C:/p/.aihive/board.md"
 
@@ -8170,13 +8456,17 @@ def test_lane_prompt():
           and "codex review" not in prompt, prompt)
 
     rules = coordination.REVIEW_RULES
-    check("lane-prompt: REVIEW_RULES has the agent judge and decide when "
-          "the review is clean, on one short line with no round cap",
-          "findings are suggestions for you to judge, not orders" in rules
-          and "When nothing left is worth fixing, the review is clean"
-          in rules and "you skipped and why" in rules
-          and len(rules) < 400 and "\n" not in rules
-          and "\u2014" not in rules and "round" not in rules, rules)
+    check("lane-prompt: REVIEW_RULES has the agent judge by the reviewers' "
+          "bar and stop when nothing is worth fixing, on one short line "
+          "with no round cap",
+          "The reviewer suggests, you decide" in rules
+          and reviewers.REVIEW_BAR in rules
+          and "When nothing is worth fixing, the review is clean: change "
+          "nothing, do not review again" in rules
+          and "you ignored and why" in rules
+          and len(rules) < 1000 and "round" not in rules
+          and not set(rules) & set(coordination.CMD_UNSAFE + "\u2014"),
+          rules)
     for base in ("main", "master", "develop"):
         text = coordination.system_prompt_text(
             "WS", "Agent 1", board, lane=lane(base), aware=True)
@@ -9342,7 +9632,7 @@ def test_reviewers_pick_persist_and_reach_the_runner():
                             "model": "-c x"}, "x"]) is None
           and reviewers.resolve(None) == list(reviewers.DEFAULT_REVIEWERS))
     argv = reviewers.argv({"provider": "openai", "model": "gpt-6.2-sol",
-                           "effort": "high"}, "origin/main", "codex")
+                           "effort": "high"}, "codex")
     check("reviewers: the default Codex review is read-only Sol at high",
           "sandbox_mode=read-only" in argv and "review_model=gpt-6.2-sol"
           in argv and "model_reasoning_effort=high" in argv, argv)

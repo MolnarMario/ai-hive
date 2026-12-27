@@ -17,7 +17,8 @@ from typing import Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import accounts, providers, scheduled_send, transcripts
+from . import (accounts, prompt_cache, providers, scheduled_send,
+               transcripts)
 from .ansi_parser import _PARTIAL_RE as _ESC_PARTIAL_RE
 from .coordination import sanitize_text
 from .scheduled_send import MISSED, PENDING, SENT, ScheduledMessage
@@ -203,6 +204,11 @@ def _note_modes(modes: dict, text: str) -> None:
 # once it has been quiet this long, so it can't disable it for good. Seconds,
 # from the later of the submit and the turn's last work.
 TURN_QUIET_S = 120.0
+# How long after the user's /clear output can still be its redraw. It normally
+# ends at the first settle (_on_idle_timeout); this bounds a redraw that fell
+# whole into the echo window, which arms no settle. Past it, output is Claude
+# replying on its own (a background task finished).
+CLEAR_REDRAW_S = 15.0
 
 # Extra quiet, on top of BUSY_IDLE_MS, before a submitted turn of a provider
 # WITHOUT a Stop hook (Codex, Gemini, Grok) counts as a finished reply and
@@ -410,22 +416,40 @@ _BOOT_DIALOG_HINTS_DESPACED = tuple(_despace(h)
 # has drawn the typed text in its input box, which proves it consumed the text
 # in an earlier read, and never goes sooner than TASK_SUBMIT_MS. If the echo
 # matcher misses, the Enter goes after TASK_ECHO_TIMEOUT_MS anyway, which is
-# the old fixed-beat behavior. Other TUIs keep the plain beat.
+# the old fixed-beat behavior.
+# Codex needs the same wait. It gets the text as single keys and takes a fast
+# run of them for a paste, in which an Enter is a new line. Codex 0.180 drew a
+# typed line 690-805 ms after it was written, so the Enter sent at 350 ms
+# landed inside the run every time and the text stayed in the box. Its paste
+# window stays open a moment after the last key, so the Enter also waits
+# CODEX_ECHO_BEAT_MS past the echo. Other TUIs keep the plain beat.
 # One typed submit is in flight at a time, for every provider (`nudge`
 # refuses meanwhile): two bodies typed before either Enter reach the child as
 # ONE prompt, which is how two scheduled sends due together used to combine.
 TASK_SUBMIT_MS = 350
 TASK_ECHO_TIMEOUT_MS = 5000
+CODEX_ECHO_BEAT_MS = 300
 # How much of the task's first line must show up. Short, so an input box that
 # wraps the line still draws it in one piece.
 TASK_ECHO_CHARS = 12
-# What Claude draws instead of the text when it collapses a long paste
-# ("[Pasted text #1 +12 lines]"), despaced like the output it is matched in.
-_PASTED_PLACEHOLDER = "[pastedtext"
+# What Claude and Codex draw instead of the text when they collapse a long
+# paste ("[Pasted text #1 +12 lines]", "[Pasted Content 1234 chars]"),
+# despaced like the output it is matched in.
+_PASTED_PLACEHOLDERS = ("[pastedtext", "[pastedcontent")
+
+
+def _echo_wait_ms(provider: str) -> int:
+    """The longest a typed task's Enter waits for the CLI to draw the text,
+    0 for a CLI whose Enter goes at the plain beat."""
+    if provider == "claude":
+        return TASK_ECHO_TIMEOUT_MS
+    if provider == "openai":
+        return TASK_ECHO_TIMEOUT_MS + CODEX_ECHO_BEAT_MS
+    return 0
 
 
 def _echo_needle(text: str) -> str:
-    """The part of `text` Claude's input box must show before Enter may
+    """The part of `text` the CLI's input box must show before Enter may
     follow: the start of its first non-blank line, despaced like the output
     it is compared with (the classic renderer moves the cursor instead of
     writing spaces, see TerminalAgent._has_ready_hint)."""
@@ -442,11 +466,13 @@ class _PendingSubmit:
     gen: int          # TerminalAgent._submit_gen when it was typed
     needle: str
     tail: str = ""    # escape-stripped output since it was typed
-    echoed: bool = False
+    seen: bool = False    # the text has been drawn
+    echoed: bool = False  # ...and `beat_ms` has passed since
     floor: bool = False   # TASK_SUBMIT_MS has passed
-    # Claude only: the Enter also waits for the echo. Other TUIs submit at
-    # the floor.
+    # Claude and Codex: the Enter also waits for the echo. Other TUIs submit
+    # at the floor.
     wait_echo: bool = True
+    beat_ms: int = 0      # Codex: how long after the echo the Enter goes
     # told once whether the Enter was written (True) or dropped (False)
     on_done: "Callable[[bool], None] | None" = None
     # walltime after which the Enter is dropped instead of written (0: none).
@@ -670,6 +696,7 @@ class TerminalAgent(QObject):
     summary_changed = Signal(str)       # displayed summary (AI title or task)
     tokens_changed = Signal(str)        # context-usage badge text ("" = hide)
     model_changed = Signal(str)         # live model/effort badge text ("" = hide)
+    cache_changed = Signal(str)         # prompt_cache state ("" = unknown)
     limit_blocked_changed = Signal(bool)  # cut off by the plan limit (latched)
     # idle (not streaming output) but a background command it started is
     # still running -- see poll_bg_shell(). Transient, like activity/waiting.
@@ -752,6 +779,11 @@ class TerminalAgent(QObject):
         self._ai_title = ""                 # Claude's live conversation title
         self._token_used = 0                # last-turn context occupancy (tokens)
         self._token_window = 0              # sized context window for the model
+        # is the conversation still in Claude's prompt cache (prompt_cache).
+        # Transient, like the badge it sits beside
+        self._cache_reading = None
+        self._cache_login = None            # the account that turn ran on
+        self._cache_state = ""              # last state emitted
         # what the agent is ACTUALLY running on, which the user can change
         # mid-session with /model and /effort. Seeded from the launch flags so
         # the card is never blank, then kept true by the manager's transcript
@@ -811,6 +843,9 @@ class TerminalAgent(QObject):
         # walltime of the current process launch; lets session_sync tell which
         # transcript was written DURING this run when reconciling a drifted pin
         self._session_started = 0.0
+        # the account it was launched on: spec.account moves before the
+        # restart that applies it
+        self._launch_login = spec.account
         # resolves sibling agents' pinned ids in this cwd (set by the manager),
         # so recovery never lands on a peer's conversation
         self._sibling_sessions = None
@@ -894,6 +929,12 @@ class TerminalAgent(QObject):
         # walltime a line last went in (typed, a task, a nudge): a lane read
         # older than it may predate work that line started (_note_submit)
         self._last_submit_ts = 0.0
+        # the user's last submit was a /clear typed at an idle prompt and its
+        # redraw has not settled yet, so what the child draws is no turn
+        # (is_clearing).
+        # `_idle_submit`: that submit found the prompt idle.
+        self._idle_submit = False
+        self._only_cleared = False
         # tasks and nudges typed so far (_write_task_to_pty): Ship's emptying
         # of the box (TerminalCard.empty_input_then) stops when one comes in,
         # or its next round would Backspace that text
@@ -1291,6 +1332,7 @@ class TerminalAgent(QObject):
         self._dialog_watch = not self.spec.resume
         self._turn_open = False        # nothing asked yet, so nothing to stamp
         self._awaiting_reply = False
+        self._only_cleared = False
         self._turn_mark_uid = None
         self._turn_end_ts = None
         self._turn_mark_final = False
@@ -1306,6 +1348,7 @@ class TerminalAgent(QObject):
             # binds the new id once the CLI has written the session.
             self.spec.session_id = ""
         self._session_started = time.time()
+        self._launch_login = self.spec.account
         self._note_conversation(launch=True)
         self.worker.start()
         # resume + verify are one-shot restore aids: a manual restart later is
@@ -1693,11 +1736,13 @@ class TerminalAgent(QObject):
         elif self.spec.provider in ("openai", "muse"):
             self.spec.session_id = ""  # the CLI chooses its own new id
         self._session_started = time.time()
+        self._launch_login = self.spec.account
         self._note_conversation(launch=True)
         # a restart is a fresh conversation: the next reply worth stamping is
         # the next one somebody asks for (see _note_submit)
         self._turn_open = False
         self._awaiting_reply = False
+        self._only_cleared = False
         self._turn_mark_uid = None
         self._turn_end_ts = None
         self._turn_mark_final = False
@@ -1784,8 +1829,8 @@ class TerminalAgent(QObject):
             self._typed_left = False   # the user sent what was in the box
             # ...including text AI Hive typed and had not submitted yet:
             # that Enter was the submit, so none follows it into the next
-            # prompt, and its sender hears it went in. Not for Claude text
-            # it has not drawn yet: Claude may read this CR as part of the
+            # prompt, and its sender hears it went in. Not for text Claude
+            # or Codex has not drawn yet: it may read this CR as part of the
             # paste (TASK_SUBMIT_MS), so AI Hive's own Enter still goes.
             for pending in [p for p in self._pending_submits
                             if p.echoed or not p.wait_echo]:
@@ -1841,6 +1886,11 @@ class TerminalAgent(QObject):
         MOVING that turn's one mark to where the reply really ended, rather
         than either falling silent or littering the turn with stamps. For
         Claude that movement ends at the Stop hook: see note_reply_stopped."""
+        # read before this submit opens a turn of its own. A /clear still
+        # redrawing is no turn either
+        self._idle_submit = self._only_cleared or (
+            not self._busy and not self.turn_pending())
+        self._only_cleared = False
         self._last_submit_ts = time.time()
         self._bg_submitted = True
         self._awaiting_reply = True
@@ -2273,6 +2323,22 @@ class TerminalAgent(QObject):
             return None
         return self._add_mark(text, MARK_PROMPT)
 
+    def note_clear_submitted(self, text: str) -> None:
+        """The user just submitted `text`, a line typed in the card (its
+        Enter already went through `write`). A /clear at an idle prompt
+        starts no turn (is_clearing). One typed while a turn is open is only
+        queued behind that turn, so it doesn't count. A /clear picked from a
+        half typed command reads as that half and isn't recognized either."""
+        self._only_cleared = (self._idle_submit
+                              and self.spec.provider == "claude"
+                              and text.split()[:1] == ["/clear"])
+
+    def is_clearing(self) -> bool:
+        """Claude is redrawing after the user's /clear. It reads as busy
+        until BUSY_IDLE_MS of quiet, but no turn is running."""
+        return (self._only_cleared and self.is_busy()
+                and time.time() - self._last_submit_ts < CLEAR_REDRAW_S)
+
     def note_answer_submitted(self, answers):
         """Record that the user submitted an AskUserQuestion form, at the
         current stream position. `answers` is the hook's ["<header>:
@@ -2612,6 +2678,45 @@ class TerminalAgent(QObject):
             win = f"{self._token_window // 1000}K"
         return f"{pct}% of {win}"
 
+    def set_cache_reading(self, reading) -> None:
+        """Adopt what the transcript says about the last turn's prompt cache
+        (transcripts.latest_cache_reading), and which account that turn ran
+        on: the running child's, unless the turn is older than the child. A
+        turn that ended just before an account switch can be read only after
+        it, so an older one keeps the account known until then."""
+        if reading is not None and (self._cache_login is None
+                                    or reading.at >= self._session_started):
+            self._cache_login = self._launch_login
+        self._cache_reading = reading
+        self.refresh_cache_state()
+
+    def refresh_cache_state(self) -> None:
+        """Re-judge the cache by the clock; emits only when it changed."""
+        state = self.cache_state()
+        if state != self._cache_state:
+            self._cache_state = state
+            self.cache_changed.emit(state)
+
+    def _cache_reason(self, now: float) -> str:
+        reading = self._cache_reading
+        if reading is None:
+            return ""
+        model = prompt_cache.model_now(
+            reading, self._session_started,
+            transcripts.claude_model_label(self.spec.model))
+        return prompt_cache.reason(reading, now, model,
+                                   self._cache_login != self.spec.account)
+
+    def cache_state(self) -> str:
+        """prompt_cache.CACHED, UNCACHED, or "" when nothing says."""
+        return prompt_cache.state(self._cache_reason(time.time()))
+
+    def cache_tip(self) -> str:
+        """The header icon's tooltip as of now."""
+        now = time.time()
+        return prompt_cache.tip(self._cache_reason(now), self._cache_reading,
+                                now, self._token_used)
+
     def _seed_live_state(self) -> None:
         """Set the live model, effort and permission mode from the launch spec,
         which is what a brand-new agent of this kind shows.
@@ -2831,9 +2936,9 @@ class TerminalAgent(QObject):
         was written, False when it was dropped. A `deadline` (walltime) drops
         an Enter that would go after it; the text stays in the box. Closer
         to its deadline than the Enter may take, nothing is typed at all:
-        TASK_SUBMIT_MS, or for Claude TASK_ECHO_TIMEOUT_MS, since its Enter
-        waits for the echo and an Enter dropped there leaves the text in
-        the box, blocking every later nudge.
+        TASK_SUBMIT_MS, or for Claude and Codex `_echo_wait_ms`, since
+        their Enter waits for the echo and an Enter dropped there leaves the
+        text in the box, blocking every later nudge.
 
         A nudge is a message inside work the agent already has (the
         auto-continue after a plan-limit reset, a scheduled send), so it never
@@ -2850,8 +2955,7 @@ class TerminalAgent(QObject):
             return False
         if self._pending_submits or self._typed_left:
             return False
-        reach_ms = (TASK_ECHO_TIMEOUT_MS if self.spec.provider == "claude"
-                    else TASK_SUBMIT_MS)
+        reach_ms = _echo_wait_ms(self.spec.provider) or TASK_SUBMIT_MS
         if deadline and time.time() + reach_ms / 1000 >= deadline:
             return False    # its Enter might not go out in time: type nothing
         return self._write_task_to_pty(text, on_done, deadline)
@@ -3050,8 +3154,8 @@ class TerminalAgent(QObject):
             body = "\x1b[200~" + body + "\x1b[201~"
         if not self.worker.write(body):
             return False
-        # submit AFTER a beat, and for Claude only once it has drawn the text:
-        # a CR it reads in the same chunk as the text counts as part of a paste
+        # submit AFTER a beat, and for Claude and Codex only once they have
+        # drawn the text: a CR read along with it counts as part of a paste
         # (see TASK_SUBMIT_MS). Guard on the submit generation so a restart
         # inside the window (which bumps _submit_gen) can't fire this stray CR
         # into a fresh session. We deliberately do NOT also gate on
@@ -3060,18 +3164,21 @@ class TerminalAgent(QObject):
         # sensitive path. The generation check alone covers the restart race.
         # Every provider's Enter is tracked the same way, so `nudge` can see
         # it in flight and a restart can tell `on_done` it was dropped.
-        claude = self.spec.provider == "claude"
+        echo_ms = _echo_wait_ms(self.spec.provider)
         pending = _PendingSubmit(self._submit_gen,
-                                 _echo_needle(text) if claude else "",
-                                 wait_echo=claude, on_done=on_done,
+                                 _echo_needle(text) if echo_ms else "",
+                                 wait_echo=bool(echo_ms), on_done=on_done,
+                                 beat_ms=(CODEX_ECHO_BEAT_MS
+                                          if self.spec.provider == "openai"
+                                          else 0),
                                  deadline=deadline)
         self._pending_submits.append(pending)
         # bound to self: a card closed meanwhile deletes the agent, and its
         # timers go with it
         QTimer.singleShot(TASK_SUBMIT_MS, self,
                           lambda: self._submit_floor(pending))
-        if claude:
-            QTimer.singleShot(TASK_ECHO_TIMEOUT_MS, self,
+        if echo_ms:
+            QTimer.singleShot(echo_ms, self,
                               lambda: self._submit_pending(pending))
         return True
 
@@ -3122,19 +3229,27 @@ class TerminalAgent(QObject):
             done(ok)
 
     def _watch_task_echo(self, stripped: str) -> None:
-        """Mark typed tasks whose text Claude has now drawn. Only output that
+        """Mark typed tasks whose text the CLI has now drawn. Only output that
         arrived AFTER the text was typed counts, so a screen that already
         showed the same words can't release the Enter early."""
         for pending in list(self._pending_submits):
-            if pending.echoed or not pending.wait_echo:
+            if pending.seen or not pending.wait_echo:
                 continue
             pending.tail = (pending.tail + stripped)[-2000:]
             low = _despace(pending.tail)
             if (pending.needle and pending.needle in low) \
-                    or _PASTED_PLACEHOLDER in low:
-                pending.echoed = True
-                if pending.floor:
-                    self._submit_pending(pending)
+                    or any(p in low for p in _PASTED_PLACEHOLDERS):
+                pending.seen = True
+                if pending.beat_ms:
+                    QTimer.singleShot(pending.beat_ms, self,
+                                      lambda p=pending: self._echo_done(p))
+                else:
+                    self._echo_done(pending)
+
+    def _echo_done(self, pending: _PendingSubmit) -> None:
+        pending.echoed = True
+        if pending.floor:
+            self._submit_pending(pending)
 
     def send_command(self, text: str) -> None:
         if self.is_pty:  # pty terminals take raw keystrokes, not line commands
@@ -3572,9 +3687,11 @@ class TerminalAgent(QObject):
         focus_only = (not drew
                       and now - self._last_input_ts < INPUT_ECHO_S
                       and now - self._last_key_ts >= INPUT_ECHO_S)
+        # The same goes for a question asked in plain text: switching to
+        # another window right after it appeared must not silence its chime.
         if not focus_only:
             self._scrape_waiting = False
-        self._turn_waiting = False
+            self._turn_waiting = False
         self._emit_waiting()
         # Local echo of the user's own typing comes straight back through the
         # pty as output, but it is NOT the agent working. If this burst lands
@@ -3597,6 +3714,11 @@ class TerminalAgent(QObject):
     def _on_idle_timeout(self) -> None:
         if self._busy:
             self._busy = False
+            if self._only_cleared:
+                # the /clear is drawn. It fires no Stop hook, so the turn its
+                # submit opened ends here
+                self._only_cleared = False
+                self._close_awaited_turn()
             # A settle is only 2 s of quiet, which is not the same thing as a
             # reply ending: a --resume launch reprints the WHOLE past
             # conversation as real terminal output, pausing on the way, and

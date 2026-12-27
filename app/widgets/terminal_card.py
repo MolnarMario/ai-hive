@@ -16,9 +16,9 @@ from PySide6.QtCore import (QEvent, QMimeData, QPoint, QPointF, QRectF, QSize,
 from PySide6.QtGui import (QAction, QColor, QCursor, QDrag, QGuiApplication,
                            QPainter, QPainterPath, QPen, QPixmap,
                            QTextCharFormat, QTextCursor)
-from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu,
-                               QPlainTextEdit, QSizePolicy, QToolButton,
-                               QToolTip, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
+                               QLineEdit, QMenu, QPlainTextEdit, QSizePolicy,
+                               QToolButton, QToolTip, QVBoxLayout, QWidget)
 
 from .. import providers, scheduled_send, transcripts, ui_theme
 from ..ansi_parser import AnsiSgrParser, CharStyle
@@ -27,7 +27,7 @@ from ..terminal_agent import (ANSWER_TEXT, BUSY_IDLE_MS, FOCUS_REPORTS,
                               MARK_ANSWER, MARK_PROMPT, STREAM_INPUT,
                               STREAM_SYSTEM, AgentStatus, TerminalAgent)
 from ..ui_theme import Palette, repolish
-from .header_icons import LaneChip
+from .header_icons import CacheMark, LaneChip
 from .options_panel import icon_family
 from .ornaments import BootVeil, ElidingLabel, close_on_anchor_press
 from .terminal_view import (is_answer_echo, is_reply_footer,
@@ -48,6 +48,8 @@ BOOT_VEIL_MAX_MS = 25_000
 # quiet.
 FONT_VEIL_QUIET_MS = 300
 FONT_VEIL_MAX_MS = 3000
+# How often the open lane chip menu re-reads its integrator items.
+LANE_MENU_REFRESH_MS = 400
 # How much of an agent's raw pty tail is replayed when a card is (re)built or
 # a restored snapshot changes width. This is a COMPROMISE, not a free bound: re-measured
 # on real classic-renderer captures at ~100 cols, 128 KiB projects only 844-1519
@@ -1180,6 +1182,8 @@ class TerminalCard(QFrame):
         self.token_label = _FitLabel(header)
         self.token_label.setObjectName("CardTokens")
         self.token_label.hide()
+        # is that conversation still in Claude's prompt cache (Claude only)
+        self.cache_mark = CacheMark(self.agent.cache_tip, header)
         hl.addWidget(self.glyph)
         hl.addWidget(self.title)
         hl.addWidget(self.title_edit)
@@ -1292,6 +1296,7 @@ class TerminalCard(QFrame):
         self.btn_close = tool("✕", "CardClose", "Close terminal")
         self.btn_close.setFixedSize(24, 24)
         tl.addWidget(self.token_label)
+        tl.addWidget(self.cache_mark)
         tl.addWidget(self.btn_close)
         hl.addWidget(tail)
 
@@ -1360,6 +1365,7 @@ class TerminalCard(QFrame):
         self.agent.task_changed.connect(self._on_task)
         self.agent.summary_changed.connect(self._on_task)  # incl. live AI title
         self.agent.tokens_changed.connect(self._on_tokens)
+        self.agent.cache_changed.connect(self._refresh_cache_mark)
         self.agent.model_changed.connect(self._on_model)
         self.agent.limit_blocked_changed.connect(self._on_limit_blocked)
         self._on_limit_blocked(self.agent.is_limit_blocked())
@@ -1552,6 +1558,7 @@ class TerminalCard(QFrame):
                  (self.agent.task_changed, self._on_task),
                  (self.agent.summary_changed, self._on_task),
                  (self.agent.tokens_changed, self._on_tokens),
+                 (self.agent.cache_changed, self._refresh_cache_mark),
                  (self.agent.model_changed, self._on_model),
                  (self.agent.limit_blocked_changed, self._on_limit_blocked),
                  (self.agent.bg_shell_changed, self._on_bg_shell),
@@ -1975,6 +1982,7 @@ class TerminalCard(QFrame):
         offers = [(info[key], key)
                   for key in ("ship", "auto_ship", "close_merged")
                   if info.get(key)]
+        live = {}
         for (label, enabled, tip), key in offers:
             act = QAction(label, menu)
             act.setEnabled(bool(enabled))
@@ -1983,8 +1991,16 @@ class TerminalCard(QFrame):
                 lambda _c=False, k=key: self.laneActionRequested.emit(
                     self.agent.id, k))
             menu.addAction(act)
+            live[key] = act
         if offers:
             menu.addSeparator()
+            # the integrator's turn can end, or a lane get flagged, while
+            # the menu is open: it follows, so nobody has to reopen it
+            timer = QTimer(menu)
+            timer.setInterval(LANE_MENU_REFRESH_MS)
+            timer.timeout.connect(lambda: self._refresh_offers(live))
+            menu.aboutToShow.connect(timer.start)
+            menu.aboutToHide.connect(timer.stop)
         if info.get("reviewers"):
             label, enabled, tip = info["reviewers"]
             act = QAction(label + "…", menu)
@@ -2033,6 +2049,21 @@ class TerminalCard(QFrame):
         act_refresh.setToolTip(why)
         menu.addAction(act_refresh)
         return menu
+
+    def _refresh_offers(self, live: dict) -> None:
+        """Bring the open chip menu's integrator items (`live`: key ->
+        QAction) up to date. An item no longer offered is disabled, not
+        removed, so nothing moves under the pointer."""
+        info = self._integration()
+        for key, act in live.items():
+            offer = info.get(key)
+            if not offer:
+                act.setEnabled(False)
+                continue
+            label, enabled, tip = offer
+            act.setText(label)
+            act.setEnabled(bool(enabled))
+            act.setToolTip(tip)
 
     def _set_sched_missed(self, missed: bool) -> None:
         """Flip the chip's warning state, restyling ONLY on a real change.
@@ -2116,7 +2147,36 @@ class TerminalCard(QFrame):
         else:
             self.token_label.set_forms([])
         self.token_label.setVisible(bool(badge))
+        self._refresh_cache_mark()
         self._header_tail.updateGeometry()   # its row's minimum moved
+
+    # The "Cache status" switch in Options. One flag for every card: the
+    # agents keep judging their cache either way, so switching it back on
+    # shows the current state at once.
+    _cache_marks_enabled = True
+
+    @classmethod
+    def set_cache_marks_enabled(cls, on: bool) -> None:
+        on = bool(on)
+        if on == TerminalCard._cache_marks_enabled:
+            return
+        TerminalCard._cache_marks_enabled = on
+        for w in QApplication.allWidgets():
+            if isinstance(w, TerminalCard):
+                w._refresh_cache_mark()
+
+    @classmethod
+    def cache_marks_enabled(cls) -> bool:
+        return TerminalCard._cache_marks_enabled
+
+    def _refresh_cache_mark(self, _state: str = "") -> None:
+        """Show the cache icon beside the context badge, never without it:
+        the badge is what says how much there is to re-read."""
+        show = self._cache_marks_enabled and bool(self.agent.token_badge())
+        state = self.agent.cache_state() if show else ""
+        if state != self.cache_mark.state():
+            self.cache_mark.set_state(state)
+            self._header_tail.updateGeometry()
 
     def _on_model(self, badge: str = "") -> None:
         # "Opus 5 · high · plan", tracking /model, /effort and the Shift+Tab
@@ -3105,6 +3165,8 @@ class TerminalCard(QFrame):
         `agent.is_waiting()` is the authoritative half of that guard -- it is
         hook-driven and fires before the tool even renders -- and the view adds
         the numbered-option reject for the classic menus."""
+        # before that guard: a /clear answers a question by dropping it
+        self.agent.note_clear_submitted(text)
         if self.agent.is_waiting():
             return
         mark = self.agent.note_prompt_submitted(text)

@@ -6,6 +6,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from . import harness
 from .harness import SCRATCH_CWD, check, pump
 
 
@@ -111,6 +112,12 @@ def test_agent_waiting():
 
     h.set_turn_waiting(True)
     check("waiting hook: a free-text turn question flags waiting",
+          h.is_waiting())
+    # the chime waits for the "?" to stand, so this used to silence it for
+    # a user who switched windows just after the question appeared
+    h.write("\x1b[O")
+    h._on_pty_output("pty", "\x1b(B\x0f\x1b[?2004h")
+    check("waiting hook: a focus change keeps a free-text turn question",
           h.is_waiting())
     h._on_pty_output("pty", "sure, doing it now...\r\n")
     check("waiting hook: fresh output clears a turn question",
@@ -305,6 +312,111 @@ def test_notification_chime():
     agent._on_idle_timeout()
     check("chime: re-entering waiting rings again (edge, not level)",
           len(rings) == 2, rings)
+
+
+def test_suite_is_muted():
+    """No test reaches the speakers: the harness takes every sound the app
+    plays. A lane's test run once rang the user's real question chime."""
+    from app import chime
+
+    if not chime.available():
+        harness.skip("mute: no sound on this platform", "no winsound")
+        return
+    before = len(harness.MUTED_SOUNDS)
+    chime.play(chime.QUESTION)
+    chime.play(chime.REPLY)
+    chime.winsound.MessageBeep(chime.winsound.MB_ICONASTERISK)
+    rc, _reply = chime._mci("play aihive_no_such_alias from 0")
+    muted = harness.MUTED_SOUNDS[before:]
+    check("mute: both chimes, the fallback beep and an MP3 stay in the harness",
+          muted == [chime._chime_path(chime.QUESTION),
+                    chime._chime_path(chime.REPLY), "beep",
+                    "play aihive_no_such_alias from 0"] and rc == 0, muted)
+
+
+def test_question_chime_needs_a_real_question():
+    """The question chime rings once for a question that is still open on a
+    running agent, and stays silent for a "?" that clears by itself, a
+    stopped or closed agent, and a muted switch."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets import main_window as mw
+    from main import create_main_window
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-real-question-"))
+    real_settle, mw.QUESTION_SETTLE_MS = mw.QUESTION_SETTLE_MS, 60
+    try:
+        win = create_main_window(SessionStore(path=tmp / "session.json"))
+        win._save_timer.stop()
+        rung, audit = [], []
+        win._play_chime = rung.append
+        win._store_audit = audit.append
+        ws = win.manager.create_workspace("Chime", str(tmp))
+
+        def add(name):
+            agent = win.manager.add_terminal(
+                ws.id, build_spec(AgentKind.CLAUDE, name, cwd=str(tmp)),
+                autostart=False)
+            agent.worker.is_running = lambda: True
+            return agent
+
+        def rings():
+            """What rang once every held chime has had its time."""
+            pump(200)
+            out = list(rung)
+            rung.clear()
+            return out
+
+        a = add("Asker")
+        a.set_turn_waiting(True)
+        check("real question: nothing rings before it has settled", not rung)
+        check("real question: an open question rings once",
+              rings() == ["question"])
+        check("real question: ...and the log names the agent",
+              [m for m in audit if m.startswith("CHIME question")]
+              == [f"CHIME question agent=Asker ws={ws.id}"], audit)
+        check("real question: ...and never again while it stays open",
+              rings() == [])
+        a.set_turn_waiting(False)
+
+        a.set_turn_waiting(True)
+        a.set_turn_waiting(False)
+        check("real question: a mark that clears by itself is silent",
+              rings() == [])
+        a.set_turn_waiting(True)
+        a.set_turn_waiting(False)
+        a.set_turn_waiting(True)
+        check("real question: a mark that comes back rings once",
+              rings() == ["question"])
+        a.set_turn_waiting(False)
+
+        a.worker.is_running = lambda: False
+        a.set_turn_waiting(True)
+        check("real question: an agent that is not running is silent",
+              rings() == [])
+        a.set_turn_waiting(False)
+        a.worker.is_running = lambda: True
+
+        win._sound_enabled = False
+        a.set_turn_waiting(True)
+        check("real question: the switch still mutes it", rings() == [])
+        win._sound_enabled = True
+
+        gone = add("Closed")
+        gone.set_turn_waiting(True)
+        gone.worker.is_running = lambda: False
+        win.manager.remove_terminal(ws.id, gone.id)
+        check("real question: an agent closed meanwhile is silent",
+              rings() == [] and not win._question_timers,
+              win._question_timers)
+        a.worker.is_running = lambda: False
+        win.close()
+        pump(20)
+    finally:
+        mw.QUESTION_SETTLE_MS = real_settle
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_chime_toggles():

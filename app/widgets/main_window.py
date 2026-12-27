@@ -35,6 +35,7 @@ from .. import custom_fonts
 from .. import claude_usage
 from .. import codex_usage
 from .. import grok_usage
+from .. import keep_awake
 from .. import fsopen
 from .. import lanes
 from .. import limit_ledger
@@ -62,7 +63,7 @@ from ..workspace_manager import (MAX_AGENTS_PER_WORKSPACE, Workspace,
                                  WorkspaceManager)
 from .. import coordination
 from .. import event_log
-from ..event_hub import EventHub
+from ..event_hub import QUESTION_SETTLE_MS, EventHub
 from ..lane_ops import LaneOps
 from .. import lane_service as lane_svc
 from ..lane_service import LaneService
@@ -316,6 +317,8 @@ SCHEDULE_GIVE_UP_S = 900
 # seconds; a long conversation replays through pyte for longer, and a prompt
 # that never frees up (a menu left on screen) must not hold the request for
 # good. Past the timeout the user is told and nothing is sent.
+# The same wait serves a click right after the user's /clear (_wait_to_ship):
+# Claude's redraw reads as busy for a few seconds, with no turn running.
 SHIP_WAKE_POLL_MS = 500
 SHIP_WAKE_TIMEOUT_S = 120
 # Slack past a reset time READ OFF THE SCREEN before acting on it. The account
@@ -692,6 +695,7 @@ class TopBar(QFrame):
     usageLeftToggled = Signal(bool)        # usage pills say "% left", not "% used"
     usageCompactToggled = Signal(bool)     # short usage pills, number in the ring
     replyStampsToggled = Signal(bool)      # date/time under each finished reply
+    cacheMarksToggled = Signal(bool)       # prompt cache icon on Claude cards
     tooltipsToggled = Signal(bool)         # hover tooltips, app-wide
     boldWordStartsToggled = Signal(bool)   # first half of each word in bold
     wordStrengthDelta = Signal(int)        # -1 / +1 Contrast level
@@ -1047,6 +1051,13 @@ class TopBar(QFrame):
         self.reply_stamps_btn = ToggleSwitch(self)
         self.reply_stamps_btn.clicked.connect(self._on_reply_stamps_clicked)
         self._refresh_reply_stamps_btn()
+        # "Cache status": the icon beside a Claude card's context badge that
+        # says whether the conversation is still cached. Default ON.
+        self._cache_marks = True
+        self.cache_marks_label = toggle_label(op.ICON_BOX)
+        self.cache_marks_btn = ToggleSwitch(self)
+        self.cache_marks_btn.clicked.connect(self._on_cache_marks_clicked)
+        self._refresh_cache_marks_btn()
         # "Fullscreen": the same toggle as F11, for whoever looks for it in
         # the menu. MainWindow's FullscreenController reflects its state.
         self._fullscreen = False
@@ -1203,6 +1214,8 @@ class TopBar(QFrame):
                                           self.fullscreen_btn)
         self.options_panel.add_switch_row(self.reply_stamps_label,
                                           self.reply_stamps_btn)
+        self.options_panel.add_switch_row(self.cache_marks_label,
+                                          self.cache_marks_btn)
         self.options_panel.add_switch_row(self.tooltips_label,
                                           self.tooltips_btn)
         self.options_panel.add_switch_row(self.bold_word_starts_label,
@@ -1483,6 +1496,31 @@ class TopBar(QFrame):
             "back.\nClick to show them.")
         self.reply_stamps_btn.setToolTip(tip)
         self.reply_stamps_label.setToolTip(tip)
+
+    def _on_cache_marks_clicked(self) -> None:
+        self.set_cache_marks(not self._cache_marks)
+        self.cacheMarksToggled.emit(self._cache_marks)
+
+    def set_cache_marks(self, on: bool) -> None:
+        """Reflect the "Cache status" switch (no signal emitted)."""
+        self._cache_marks = bool(on)
+        self._refresh_cache_marks_btn()
+
+    def _refresh_cache_marks_btn(self) -> None:
+        self.cache_marks_btn.setChecked(self._cache_marks)
+        self.cache_marks_label.setText("Cache status")
+        tip = (
+            "Cache status: ON. A box beside each Claude agent's context "
+            "percentage shows whether its conversation is still cached. A "
+            "box with an X means it is not, so your next message re-reads "
+            "the whole conversation and uses more of your limit.\n"
+            "Click to hide the icon."
+            if self._cache_marks else
+            "Cache status: OFF. Claude agents don't show whether their "
+            "conversation is still cached.\nClick to show an icon beside "
+            "the context percentage.")
+        self.cache_marks_btn.setToolTip(tip)
+        self.cache_marks_label.setToolTip(tip)
 
     def _on_fullscreen_clicked(self) -> None:
         # the panel would float over a window that is changing size under
@@ -1876,9 +1914,10 @@ class TopBar(QFrame):
             "still turns off and locks as usual. On battery, a laptop with "
             "Modern Standby also keeps its screen on, since Windows would "
             "sleep anyway 5 minutes after its sleep timeout. Closing the lid "
-            "or pressing the power button still sleeps. It costs one Windows "
-            "call, plus a power-source check once a minute on a Modern "
-            "Standby laptop.\nClick to turn off."
+            "or pressing the power button still sleeps, and the PC is kept "
+            "awake again once you wake it. It costs one Windows call each "
+            "time the screen comes on, plus a power-source check once a "
+            "minute on a Modern Standby laptop.\nClick to turn off."
             if self._keep_awake else
             "Keep the PC awake: OFF. Windows sleeps on its normal timer, "
             "which stops every agent until the PC wakes.\nClick to turn on.")
@@ -3753,7 +3792,7 @@ def _read_cut_offs(targets) -> list[tuple]:
     """`transcripts.agent_cut_off` for each (agent id, cwd, session id,
     provider; Claude when left out) in `targets`, returned as
     (agent id, cwd, session id, verdict). Runs on the
-    startup scan's worker thread, so plain data in and out."""
+    startup or periodic scan's worker thread, so plain data in and out."""
     return [(agent_id, cwd, session_id,
              transcripts.agent_cut_off(provider[0] if provider else "claude",
                                        cwd, session_id))
@@ -4139,6 +4178,7 @@ class MainWindow(QMainWindow):
     workspaceCloneFinished = Signal(str, str, str, str, bool)
     # event, a workspace_sync.Result copy, launch sync? (worker -> GUI)
     workspaceSyncProgress = Signal(str, object, bool)
+    _displayChanged = Signal(int)       # keep_awake.DisplayWatch's thread -> GUI
 
     def __init__(self, manager: WorkspaceManager, store: SessionStore,
                  session: dict | None = None):
@@ -4193,6 +4233,8 @@ class MainWindow(QMainWindow):
         self._theme_id = ui_theme.ACTIVE_THEME.id  # active skin (persisted)
         self._sound_enabled = True  # question chime on "?" (persisted)
         self._reply_sound_enabled = False  # reply-finished chime (persisted)
+        # agent id -> the timer holding its question chime (_on_agent_waiting)
+        self._question_timers: dict[str, QTimer] = {}
         # chime kind -> the user's own sound file, copied into sounds_dir()
         # (persisted; a kind that is absent plays the built-in sound)
         self._custom_sounds: dict[str, str] = {}
@@ -4221,6 +4263,7 @@ class MainWindow(QMainWindow):
         self._heartbeat_timer.timeout.connect(self._heartbeat_save)
 
         # keep pinned session ids tracking the live conversations
+        self._title_scan = None
         self._session_sync_timer = QTimer(self)
         self._session_sync_timer.setInterval(SESSION_SYNC_MS)
         self._session_sync_timer.timeout.connect(self._sync_live_sessions)
@@ -4275,6 +4318,7 @@ class MainWindow(QMainWindow):
         # "Reply times". Default ON, assigned above _restore_ui_state like the
         # other preferences or the restored value is clobbered.
         self._reply_stamps = True     # user preference (persisted)
+        self._cache_marks = True      # user preference (persisted)
         self._tooltips = True         # user preference (persisted)
         self._bold_word_starts = False   # user preference (persisted)
         # Options > Contrast, a level per terminal font id (persisted); a
@@ -4300,6 +4344,11 @@ class MainWindow(QMainWindow):
         self._keep_awake_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
         self._keep_awake_timer.setInterval(self.KEEP_AWAKE_POLL_MS)
         self._keep_awake_timer.timeout.connect(self._apply_keep_awake)
+        self._display_watch = keep_awake.DisplayWatch(
+            self._displayChanged.emit)
+        self._display_off = False
+        self._displayChanged.connect(self._on_display_changed,
+                                     Qt.ConnectionType.QueuedConnection)
         # "Lanes in every workspace". Default OFF, assigned here for the same
         # reason. Read it only through lane_default(ws).
         self._agent_lanes = False     # user preference (persisted)
@@ -4323,7 +4372,8 @@ class MainWindow(QMainWindow):
         # uids whose lane Close merged agents is reading again right now
         self._close_merged_reading: set[str] = set()
         # integrator uid -> the ship request waiting for it to wake
-        # (_wake_to_ship). Transient: a close drops it unsent.
+        # (_wake_to_ship) or to finish a /clear (_wait_to_ship). Transient:
+        # a close drops it unsent.
         self._ship_waking: dict[str, dict] = {}
         # auto-ship (app/auto_ship.py): ws_id -> the flags it is waiting out
         # (_check_auto_ship). Transient: a restart waits them out again.
@@ -4529,6 +4579,7 @@ class MainWindow(QMainWindow):
         # the network-free auto-continue trigger: resume a cut-off agent once
         # the reset time ITS OWN banner stated has passed, whatever the API is
         # doing (or not doing)
+        self._limit_scan = None
         self._limit_watch_timer = QTimer(self)
         self._limit_watch_timer.setInterval(LIMIT_WATCH_MS)
         self._limit_watch_timer.timeout.connect(self._check_limit_resets)
@@ -4841,6 +4892,7 @@ class MainWindow(QMainWindow):
         self.top_bar.usageCompactToggled.connect(
             self._on_usage_compact_toggled)
         self.top_bar.replyStampsToggled.connect(self._on_reply_stamps_toggled)
+        self.top_bar.cacheMarksToggled.connect(self._on_cache_marks_toggled)
         self.top_bar.tooltipsToggled.connect(self._on_tooltips_toggled)
         self.top_bar.boldWordStartsToggled.connect(
             self._on_bold_word_starts_toggled)
@@ -5043,6 +5095,12 @@ class MainWindow(QMainWindow):
         notification chime so the user notices even from another workspace —
         unless they've muted it. Non-blocking; a silent no-op if unavailable.
 
+        It rings only for a question that is still there: the "?" has to stand
+        for QUESTION_SETTLE_MS, the same wait the event log gives it, on an
+        agent whose process is running (_ring_question). A "?" that a redraw
+        lights and the next output clears used to ring with nothing left to
+        answer. A "?" that comes back restarts the wait.
+
         One exception: an agent parked on the plan-limit banner raises "?" too
         (that banner comes with a numbered options menu, which is exactly what
         the scrape looks for), but it is not a question the user can answer —
@@ -5050,11 +5108,27 @@ class MainWindow(QMainWindow):
         nothing, and auto-continue is about to handle it unattended anyway, so
         the badge still lights but the bell stays quiet.
         """
-        if not self._sound_enabled:
-            return
+        timer = self._question_timers.get(agent_id)
+        if timer is None:
+            timer = self._question_timers[agent_id] = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(
+                lambda: self._ring_question(ws_id, agent_id))
+        timer.start(QUESTION_SETTLE_MS)
+
+    def _ring_question(self, ws_id: str, agent_id: str) -> None:
+        """The wait of _on_agent_waiting is over: ring if the question still
+        needs the user. Each ring leaves an audit line, so a chime nobody can
+        place is traced to its agent, or to no agent of this window."""
+        timer = self._question_timers.pop(agent_id, None)
+        if timer is not None:
+            timer.deleteLater()
         agent = self.manager.agent(ws_id, agent_id)
-        if agent is not None and agent.is_limit_blocked():
+        if (not self._sound_enabled or agent is None
+                or not agent.is_running() or not agent.is_waiting()
+                or agent.is_limit_blocked()):
             return
+        self._store_audit(f"CHIME question agent={agent.spec.name} ws={ws_id}")
         self._play_chime(chime.QUESTION)
 
     def _on_agent_replied(self, ws_id: str, agent_id: str) -> None:
@@ -5101,7 +5175,7 @@ class MainWindow(QMainWindow):
     def arm_stall_probe(self) -> None:
         """Log event-loop stalls to session.log as `PERF stall` lines, and
         the GUI thread's stack in a block of seconds as a `PERF hang` line,
-        from faulthandler's dumps in hang.log beside the session file
+        from the sampler's snapshots in hang.log beside the session file
         (app/perf_audit.py). OPT-IN, called by main.py only, like
         `start_usage_polling`: the suite builds many windows per process and
         must never write these lines or run the timer unless a test arms it
@@ -5650,10 +5724,35 @@ class MainWindow(QMainWindow):
         """
         if self._closing or not self._ready:
             return
-        # The second detector runs first, so a cut-off it adopts is judged by
-        # the very same `due` below on this same tick.
-        self._sweep_transcript_cut_offs()
-        self._clear_carried_on_latches()
+        # Warm the limit cache off-thread. The GUI rechecks current pins,
+        # eligibility and file stamps when the reads land. Never queue scans
+        # behind a slow disk or strand other providers if a scan gets stuck.
+        targets = [(a.id, a.spec.cwd, a.spec.session_id)
+                   for a in self.manager.all_agents()
+                   if a.spec.provider == "claude" and a.spec.session_id
+                   and (a.is_limit_blocked() or (
+                       a.is_pty and a.is_running() and not a.is_busy()))]
+        if targets and self._limit_scan is None:
+            from .self_update_dialog import Job
+            self._limit_scan = Job(lambda: _read_cut_offs(targets), self,
+                                   name="ai-hive-limit-watch", poll_ms=15)
+            self._limit_scan.finished.connect(self._on_limit_scan)
+            self._limit_scan.start()
+        else:
+            self._finish_limit_check()
+
+    def _on_limit_scan(self, results) -> None:
+        self._limit_scan = None
+        if not self._closing and self._ready:
+            if isinstance(results, Exception):
+                self._limit_audit(f"LIMIT-SCAN failed: {results!r}")
+            self._finish_limit_check()
+
+    @perf_section("limit_watch")
+    def _finish_limit_check(self) -> None:
+        # A newly adopted cut-off gets its due check in the same pass.
+        self._sweep_transcript_cut_offs(transcripts.cached_limit_cut_off)
+        self._clear_carried_on_latches(transcripts.cached_limit_cut_off)
         self._sweep_codex_cut_offs()
         now = time.time()
         # Late-fill a due time for anything still lacking one (the account
@@ -5982,7 +6081,13 @@ class MainWindow(QMainWindow):
         its usual schedule, and the log says why, once."""
         if agent.spec.provider != "claude":
             return False
-        info = transcripts.limit_cut_off(agent.spec.cwd, agent.spec.session_id)
+        # The periodic worker normally just read this. For a changed file
+        # or a separate account-clear trigger, check again before allowing
+        # a nudge that could cancel Claude's own timer.
+        spec = agent.spec
+        info = transcripts.cached_limit_cut_off(spec.cwd, spec.session_id)
+        if info is None:
+            info = transcripts.limit_cut_off(spec.cwd, spec.session_id)
         if not info or not info["cut_off"] or not info.get("auto"):
             return False
         state, said_at = info["auto"], info["auto_at"]
@@ -6052,7 +6157,7 @@ class MainWindow(QMainWindow):
                           f"for Enter after the reset)")
         return False
 
-    def _sweep_transcript_cut_offs(self) -> int:
+    def _sweep_transcript_cut_offs(self, lookup=transcripts.limit_cut_off) -> int:
         """The SECOND detector: latch any idle Claude agent whose conversation
         on disk ends on a cut-off the live screen never latched. Returns how
         many it adopted.
@@ -6081,7 +6186,7 @@ class MainWindow(QMainWindow):
                     or not agent.is_running() or agent.is_busy()
                     or agent.is_limit_blocked() or not spec.session_id):
                 continue
-            info = transcripts.limit_cut_off(spec.cwd, spec.session_id)
+            info = lookup(spec.cwd, spec.session_id)
             if not info or not info["cut_off"] or not info["at"]:
                 continue
             if info["at"] < self._launched_at - LIMIT_SWEEP_SLACK_S:
@@ -6112,7 +6217,7 @@ class MainWindow(QMainWindow):
             adopted += 1
         return adopted
 
-    def _clear_carried_on_latches(self) -> int:
+    def _clear_carried_on_latches(self, lookup=transcripts.limit_cut_off) -> int:
         """Drop any Claude latch the conversation on disk has already moved
         past. Returns how many it cleared.
 
@@ -6148,7 +6253,7 @@ class MainWindow(QMainWindow):
                     or agent.limit_attempts() or not spec.session_id
                     or agent.id in self._resume_pending):
                 continue
-            info = transcripts.limit_cut_off(spec.cwd, spec.session_id)
+            info = lookup(spec.cwd, spec.session_id)
             if not info or info["cut_off"]:
                 continue
             # counted from the later of the latch and the agent's last work:
@@ -7024,6 +7129,14 @@ class MainWindow(QMainWindow):
         TerminalView.set_reply_stamps_enabled(self._reply_stamps)
         self._schedule_save()
 
+    def _on_cache_marks_toggled(self, enabled: bool) -> None:
+        """User flipped "Cache status". Every card shows or hides its icon
+        at once. An additive optional key under "ui" (no SESSION_VERSION
+        bump), saved on the debounced timer."""
+        self._cache_marks = bool(enabled)
+        TerminalCard.set_cache_marks_enabled(self._cache_marks)
+        self._schedule_save()
+
     def _on_tooltips_toggled(self, enabled: bool) -> None:
         """User flipped "Tooltips". `app.tooltips` holds the flag every
         tooltip checks. An additive optional key under "ui" (no
@@ -7103,13 +7216,17 @@ class MainWindow(QMainWindow):
         and nothing after it. A Modern Standby laptop must also hold the
         screen on battery, so while the switch is on the timer reads the
         power source once a minute: an unplug is caught well inside the 5
-        minutes Windows allows after its sleep timeout."""
-        from .. import keep_awake
+        minutes Windows allows after its sleep timeout.
+
+        Closing the lid ends the hold behind our back, so while the switch
+        is on every display-on asks again (_on_display_changed). With the
+        display off nothing new is asked: the user may have just put the PC
+        to sleep, and unplugging it then must not keep it awake."""
         on = self._keep_awake and not self._closing
         standby = on and keep_awake.modern_standby()
         battery = standby and keep_awake.on_battery()
         want = keep_awake.wanted(on, battery, standby)
-        if want != self._keep_awake_held:
+        if want != self._keep_awake_held and not (on and self._display_off):
             ok = keep_awake.hold(*want)
             self.store.audit(
                 f"KEEP-AWAKE system={int(want[0])} display={int(want[1])}"
@@ -7125,6 +7242,26 @@ class MainWindow(QMainWindow):
                 self._keep_awake_timer.start()
         else:
             self._keep_awake_timer.stop()
+        if not on:
+            self._display_watch.stop()
+            self._display_off = False       # unknown from here on
+        elif not self._display_watch.start():
+            self.store.audit("KEEP-AWAKE display watch FAILED")
+
+    def _on_display_changed(self, state: int) -> None:
+        """The display came on, maybe out of a sleep the user started, which
+        ended the hold (keep_awake docstring): ask Windows again."""
+        if not self._keep_awake or self._closing:
+            return              # a late notice, after the switch went off
+        self._display_off = state == keep_awake.DISPLAY_OFF
+        if state != keep_awake.DISPLAY_ON:
+            return
+        if any(self._keep_awake_held):
+            ok = keep_awake.rearm(*self._keep_awake_held)
+            self.store.audit(f"KEEP-AWAKE rearm{'' if ok else ' FAILED'}")
+            if not ok:
+                self._keep_awake_held = (False, False)
+        self._apply_keep_awake()
 
     # ------------------------------------------------------- agent lanes ---
     # Lane scopes. Two
@@ -8201,12 +8338,14 @@ class MainWindow(QMainWindow):
         return found
 
     def _ship_state(self, ws, agent, waking: bool = False,
-                    only=None) -> tuple:
+                    only=None, can_wait: bool = False) -> tuple:
         """(finished lanes, why the integrator can't take a ship request
         now or ""). An integrator asleep to free memory can take one: Ship
         wakes it first (_wake_to_ship). `waking` is that wake's own look,
         which the request already waiting for it would otherwise refuse.
-        `only`: the agent uids auto-ship names; None for every lane."""
+        `only`: the agent uids auto-ship names; None for every lane.
+        `can_wait`: the caller holds the request while Claude redraws after
+        the user's /clear (_wait_to_ship), so that is no reason to refuse."""
         done = self._finished_lanes(ws, agent)
         if only is not None:
             done = [(a, v) for a, v in done
@@ -8214,7 +8353,10 @@ class MainWindow(QMainWindow):
         if not done:
             why = "No lane has a \"Task done\" commit that the base lacks."
         elif not waking and agent.spec.uid in self._ship_waking:
-            why = ("The integrator is waking up to take your last ship "
+            why = ("The integrator is clearing its conversation, then takes "
+                   "your last ship request."
+                   if self._ship_waking[agent.spec.uid].get("clearing") else
+                   "The integrator is waking up to take your last ship "
                    "request.")
         elif self._emptying_for_ship(agent):
             why = ("The integrator's input box is being cleared for your "
@@ -8234,7 +8376,8 @@ class MainWindow(QMainWindow):
             why = (f"A scheduled message that could not be submitted left "
                    f"its text in the integrator's input box. "
                    f"{LEFT_TEXT_HELP} Then ship again.")
-        elif agent.is_busy() or agent.is_waiting():
+        elif agent.is_waiting() or (agent.is_busy() and not (
+                can_wait and agent.is_clearing())):
             why = "Wait until the integrator has finished its turn."
         elif not agent.prompt_ready():
             why = "The integrator is still starting."
@@ -8251,7 +8394,7 @@ class MainWindow(QMainWindow):
     def _ship_offer(self, ws, agent) -> tuple:
         """(label, enabled, tooltip) for the integrator chip's Ship finished
         lanes."""
-        done, why = self._ship_state(ws, agent)
+        done, why = self._ship_state(ws, agent, can_wait=True)
         label = (f"Ship finished lanes ({len(done)})" if done
                  else "Ship finished lanes")
         if why:
@@ -8271,12 +8414,13 @@ class MainWindow(QMainWindow):
         flagged again) after the click waits for the next ask. Only this
         click types into the integrator; a flag never does
         (_log_done_lanes). An integrator asleep to free memory is woken
-        for it (_wake_to_ship). The lanes' own agents are not: what ships
-        is their commits."""
+        for it (_wake_to_ship), and one still redrawing after a /clear gets
+        it once that is done (_wait_to_ship). The lanes' own agents are not
+        woken: what ships is their commits."""
         ws = self.manager.workspace(ws_id)
         if ws is None or agent is None or not self.manager.is_integrator(agent):
             return
-        done, why = self._ship_state(ws, agent)
+        done, why = self._ship_state(ws, agent, can_wait=True)
         if why:
             self._lane_message("Nothing shipped", why)
             return
@@ -8284,7 +8428,7 @@ class MainWindow(QMainWindow):
             return
         # the dialog ran its own event loop: a scheduled send may have
         # started a turn, or a lane poll moved a flag, meanwhile
-        again, why = self._ship_state(ws, agent)
+        again, why = self._ship_state(ws, agent, can_wait=True)
         if not why and ([(a.spec.uid, v.done) for a, v in again]
                         != [(a.spec.uid, v.done) for a, v in done]):
             why = ("The finished lanes changed while the dialog was open. "
@@ -8296,6 +8440,9 @@ class MainWindow(QMainWindow):
             return
         if agent.is_asleep():
             self._wake_to_ship(ws_id, agent, done)
+            return
+        if agent.is_busy():
+            self._wait_to_ship(ws_id, agent, done)
             return
         self._send_ship(agent, done)
 
@@ -8454,24 +8601,40 @@ class MainWindow(QMainWindow):
                 f"{name} could not be woken. Click its card to resume it, "
                 f"then ship again.")
             return
+        self._store_audit(f"LANE-SHIP-WAKE agent={name!r}")
+        self._hold_ship(ws_id, agent, done, only, sid=sid)
+
+    def _wait_to_ship(self, ws_id: str, agent, done: list) -> None:
+        """Ship finished lanes right after the user's /clear: Claude is
+        still redrawing (TerminalAgent.is_clearing), so send the request
+        once its prompt is free. The new conversation is the one the user
+        wants it in, so its id moving meanwhile drops nothing."""
+        self._store_audit(f"LANE-SHIP-WAIT agent={agent.spec.name!r}")
+        self._hold_ship(ws_id, agent, done, None, clearing=True)
+
+    def _hold_ship(self, ws_id: str, agent, done: list, only,
+                   sid: str = "", clearing: bool = False) -> None:
+        """Keep a ship request until the integrator's prompt is free
+        (_ship_wake_tick)."""
         uid = agent.spec.uid
         timer = QTimer(self)
         timer.setInterval(SHIP_WAKE_POLL_MS)
         timer.timeout.connect(lambda u=uid: self._ship_wake_tick(u))
         self._ship_waking[uid] = {
             "ws_id": ws_id, "agent": agent, "sid": sid,
+            "clearing": clearing, "launched": agent.launched_at(),
             "done": [(a.spec.uid, v.done) for a, v in done],
             "only": only,
             "woke_at": time.time(),
             "deadline": time.monotonic() + SHIP_WAKE_TIMEOUT_S,
             "timer": timer}
-        self._store_audit(f"LANE-SHIP-WAKE agent={name!r}")
         timer.start()
         # the start itself may already have moved it onto a new conversation
         self._ship_wake_tick(uid)
 
     def _ship_wake_tick(self, uid: str) -> None:
-        """One look at an integrator woken for a ship request. It sends the
+        """One look at an integrator woken for a ship request, or clearing
+        its conversation before one (`clearing`). It sends the
         request once the prompt is free, waits while the integrator boots,
         and drops the request, saying why, once it can no longer go in as
         the user confirmed it."""
@@ -8481,6 +8644,8 @@ class MainWindow(QMainWindow):
         agent = entry["agent"]
         ws = self.manager.workspace(entry["ws_id"])
         name = agent.spec.name
+        clearing = entry.get("clearing", False)
+        did = "cleared its conversation" if clearing else "woke up"
         if self._closing or ws is None or agent not in ws.agents:
             # a close, of the window or of the card, drops it unsent
             self._end_ship_wake(uid, "")
@@ -8503,7 +8668,13 @@ class MainWindow(QMainWindow):
                 uid, f"Auto-ship was turned off while {name} woke up, so it "
                      f"was not asked to ship.")
             return
-        if agent.spec.session_id != entry["sid"]:
+        if clearing and agent.launched_at() != entry["launched"]:
+            # the /clear moves the session id, but only a restart the child
+            self._end_ship_wake(
+                uid, f"{name} restarted while it {did}, so it was not asked "
+                     f"to ship. Ship again once it is at its prompt.")
+            return
+        if not clearing and agent.spec.session_id != entry["sid"]:
             self._end_ship_wake(
                 uid, f"{name} could not resume its conversation and started "
                      f"a new one, so it was not asked to ship. Only the old "
@@ -8513,7 +8684,7 @@ class MainWindow(QMainWindow):
         if agent.last_submit_at() > entry["woke_at"]:
             # typed by the user or a scheduled message of theirs coming due
             self._end_ship_wake(
-                uid, f"{name} got another message while it woke up, so it "
+                uid, f"{name} got another message while it {did}, so it "
                      f"was not asked to ship. Ship again once it has "
                      f"answered.")
             return
@@ -8526,7 +8697,7 @@ class MainWindow(QMainWindow):
             # asleep agent still reads as exited until its new child spawns.
             # Waiting out the deadline would end in the wrong reason.
             self._end_ship_wake(
-                uid, f"{name} stopped while it woke up, so it was not asked "
+                uid, f"{name} stopped while it {did}, so it was not asked "
                      f"to ship. Check its card, then ship again.")
             return
         if "auto_sig" in entry:
@@ -8551,7 +8722,7 @@ class MainWindow(QMainWindow):
                                      only=entry.get("only"))
         if [(a.spec.uid, v.done) for a, v in done] != entry["done"]:
             self._end_ship_wake(
-                uid, f"The finished lanes changed while {name} woke up. Open "
+                uid, f"The finished lanes changed while {name} {did}. Open "
                      f"the menu again to see the new list.")
             return
         card = self._card_for_agent(agent.id)
@@ -8569,7 +8740,8 @@ class MainWindow(QMainWindow):
             if time.monotonic() >= entry["deadline"]:
                 self._end_ship_wake(
                     uid, f"{name} did not reach a free prompt within "
-                         f"{SHIP_WAKE_TIMEOUT_S} seconds of waking up, so it "
+                         f"{SHIP_WAKE_TIMEOUT_S} seconds"
+                         f"{'' if clearing else ' of waking up'}, so it "
                          f"was not asked to ship. Ship again once it is at "
                          f"its prompt.")
             return
@@ -10195,6 +10367,10 @@ class MainWindow(QMainWindow):
         self._reply_stamps = bool(ui.get("reply_stamps", True))
         self.top_bar.set_reply_stamps(self._reply_stamps)
         TerminalView.set_reply_stamps_enabled(self._reply_stamps)
+        # the prompt cache icon on Claude cards (default ON)
+        self._cache_marks = bool(ui.get("cache_marks", True))
+        self.top_bar.set_cache_marks(self._cache_marks)
+        TerminalCard.set_cache_marks_enabled(self._cache_marks)
         # hover tooltips (default ON)
         self._tooltips = bool(ui.get("tooltips", True))
         self.top_bar.set_tooltips(self._tooltips)
@@ -11398,28 +11574,33 @@ class MainWindow(QMainWindow):
     def _reveal_workspace(self, ws_id: str) -> None:
         if self.manager.workspace(ws_id) is None:
             return
-        self.manager.set_active(ws_id)
-        self._focus_lead_card(ws_id)
+        self._open_workspace(ws_id)
         self.raise_()
         self.activateWindow()
 
     def _on_sidebar_workspace_selected(self, ws_id: str) -> None:
         """A click on a workspace (row or collapsed rail) opens it ready to
-        type in its top-left agent. Qt gives click focus before the row sees
-        the press, so nothing takes it back afterwards."""
-        self.manager.set_active(ws_id)
-        self._focus_lead_card(ws_id)
+        type in the agent the user was last on there. Qt gives click focus
+        before the row sees the press, so nothing takes it back afterwards."""
+        self._open_workspace(ws_id)
 
-    def _focus_lead_card(self, ws_id: str) -> None:
+    def _open_workspace(self, ws_id: str) -> None:
+        """Switch to a workspace and focus the agent the user was last on
+        there (`WorkspacePage.return_card`)."""
+        page = self._pages.get(ws_id)
+        # read before the switch: the stack moves focus into the new page by
+        # itself, and that can land on another card
+        card = page.return_card() if page is not None else None
+        self.manager.set_active(ws_id)
         if self.sidebar.is_renaming(ws_id):
             return    # a double-click opened the inline rename, keep it
-        page = self._pages.get(ws_id)
-        card = page.lead_card() if page is not None else None
         if card is not None:
             self._focus_card(page, card)
 
     def _focus_card(self, page: WorkspacePage, card: TerminalCard) -> None:
         page.scroll.ensureWidgetVisible(card)
+        # an inactive window delivers no FocusIn to record it
+        page.remember_card(card)
         target = card.terminal or card.input or card
         target.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -12840,8 +13021,7 @@ class MainWindow(QMainWindow):
         nxt = ids[(ids.index(cur) + 1) % len(ids)] if cur in ids else ids[0]
         if nxt == cur:
             return
-        self.manager.set_active(nxt)
-        self._focus_lead_card(nxt)
+        self._open_workspace(nxt)
 
     def _restore_card_tiling(self) -> None:
         """Ctrl+Down: show every agent of the active workspace again."""
@@ -13229,6 +13409,7 @@ class MainWindow(QMainWindow):
             "usage_left": self._usage_left,
             "usage_compact": self._usage_compact,
             "reply_stamps": self._reply_stamps,
+            "cache_marks": self._cache_marks,
             "tooltips": self._tooltips,
             "bold_word_starts": self._bold_word_starts,
             "bold_word_strength": dict(self._word_strengths),
@@ -13313,7 +13494,23 @@ class MainWindow(QMainWindow):
             self.store.audit(f"SESSION-SYNC agent={agent_id} {old} -> {new}")
         # same tick: refresh each agent's summary from Claude's live AI title
         # (transient; drives the card header + sidebar agent list, never saves)
-        self.manager.refresh_ai_titles()
+        if self._title_scan is not None:
+            return
+        read = self.manager.ai_title_reader()
+        if read:
+            from .self_update_dialog import Job
+            self._title_scan = Job(read, self, name="ai-hive-titles")
+            self._title_scan.finished.connect(self._on_title_scan)
+            self._title_scan.start()
+
+    def _on_title_scan(self, results) -> None:
+        self._title_scan = None
+        if self._closing or not self._ready:
+            return
+        if isinstance(results, Exception):
+            self.store.audit(f"TITLE-SCAN failed: {results!r}")
+            return
+        self.manager.refresh_ai_titles(results)
 
     # -------------------------------------------------------------- close ---
 

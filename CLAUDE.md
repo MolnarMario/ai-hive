@@ -104,7 +104,10 @@ This file holds only the rules that protect user data or fail silently.
   over a tracked or foreign `AGENTS.md`, never for a workspace nested in
   the repo (muse reads rules at its cwd), and a Muse lane is never shared. How an agent acts on a
   review (the agent judges, the reviewer suggests) is written once, in
-  `coordination.REVIEW_RULES`; docs point there. A Codex lane's
+  `reviewers.REVIEW_RULES`, beside the brief every reviewer gets
+  (`reviewers.review_prompt`, on stdin, never in argv); docs point there.
+  Both hold findings to one bar, `REVIEW_BAR`: real users in normal use.
+  No round cap, by the user's choice. A Codex lane's
   instructions reach it as one `-c developer_instructions=` argument:
   `coordination.codex_lane_text` stays one line, and a `.cmd`/`.bat` shim
   launch drops every `CMD_UNSAFE` character, since cmd.exe parses it.

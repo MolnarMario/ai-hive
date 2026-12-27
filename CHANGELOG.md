@@ -8,6 +8,31 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.85.0
+
+- Claude cards show a small box beside the context percentage that says
+  whether the conversation is still cached. An X in it means your next
+  message re-reads all of it and uses more of your limit. Hover it to see
+  why, or turn it off with Cache status in Options.
+- Opening a workspace takes you back to the agent you last used there,
+  instead of the first one.
+- Keep the PC awake keeps working after you close the lid or put the PC to
+  sleep. Before, the PC could fall asleep on its own afterwards although the
+  switch was still on.
+- Messages AI Hive types into a Codex agent are sent again. With recent
+  Codex versions the text could stay in the input box.
+- Ship finished lanes can be clicked right after a /clear: the request goes
+  in once the integrator's prompt is ready. The lane chip's menu also stays
+  up to date while it is open.
+- The question sound rings only for a question that is still waiting for
+  you.
+- Reviews are more pragmatic: reviewers report only what affects real users,
+  findings an agent decided to ignore stay ignored, and later rounds look
+  only at what changed.
+- Fixed a crash in the part of AI Hive that records when its window hangs.
+- Smoother with long Claude conversations: AI Hive reads only what was added
+  to them, and no longer in a way that holds up the window.
+
 ## 0.84.0
 
 - View changes on a lane chip is a new window that reads like a GitHub pull
