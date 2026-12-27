@@ -3281,6 +3281,18 @@ def test_prompt_cache_reading():
           "told, does not lose it",
           [m for m in same if pc.reason(r, now, m) != pc.FRESH] == [])
 
+    pick = {"type": "user", "timestamp": _cache_turn(now)["timestamp"],
+            "message": {"role": "user", "content":
+                        "<local-command-stdout>Set model to `Sonnet 5.6`"
+                        "</local-command-stdout>"}}
+    picked = read("pick.jsonl", _cache_turn(now - 60), pick)
+    check("cache: a /model pick since the last turn is read with its time",
+          (picked.model, picked.pick, picked.pick_at)
+          == ("Opus 5.6", "Sonnet 5.6", now), picked)
+    check("cache: ...and dropped by the next turn",
+          read("pick2.jsonl", _cache_turn(now - 60, ident="a"), pick,
+               _cache_turn(now, ident="b")).pick == "")
+
     late = now - 300 + 4 * 3600 + 20 * 60
     tip = pc.tip(pc.EXPIRED, r, late, 278_300)
     check("cache: the expired tooltip says how long ago and how much",
@@ -3321,7 +3333,7 @@ def test_prompt_cache_mark():
         card.show()
         mark = card.cache_mark
         reading = pc.CacheReading(now - 60, 3600, "Opus 5.6", False)
-        agent.set_cache_reading(reading, "Opus 5.6")
+        agent.set_cache_reading(reading)
         check("cache icon: never without the context badge",
               mark.isHidden() and mark.toolTip() == "")
         agent.set_token_usage(278_300, 1_000_000)
@@ -3353,11 +3365,11 @@ def test_prompt_cache_mark():
             _time.time = real_time
         agent.refresh_cache_state()
         agent.spec.account = "other"
-        agent.set_cache_reading(reading, "Opus 5.6")
+        agent.set_cache_reading(reading)
         check("cache icon: a move to another account loses the cache",
               mark.state() == pc.UNCACHED and "account" in mark.toolTip(),
               mark.toolTip())
-        agent.set_cache_reading(reading._replace(at=now), "Opus 5.6")
+        agent.set_cache_reading(reading._replace(at=now))
         check("cache icon: a turn on that account brings it back",
               mark.state() == pc.CACHED)
 
@@ -3368,13 +3380,21 @@ def test_prompt_cache_mark():
         check("cache icon: a relaunch on another model loses the cache",
               mark.state() == pc.UNCACHED and "Opus 5.6" in mark.toolTip(),
               mark.toolTip())
+        agent.spec.model = "opus"
+        agent.set_cache_reading(reading._replace(
+            at=now, pick="Sonnet 5.6", pick_at=now + 0.5))
+        check("cache icon: a /model pick from before the relaunch is over",
+              mark.state() == pc.CACHED, mark.toolTip())
+        agent.set_cache_reading(reading._replace(
+            at=now, pick="Sonnet 5.6", pick_at=now + 2))
+        check("cache icon: one made since the relaunch loses the cache",
+              mark.state() == pc.UNCACHED)
         agent.spec.model = ""
-        agent.refresh_cache_state()
+        agent.set_cache_reading(reading._replace(at=now))
         check("cache icon: a relaunch that names no model keeps it",
               mark.state() == pc.CACHED)
         agent.spec.model = "sonnet"
-        agent.set_cache_reading(pc.CacheReading(now + 2, 3600, "Opus 5.6",
-                                                False), "Opus 5.6")
+        agent.set_cache_reading(reading._replace(at=now + 2))
         check("cache icon: a turn since the launch settles the model",
               mark.state() == pc.CACHED)
 
@@ -3423,18 +3443,15 @@ def test_prompt_cache_mark():
         polled.spec.session_id = "cache-test"
         polled.is_running = lambda: True
         old = (transcripts.latest_token_usage,
-               transcripts.latest_cache_reading,
-               transcripts.latest_model_effort)
+               transcripts.latest_cache_reading)
         try:
             transcripts.latest_token_usage = lambda *_a: (5000, 1_000_000)
-            transcripts.latest_cache_reading = lambda *_a: reading
-            transcripts.latest_model_effort = lambda *_a: ("Sonnet 5.6", "",
-                                                           "")
+            transcripts.latest_cache_reading = lambda *_a: reading._replace(
+                pick="Sonnet 5.6", pick_at=now)
             win.manager.refresh_ai_titles()
         finally:
             (transcripts.latest_token_usage,
-             transcripts.latest_cache_reading,
-             transcripts.latest_model_effort) = old
+             transcripts.latest_cache_reading) = old
         check("cache icon: the poll reads it, and a /model switch loses it",
               polled.cache_state() == pc.UNCACHED
               and "Opus 5.6" in polled.cache_tip(), polled.cache_tip())

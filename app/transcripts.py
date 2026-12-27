@@ -999,12 +999,14 @@ def _read_latest_token_usage(path: str) -> tuple[int, int]:
     turn, at = None, 0.0   # the last turn's message id and when it began
     ttl, model = 0, ""     # its cache lifetime and model
     cold = False       # compacted since that turn
+    pick, pick_at = "", 0.0   # a /model pick since that turn
     try:
         with open(path, "r", encoding="utf-8") as fh:
             for line in fh:
                 # cheap prefilter before JSON parse
                 if ('"usage"' not in line and '"compact_boundary"' not in line
-                        and '"isCompactSummary"' not in line):
+                        and '"isCompactSummary"' not in line
+                        and "Set model to" not in line):
                     continue
                 try:
                     rec = json.loads(line)
@@ -1025,6 +1027,12 @@ def _read_latest_token_usage(path: str) -> tuple[int, int]:
                     continue
                 usage = msg.get("usage")
                 if not isinstance(usage, dict):
+                    # the same record _scan_model_effort reads the pick from
+                    said = msg.get("content")
+                    if isinstance(said, str) and "Set model to" in said:
+                        picked = _parse_set_model(said)[0]
+                        if picked:
+                            pick, pick_at = picked, _record_epoch(rec)
                     continue
                 prompt = (usage.get("input_tokens", 0)
                           + usage.get("cache_creation_input_tokens", 0)
@@ -1043,7 +1051,7 @@ def _read_latest_token_usage(path: str) -> tuple[int, int]:
                     turn, at = msg.get("id"), _record_epoch(rec)
                 ttl = prompt_cache.split_ttl(usage, ttl)
                 model = msg.get("model", "")
-                cold = False
+                cold, pick, pick_at = False, "", 0.0
     except OSError:
         return (cached[2], cached[3]) if cached else (0, 0)
     if summary >= 0 and floor:
@@ -1053,7 +1061,8 @@ def _read_latest_token_usage(path: str) -> tuple[int, int]:
     # window, only what is in it.
     if last > window:
         window = 1_000_000
-    reading = (prompt_cache.CacheReading(at, ttl, model_display(model), cold)
+    reading = (prompt_cache.CacheReading(at, ttl, model_display(model), cold,
+                                         pick, pick_at)
                if at and ttl else None)
     _USAGE_CACHE[path] = (st.st_mtime, st.st_size, used, window, reading)
     return (used, window)

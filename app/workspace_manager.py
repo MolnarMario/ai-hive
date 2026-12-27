@@ -1254,14 +1254,9 @@ class WorkspaceManager(QObject):
                     if a.is_running():
                         used, window = transcripts.latest_token_usage(
                             spec.cwd, spec.session_id)
-                        # before the badge, which shows the icon beside it.
-                        # The model comes from the transcript, not the live
-                        # label: that is the launch flag until its own poll
-                        a.set_cache_reading(
-                            transcripts.latest_cache_reading(
-                                spec.cwd, spec.session_id),
-                            transcripts.latest_model_effort(
-                                spec.cwd, spec.session_id)[0])
+                        # before the badge, which shows the icon beside it
+                        a.set_cache_reading(transcripts.latest_cache_reading(
+                            spec.cwd, spec.session_id))
                         a.set_token_usage(used, window)
                     # a cache runs out with nothing written, and on a stopped
                     # agent too

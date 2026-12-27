@@ -21,8 +21,7 @@ Three things lose it early:
   back);
 * another model: each has its own. A `/model` pick is in the transcript, but
   a relaunch goes back to the card's `--model` with nothing written, so a
-  turn from before the launch is held against that too. Picking the turn's
-  model again after such a relaunch reads as not cached until a turn runs;
+  pick counts only when it came after the launch (`model_now`);
 * another login: each account has its own.
 
 The login a turn ran on is not in the transcript. The agent remembers it for
@@ -60,6 +59,8 @@ class CacheReading(NamedTuple):
     ttl: int          # seconds the cache keeps it after that
     model: str        # display label of the model it ran on
     compacted: bool   # compacted since, with no turn after
+    pick: str = ""    # model picked with /model since, with no turn after
+    pick_at: float = 0.0
 
 
 def split_ttl(usage: dict, previous: int = 0) -> int:
@@ -78,7 +79,7 @@ def split_ttl(usage: dict, previous: int = 0) -> int:
     return previous if num(usage.get("cache_read_input_tokens")) else 0
 
 
-def same_model(turn: str, now: str) -> bool:
+def _same_model(turn: str, now: str) -> bool:
     """Whether two display labels name one model. True when it can't be
     told: "Opus Plan" and "Default" name a rule, not a model."""
     turn, now = (s.replace("(1M)", "").strip().lower() for s in (turn, now))
@@ -91,11 +92,24 @@ def same_model(turn: str, now: str) -> bool:
     return turn == now
 
 
+def model_now(reading: CacheReading, launched: float, flag: str) -> str:
+    """The label of the model the next message goes to, "" for the one the
+    last turn ran on. `launched` is when the running child started, `flag`
+    the label of the --model it was given ("" for none)."""
+    if reading.pick and reading.pick_at >= launched:
+        return reading.pick
+    if reading.at >= launched:
+        return ""
+    # nothing said since the launch. With no --model the CLI comes up on the
+    # user's default, which a /model pick sets
+    return flag or reading.pick
+
+
 def reason(reading: CacheReading | None, now: float, model: str = "",
-           moved: str = "") -> str:
+           moved: bool = False) -> str:
     """Why the conversation is cached (FRESH) or not (the rest); "" when
-    nothing can be said. `model` is the label the agent is on now, `moved`
-    is LOGIN or MODEL when the agent was relaunched on another one."""
+    nothing can be said. `model` is the label the agent is on now (see
+    model_now), `moved` that it is on another account than that turn."""
     if reading is None or reading.at <= 0 or reading.ttl <= 0:
         return ""
     if now - reading.at >= reading.ttl:
@@ -103,8 +117,8 @@ def reason(reading: CacheReading | None, now: float, model: str = "",
     if reading.compacted:
         return COMPACTED
     if moved:
-        return moved
-    return FRESH if same_model(reading.model, model) else MODEL
+        return LOGIN
+    return FRESH if _same_model(reading.model, model) else MODEL
 
 
 def state(why: str) -> str:
