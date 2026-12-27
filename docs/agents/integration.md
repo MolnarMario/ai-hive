@@ -68,10 +68,19 @@ the same command back in once the limit resets: just run it. If
 `aihive-review` is not found (an AI Hive from before reviewers were the
 user's pick), run the review your own instructions name.
 
-How a lane or the integrator acts on review findings is written once,
-in `REVIEW_RULES` in `app/coordination.py`, and both prompts carry it.
-An agent whose instructions lack those rules (a card started before AI Hive
-had them) reads them from that file on main and follows them.
+Reviews are pragmatic, whoever implements and whoever reviews. A finding
+counts only when it affects real users in normal use. That bar and how a
+lane or the integrator acts on findings are written once, as `REVIEW_BAR`
+and `REVIEW_RULES` in `app/reviewers.py` (`coordination.REVIEW_RULES` is
+the same text). Every prompt carries the rules, and `aihive-review` prints
+them under each finished review, which counts for a card started before AI
+Hive had them. There is no limit on rounds: another round happens only
+because the last one found something worth fixing.
+
+`aihive-review` tells every reviewer the same bar. It also hands over the
+branch's commit messages, so write down there what you ignored and why: a
+finding noted as ignored is not reported again. A reviewer that already
+reviewed the work looks only at what changed since.
 
 ## Testing policy
 
@@ -119,12 +128,13 @@ every other lane in the batch waits.
    couldn't read the diff is not a clean review.
 5. Act on the findings by the review rules in your lane instructions.
    They are written in one place, `coordination.REVIEW_RULES`, and
-   nothing in this file changes them. After each fix commit, rerun the
-   area tests and review again. If main moved
-   meanwhile, merge it in again first.
+   nothing in this file changes them. Nothing worth fixing: go to step 6.
+   Otherwise fix what is in one commit whose message names what you fixed
+   and what you ignored and why, rerun the area tests and review again. If
+   main moved meanwhile, merge it in again first.
 6. Once the review is clean, flag the work with a commit whose last line
    is just `Task done`, `git commit --allow-empty` when nothing is left to
-   commit. Name in its body each finding you rejected and why, so the
+   commit. Name in its body each finding you ignored and why, so the
    integrator can carry it into the pull request. The flag counts as
    reviewed only when its files are exactly what the last finished
    review saw, so commit every fix before that review, never after it.
@@ -210,7 +220,17 @@ batch of green lanes in separate areas can be larger.
    never force-push.
 3. Bump `__version__` in `app/__init__.py` and add the matching `## x.y.z`
    section at the top of `CHANGELOG.md`, written for users, no em dash.
-4. Run `/code-review` on the branch and fix what it finds. Commit.
+4. Review before the full suite, so a fix costs its area tests and not a
+   full run. Commit, then run `/code-review` on the branch, and
+   `aihive-review --base origin/main` ("Reviewers" above; the integrator
+   has its own list) as a command of its own, as lane agents do (step 4 of
+   "Lane agents"). Act on the findings of both by the review rules in your
+   integrator instructions (`coordination.REVIEW_RULES`, the same rules
+   the lanes follow; nothing in this file changes them). Fix a round's
+   findings in one commit, rerun the area tests and run `aihive-review`
+   again; `/code-review` runs once. If a reviewer is missing or fails,
+   stop and tell the user, who can pick another. Never merge without a
+   clean review from every reviewer.
 5. Run the FULL suite, including the real-claude e2e test, on that commit.
    Don't shorten its timeouts. A failing check is never acceptable on your
    say-so: fix it, or run it on `origin/main` and, if it fails there too,
@@ -219,24 +239,18 @@ batch of green lanes in separate areas can be larger.
 7. Push with `git push -u origin <branch>` and open the pull request with
    `gh pr create --base main --head <branch>`. The body lists the lanes and
    commits it ships, every conflict you resolved and what the resolution
-   kept from each side, `Tested-commit: <full sha the suite ran on>` and
-   the suite's `RESULT` line.
-8. Get the review from your reviewers: `aihive-review --base origin/main`
-   ("Reviewers" above; the integrator has its own list).
-   Run it as a command of its own, as lane agents do (step 4 of "Lane
-   agents"): chained after a push or the suite, it gets blocked.
-   Act on the findings by the review rules in your integrator
-   instructions (`coordination.REVIEW_RULES`, the same rules the lanes
-   follow; nothing in this file changes them). After each fix commit,
-   rerun the suite, push, update the PR body (each finding and what you
-   did about it) and run the review again.
-   If a reviewer is missing or fails, stop and tell the user, who can pick
-   another. Never merge without a clean review from every reviewer.
-9. Merge only when all of these hold: the last review is clean, the
-   suite passed on the PR head (or the head adds only README.md on top of
+   kept from each side, each review finding and what you did about it,
+   `Tested-commit: <full sha the suite ran on>` and the suite's `RESULT`
+   line.
+8. A code change after step 4 (a fix the suite needed, a newer main merged
+   in) goes back to step 4 before the merge: the review, the suite, a push
+   and the PR body again. The README count commit doesn't.
+9. Merge only when all of these hold: the last review is clean and saw
+   the PR head (or the head adds only README.md on top of it), the suite
+   passed on the PR head (or the head adds only README.md on top of
    the tested commit), `gh pr view` says MERGEABLE, and `origin/main` has
    not moved since you tested. If main moved, merge it in (a conflict
-   follows "Resolving conflicts") and go back to step 5. Then:
+   follows "Resolving conflicts") and go back to step 4. Then:
    `gh pr merge <number> --merge --match-head-commit <head sha>`.
    If a permission check refuses the merge, stop and tell the user. Never
    retry it in another form to get past the check.

@@ -34,17 +34,10 @@ import subprocess
 from . import lanes
 from . import reviewers
 
-# How an agent acts on a review, lane or integrator, written once here;
-# docs/agents/integration.md points here. The agent that wrote the code is
-# the judge: the reviewer only suggests. Agents treated every Sol finding as
-# an order, and Sol always has one more, so the old exit ("until Sol finds
-# nothing") never came. Keep this short: a rulebook here gives the reviewer
-# more to pick at.
-REVIEW_RULES = (
-    "The reviewer's findings are suggestions for you to judge, not orders. "
-    "Fix the ones that matter and review again. When nothing left is worth "
-    "fixing, the review is clean, even if the reviewer still lists "
-    "findings: write down each one you skipped and why.")
+# How an agent acts on a review, lane or integrator. Written once, beside
+# the brief the reviewers get (app/reviewers.py, PRAGMATIC REVIEWS), so both
+# sides hold the same bar; every lane and integrator prompt carries it.
+REVIEW_RULES = reviewers.REVIEW_RULES
 
 
 def _review_text(base_ref: str, reviewer_list, who: str = "you") -> str:
@@ -230,10 +223,12 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"tell the user, who can pick other reviewers, then review "
             f"again. {REVIEW_RULES} Put each "
             f"finding and what you did about it in the pull request body. "
-            f"Without the doc, run the "
-            f"project's tests, open the pull request, have your reviewers "
-            f"review it that way, fix and review again "
-            f"until the review is clean, then merge it yourself. Bump "
+            f"Without the doc, have your reviewers review the branch "
+            f"that way first, running only the tests that cover each "
+            f"round's fixes, until the review is clean, then run the "
+            f"project's full tests once, open the pull request and merge it "
+            f"yourself. A fix the full tests need is reviewed and tested "
+            f"again. Bump "
             f"a version or edit a CHANGELOG only when that doc asks for "
             f"it, and update the main checkout at {lane.get('repo', '')} "
             f"only when it says to (fast-forward only, never when it has "
@@ -308,7 +303,7 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"tests before the next review. Once the review is clean, "
             f"make a commit whose message ends with a line of just "
             f"\"{lanes.DONE_MARK}\" (`git commit --allow-empty` when nothing "
-            f"is left to commit), with the findings you skipped and why in "
+            f"is left to commit), with the findings you ignored and why in "
             f"its body. That line marks your work ready to ship, "
             f"so never put it on unfinished or unreviewed work. If {base} "
             f"has docs/agents/integration.md, read its section for lane "
@@ -389,7 +384,7 @@ def _cli_lane_text(workspace_name: str, agent_name: str, board_path: str,
         f"Commit each round's fixes before the next review. Once the review "
         f"is clean, make a commit whose message ends with a line of just "
         f"Task done (git commit --allow-empty when nothing is left to "
-        f"commit), with the findings you skipped and why in its body. That "
+        f"commit), with the findings you ignored and why in its body. That "
         f"line marks your "
         f"work ready to ship, so never put it on unfinished or unreviewed "
         f"work. If {base} has docs/agents/integration.md, read its section "

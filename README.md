@@ -45,7 +45,10 @@ the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
   it on.
 - **You pick the reviewers.** Codex or Claude, with the model and effort
   you choose from each one's list, one or several, per workspace or per
-  agent. With Resume on limit reset on, a review stopped by a usage limit
+  agent. Reviews are pragmatic: reviewers report only what affects real
+  users, the agent fixes only that and notes what it ignored, and later
+  rounds look at the fixes instead of starting over.
+  With Resume on limit reset on, a review stopped by a usage limit
   runs again by itself once the limit resets.
 - **Checked Task done.** AI Hive confirms a finished review saw exactly the
   files a lane flags as done. A flag it can't confirm shows `✓?` and holds
@@ -134,7 +137,7 @@ switching projects never pauses anything.
   default is GPT-6.2-Sol at high effort. A change applies at the next
   review, with no restart. When you decide there is
   enough to ship, one click asks the integrator agent to merge the finished
-  lanes into one branch, run the tests, get a review, fix what it finds and
+  lanes into one branch, get a review, fix what matters, run the tests and
   merge a single pull request. Nothing ships until you click, or until
   you turn on **Auto-ship** on the integrator's chip: hand out tasks, walk
   away, and the integrator ships once every lane is done, or once just
@@ -392,7 +395,7 @@ Lanes are for git projects where several agents change code at once.
    workspace, Reviewers in a card's `⋯` or its lane chip's menu for one
    agent, until you change the workspace's list; the integrator's card edits
    the workspace's Integrator list),
-   fixes what it finds, and commits `Task done`. Its chip gets a check mark
+   fixes what matters to real users, and commits `Task done`. Its chip gets a check mark
    and turns green, and **View changes** in the chip's menu shows the code
    it changed. AI Hive checks the flag itself: a `Task done` no
    finished review saw, or one with work left uncommitted, shows `✓?` on a
@@ -410,7 +413,7 @@ Lanes are for git projects where several agents change code at once.
    the repository's top folder, and never shares one.
 4. When you want to ship, click the integrator's chip and choose **Ship
    finished lanes**. It merges the finished lanes into one `integrate/`
-   branch, tests it, opens a pull request, gets it reviewed until clean and
+   branch, gets it reviewed until clean, tests it, opens a pull request and
    merges it with a merge commit.
 5. **Close merged agents** on the same chip closes the agents whose work
    landed and removes their lanes.
