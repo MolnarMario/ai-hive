@@ -673,6 +673,13 @@ def gemini_reset_at(text: str, now: float | None = None) -> float | None:
 # itself is the whole signal and also the IDENTITY of the cut-off: the
 # matched line joined with its continuation rows up to the clock.
 #
+# That is how 0.172 drew it. 0.180 paints each row with a cursor jump and no
+# line end, so nothing here matches its live screen: those cut-offs come from
+# the conversation file (`transcripts.codex_limit_cut_off`, read once a minute
+# by `MainWindow._sweep_codex_cut_offs`). Don't teach this to read the jumps.
+# 0.180 also repaints old rows when the conversation scrolls, so an old
+# message would count as a new arrival after every resume.
+#
 # Codex only talks to the model in a turn someone submitted, so a message
 # on screen before anything was submitted in this process is history a
 # `codex resume` redrew (`TerminalAgent._scrape_limit`). That is what keeps
