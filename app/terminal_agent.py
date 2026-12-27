@@ -758,7 +758,7 @@ class TerminalAgent(QObject):
         # Transient, like the badge it sits beside
         self._cache_reading = None
         self._cache_model = ""              # the model it is on now
-        self._cache_launch = ("", "")       # login and model of that turn
+        self._cache_login = ""              # the account that turn ran on
         self._cache_state = ""              # last state emitted
         # what the agent is ACTUALLY running on, which the user can change
         # mid-session with /model and /effort. Seeded from the launch flags so
@@ -2623,11 +2623,11 @@ class TerminalAgent(QObject):
     def set_cache_reading(self, reading, model: str = "") -> None:
         """Adopt what the transcript says about the last turn's prompt cache
         (transcripts.latest_cache_reading) and the model the conversation is
-        on now. A new turn ran on the login and launch model the agent has at
-        this moment; a later change of either loses the cache."""
+        on now. A new turn ran on the login the agent has at this moment; a
+        later move to another loses the cache."""
         old = self._cache_reading
         if reading is not None and (old is None or reading.at != old.at):
-            self._cache_launch = (self.spec.account, self.spec.model)
+            self._cache_login = self.spec.account
         self._cache_reading = reading
         self._cache_model = model
         self.refresh_cache_state()
@@ -2640,11 +2640,19 @@ class TerminalAgent(QObject):
             self.cache_changed.emit(state)
 
     def _cache_reason(self, now: float) -> str:
-        login, model = self._cache_launch
-        moved = (prompt_cache.LOGIN if login != self.spec.account
-                 else prompt_cache.MODEL if model != self.spec.model else "")
-        return prompt_cache.reason(self._cache_reading, now,
-                                   self._cache_model, moved)
+        reading, moved = self._cache_reading, ""
+        if reading is None:
+            return ""
+        if self._cache_login != self.spec.account:
+            moved = prompt_cache.LOGIN
+        elif (reading.at < self._session_started
+              and not prompt_cache.same_model(
+                  reading.model,
+                  transcripts.claude_model_label(self.spec.model))):
+            # a /model pick does not outlive the child: this one came up on
+            # the card's --model, and nothing in the transcript says so yet
+            moved = prompt_cache.MODEL
+        return prompt_cache.reason(reading, now, self._cache_model, moved)
 
     def cache_state(self) -> str:
         """prompt_cache.CACHED, UNCACHED, or "" when nothing says."""

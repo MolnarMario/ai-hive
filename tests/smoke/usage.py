@@ -3361,6 +3361,23 @@ def test_prompt_cache_mark():
         check("cache icon: a turn on that account brings it back",
               mark.state() == pc.CACHED)
 
+        # Opus by /model, then reopened, which passes the card's own model
+        agent._session_started = now + 1
+        agent.spec.model = "sonnet"
+        agent.refresh_cache_state()
+        check("cache icon: a relaunch on another model loses the cache",
+              mark.state() == pc.UNCACHED and "Opus 5.6" in mark.toolTip(),
+              mark.toolTip())
+        agent.spec.model = ""
+        agent.refresh_cache_state()
+        check("cache icon: a relaunch that names no model keeps it",
+              mark.state() == pc.CACHED)
+        agent.spec.model = "sonnet"
+        agent.set_cache_reading(pc.CacheReading(now + 2, 3600, "Opus 5.6",
+                                                False), "Opus 5.6")
+        check("cache icon: a turn since the launch settles the model",
+              mark.state() == pc.CACHED)
+
         # a narrow card keeps the icon whole
         for w in (420, 340):
             card.resize(w, 300)

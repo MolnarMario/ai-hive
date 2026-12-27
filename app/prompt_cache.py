@@ -19,7 +19,10 @@ Three things lose it early:
 * a compaction: the next turn sends a summary the cache has never seen (in
   13 of 13 real ones within the hour, only the 21-25K system prompt was read
   back);
-* another model, by `/model` or a changed launch model: each has its own;
+* another model: each has its own. A `/model` pick is in the transcript, but
+  a relaunch goes back to the card's `--model` with nothing written, so a
+  turn from before the launch is held against that too. Picking the turn's
+  model again after such a relaunch reads as not cached until a turn runs;
 * another login: each account has its own.
 
 The login a turn ran on is not in the transcript. The agent remembers it for
@@ -75,7 +78,7 @@ def split_ttl(usage: dict, previous: int = 0) -> int:
     return previous if num(usage.get("cache_read_input_tokens")) else 0
 
 
-def _same_model(turn: str, now: str) -> bool:
+def same_model(turn: str, now: str) -> bool:
     """Whether two display labels name one model. True when it can't be
     told: "Opus Plan" and "Default" name a rule, not a model."""
     turn, now = (s.replace("(1M)", "").strip().lower() for s in (turn, now))
@@ -92,7 +95,7 @@ def reason(reading: CacheReading | None, now: float, model: str = "",
            moved: str = "") -> str:
     """Why the conversation is cached (FRESH) or not (the rest); "" when
     nothing can be said. `model` is the label the agent is on now, `moved`
-    is LOGIN or MODEL when its launch settings changed since the turn."""
+    is LOGIN or MODEL when the agent was relaunched on another one."""
     if reading is None or reading.at <= 0 or reading.ttl <= 0:
         return ""
     if now - reading.at >= reading.ttl:
@@ -101,7 +104,7 @@ def reason(reading: CacheReading | None, now: float, model: str = "",
         return COMPACTED
     if moved:
         return moved
-    return FRESH if _same_model(reading.model, model) else MODEL
+    return FRESH if same_model(reading.model, model) else MODEL
 
 
 def state(why: str) -> str:
