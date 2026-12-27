@@ -62,7 +62,7 @@ from ..workspace_manager import (MAX_AGENTS_PER_WORKSPACE, Workspace,
                                  WorkspaceManager)
 from .. import coordination
 from .. import event_log
-from ..event_hub import EventHub
+from ..event_hub import QUESTION_SETTLE_MS, EventHub
 from ..lane_ops import LaneOps
 from .. import lane_service as lane_svc
 from ..lane_service import LaneService
@@ -4193,6 +4193,8 @@ class MainWindow(QMainWindow):
         self._theme_id = ui_theme.ACTIVE_THEME.id  # active skin (persisted)
         self._sound_enabled = True  # question chime on "?" (persisted)
         self._reply_sound_enabled = False  # reply-finished chime (persisted)
+        # agent id -> the timer holding its question chime (_on_agent_waiting)
+        self._question_timers: dict[str, QTimer] = {}
         # chime kind -> the user's own sound file, copied into sounds_dir()
         # (persisted; a kind that is absent plays the built-in sound)
         self._custom_sounds: dict[str, str] = {}
@@ -5043,6 +5045,12 @@ class MainWindow(QMainWindow):
         notification chime so the user notices even from another workspace —
         unless they've muted it. Non-blocking; a silent no-op if unavailable.
 
+        It rings only for a question that is still there: the "?" has to stand
+        for QUESTION_SETTLE_MS, the same wait the event log gives it, on an
+        agent whose process is running (_ring_question). A "?" that a redraw
+        lights and the next output clears used to ring with nothing left to
+        answer. A "?" that comes back restarts the wait.
+
         One exception: an agent parked on the plan-limit banner raises "?" too
         (that banner comes with a numbered options menu, which is exactly what
         the scrape looks for), but it is not a question the user can answer —
@@ -5050,11 +5058,27 @@ class MainWindow(QMainWindow):
         nothing, and auto-continue is about to handle it unattended anyway, so
         the badge still lights but the bell stays quiet.
         """
-        if not self._sound_enabled:
-            return
+        timer = self._question_timers.get(agent_id)
+        if timer is None:
+            timer = self._question_timers[agent_id] = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(
+                lambda: self._ring_question(ws_id, agent_id))
+        timer.start(QUESTION_SETTLE_MS)
+
+    def _ring_question(self, ws_id: str, agent_id: str) -> None:
+        """The wait of _on_agent_waiting is over: ring if the question still
+        needs the user. Each ring leaves an audit line, so a chime nobody can
+        place is traced to its agent, or to no agent of this window."""
+        timer = self._question_timers.pop(agent_id, None)
+        if timer is not None:
+            timer.deleteLater()
         agent = self.manager.agent(ws_id, agent_id)
-        if agent is not None and agent.is_limit_blocked():
+        if (not self._sound_enabled or agent is None
+                or not agent.is_running() or not agent.is_waiting()
+                or agent.is_limit_blocked()):
             return
+        self._store_audit(f"CHIME question agent={agent.spec.name} ws={ws_id}")
         self._play_chime(chime.QUESTION)
 
     def _on_agent_replied(self, ws_id: str, agent_id: str) -> None:

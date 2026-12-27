@@ -2,7 +2,7 @@
 their counters, the real-AI-launch guard.
 
 Importing this module IS the sandbox setup: it points the profile env vars
-at a throwaway folder and sets the offscreen Qt platform. So it must be
+at a throwaway folder, sets the offscreen Qt platform and mutes the sound. So it must be
 imported before anything from `app` or PySide6, and test modules keep their
 app imports inside the test functions.
 """
@@ -181,6 +181,37 @@ def _guard_real_ai_launches():
         return ""
 
     providers._run_codex_models = codex_models
+
+
+MUTED_SOUNDS = []       # (test-visible) every sound a test tried to play
+
+
+def _mute_sounds():
+    """No test may reach the speakers. A test window starts with the question
+    chime on, so a test agent that raised "?" rang the real chime, and the
+    user went looking for an agent with a question. Runs on import, so a
+    script that borrows the harness is quiet too. winsound itself is patched,
+    not chime.play, so the app's own playback code still runs. MCI (the MP3
+    player) loses only its `play`: chime.validate still probes real files."""
+    from app import chime
+
+    real_mci = chime._mci
+
+    def mci(command):
+        if command.split(" ", 1)[0].lower() == "play":
+            MUTED_SOUNDS.append(command)
+            return 0, ""
+        return real_mci(command)
+
+    chime._mci = mci
+    if chime.winsound is not None:
+        chime.winsound.PlaySound = (
+            lambda sound, flags: MUTED_SOUNDS.append(sound))
+        chime.winsound.MessageBeep = (
+            lambda kind=0: MUTED_SOUNDS.append("beep"))
+
+
+_mute_sounds()
 
 
 PASS = 0
