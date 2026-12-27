@@ -203,6 +203,11 @@ def _note_modes(modes: dict, text: str) -> None:
 # once it has been quiet this long, so it can't disable it for good. Seconds,
 # from the later of the submit and the turn's last work.
 TURN_QUIET_S = 120.0
+# How long after the user's /clear output can still be its redraw. It normally
+# ends at the first settle (_on_idle_timeout); this bounds a redraw that fell
+# whole into the echo window, which arms no settle. Past it, output is Claude
+# replying on its own (a background task finished).
+CLEAR_REDRAW_S = 15.0
 
 # Extra quiet, on top of BUSY_IDLE_MS, before a submitted turn of a provider
 # WITHOUT a Stop hook (Codex, Gemini, Grok) counts as a finished reply and
@@ -894,8 +899,9 @@ class TerminalAgent(QObject):
         # walltime a line last went in (typed, a task, a nudge): a lane read
         # older than it may predate work that line started (_note_submit)
         self._last_submit_ts = 0.0
-        # the user's last submit was a /clear typed at an idle prompt, so what
-        # the child draws next is that redraw, not a turn (is_clearing).
+        # the user's last submit was a /clear typed at an idle prompt and its
+        # redraw has not settled yet, so what the child draws is no turn
+        # (is_clearing).
         # `_idle_submit`: that submit found the prompt idle.
         self._idle_submit = False
         self._only_cleared = False
@@ -1848,10 +1854,10 @@ class TerminalAgent(QObject):
         MOVING that turn's one mark to where the reply really ended, rather
         than either falling silent or littering the turn with stamps. For
         Claude that movement ends at the Stop hook: see note_reply_stopped."""
-        # read before this submit opens a turn of its own. A /clear fires no
-        # Stop hook, so the turn its submit opened stays pending: not a real one
-        self._idle_submit = not self._busy and (
-            self._only_cleared or not self.turn_pending())
+        # read before this submit opens a turn of its own. A /clear still
+        # redrawing is no turn either
+        self._idle_submit = self._only_cleared or (
+            not self._busy and not self.turn_pending())
         self._only_cleared = False
         self._last_submit_ts = time.time()
         self._bg_submitted = True
@@ -2298,7 +2304,8 @@ class TerminalAgent(QObject):
     def is_clearing(self) -> bool:
         """Claude is redrawing after the user's /clear. It reads as busy
         until BUSY_IDLE_MS of quiet, but no turn is running."""
-        return self._only_cleared and self.is_busy()
+        return (self._only_cleared and self.is_busy()
+                and time.time() - self._last_submit_ts < CLEAR_REDRAW_S)
 
     def note_answer_submitted(self, answers):
         """Record that the user submitted an AskUserQuestion form, at the
@@ -3624,6 +3631,11 @@ class TerminalAgent(QObject):
     def _on_idle_timeout(self) -> None:
         if self._busy:
             self._busy = False
+            if self._only_cleared:
+                # the /clear is drawn. It fires no Stop hook, so the turn its
+                # submit opened ends here
+                self._only_cleared = False
+                self._close_awaited_turn()
             # A settle is only 2 s of quiet, which is not the same thing as a
             # reply ending: a --resume launch reprints the WHOLE past
             # conversation as real terminal output, pausing on the way, and

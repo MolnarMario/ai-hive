@@ -7256,6 +7256,7 @@ def test_ship_right_after_clear():
     from app import lanes
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
+    from app import terminal_agent as ta
     from app.widgets import terminal_card as tc
     from main import create_main_window
 
@@ -7304,9 +7305,11 @@ def test_ship_right_after_clear():
             card._on_prompt_submitted(line, 0)
             i._busy = True
 
-        def settle():
-            i._busy = False
-            i._close_awaited_turn()
+        def settle(stop=False):
+            """2 s of quiet, after the Stop hook of a real turn."""
+            if stop:
+                i._close_awaited_turn()
+            i._on_idle_timeout()
 
         submit("fix the parser")
         _l, enabled, tip = win._ship_offer(ws, i)
@@ -7316,7 +7319,7 @@ def test_ship_right_after_clear():
         check("ship clear: a /clear queued behind an open turn is no clear "
               "yet", not i.is_clearing()
               and not win._ship_offer(ws, i)[1])
-        settle()
+        settle(stop=True)
 
         i.set_turn_waiting(True)        # its last reply ended on a question
         submit("/clear")
@@ -7354,16 +7357,26 @@ def test_ship_right_after_clear():
               delivered == [] and uid not in win._ship_waking and told
               and "while it cleared its conversation" in told[-1], told)
 
-        # Claude's Stop hook never fires for a /clear, so its submit still
-        # reads as an open turn when the next one comes
+        # Claude's Stop hook never fires for a /clear: the settle ends it
         told.clear()
         submit("/clear")
-        i._busy = False
-        check("ship clear: (the first /clear's turn still reads as open)",
-              i.turn_pending())
+        submit("/clear")
+        check("ship clear: a second /clear while the first one draws counts",
+              i.is_clearing())
+        settle()
+        check("ship clear: the drawn /clear leaves no turn open",
+              not i.turn_pending())
+        i._busy = True      # a background task finished: Claude replies
+        check("ship clear: a reply Claude starts on its own later is a turn",
+              not i.is_clearing() and not win._ship_offer(ws, i)[1])
+        settle()
         submit("/clear")
         check("ship clear: a second /clear soon after counts too",
               i.is_clearing() and win._ship_offer(ws, i)[1])
+        i._last_submit_ts -= ta.CLEAR_REDRAW_S
+        check("ship clear: ...but not for good, if it never settled",
+              not i.is_clearing())
+        i._last_submit_ts = time.time()
         win._ship_lanes(ws.id, i)
         i.worker.restart = lambda: None
         i.restart()
@@ -7380,7 +7393,7 @@ def test_ship_right_after_clear():
                    if x.text().startswith("Ship finished lanes"))
         opened = act.isEnabled()
         menu.popup(card.mapToGlobal(card.rect().topLeft()))
-        settle()
+        settle(stop=True)
         pump(tc.LANE_MENU_REFRESH_MS + 200)
         check("ship clear: an open menu enables Ship once the turn ends",
               not opened and act.isEnabled(), (opened, act.toolTip()))
