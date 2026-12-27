@@ -3364,8 +3364,15 @@ def test_prompt_cache_mark():
         finally:
             _time.time = real_time
         agent.refresh_cache_state()
+        # the switch sets the account, then restarts. A turn that ended just
+        # before it is read only now, and still ran on the old account
         agent.spec.account = "other"
-        agent.set_cache_reading(reading)
+        agent.set_cache_reading(reading._replace(at=now - 30))
+        check("cache icon: it is lost before the restart too",
+              mark.state() == pc.UNCACHED)
+        agent._session_started = now - 10
+        agent._launch_login = "other"
+        agent.set_cache_reading(reading._replace(at=now - 20))
         check("cache icon: a move to another account loses the cache",
               mark.state() == pc.UNCACHED and "account" in mark.toolTip(),
               mark.toolTip())

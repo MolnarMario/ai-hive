@@ -757,7 +757,7 @@ class TerminalAgent(QObject):
         # is the conversation still in Claude's prompt cache (prompt_cache).
         # Transient, like the badge it sits beside
         self._cache_reading = None
-        self._cache_login = ""              # the account that turn ran on
+        self._cache_login = None            # the account that turn ran on
         self._cache_state = ""              # last state emitted
         # what the agent is ACTUALLY running on, which the user can change
         # mid-session with /model and /effort. Seeded from the launch flags so
@@ -818,6 +818,9 @@ class TerminalAgent(QObject):
         # walltime of the current process launch; lets session_sync tell which
         # transcript was written DURING this run when reconciling a drifted pin
         self._session_started = 0.0
+        # the account it was launched on: spec.account moves before the
+        # restart that applies it
+        self._launch_login = spec.account
         # resolves sibling agents' pinned ids in this cwd (set by the manager),
         # so recovery never lands on a peer's conversation
         self._sibling_sessions = None
@@ -1313,6 +1316,7 @@ class TerminalAgent(QObject):
             # binds the new id once the CLI has written the session.
             self.spec.session_id = ""
         self._session_started = time.time()
+        self._launch_login = self.spec.account
         self._note_conversation(launch=True)
         self.worker.start()
         # resume + verify are one-shot restore aids: a manual restart later is
@@ -1700,6 +1704,7 @@ class TerminalAgent(QObject):
         elif self.spec.provider in ("openai", "muse"):
             self.spec.session_id = ""  # the CLI chooses its own new id
         self._session_started = time.time()
+        self._launch_login = self.spec.account
         self._note_conversation(launch=True)
         # a restart is a fresh conversation: the next reply worth stamping is
         # the next one somebody asks for (see _note_submit)
@@ -2621,11 +2626,13 @@ class TerminalAgent(QObject):
 
     def set_cache_reading(self, reading) -> None:
         """Adopt what the transcript says about the last turn's prompt cache
-        (transcripts.latest_cache_reading). A new turn ran on the login the
-        agent has at this moment; a later move to another loses the cache."""
-        old = self._cache_reading
-        if reading is not None and (old is None or reading.at != old.at):
-            self._cache_login = self.spec.account
+        (transcripts.latest_cache_reading), and which account that turn ran
+        on: the running child's, unless the turn is older than the child. A
+        turn that ended just before an account switch can be read only after
+        it, so an older one keeps the account known until then."""
+        if reading is not None and (self._cache_login is None
+                                    or reading.at >= self._session_started):
+            self._cache_login = self._launch_login
         self._cache_reading = reading
         self.refresh_cache_state()
 

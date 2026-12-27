@@ -100,8 +100,8 @@ def model_now(reading: CacheReading, launched: float, flag: str) -> str:
         return reading.pick
     if reading.at >= launched:
         return ""
-    # nothing said since the launch. With no --model the CLI comes up on the
-    # user's default, which a /model pick sets
+    # nothing said since the launch. A resume with no --model stays on the
+    # conversation's own model, whatever the user's default is by now
     return flag or reading.pick
 
 
