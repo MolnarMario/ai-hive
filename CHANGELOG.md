@@ -8,6 +8,22 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.84.0
+
+- View changes on a lane chip is a new window that reads like a GitHub pull
+  request: a folder tree with a filter, line numbers, syntax colors, the
+  changed words marked, and unified or side by side. Search it with Ctrl+F,
+  tick files as Viewed, and copy code without the plus and minus signs. It
+  also shows files not added to git yet, and one file with a very long
+  change no longer hides the files after it.
+- Copy diff no longer gives a patch git calls corrupt when the last change
+  ends in blank lines.
+- Codex agents stopped by their usage limit are flagged and continue by
+  themselves again when it resets. Recent Codex versions draw that message
+  in a way AI Hive could not read, so it now reads the conversation file.
+- Codex agents a usage limit cut off before the PC was turned off are now
+  continued at the next launch, as Claude and Gemini agents already were.
+
 ## 0.83.2
 
 - No change you will notice in the app: two of AI Hive's own checks no longer

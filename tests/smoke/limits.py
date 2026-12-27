@@ -2,6 +2,7 @@
 the ledger, reset clocks, auto-continue, startup recovery, and the review
 that restarts after a reviewer's limit."""
 
+import json
 import os
 import shutil
 import tempfile
@@ -2975,6 +2976,274 @@ def test_transcript_sweep_adopts_missed_cut_off():
           "re-armed by the sweep",
           win._sweep_transcript_cut_offs() == 0
           and not missed.is_limit_blocked())
+
+    win._closing = True
+    win.close()
+    pump(50)
+
+
+def _codex_clock(at):
+    import time as _time
+    return _time.strftime("%I:%M %p", _time.localtime(at)).lstrip("0")
+
+
+def _codex_rec(kind, at, **payload):
+    """One turn record as Codex 0.180 writes it to a rollout."""
+    from datetime import datetime, timezone
+    stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+    return {"timestamp": stamp.replace("+00:00", "Z"), "type": "event_msg",
+            "payload": {"type": kind, "turn_id": "t", **payload}}
+
+
+def _codex_cut(at, message):
+    return _codex_rec("task_complete", at, started_at=int(at) - 60,
+                      completed_at=int(at), last_agent_message=None,
+                      error={"message": message,
+                             "codex_error_info": "usage_limit_exceeded"})
+
+
+def _codex_limit_text(clock):
+    return ("You\u2019ve hit your usage limit. Upgrade to Pro "
+            "(https://chatgpt.com/explore/pro), visit https://chatgpt.com/"
+            f"settings/usage to purchase more credits or try again at "
+            f"{clock}.")
+
+
+class _CodexHome:
+    """CODEX_HOME pointed at `root`, with a writer for its rollouts."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+
+    def __enter__(self):
+        from app import transcripts
+        self.old = os.environ.get("CODEX_HOME")
+        os.environ["CODEX_HOME"] = str(self.root)
+        transcripts._CODEX_PATHS.clear()
+        transcripts._CODEX_MISSES.clear()
+        return self
+
+    def __exit__(self, *exc):
+        if self.old is None:
+            os.environ.pop("CODEX_HOME", None)
+        else:
+            os.environ["CODEX_HOME"] = self.old
+
+    def write(self, sid, records, tail=""):
+        day = self.root / "sessions" / "2026" / "12" / "27"
+        day.mkdir(parents=True, exist_ok=True)
+        path = day / f"rollout-2026-12-27T00-59-14-{sid}.jsonl"
+        path.write_text("".join(json.dumps(r) + "\n" for r in records) + tail,
+                        encoding="utf-8")
+
+
+def test_codex_cut_off_read_from_rollout():
+    """A Codex conversation says itself whether it ended on its usage limit
+    (transcripts.codex_limit_cut_off)."""
+    import time as _time
+    from app import transcripts
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-codex-cut-"))
+    read = transcripts.codex_limit_cut_off
+    # noon, so the clock three hours on is still that day's
+    lt = _time.localtime()
+    at = _time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 12, 0, 5, 0, 0, -1))
+    reset = at - 5 + 3 * 3600
+    cut = _codex_cut(at, _codex_limit_text(_codex_clock(reset)))
+    big = {"timestamp": "", "type": "event_msg",
+           "payload": {"type": "item_completed", "out": "x" * 200_000}}
+    with _CodexHome(tmp) as home:
+        home.write("s-cut", [_codex_rec("task_started", at - 60), cut])
+        got = read("s-cut")
+        check("codex-cut: a turn its limit stopped is a cut-off, with its "
+              "time, reset and words", got and got["cut_off"]
+              and got["at"] == at and got["resets_at"] == reset
+              and got["exact"] and got["window"] == "usage"
+              and got["banner"].startswith("You\u2019ve hit your usage"), got)
+        home.write("s-late", [cut, big, big])
+        check("codex-cut: ...also behind long records written after it",
+              (read("s-late") or {}).get("cut_off") is True)
+        home.write("s-on", [cut, _codex_rec("task_started", at + 90)])
+        got = read("s-on")
+        check("codex-cut: a turn begun since then carried it on",
+              got and not got["cut_off"] and got["carried_on_at"] == at + 90,
+              got)
+        home.write("s-done", [cut, _codex_rec(
+            "task_complete", at + 500, started_at=int(at) + 90,
+            last_agent_message="done")])
+        got = read("s-done")
+        check("codex-cut: ...dated by when that turn began, once it ended",
+              got and not got["cut_off"]
+              and got["carried_on_at"] == int(at) + 90, got)
+        home.write("s-other", [_codex_rec(
+            "task_complete", at, error={"message": "no such model",
+                                        "codex_error_info":
+                                        "model_not_found"})])
+        check("codex-cut: another error is not a cut-off",
+              (read("s-other") or {}).get("cut_off") is False)
+        quote = {"timestamp": cut["timestamp"], "type": "response_item",
+                 "payload": {"type": "message", "text": json.dumps(cut),
+                             "task_complete": cut["payload"]}}
+        home.write("s-quote", [_codex_rec("task_started", at), quote],
+                   tail='{"type":"event_msg","payload":{"type":"task_complete"')
+        check("codex-cut: a quoted or half-written record decides nothing",
+              (read("s-quote") or {}).get("cut_off") is False)
+        check("codex-cut: no conversation on disk is no verdict",
+              read("s-none") is None and read("") is None)
+
+
+def test_codex_cut_off_latched_from_disk():
+    """Codex 0.180 draws its limit message with cursor jumps the screen
+    scrape cannot read, so the watch latches it off the conversation file,
+    continues the agent after the reset, and judges the result there too."""
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    from app import limit_ledger, transcripts
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.terminal_agent import AgentStatus, TerminalAgent
+    from app.widgets import main_window as mw
+    from main import create_main_window
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-codex-latch-"))
+    cwd = str(tmp)
+    now = _time.time()
+    # dated, so the test does not depend on the time of day it runs at
+    def text(at):
+        return _codex_limit_text(_time.strftime("%b %dth, %Y ",
+                                                _time.localtime(at))
+                                 + _codex_clock(at))
+    ahead = int(now // 60 * 60) + 7200
+    past = int(now // 60 * 60) - 600
+
+    # what codex 0.180.0 drew for a real usage_limit_reached (90 columns)
+    drawn = ("\x1b]7501;state=error:app=codex\x1b\\\x1b[?2026h\x1b[?25l"
+             "\x1b[9;87H\x1b[0m\x1b[K\x1b[61;2H\x1b[0m\x1b[K\x1b[9;1H"
+             "\x1b[38;5;1;49m\u25a0 You\u2019ve hit your usage limit. Upgrade "
+             "to Pro (https://chatgpt.com/explore/pro), visit\x1b[10;1H"
+             "https://chatgpt.com/settings/usage to purchase more credits or "
+             "try again at 4:41 AM.\x1b[61;1H\x1b[39;49m \x1b[63;1H\x1b[1m"
+             "\u203a\x1b[22m \x1b[2mAsk Codex to do anything\x1b[0m"
+             "\x1b[63;3H\x1b[?25h\x1b[?2026l")
+
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
+    win.show(); pump(50)
+    ws = win.manager.workspaces[0]
+    sent: dict = {}
+
+    def agent_for(name, sid):
+        spec = build_spec(AgentKind.OPENAI, name, cwd=cwd, pty=True)
+        spec.session_id = sid
+        a = TerminalAgent(spec)
+        buf = sent.setdefault(name, [])
+        a.worker = type("W", (), {
+            "is_running": lambda s: True,
+            "write": lambda s, d: buf.append(d) or True,
+            "job_process_ids": lambda s: [],
+            "start": lambda s: None, "dispose": lambda s: None})()
+        a._prompt_ready = True
+        a._session_started = now - 60
+        a.status = AgentStatus.RUNNING
+        ws.agents.append(a)
+        return a
+
+    with _CodexHome(tmp / "codex") as home:
+        home.write("c-cut", [_codex_cut(now, text(ahead))])
+        cut = agent_for("Cut", "c-cut")
+        cut._last_submit_ts = now - 30
+        cut._on_pty_output("pty", "\x1b[8;1H\x1b[2m  Worked for 3m" + drawn)
+        cut._on_idle_timeout()
+        home.write("c-busy", [_codex_cut(now, text(ahead))])
+        busy = agent_for("Busy", "c-busy")
+        busy._busy = True
+        home.write("c-old", [_codex_cut(win._launched_at - 7200,
+                                        text(ahead))])
+        old = agent_for("Old", "c-old")
+        win._check_limit_resets()
+        check("codex-latch: the watch latches a cut-off Codex 0.180 drew, "
+              "with its reset", cut.is_limit_blocked()
+              and cut.limit_resets_at() == ahead and cut.limit_reset_exact()
+              and not cut.limit_from_startup(), cut.limit_resets_at())
+        check("codex-latch: ...never a busy agent, nor one from before this "
+              "run", not busy.is_limit_blocked()
+              and not old.is_limit_blocked())
+        check("codex-latch: ...files it, and types nothing before the reset",
+              any(r.get("session_id") == "c-cut" and r["event"] == "cut_off"
+                  for r in limit_ledger.read_all(str(tmp)))
+              and not sent["Cut"], sent["Cut"])
+
+        # the user types on before the reset, and is stopped again
+        home.write("c-cut", [_codex_cut(now, text(ahead)),
+                             _codex_rec("task_started", now + 1)])
+        win._check_limit_resets()
+        check("codex-latch: a turn begun after the cut-off drops the latch",
+              not cut.is_limit_blocked())
+        home.write("c-cut", [_codex_cut(now, text(ahead))])
+        win._check_limit_resets()
+        check("codex-latch: a cut-off already closed is not latched again",
+              not cut.is_limit_blocked())
+        home.write("c-cut", [_codex_cut(_time.time() + 5, text(ahead))])
+        win._check_limit_resets()
+        filed = [r for r in limit_ledger.read_all(str(tmp))
+                 if r.get("session_id") == "c-cut"]
+        check("codex-latch: a later one in the same window is, and is filed",
+              cut.is_limit_blocked() and len(filed) == 2, len(filed))
+        cut.clear_limit_block()     # as a restart of AI Hive leaves it
+        _recover(win)
+        check("codex-latch: ...and startup recovery arms it, though the "
+              "window's first one was closed", cut.is_limit_blocked()
+              and cut.limit_from_startup())
+        old.clear_limit_block()
+
+        # the reset has passed: continued, then judged by the conversation
+        home.write("c-due", [_codex_cut(now, text(past))])
+        due = agent_for("Due", "c-due")
+        keep = mw.AUTO_CONTINUE_VERIFY_MS
+        mw.AUTO_CONTINUE_VERIFY_MS = 200
+        try:
+            win._check_limit_resets()
+            _pump_until(lambda: due.limit_attempts() == 1, 8000)
+            typed = "".join(sent["Due"])
+            home.write("c-due", [_codex_cut(now, text(past)),
+                                 _codex_rec("task_started", now + 30)])
+            _pump_until(lambda: not due.is_limit_blocked(), 8000)
+        finally:
+            mw.AUTO_CONTINUE_VERIFY_MS = keep
+        check("codex-latch: past the reset the agent is told to continue",
+              mw.AUTO_CONTINUE_TEXT in typed, typed)
+        check("codex-latch: ...and counts as resumed once a turn begins",
+              not due.is_limit_blocked()
+              and any(r["event"] == limit_ledger.RESUMED
+                      for r in limit_ledger.read_all(str(tmp))))
+
+        still = agent_for("Still", "c-still")
+        still.mark_limit_blocked(past, from_startup=False, cut_off_at=now)
+        still.note_limit_attempt()
+        home.write("c-still", [_codex_cut(now + 40, text(ahead))])
+        check("codex-latch: a continue the limit refused stays blocked, "
+              "until the reset it names now",
+              still.recheck_limit(
+                  transcripts.codex_limit_cut_off("c-still")) is True
+              and still.is_limit_blocked() and still.limit_attempts() == 1
+              and still.limit_resets_at() == ahead)
+        # the user carries it on by hand before that reset
+        home.write("c-still", [_codex_cut(now + 40, text(ahead)),
+                               _codex_rec("task_started", now + 50)])
+        win._limit_verifying.add(still.id)
+        win._check_limit_resets()
+        held = still.is_limit_blocked()
+        win._limit_verifying.discard(still.id)
+        win._check_limit_resets()
+        check("codex-latch: ...and a turn begun by hand after that drops the "
+              "latch, once the continue was judged",
+              held and not still.is_limit_blocked()
+              and not win._limit_verifying)
+
+        # an AI Hive restart: found on disk and armed, as Claude's are
+        check("codex-latch: a cut-off from before the launch is armed by "
+              "startup recovery", _recover(win) >= 1
+              and old.is_limit_blocked() and old.limit_from_startup()
+              and old.limit_resets_at() == ahead)
 
     win._closing = True
     win.close()

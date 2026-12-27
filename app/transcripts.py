@@ -170,6 +170,11 @@ _CODEX_TITLE_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
 # every day of Codex history, so a miss is not repeated for _CODEX_MISS_S.
 _CODEX_MISSES: dict[str, float] = {}
 _CODEX_MISS_S = 30.0
+# codex_limit_cut_off: path -> (mtime, size, verdict)
+_CODEX_LIMIT_CACHE: dict[str, tuple[float, int, dict | None]] = {}
+# how much of a rollout's end codex_limit_cut_off reads first, and at most
+_CODEX_LIMIT_TAIL = 128 * 1024
+_CODEX_LIMIT_TAIL_MAX = 8 * 1024 * 1024
 
 # cache for reply_times: path -> (mtime, size, [(epoch, final text), ...]).
 _REPLY_CACHE: dict[str, tuple[float, int, list]] = {}
@@ -1960,6 +1965,89 @@ def codex_reply_times(session_id: str) -> list[tuple[float, str]]:
         return list(cached[2]) if cached else []
     _CODEX_REPLY_CACHE[path] = (st.st_mtime, st.st_size, list(out), offset)
     return out
+
+
+def codex_limit_cut_off(session_id: str) -> dict | None:
+    """Whether this Codex conversation ended on a usage-limit cut-off, in
+    `limit_cut_off`'s shape, or None when nothing on disk can say.
+
+    Codex closes the turn its limit stopped with a task_complete record whose
+    error is `usage_limit_exceeded`, holding the message it draws. That is
+    what AI Hive goes by, because the screen stopped being readable: Codex
+    0.180 paints every row with a cursor jump and no line end, and repaints
+    old rows as the conversation scrolls, so its message is neither at the
+    start of a line nor new when it arrives (an agent sat on a spent limit
+    unflagged on 2026-12-27).
+
+    Only the LAST turn record counts. `carried_on_at` is when the newest turn
+    began, when that turn is open or ended any other way: /status and the
+    like start no turn, so it is proof of work after an older cut-off.
+
+    Reads back from the end, since records can follow the turn's end (a
+    background command finishing) and a rollout runs to tens of MB. Cached
+    by (mtime, size). Never raises."""
+    path = _codex_rollout_path(session_id)
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        cached = _CODEX_LIMIT_CACHE.get(path)
+        if cached and cached[:2] == (st.st_mtime, st.st_size):
+            return cached[2]
+        found, span = None, _CODEX_LIMIT_TAIL
+        with open(path, "rb") as fh:
+            while found is None:
+                start = max(0, st.st_size - span)
+                fh.seek(start)
+                lines = fh.read(st.st_size - start).split(b"\n")
+                # the first line of a partial read is cut
+                found = _codex_last_turn(lines[1:] if start else lines)
+                if not start or span >= _CODEX_LIMIT_TAIL_MAX:
+                    break
+                span *= 4
+    except OSError:
+        return None
+    _CODEX_LIMIT_CACHE[path] = (st.st_mtime, st.st_size, found)
+    return found
+
+
+def _codex_last_turn(lines: list[bytes]) -> dict | None:
+    """The verdict of the last turn record in `lines`, None without one."""
+    for raw in reversed(lines):
+        if (b'"task_complete"' not in raw and b'"task_started"' not in raw
+                and b'"turn_aborted"' not in raw):
+            continue
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue            # still being written
+        payload = rec.get("payload") if isinstance(rec, dict) else None
+        if not isinstance(payload, dict) or rec.get("type") != "event_msg":
+            continue
+        kind = payload.get("type")
+        if kind not in ("task_complete", "task_started", "turn_aborted"):
+            continue            # a record that only quotes one
+        at = _record_epoch(rec)
+        error = payload.get("error")
+        if (kind == "task_complete" and isinstance(error, dict)
+                and error.get("codex_error_info") == "usage_limit_exceeded"):
+            banner = " ".join(str(error.get("message") or "").split())
+            return _no_cut_off(
+                cut_off=True, at=at, banner=banner, window="usage",
+                resets_at=limit_banner.codex_reset_at(banner, at) or 0.0,
+                exact=True)     # it is dated when it is not today's
+        began = payload.get("started_at")
+        if kind == "task_started" or not isinstance(began, (int, float)):
+            began = at
+        return _no_cut_off(carried_on_at=float(began))
+    return None
+
+
+def agent_cut_off(provider: str, cwd: str, session_id: str) -> dict | None:
+    """`limit_cut_off` for whichever CLI wrote the conversation."""
+    if provider == "openai":
+        return codex_limit_cut_off(session_id)
+    return limit_cut_off(cwd, session_id)
 
 
 def latest_codex_state(cwd: str, session_id: str, started_at: float,

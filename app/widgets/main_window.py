@@ -3750,12 +3750,14 @@ def _remove_own_tree(path: str) -> None:
 
 
 def _read_cut_offs(targets) -> list[tuple]:
-    """`transcripts.limit_cut_off` for each (agent id, cwd, session id) in
-    `targets`, returned as (agent id, cwd, session id, verdict). Runs on the
+    """`transcripts.agent_cut_off` for each (agent id, cwd, session id,
+    provider; Claude when left out) in `targets`, returned as
+    (agent id, cwd, session id, verdict). Runs on the
     startup or periodic scan's worker thread, so plain data in and out."""
     return [(agent_id, cwd, session_id,
-             transcripts.limit_cut_off(cwd, session_id))
-            for agent_id, cwd, session_id in targets]
+             transcripts.agent_cut_off(provider[0] if provider else "claude",
+                                       cwd, session_id))
+            for agent_id, cwd, session_id, *provider in targets]
 
 
 def _windows_folder_path(path: str) -> str:
@@ -4179,6 +4181,8 @@ class MainWindow(QMainWindow):
         self._map_window: AgentFileMapWindow | None = None  # lazy, reused
         self._event_log_window: EventLogWindow | None = None  # lazy, reused
         self._diff_windows: dict = {}   # agent uid -> DiffWindow (View changes)
+        self._diff_viewed: dict = {}    # agent uid -> its files ticked Viewed
+        self._diff_split = False        # side by side (user pref, persisted)
         self._diff_reads = 0            # View changes read counter
         self._event_log_state: dict = {}  # its filters/size (persisted)
         self.event_hub: EventHub | None = None
@@ -4436,6 +4440,8 @@ class MainWindow(QMainWindow):
         # four agents (burning half their retry budget and dropping a stray
         # message into freshly started work).
         self._resume_pending: set[str] = set()
+        # agents whose nudge went in and is still to be judged by its verify
+        self._limit_verifying: set[str] = set()
         # consecutive "TUI not ready" watchdog ticks per agent id, so a latched
         # agent that never gets a frame is eventually asked for one rather than
         # waited on forever (see LIMIT_REPAINT_AFTER_WAITS)
@@ -5312,9 +5318,11 @@ class MainWindow(QMainWindow):
         #    running or not, and every cut-off found is filed — the record is
         #    supposed to be complete even where the action is selective.
         #    Read here, on the GUI thread: the worker never touches an agent.
-        targets = [(agent.id, agent.spec.cwd, agent.spec.session_id)
+        targets = [(agent.id, agent.spec.cwd, agent.spec.session_id,
+                    agent.spec.provider)
                    for agent in self.manager.all_agents()
-                   if agent.spec.provider == "claude" and agent.is_pty
+                   if agent.spec.provider in ("claude", "openai")
+                   and agent.is_pty
                    # already latched live; nothing to reconstruct
                    and not agent.is_limit_blocked()]
         from .self_update_dialog import Job
@@ -5362,7 +5370,7 @@ class MainWindow(QMainWindow):
             # autostart resumed this agent while the reads ran, and the user
             # may have typed into it: read the verdict again. A cache hit
             # unless the transcript changed since the worker read it.
-            info = transcripts.limit_cut_off(cwd, session_id)
+            info = transcripts.agent_cut_off(spec.provider, cwd, session_id)
             if not info or not info["cut_off"] or not info["at"]:
                 self._limit_audit(f"STARTUP-SKIP agent={spec.name} (its "
                                   f"conversation carried on during the scan)")
@@ -5385,7 +5393,7 @@ class MainWindow(QMainWindow):
             by_login.setdefault(login, []).append(record)
         newest_keys = {tuple(r["key"]) for records in by_login.values()
                        for r in limit_ledger.latest_window(records)}
-        closed = limit_ledger.closed_keys(
+        closed = limit_ledger.closed_at(
             limit_ledger.read_all(self._ledger_dir()))
 
         armed = 0
@@ -5399,7 +5407,9 @@ class MainWindow(QMainWindow):
             # Already resolved in an earlier run — resumed, or given up on.
             # Without this the same abandoned conversation would be revived on
             # every launch for as long as its transcript ends on the banner.
-            if key in closed:
+            # A Codex one is judged by time too (`_sweep_codex_cut_offs`).
+            if key in closed and not (agent.spec.provider == "openai"
+                                      and record["at"] > closed[key]):
                 self._limit_audit(f"STARTUP-SKIP agent={name} "
                                   f"(already resolved)")
                 continue
@@ -5671,6 +5681,7 @@ class MainWindow(QMainWindow):
         # A newly adopted cut-off gets its due check in the same pass.
         self._sweep_transcript_cut_offs(transcripts.cached_limit_cut_off)
         self._clear_carried_on_latches(transcripts.cached_limit_cut_off)
+        self._sweep_codex_cut_offs()
         now = time.time()
         # Late-fill a due time for anything still lacking one (the account
         # reading may only have arrived after the cut-off was latched).
@@ -6207,6 +6218,72 @@ class MainWindow(QMainWindow):
             cleared += 1
         return cleared
 
+    def _sweep_codex_cut_offs(self) -> int:
+        """Both passes above for Codex: latch an idle agent whose
+        conversation ends on a cut-off, and drop a latch once a turn began
+        after it. Returns how many it latched.
+
+        For Codex this is the main detector, not the backstop: the screen
+        scrape cannot read Codex 0.180 (`transcripts.codex_limit_cut_off`).
+        It keeps the limits of the Claude sweep: this run's cut-offs only,
+        never one an account switch left behind.
+
+        A cut-off the ledger closed is judged by time, not by its key alone.
+        The key is the window's reset, and a user who types on before that
+        reset clears the latch and can be stopped again in the same window."""
+        if self._closing or not self._ready:
+            return 0
+        closed = None
+        adopted = 0
+        for agent in self.manager.all_agents():
+            spec = agent.spec
+            if (spec.provider != "openai" or not agent.is_pty
+                    or not agent.is_running() or not spec.session_id
+                    or agent.id in self._resume_pending):
+                continue
+            info = transcripts.codex_limit_cut_off(spec.session_id)
+            if not info:
+                continue
+            if agent.is_limit_blocked():
+                # A nudge is its verify's to judge, but only until that ran:
+                # one the limit refused leaves the latch up for hours, and
+                # the user can carry the agent on by hand meanwhile.
+                if (not info["cut_off"]
+                        and agent.id not in self._limit_verifying
+                        and info["carried_on_at"] > agent.limit_cut_off_at()):
+                    self._limit_audit(f"CARRIED-ON agent={spec.name} (a new "
+                                      f"turn began after the cut-off)")
+                    self._ledger_outcome(
+                        agent, limit_ledger.DISMISSED,
+                        detail="the conversation carried on after the latch")
+                    agent.clear_limit_block()
+                continue
+            if (agent.is_busy() or not info["cut_off"] or not info["at"]
+                    or info["at"] < self._launched_at - LIMIT_SWEEP_SLACK_S
+                    or info["at"] <= self._account_switched_at.get(
+                        spec.uid, 0.0)):
+                continue
+            if closed is None:
+                closed = limit_ledger.closed_at(
+                    limit_ledger.read_all(self._ledger_dir()))
+            key = tuple(limit_ledger.key_of(spec.cwd, spec.session_id,
+                                            info["resets_at"], info["at"]))
+            if closed.get(key, 0.0) >= info["at"]:
+                continue
+            # (a key closed before this cut-off was filed for an earlier one)
+            if key not in self._ledger_seen or key in closed:
+                self._ledger_cut_off(agent, info["at"], info["resets_at"],
+                                     info["window"], info["banner"],
+                                     source="sweep")
+            agent.mark_limit_blocked(info["resets_at"] or None,
+                                     from_startup=False,
+                                     cut_off_at=info["at"],
+                                     window=info["window"],
+                                     banner=info["banner"],
+                                     exact=info["exact"])
+            adopted += 1
+        return adopted
+
     def _resume_blocked_agents(self, due=None) -> None:
         """The plan limit reset — put the agents it cut off back to work.
 
@@ -6406,6 +6483,7 @@ class MainWindow(QMainWindow):
                                   f"({why})")
                 return
             agent.note_limit_attempt()
+            self._limit_verifying.add(agent.id)
             # released only now: from here the attempt counter is what keeps a
             # second trigger away (`limit_retry_ready`), so the claim and the
             # count are never both absent
@@ -6418,6 +6496,7 @@ class MainWindow(QMainWindow):
             # single attempt and left the agent parked for good. The banner is
             # gone once it is genuinely going again.
             def verify():
+                self._limit_verifying.discard(agent.id)
                 if self._closing:
                     return
                 # capture the cut-off's identity before recheck_limit can clear
@@ -6433,7 +6512,11 @@ class MainWindow(QMainWindow):
                 # "menu gone" once reported RESUMED for an agent that never
                 # produced another line. The conversation on disk is the real
                 # evidence — if it STILL ends on the banner, nothing happened.
-                menu_gone = not agent.recheck_limit()
+                on_disk = None
+                if agent.spec.provider == "openai":
+                    on_disk = transcripts.codex_limit_cut_off(
+                        agent.spec.session_id)
+                menu_gone = not agent.recheck_limit(on_disk)
                 # Same asymmetry as the pre-nudge check: there is no Gemini
                 # conversation on disk to consult, so `recheck_limit` is the
                 # only evidence there — and it is stronger there than here,
@@ -7990,8 +8073,13 @@ class MainWindow(QMainWindow):
         uid = agent.spec.uid
         win = self._diff_windows.get(uid)
         if win is None:
-            win = DiffWindow(agent.spec.name, self, open_folder=lambda: (
-                self._on_lane_action(ws_id, agent.id, "open")))
+            win = DiffWindow(
+                agent.spec.name, self,
+                open_folder=lambda: self._on_lane_action(
+                    ws_id, agent.id, "open"),
+                reload=lambda: self._on_lane_action(ws_id, agent.id, "diff"),
+                viewed=self._diff_viewed.setdefault(uid, {}),
+                split=self._diff_split, on_split=self._on_diff_split)
             win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             win.destroyed.connect(
                 lambda _o=None, u=uid: self._diff_windows.pop(u, None))
@@ -8009,6 +8097,10 @@ class MainWindow(QMainWindow):
             lane["repo"], lanes.lane_diff, lane, label="diff",
             callback=lambda res, err: self._on_lane_diff(
                 uid, token, res, err))
+
+    def _on_diff_split(self, on: bool) -> None:
+        self._diff_split = bool(on)
+        self._schedule_save()
 
     def _on_lane_diff(self, uid: str, token: int, result, error) -> None:
         win = self._diff_windows.get(uid)
@@ -10176,6 +10268,7 @@ class MainWindow(QMainWindow):
         self.top_bar.set_agent_lanes(self._agent_lanes)
         self._refresh_workspace_lane_toggles()
         self._ship_skip_confirm = bool(ui.get("ship_skip_confirm", False))
+        self._diff_split = bool(ui.get("diff_split", False))
         self.top_bar.set_ship_confirm(not self._ship_skip_confirm)
         self._close_merged_skip_confirm = bool(
             ui.get("close_merged_skip_confirm", False))
@@ -13178,6 +13271,7 @@ class MainWindow(QMainWindow):
             "keep_awake": self._keep_awake,
             "agent_lanes": self._agent_lanes,
             "ship_skip_confirm": self._ship_skip_confirm,
+            "diff_split": self._diff_split,
             "close_merged_skip_confirm": self._close_merged_skip_confirm,
             # what Ctrl+Shift+T repeats. Read with a check, so no
             # SESSION_VERSION bump.

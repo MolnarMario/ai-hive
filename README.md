@@ -123,7 +123,9 @@ switching projects never pauses anything.
   branch, so it can't reset, restage or commit anyone else's work. A chip on
   each card shows commits ahead and uncommitted files, turns amber when two
   lanes touch the same file and red when they would conflict. Its
-  **View changes** shows what the lane changed, file by file, as a diff.
+  **View changes** shows what the lane changed the way a GitHub pull request
+  does: a file tree, line numbers, syntax colours, the changed words marked,
+  unified or side by side, with search and a Viewed tick per file.
   Several agents can share one lane when they work on the same thing.
 - **Ship finished lanes.** A laned agent marks finished work with a
   `Task done` commit after its own code review. You pick the reviewers
@@ -172,9 +174,9 @@ switching projects never pauses anything.
   in to move agents back once their own limit resets.
 - **Auto-continue after a limit resets.** Claude, Codex and Gemini agents
   cut off by a spent plan limit continue by themselves when the window
-  reopens. Claude and Gemini agents are also continued at the next launch
-  if the PC was off. A review stopped by a reviewer's usage
-  limit runs again by itself once that limit resets.
+  reopens. They are also continued at the next launch if the PC was off.
+  A review stopped by a reviewer's usage limit runs again by itself once
+  that limit resets.
 - **Scheduled messages.** Type a prompt and press Ctrl+Shift+Enter to send
   it in 20 minutes, or at 03:30. Chain agents while you sleep.
 - **Remote control.** Remote control in a Claude or Gemini card's `⋯` hands that
@@ -544,7 +546,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-6718 checks drive the real app headlessly with real child processes, in up
+6772 checks drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
