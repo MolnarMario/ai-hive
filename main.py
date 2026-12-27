@@ -749,7 +749,9 @@ def main() -> int:
         # `muse` (at most hourly) and the muse-bin a card launches directly
         # does not. Once per AI Hive launch, like the CLI gate above and
         # under the same Options switch, and never in the suite: it updates
-        # a real CLI.
+        # a real CLI. The gate starts it itself when it sees a newer version,
+        # and the hourly stamp then makes this a no-op; it stays for a check
+        # that failed, and because it also updates Muse's launcher.
         if ui.get("auto_update", False):
             try:
                 from app import providers as _providers

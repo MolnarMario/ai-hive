@@ -141,9 +141,11 @@ This file holds only the rules that protect user data or fail silently.
   revokes the old refresh token on its server, so an agent still running on
   it fails its next refresh. An account folder links the main folder's
   conversation folders (junctions), so it is never deleted (Forget keeps
-  it). Codex's Windows sandbox is set up per folder (a UAC prompt): a
-  review on a login without it fails every command yet exits 0, so
-  `aihive-review` checks the marker and never counts a shell-less review
+  it). Codex's Windows sandbox is set up per folder (a UAC prompt), and
+  setting up one login undoes the others' setup while their markers stay:
+  a review on such a login fails every command yet exits 0, so
+  `aihive-review` checks the marker, never counts a shell-less review and
+  never moves one to a login without its model
   (`reviewers` CODEX'S SANDBOX); never copy the marker or the sandbox
   folders between logins. Gemini's agy has one Credential Manager slot
   per Windows user and is never switched. An account fallback (`app/account_fallback.py`) moves a

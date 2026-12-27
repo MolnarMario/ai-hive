@@ -63,21 +63,32 @@ the user reran by hand is never nudged again. A failure that is not a
 limit (not installed, not signed in) leaves no note: waiting would not
 fix it.
 
-CODEX'S SANDBOX. On Windows, Codex's read-only sandbox is set up once per
-CODEX_HOME, with an elevated helper (a UAC prompt), and records it in
+CODEX'S SANDBOX. On Windows, Codex's elevated read-only sandbox is set up
+per CODEX_HOME by an admin helper (a UAC prompt), which records it in
 <home>/.sandbox/setup_marker.json (CODEX_SANDBOX_MARKER), when that
 home's config.toml picks it (`[windows] sandbox = "elevated"`; another
 mode writes no marker and needs none). An extra login's folder starts
-without the marker, and a reviewer run there from an agent can't
-answer the prompt: every command it tries fails ("Failed to create
-unified exec process: ... setup helper: 1223") and it still exits 0
-(measured, codex 0.174.0, the day reviews first followed the picked
-login). So a picked login whose folder lacks the marker while the
-agent's own has it reviews on the agent's own login instead and says how
-to set it up (`_sandbox_unset`), the account retry passes such a login
-over, a picked login whose sandbox failed anyway is rerun on the agent's
-own, and a reviewer that never got a shell (`sandbox_failed`) did not
-finish: no receipt, whatever its exit code.
+without the marker, and while nobody approves the prompt every command a
+reviewer tries there fails ("Failed to create unified exec process: ...
+setup helper: 1223") and it still exits 0 (measured, codex 0.174.0, the
+day reviews first followed the picked login).
+Once is not enough with two logins: the sandbox's two Windows users
+belong to the whole PC, each setup gives them new passwords, and only
+the home that asked saves them. So setting up one login breaks every
+other's, whose marker stays (openai/codex#40627, still so in 0.180.0),
+and its next command asks for the setup again. Nothing AI Hive may read
+tells a stale setup from a good one, so it shows only as a failed run.
+Codex's MXC sandbox (`[features] prefer_mxc = true`, on a Windows that
+has it) uses no such users, no setup and no prompt.
+So a picked login whose folder lacks the marker while the agent's own
+has it reviews on the agent's own login instead and says how to set it
+up (`_sandbox_unset`), the account retry passes such a login over, and a
+picked login whose sandbox failed anyway is rerun on the agent's own.
+Both only when the own login offers the reviewer's model (`_own_offers`):
+a setup takes the user seconds, so no weaker model reviews in its place
+(a usage limit can last hours, and there it does: `_fallback_reviewer`).
+A reviewer that never got a shell (`sandbox_failed`) did not finish: no
+receipt, whatever its exit code.
 
 A review that runs to the end leaves a receipt in the worktree's own git
 folder (write_receipt, aihive-review.json): the commit it saw (its tree)
@@ -968,14 +979,21 @@ def _is_own_codex(env) -> bool:
 
 def _elevated_sandbox(home: str) -> bool:
     """Whether the Codex login in `home` is on the elevated Windows
-    sandbox, the one that needs the one-time setup (CODEX'S SANDBOX)."""
+    sandbox, the one that needs an admin setup (CODEX'S SANDBOX). Not
+    when it prefers MXC; on a Windows without MXC that login falls back
+    to the elevated one, and its failed run is caught afterwards."""
     try:
         import tomllib
         with open(os.path.join(home, "config.toml"), "rb") as f:
-            windows = tomllib.load(f).get("windows")
+            config = tomllib.load(f)
     except (ImportError, OSError, ValueError):
         return False
-    return isinstance(windows, dict) and windows.get("sandbox") == "elevated"
+    windows, features = config.get("windows"), config.get("features")
+    if not isinstance(windows, dict) or windows.get("sandbox") != "elevated":
+        return False
+    return not (isinstance(features, dict)
+                and features.get("prefer_mxc") is True
+                and windows.get("allow_mxc") is not False)
 
 
 def _sandbox_unset(provider: str, env) -> str:
@@ -1000,9 +1018,20 @@ def sandbox_failed(r: dict, text: str) -> bool:
 
 
 def _sandbox_hint(label: str, home: str) -> str:
-    return (f"To review on {label}, set it up once: in your own terminal "
-            f"run codex with CODEX_HOME set to {home} and approve its "
-            f"sandbox setup.")
+    """How the user gets Codex's sandbox working on the login in `home`."""
+    if os.path.isfile(os.path.join(home, CODEX_SANDBOX_MARKER)):
+        how = (f"To review on {label}, its sandbox setup has to be done "
+               f"again: with the user at the PC, run {REVIEW_COMMAND} again "
+               f"and have them approve the Windows prompt.")
+    else:
+        how = (f"To review on {label}, the user has to set its sandbox up: "
+               f"in their own terminal, run codex with CODEX_HOME set to "
+               f"{home} and approve its sandbox setup.")
+    return (f"{how} Setting up one Codex login undoes the setup of the "
+            f"others on this PC, so switching between logins asks again. On "
+            f"an up-to-date Windows 11 the user can end that by adding "
+            f"prefer_mxc = true under [features] in each login's "
+            f"config.toml (here {os.path.join(home, 'config.toml')}).")
 
 
 def _account_env(row: dict, var: str) -> dict:
@@ -1032,6 +1061,13 @@ def _codex_catalog(home: str) -> list:
             prio = m.get("priority")
             found.append((prio if type(prio) is int else 10 ** 9, m["slug"]))
     return [slug for _p, slug in sorted(found, key=lambda x: x[0])]
+
+
+def _own_offers(r: dict) -> bool:
+    """Whether the agent's own Codex login offers `r`'s model, as far as
+    its catalog tells (CODEX'S SANDBOX)."""
+    catalog = _codex_catalog(_codex_home(os.environ))
+    return not catalog or r["model"] in catalog
 
 
 def _fallback_reviewer(r: dict, row: dict) -> dict:
@@ -1156,8 +1192,10 @@ def main(args=None) -> int:
               f"sandbox), so no review ran. Run {prompt_command(base)} "
               f"again with approval to run outside your sandbox.")
         return 1
+    # the Codex login a reviewer runs on, for a sandbox failure's message
+    own_login = ("this agent's own login", _codex_home(os.environ))
     for r in rs:
-        out = {"code": None, "text": ""}
+        out = {"code": None, "text": "", "on": own_login}
         program = _program(r["provider"], programs)
         if not program:
             out["code"] = -1
@@ -1167,13 +1205,27 @@ def main(args=None) -> int:
             env = _login_env(r, picked)
             run = r
             unset = _sandbox_unset(r["provider"], env)
+            if env is not None and r["provider"] == "openai":
+                out["on"] = (f"the account {picked['openai']['label']}",
+                             _codex_home(env))
+            if unset and not _own_offers(r):
+                out["code"], out["no_shell"] = -1, True
+                out["text"] = (
+                    f"Codex's sandbox was never set up for {out['on'][0]}, "
+                    f"and this agent's own login doesn't offer "
+                    f"{model_label(r['provider'], r['model'])}, so this "
+                    f"reviewer did not run.")
+                results.append((r, out))
+                continue
             if unset:
                 # it would only fail on every command: the agent's own login
                 who = picked[r["provider"]]["label"]
+                out["on"] = own_login
                 out["note"] = (
                     f"[{REVIEW_COMMAND}: Codex's sandbox was never set up "
                     f"for the account {who}, so this ran on this agent's "
-                    f"own login. {_sandbox_hint(who, unset)}]")
+                    f"own login. "
+                    f"{_sandbox_hint(f'the account {who}', unset)}]")
                 env = None
             elif env is not None:
                 if not (r["provider"] == "openai" and _is_own_codex(env)):
@@ -1204,7 +1256,15 @@ def main(args=None) -> int:
         reruns = []
         for r, out in results:
             row = out.pop("login", None)
-            if row and sandbox_failed(r, out["text"]):
+            if not row or not sandbox_failed(r, out["text"]):
+                continue
+            if not _own_offers(r):
+                note = (f"[{REVIEW_COMMAND}: not run again on this agent's "
+                        f"own login, which doesn't offer "
+                        f"{model_label(r['provider'], r['model'])}]")
+                out["note"] = "\n".join(filter(None, (out.get("note"),
+                                                      note)))
+            else:
                 print(f"{REVIEW_COMMAND}: {name(r)} could not start Codex's "
                       f"sandbox on the account {row['label']}; running it "
                       f"on this agent's own login.", flush=True)
@@ -1212,8 +1272,8 @@ def main(args=None) -> int:
                 out["note"] = (f"[{REVIEW_COMMAND}: Codex's sandbox could "
                                f"not start on the account {row['label']}, "
                                f"so this ran on this agent's own login. "
-                               f"{_sandbox_hint(row['label'], home)}]")
-                out["ran_env"] = None
+                               f"{_sandbox_hint(out['on'][0], home)}]")
+                out["ran_env"], out["on"] = None, own_login
                 t = threading.Thread(
                     target=_run_one,
                     args=(r, base, _program(r["provider"], programs), out,
@@ -1245,17 +1305,22 @@ def main(args=None) -> int:
         print(f"\n{REVIEW_COMMAND}: interrupted; every reviewer was "
               f"stopped and no review counts.", flush=True)
         return 130
-    failed, limited, no_shell = [], [], []
+    failed, limited, no_shell, hints = [], [], [], []
     for i, (r, out) in enumerate(results, 1):
         print(f"\n===== Reviewer {i} of {len(rs)}: {name(r)} "
               f"(exit {out['code']}) =====", flush=True)
         if out.get("note"):
             print(out["note"], flush=True)
         print(out["text"].rstrip(), flush=True)
-        if out["code"] != 0 or sandbox_failed(r, out["text"]):
+        shell_failed = out.get("no_shell") or sandbox_failed(r, out["text"])
+        if out["code"] != 0 or shell_failed:
             failed.append(name(r))
-            if sandbox_failed(r, out["text"]):
+            if shell_failed:
                 no_shell.append(name(r))
+                hint = (f"The sandbox failed on {out['on'][0]}. "
+                        f"{_sandbox_hint(*out['on'])}")
+                if hint not in hints:
+                    hints.append(hint)
             elif hit_limit(out["text"]):
                 limited.append((r, name(r), out["text"]))
     print()
@@ -1281,11 +1346,9 @@ def main(args=None) -> int:
     if no_shell:
         print(f"{REVIEW_COMMAND}: {', '.join(no_shell)} could not start "
               f"Codex's sandbox, so it never read the changes (its own "
-              f"verdict above does not count). Codex's Windows sandbox "
-              f"needs a one-time setup for each login, approved in a UAC "
-              f"prompt from the user's own terminal. Do not count this "
-              f"review as done: tell the user, then run {REVIEW_COMMAND} "
-              f"again once they have set it up.")
+              f"verdict above does not count). {' '.join(hints)} Do not "
+              f"count this review as done: tell the user all of this, and "
+              f"run {REVIEW_COMMAND} again once they are ready.")
     others = [n for n in failed if n not in no_shell]
     if others:
         print(f"{REVIEW_COMMAND}: these reviewers did not finish: "

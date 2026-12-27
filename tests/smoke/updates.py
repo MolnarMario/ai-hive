@@ -1314,6 +1314,139 @@ def test_cli_update_codex_grok_targets():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_cli_update_muse():
+    """Muse was missing from the startup check. It is a target now, but its
+    400 MB download never holds the window: the gate reads the release file
+    Muse's launcher reads and only STARTS the launcher's own updater when
+    that names another version."""
+    import json
+    from app import cli_update, providers
+    from app.cli_update import RC_TIMEOUT, Status
+    from app.widgets.update_splash import subtitle_for
+
+    old, new = "1.5.5-R11585.1", "1.6.0-R12001.1"
+    exe = rf"C:\fake\muse\muse-bin-{old}.exe"
+    started, forced = [], []
+    saved = (providers.detected, providers.resolve_program,
+             providers.start_muse_update)
+    env = {k: os.environ.pop(k, None)
+           for k in ("MUSE_CHANNEL", "MUSE_NO_AUTO_UPDATE")}
+    try:
+        providers.detected = lambda key: key == "muse"
+        providers.resolve_program = lambda key: exe if key == "muse" else ""
+        providers.start_muse_update = \
+            lambda now=None, force=False: forced.append(force) or True
+        targets = cli_update.default_targets()
+        check("cli-update muse: an installed Muse is a target",
+              [t.key for t in targets] == ["muse"], targets)
+        target = targets[0]
+        check("cli-update muse: it reads the launcher's stable channel",
+              cli_update.latest_argv(target)[-1]
+              == "https://api.meta.ai/muse-code/channels/muse-stable")
+        check("cli-update muse: a newer version skips the hourly wait",
+              target.start_update() is True and forced == [True], forced)
+        os.environ["MUSE_NO_AUTO_UPDATE"] = "1"
+        check("cli-update muse: Muse's own opt-out is respected",
+              cli_update.default_targets() == [])
+        del os.environ["MUSE_NO_AUTO_UPDATE"]
+        providers.resolve_program = lambda key: r"C:\fake\muse\muse.cmd"
+        check("cli-update muse: no versioned binary, no target",
+              cli_update.default_targets() == [])
+    finally:
+        (providers.detected, providers.resolve_program,
+         providers.start_muse_update) = saved
+        for key, value in env.items():
+            os.environ.pop(key, None)
+            if value is not None:
+                os.environ[key] = value
+
+    def gate(answer, starts=True):
+        started.clear()
+        calls, events = [], []
+        fake = cli_update.replace(
+            target, start_update=lambda: started.append(True) or starts)
+
+        def runner(argv, timeout):
+            calls.append(list(argv))
+            return answer
+        out = cli_update.run_gate(
+            [fake], runner, on_event=lambda k, p: events.append(k))[0]
+        return out, calls, events
+
+    def release(version):
+        return 0, json.dumps({"channel": "muse-stable", "version": version})
+
+    out, calls, _ = gate(release(old))
+    check("cli-update muse: the same version is up to date and starts nothing",
+          out.status is Status.UP_TO_DATE and not started
+          and cli_update.state_text(out) == "up to date (1.5.5)", out)
+    check("cli-update muse: the check is one read, never the 400 MB binary",
+          len(calls) == 1 and calls[0][0].endswith("curl.exe"), calls)
+    out, _, events = gate(release(new))
+    check("cli-update muse: another version starts the background download",
+          out.status is Status.BACKGROUND and started == [True]
+          and cli_update.state_text(out) == "downloading 1.6.0 in background",
+          out)
+    check("cli-update muse: it is never an install, which would hold Muse "
+          "agents back on Skip", "install" not in events, events)
+    check("cli-update muse: the audit line names both builds",
+          any(old in line and new in line
+              for line in cli_update.audit_lines(out)),
+          cli_update.audit_lines(out))
+    out, _, _ = gate(release("1.5.5-R11600.1"))
+    check("cli-update muse: a new build of the same number counts",
+          out.status is Status.BACKGROUND, out)
+    for what, answer, status in (
+            ("offline", (6, "curl: (6) no host"), Status.UNCHECKED),
+            ("a page that is not JSON", (0, "<html>"), Status.UNCHECKED),
+            ("a file with no version", (0, "[]"), Status.UNCHECKED),
+            ("too slow", (RC_TIMEOUT, ""), Status.TIMEOUT)):
+        out, _, _ = gate(answer)
+        check(f"cli-update muse: {what} is left to Muse's updater, no nag",
+              out.status is status and not started
+              and cli_update.state_text(out) == "left to its own updater"
+              and cli_update.pill_text([out]) == "", out)
+    out, _, _ = gate(release(new), starts=False)
+    check("cli-update muse: an updater that would not start is reported",
+          out.status is Status.FAILED
+          and "Muse Code" in cli_update.pill_text([out]), out)
+    check("cli-update muse: the splash claims no locked file for it",
+          "not in use" not in subtitle_for([target]))
+
+    # force skips the hourly stamp; without it the stamp still holds
+    import subprocess
+    tmp = Path(tempfile.mkdtemp(prefix="aihive-muse-upd-"))
+    launches = []
+    saved_env = {k: os.environ.get(k)
+                 for k in ("MUSE_NO_AUTO_UPDATE",
+                           "MUSE_UPDATE_INTERVAL_SECONDS")}
+    which, popen = providers.shutil.which, subprocess.Popen
+    try:
+        for key in saved_env:
+            os.environ.pop(key, None)
+        (tmp / ".muse-version").write_text(old + "\n", encoding="utf-8")
+        (tmp / f"muse-bin-{old}.exe").write_bytes(b"x")
+        (tmp / ".muse-launcher.ps1").write_text("", encoding="utf-8")
+        (tmp / ".muse-update-checked-at").write_text("1000\n",
+                                                     encoding="utf-8")
+        providers.shutil.which = lambda name, *a, **k: str(tmp / "muse.cmd")
+        subprocess.Popen = lambda argv, **k: launches.append(argv)
+        check("cli-update muse: a recent stamp holds the plain update",
+              providers.start_muse_update(now=1060) is False
+              and launches == [], launches)
+        check("cli-update muse: force runs the launcher's updater anyway",
+              providers.start_muse_update(now=1060, force=True) is True
+              and len(launches) == 1
+              and launches[0][-1] == str(tmp / ".muse-launcher.ps1"),
+              launches)
+    finally:
+        providers.shutil.which, subprocess.Popen = which, popen
+        for key, value in saved_env.items():
+            if value is not None:
+                os.environ[key] = value
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_cli_update_pill_and_switch():
     """The pill speaks only for the four statuses the user can act on. The
     Options switch is OFF by default (it installs software), emits only on

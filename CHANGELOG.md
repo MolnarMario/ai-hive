@@ -8,6 +8,18 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.86.0
+
+- Claude cards keep their scrollback after you resize them on a busy PC.
+  Before, the wheel and the scrollbar could stop working, with only about
+  one screen of the conversation left, until the next resize.
+- The startup check now covers Muse too and shows its version. A newer Muse
+  downloads in the background, so AI Hive's start does not wait for it.
+- When Codex's sandbox can't start on the login you picked for reviews, the
+  review no longer moves to a login that lacks the reviewer's model. The
+  message now says which login failed and how to fix it, also when setting up
+  one Codex login undid the setup of another.
+
 ## 0.85.0
 
 - Claude cards show a small box beside the context percentage that says

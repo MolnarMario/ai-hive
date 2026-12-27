@@ -1,6 +1,6 @@
 # Claude cards lose their scrollback (wheel and scrollbar stop working)
 
-Status: needs-triage
+Status: resolved (findings 1 and 2; 3 and 4 stay open, see Comments)
 
 Investigated 2026-12-05 to 2026-12-08 by Agent 7 in lane
 `hive/agent-7-f47f8a`. This file records what was found, the fixes it
@@ -216,3 +216,24 @@ Risks to check before applying them:
 - `tools/render_replay.py <dump>` replays a saved render dump.
 
 ## Comments
+
+2026-12-27, Agent 4: fixed, by neither prototype. Claude 2.1.358 answers every
+resize 530 to 560 ms later, and the tall size goes out at 600 ms, so Finding
+2's race is now 40 to 70 ms away on any machine, long conversation or not. A
+late answer erases one row per card row and the tall reprint one per tall row,
+so `TerminalAgent._reprint_start` now counts the erases and drops nothing
+before the real reprint. That covers Finding 1 too (its frame erased 19 rows)
+and needs no wait for the answer and no restoring of old rows.
+
+Measured through the real agent and card with a live claude, a 2.5 MB
+transcript, sizes 67x90, 67x137, 20x90, and the child's output held back:
+
+| code | output held back | rows of scrollback |
+|---|---|---|
+| before | 0 ms | 1480, 1392, 1529 |
+| before | 80 ms | 1480, **0**, **22** |
+| after | 80 ms | 1480, 1392, 1529 |
+| after | 600 ms | 1480, 1392, 1529 |
+
+Finding 3 (restart) has the same symptom and may be the same race, but that
+was not reproduced or shown. Finding 4 is untouched.
