@@ -1772,10 +1772,10 @@ class TerminalAgent(QObject):
                 and self.spec.provider == "openai"
                 and self._limit_resets_at
                 and time.time() >= self._limit_resets_at):
-            # The user carried on by hand after the reset. Codex keeps no
-            # record AI Hive reads to see that, so without this the latch
-            # would outlive the work and the reset pass would type its
-            # continue line into a finished agent. Before the reset an
+            # The user carried on by hand after the reset. The conversation
+            # file shows it too, but only the next watch tick reads that,
+            # and a reset pass before it would type its continue line into
+            # an agent that is already going. Before the reset an
             # Enter is more likely /status or a blank line, and the latch
             # stays. If the limit is still spent, the new message latches
             # again (`_codex_fresh_limit`).
@@ -4271,7 +4271,7 @@ class TerminalAgent(QObject):
         region = self._tail_lines(40)
         return bool(region and LIMIT_MENU_RE.search(region))
 
-    def recheck_limit(self) -> bool:
+    def recheck_limit(self, on_disk: dict | None = None) -> bool:
         """After a resume attempt: is the agent STILL parked? True means retry.
 
         Keys on the MENU alone, deliberately — it is the interactive element
@@ -4290,11 +4290,27 @@ class TerminalAgent(QObject):
         "when can this be tried again", and keeping the spent one would have the
         watchdog retry immediately and burn the whole budget in a minute.
 
-        Codex has no menu either and is asked the same way: a limit still
-        spent answers with a new message naming the current reset.
+        Codex has no menu either. Its conversation file says it outright, so
+        the caller passes that verdict in as `on_disk`
+        (`transcripts.codex_limit_cut_off`): ending on a cut-off is still
+        blocked, by the reset it names now, and a turn begun since the
+        cut-off is not. Without one (None) the screen is asked as agy's is.
         """
         if not self._limit_blocked:
             return False
+        if on_disk is not None and self.spec.provider == "openai":
+            if on_disk["cut_off"]:
+                if on_disk["at"] > self._limit_cut_off_at:
+                    self._limit_cut_off_at = on_disk["at"]
+                    self._limit_banner = on_disk["banner"]
+                    self._limit_last_banner = on_disk["banner"]
+                    self._limit_resets_at = on_disk["resets_at"] or None
+                    self._limit_reset_exact = bool(on_disk["resets_at"])
+                    self._limit_at = time.time()
+                return True
+            if on_disk["carried_on_at"] > self._limit_cut_off_at:
+                self.clear_limit_block()
+                return False
         if self.spec.provider in ("gemini", "openai"):
             region = self._tail_lines(40, skip_blank=True)
             if self.spec.provider == "gemini":
