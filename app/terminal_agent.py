@@ -147,11 +147,12 @@ REFLOW_DELAY_MS = 600
 # How often a due reflow looks again while the agent is not idle (a reply
 # streaming, a turn open, the TUI still booting). ms.
 REFLOW_RETRY_MS = 1000
-# The tall reprint has arrived once the child is this quiet after it started.
-# Measured: the reprint lands within ~100 ms of the resize. ms.
+# The tall reprint has arrived once its frame is drawn and the child is this
+# quiet. ms.
 REFLOW_QUIET_MS = 350
-# ...and a child that never goes quiet, or never answers, gets its own rows
-# back after this long anyway. ms.
+# ...and a child that never answers, or whose reprint never ends, gets its own
+# rows back this long after the tall size went out, or after the reprint
+# started. ms.
 REFLOW_MAX_MS = 5000
 # Written into the agent's own pty stream around a reflow, never by a child,
 # so the live view and every replay of the stream act at the same byte. The
@@ -161,9 +162,17 @@ REFLOW_BEGIN = "\x1b]7766;aihive-reflow-begin\x07"
 REFLOW_END = "\x1b]7766;aihive-reflow-end\x07"
 # conhost answers the tall resize by repainting its rows from the home
 # position: ESC[H, then each row erased, then the reprint (captured from
-# claude 2.1.296 and 2.1.304). A hint or spinner Claude redraws in place
+# claude 2.1.296 to 2.1.358). A hint or spinner Claude redraws in place
 # moves the cursor relative to where it is and never homes it.
 _REPAINT_HOME = "\x1b[H"
+# The home and the row erases after it. There is one erase per row of the size
+# the frame answers, so their number tells the tall reprint (2003 to 2048)
+# from a late answer to the resize before it (the card's rows).
+_ERASE_RUN_RE = re.compile(r"\x1b\[H((?:\x1b\[2?K|\x1b\[1?B)*)")
+# what a read can end on while such a run may still go on
+_ERASE_PARTIAL_RE = re.compile(r"(?:\x1b(?:\[[12]?)?)?\Z")
+# More erased rows than any card has, fewer than any tall size.
+REFLOW_MIN_ERASED = REFLOW_EXTRA_ROWS // 2
 _FRAME_START = "\x1b[?25l"      # conhost hides the cursor to start a frame
 _FRAME_END = "\x1b[?25h"        # ...and shows it again to end one
 
@@ -1073,11 +1082,15 @@ class TerminalAgent(QObject):
         # the scrollback reflow after a resize (see REFLOW_EXTRA_ROWS).
         # `_reflow_step` is "" between reflows, "tall" while the child has
         # the extra rows and its reprint has not started, "reprint" once it
-        # has. `_reflow_hold` is the start of a home sequence a read cut in
+        # has. `_reflow_open`: the reprint's frame is still being drawn, with
+        # `_reflow_tail` the end of the last read, in case it cut the escape
+        # that says so. `_reflow_hold` is the start of a frame a read cut in
         # two while tall, kept back for the next read (_on_pty_output).
         self._reflow_due = False
         self._reflow_step = ""
         self._reflow_hold = ""
+        self._reflow_open = False
+        self._reflow_tail = ""
         self._alt_screen = False      # the stream is on the alternate screen
         # stream offset of the newest REFLOW_BEGIN: a mark before it was
         # reprinted, so a card finds it again by text (_recover_marks)
@@ -1088,7 +1101,7 @@ class TerminalAgent(QObject):
         self._reflow_quiet = QTimer(self)
         self._reflow_quiet.setSingleShot(True)
         self._reflow_quiet.setInterval(REFLOW_QUIET_MS)
-        self._reflow_quiet.timeout.connect(self._end_reflow)
+        self._reflow_quiet.timeout.connect(self._on_reflow_quiet)
         self._reflow_cap = QTimer(self)
         self._reflow_cap.setSingleShot(True)
         self._reflow_cap.setInterval(REFLOW_MAX_MS)
@@ -1902,7 +1915,7 @@ class TerminalAgent(QObject):
         # the reply must not stream into the reflow's extra rows, which the
         # card does not have (see _end_reflow), nor into a child still short
         # of the row a repaint took
-        self._end_reflow()
+        self._end_reflow(cut_off=True)
         self._end_repaint_hold()
 
     def resize(self, rows: int, cols: int) -> None:
@@ -1960,33 +1973,63 @@ class TerminalAgent(QObject):
         self._reflow_cap.start()
 
     @staticmethod
-    def _reprint_start(text: str) -> int | None:
-        """Where the tall reprint starts in `text`, or None when it does not.
+    def _reprint_start(text: str) -> "tuple[int | None, int]":
+        """(where the tall reprint starts in `text` or None, how many chars
+        at its end to keep back because the next read decides them).
 
-        The reprint is conhost's answer to the tall resize, a frame that
-        homes the cursor (_REPAINT_HOME). Anything else the child draws
-        meanwhile is a hint or a spinner redrawn in place. Taking the first
-        byte for the reprint wiped the scrollback whenever Claude ignored the
-        resize (REFLOW_MAX_ROWS) and then cleared a footer hint: the card
-        kept one screenful. The cut is the start of the home's frame when
-        this read holds it, else the home itself, so REFLOW_BEGIN goes in
-        between whole escape sequences (`_on_pty_output` keeps back a home
-        a read cut short). A frame that ended before the home was a hint's,
-        and stays before the cut. A redraw that homes the cursor would still
-        pass for the reprint. A reprint without a home would be missed, and
-        the old scrollback would stay above it."""
-        at = text.find(_REPAINT_HOME)
-        if at < 0:
-            return None
-        start = text.rfind(_FRAME_START, 0, at)
-        if start < 0 or _FRAME_END in text[start:at]:
-            return at
-        return start
+        The reprint is conhost's answer to the tall resize: a frame that
+        homes the cursor and erases every one of the tall size's rows
+        (REFLOW_MIN_ERASED). A home alone is not enough. Claude redraws only
+        once a size has stood still for a while (530 to 560 ms on claude
+        2.1.358, and REFLOW_DELAY_MS is 600), so on a busy machine its answer
+        to the CARD's resize arrives after the tall size went out. That frame
+        homes the cursor too and erases only the card's rows. Taken for the
+        reprint, it dropped the scrollback, and REFLOW_QUIET_MS later the
+        child lost the tall size before the real reprint was due: the card
+        kept one screenful until the next resize.
 
-    def _end_reflow(self) -> None:
+        Anything else the child draws meanwhile is a hint or a spinner
+        redrawn in place, which never homes the cursor.
+
+        The cut is the start of the home's frame when this read holds it,
+        else the home itself, so REFLOW_BEGIN goes in between whole escape
+        sequences. A frame that ended before the home was a hint's, and stays
+        before the cut. A reprint that erased its rows some other way would
+        be missed, and the old scrollback would stay above it."""
+        for m in _ERASE_RUN_RE.finditer(text):
+            at = m.start()
+            start = text.rfind(_FRAME_START, 0, at)
+            if start < 0 or _FRAME_END in text[start:at]:
+                start = at
+            if m.group(1).count("K") >= REFLOW_MIN_ERASED:
+                return start, 0
+            if _ERASE_PARTIAL_RE.match(text, m.end()):
+                return None, len(text) - start      # the run may go on
+        return None, _home_prefix_len(text)
+
+    def _note_reprint_output(self, text: str) -> None:
+        """Follow whether the reprint's frame is still open, across reads."""
+        seen = self._reflow_tail + text
+        start, end = seen.rfind(_FRAME_START), seen.rfind(_FRAME_END)
+        if start >= 0 or end >= 0:
+            self._reflow_open = start > end
+        self._reflow_tail = seen[-(len(_FRAME_END) - 1):]
+        self._reflow_quiet.start()
+
+    def _on_reflow_quiet(self) -> None:
+        """Quiet after reprint output. A pause inside its frame is a slow
+        machine, not the end: ending there would leave the rest of the
+        conversation outside the reflow (REFLOW_MAX_MS bounds the wait)."""
+        if self._reflow_step == "reprint" and self._reflow_open:
+            self._reflow_quiet.start()
+            return
+        self._end_reflow()
+
+    def _end_reflow(self, cut_off: bool = False) -> None:
         """The reprint is in (or the child never sent one): mark where it
         ends and give the child the card's rows back. A size that changed
-        meanwhile gets a reflow of its own."""
+        meanwhile gets a reflow of its own, and so does a reflow that text
+        going to the child cut off (`cut_off`) before its reprint was in."""
         if not self._reflow_step:
             return
         flush = getattr(self.worker, "flush", None)
@@ -1995,6 +2038,8 @@ class TerminalAgent(QObject):
         self._reflow_quiet.stop()
         self._reflow_cap.stop()
         reprinted = self._reflow_step == "reprint"
+        if cut_off and (not reprinted or self._reflow_open):
+            self._reflow_due = True
         self._reflow_step = ""
         held, self._reflow_hold = self._reflow_hold, ""
         if held:
@@ -3144,7 +3189,7 @@ class TerminalAgent(QObject):
         # words, and the echo watch would read them as the task drawn and
         # release the Enter early. The child gets the card's rows back first.
         # A repaint's redraw can hold them too.
-        self._end_reflow()
+        self._end_reflow(cut_off=True)
         self._end_repaint_hold()
         # counted even when the write fails: part of it may have gone in, and
         # Ship's emptying must not Backspace over that (`typed_tasks`)
@@ -4506,11 +4551,11 @@ class TerminalAgent(QObject):
         if self._reflow_step == "tall":
             text = self._reflow_hold + text
             self._reflow_hold = ""
-            cut = self._reprint_start(text)
+            cut, keep = self._reprint_start(text)
             if cut is None:
-                # a home sequence this read cut short waits for the next
-                # one, so REFLOW_BEGIN never lands inside it
-                keep = _home_prefix_len(text)
+                # a frame this read cut before its erases told whose it is
+                # waits for the next one, so REFLOW_BEGIN never lands inside
+                # an escape and always goes ahead of the reprint
                 if keep:
                     self._reflow_hold = text[-keep:]
                     text = text[:-keep]
@@ -4523,10 +4568,13 @@ class TerminalAgent(QObject):
                     text = text[cut:]
                 # the reprint starts: the scrollback it replaces goes now
                 self._reflow_step = "reprint"
+                self._reflow_open = True
+                self._reflow_tail = ""
+                self._reflow_cap.start()
                 self.reflowed_at = self._pty_total
                 self._append_stream(REFLOW_BEGIN)
         if self._reflow_step == "reprint":
-            self._reflow_quiet.start()
+            self._note_reprint_output(text)
         if self.repaint_in_flight():
             self._note_repaint_output(text)
         self._read_pty(text)

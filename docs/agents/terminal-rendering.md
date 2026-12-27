@@ -37,10 +37,17 @@ is Claude's doing and not an emulation bug.
 | The input box left stranded, and the rows above it doubled | Since some release between 2.1.316 and 2.1.353, Claude redraws only once a new size has stood still for about 520 ms (up to 1.1 s seen). `request_repaint` gave its row back after 120 ms, so Claude saw no change and drew nothing. Closing `/usage` on a tall card showed it: the dialog scrolls the screen, then closes above blank rows. | `request_repaint` waits for the redraw itself, which homes the cursor, to start and go quiet before it gives the row back and again before `REPAINT_DONE`, with a cap on each wait (fixed 2026-12-25). A submit or a typed task gets the row back at once. `_check_input_gap` waits while a repaint is in flight. |
 | A replay at the wrong size | Rebuilding a card from the raw stream at its current width. Claude's erase counts rows at the old width. | The agent records every view size with its stream offset (`ScreenSize`), and a replay feeds each part at its size. |
 
-Two limits of Claude that the defenses lean on:
+Limits of Claude that the defenses lean on:
 
 - A resize to more than 2048 rows gets no reprint at all, so a reflow never
   asks for more (`REFLOW_MAX_ROWS`).
+- Claude answers a resize only once the size has stood still for a while (530
+  to 560 ms on 2.1.358), so its answer to a card's resize can arrive after a
+  reflow's tall size went out. Every such redraw homes the cursor and erases
+  one row per row of the size it answers, and that count is how a reflow knows
+  the tall reprint (`TerminalAgent._reprint_start`). Taking the late answer for
+  the reprint left cards with one screenful of scrollback until the next
+  resize (fixed 2026-12-27).
 - The idle recap needs three real prompts in the conversation and three
   minutes blurred (focus out) after a turn ends. The delay comes from the
   `tengu_sedge_lantern_config` flag, 180 s by default in 2.1.316.
@@ -116,6 +123,9 @@ Changes in a release that would break the take-back rules without an error:
   as clearing the screen to print new text, and is left alone on purpose.
 - How a resize redraws. The capture above is the check: one row shorter must
   push nothing.
+- How a resize erases. A reflow counts the `ESC[2K` rows after the home. If
+  they go, it never sees a reprint, and each resize leaves the whole
+  conversation in the scrollback a second time.
 - When a resize redraws. `request_repaint` finds the redraw by its `ESC[H`. A
   redraw without one leaves both waits to their caps
   (`REPAINT_HOLD_MAX_MS`, `REPAINT_MAX_MS`), and one that takes longer than
