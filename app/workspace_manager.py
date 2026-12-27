@@ -156,32 +156,45 @@ class Workspace:
 
 
 def _read_ai_titles(targets):
-    """Plain data only. This runs on the session polling worker."""
+    """Plain data only. This runs on the session polling worker. A read that
+    raises costs its own card one update, never the others: its row carries
+    the exception in place of the title."""
     rows = []
     for target in targets:
-        _, provider, cwd, sid, running = target
-        usage = cache = None
-        if provider == "claude":
-            title = transcripts.latest_ai_title(cwd, sid)
-            if running:
-                usage = transcripts.latest_token_usage(cwd, sid)
-                cache = transcripts.latest_cache_reading(cwd, sid)
-        elif provider == "gemini":
-            title = transcripts.latest_gemini_ai_title(cwd, sid)
-            if running:
-                usage = transcripts.latest_gemini_token_usage(cwd, sid)
-        elif provider == "openai" and not running:
-            title = transcripts.latest_codex_title(sid)
-        elif provider == "muse" and not running:
-            title = transcripts.latest_muse_title(sid)
-        elif provider == "grok":
-            title, _, _, _, used, window = transcripts.latest_grok_state(sid)
-            if running and used and window:
-                usage = used, window
-        else:
-            continue
-        rows.append((target, title, usage, cache))
+        try:
+            row = _read_ai_title(target)
+        except Exception as e:
+            row = (e, None, None)
+        if row is not None:
+            rows.append((target, *row))
     return rows
+
+
+def _read_ai_title(target):
+    """(title, (used, window) or None, prompt cache reading or None) for one
+    agent, None when its provider has nothing to read here."""
+    _, provider, cwd, sid, running = target
+    title, usage, cache = "", None, None
+    if provider == "claude":
+        title = transcripts.latest_ai_title(cwd, sid)
+        if running:
+            usage = transcripts.latest_token_usage(cwd, sid)
+            cache = transcripts.latest_cache_reading(cwd, sid)
+    elif provider == "gemini":
+        title = transcripts.latest_gemini_ai_title(cwd, sid)
+        if running:
+            usage = transcripts.latest_gemini_token_usage(cwd, sid)
+    elif provider == "openai" and not running:
+        title = transcripts.latest_codex_title(sid)
+    elif provider == "muse" and not running:
+        title = transcripts.latest_muse_title(sid)
+    elif provider == "grok":
+        title, _, _, _, used, window = transcripts.latest_grok_state(sid)
+        if running and used and window:
+            usage = used, window
+    else:
+        return None
+    return title, usage, cache
 
 
 def _title_target(agent):
@@ -249,6 +262,7 @@ class WorkspaceManager(QObject):
         # many) never depends on it.
         self.audit = None
         self._audit_backlog: list[str] = []     # lines from before `audit`
+        self._title_fails: dict[str, str] = {}  # agent id -> last read error
         # agents whose board setup was skipped because the workspace folder
         # was missing (_apply_coordination): retried when they start
         self._coordination_pending: set[str] = set()
@@ -1286,6 +1300,13 @@ class WorkspaceManager(QObject):
         for target, title, usage, cache in rows:
             agent = agents.get(target[0])
             if agent is None or _title_target(agent) != target:
+                continue
+            if isinstance(title, Exception):
+                # it fails the same way on every poll: one line says it
+                if self._title_fails.get(agent.id) != repr(title):
+                    self._title_fails[agent.id] = repr(title)
+                    self._audit(f"TITLE-READ-FAIL agent={agent.spec.name!r}: "
+                                f"{title!r}")
                 continue
             if title:
                 agent.set_ai_title(title)

@@ -113,6 +113,12 @@ def test_agent_waiting():
     h.set_turn_waiting(True)
     check("waiting hook: a free-text turn question flags waiting",
           h.is_waiting())
+    # the chime waits for the "?" to stand, so this used to silence it for
+    # a user who switched windows just after the question appeared
+    h.write("\x1b[O")
+    h._on_pty_output("pty", "\x1b(B\x0f\x1b[?2004h")
+    check("waiting hook: a focus change keeps a free-text turn question",
+          h.is_waiting())
     h._on_pty_output("pty", "sure, doing it now...\r\n")
     check("waiting hook: fresh output clears a turn question",
           not h.is_waiting())

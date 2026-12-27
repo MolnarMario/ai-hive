@@ -1093,10 +1093,11 @@ def _scan_usage(records, state):
                 if picked:
                     pick, pick_at = picked, _record_epoch(rec)
             continue
-        prompt = (usage.get("input_tokens", 0)
-                  + usage.get("cache_creation_input_tokens", 0)
-                  + usage.get("cache_read_input_tokens", 0))
-        total = prompt + usage.get("output_tokens", 0)
+        # `or 0`: a gateway can write null for a count it doesn't report
+        prompt = ((usage.get("input_tokens") or 0)
+                  + (usage.get("cache_creation_input_tokens") or 0)
+                  + (usage.get("cache_read_input_tokens") or 0))
+        total = prompt + (usage.get("output_tokens") or 0)
         if total <= 0:
             continue
         last = total

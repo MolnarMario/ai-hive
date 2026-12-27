@@ -3687,9 +3687,11 @@ class TerminalAgent(QObject):
         focus_only = (not drew
                       and now - self._last_input_ts < INPUT_ECHO_S
                       and now - self._last_key_ts >= INPUT_ECHO_S)
+        # The same goes for a question asked in plain text: switching to
+        # another window right after it appeared must not silence its chime.
         if not focus_only:
             self._scrape_waiting = False
-        self._turn_waiting = False
+            self._turn_waiting = False
         self._emit_waiting()
         # Local echo of the user's own typing comes straight back through the
         # pty as output, but it is NOT the agent working. If this burst lands

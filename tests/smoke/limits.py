@@ -2870,6 +2870,47 @@ def test_transcript_incremental_reads():
               read(path)[:2] == ("", (70, 200000)))
 
 
+def test_title_poll_survives_a_bad_transcript():
+    """One conversation that can't be read costs its own card the update,
+    never the others, and is logged once. A null token count is no error."""
+    from unittest.mock import patch
+    from app import transcripts
+
+    with _resume_window("ai-hive-badtitle-") as (win, ws, tmp):
+        cwd = str(tmp)
+        make = _running_agents(ws, cwd, {})
+        bad, good = make("Bad", "bad"), make("Good", "good")
+        for sid in ("bad", "good"):
+            _write_records(cwd, sid, [
+                {"type": "ai-title", "aiTitle": sid},
+                {"type": "assistant", "message": {"usage": {
+                    "input_tokens": 70000, "output_tokens": None,
+                    "cache_creation_input_tokens": None,
+                    "cache_read_input_tokens": None}}}])
+        audit = []
+        real = transcripts.latest_token_usage
+
+        def usage(folder, sid):
+            if sid == "bad":
+                raise TypeError("broken")
+            return real(folder, sid)
+
+        with patch.object(win.manager, "audit", audit.append), \
+                patch.object(transcripts, "latest_token_usage", usage):
+            win.manager.refresh_ai_titles()
+            win.manager.refresh_ai_titles()
+        check("title poll: a bad transcript doesn't stop the other cards, and "
+              "a null token count reads as 0",
+              good.summary() == "good" and good.token_badge() == "35% of 200K",
+              (good.summary(), good.token_badge()))
+        check("title poll: ...and is logged once",
+              [m for m in audit if m.startswith("TITLE-READ-FAIL")]
+              == ["TITLE-READ-FAIL agent='Bad': TypeError('broken')"], audit)
+        win.manager.refresh_ai_titles()
+        check("title poll: ...and the card updates once it reads again",
+              bad.summary() == "bad" and bool(bad.token_badge()))
+
+
 def test_periodic_transcript_workers():
     """Hold both polls away from Qt, repin a card and let another
     conversation carry on before applying their results."""
