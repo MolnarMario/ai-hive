@@ -3068,8 +3068,16 @@ def test_codex_cut_off_latched_from_disk():
               not cut.is_limit_blocked())
         home.write("c-cut", [_codex_cut(_time.time() + 5, text(ahead))])
         win._check_limit_resets()
-        check("codex-latch: a later one in the same window is",
-              cut.is_limit_blocked())
+        filed = [r for r in limit_ledger.read_all(str(tmp))
+                 if r.get("session_id") == "c-cut"]
+        check("codex-latch: a later one in the same window is, and is filed",
+              cut.is_limit_blocked() and len(filed) == 2, len(filed))
+        cut.clear_limit_block()     # as a restart of AI Hive leaves it
+        _recover(win)
+        check("codex-latch: ...and startup recovery arms it, though the "
+              "window's first one was closed", cut.is_limit_blocked()
+              and cut.limit_from_startup())
+        old.clear_limit_block()
 
         # the reset has passed: continued, then judged by the conversation
         home.write("c-due", [_codex_cut(now, text(past))])

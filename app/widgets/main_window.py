@@ -5387,7 +5387,7 @@ class MainWindow(QMainWindow):
             by_login.setdefault(login, []).append(record)
         newest_keys = {tuple(r["key"]) for records in by_login.values()
                        for r in limit_ledger.latest_window(records)}
-        closed = limit_ledger.closed_keys(
+        closed = limit_ledger.closed_at(
             limit_ledger.read_all(self._ledger_dir()))
 
         armed = 0
@@ -5401,7 +5401,9 @@ class MainWindow(QMainWindow):
             # Already resolved in an earlier run — resumed, or given up on.
             # Without this the same abandoned conversation would be revived on
             # every launch for as long as its transcript ends on the banner.
-            if key in closed:
+            # A Codex one is judged by time too (`_sweep_codex_cut_offs`).
+            if key in closed and not (agent.spec.provider == "openai"
+                                      and record["at"] > closed[key]):
                 self._limit_audit(f"STARTUP-SKIP agent={name} "
                                   f"(already resolved)")
                 continue
@@ -6228,7 +6230,8 @@ class MainWindow(QMainWindow):
                                             info["resets_at"], info["at"]))
             if closed.get(key, 0.0) >= info["at"]:
                 continue
-            if key not in self._ledger_seen:
+            # (a key closed before this cut-off was filed for an earlier one)
+            if key not in self._ledger_seen or key in closed:
                 self._ledger_cut_off(agent, info["at"], info["resets_at"],
                                      info["window"], info["banner"],
                                      source="sweep")
