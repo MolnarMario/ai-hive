@@ -410,22 +410,40 @@ _BOOT_DIALOG_HINTS_DESPACED = tuple(_despace(h)
 # has drawn the typed text in its input box, which proves it consumed the text
 # in an earlier read, and never goes sooner than TASK_SUBMIT_MS. If the echo
 # matcher misses, the Enter goes after TASK_ECHO_TIMEOUT_MS anyway, which is
-# the old fixed-beat behavior. Other TUIs keep the plain beat.
+# the old fixed-beat behavior.
+# Codex needs the same wait. It gets the text as single keys and takes a fast
+# run of them for a paste, in which an Enter is a new line. Codex 0.180 drew a
+# typed line 690-805 ms after it was written, so the Enter sent at 350 ms
+# landed inside the run every time and the text stayed in the box. Its paste
+# window stays open a moment after the last key, so the Enter also waits
+# CODEX_ECHO_BEAT_MS past the echo. Other TUIs keep the plain beat.
 # One typed submit is in flight at a time, for every provider (`nudge`
 # refuses meanwhile): two bodies typed before either Enter reach the child as
 # ONE prompt, which is how two scheduled sends due together used to combine.
 TASK_SUBMIT_MS = 350
 TASK_ECHO_TIMEOUT_MS = 5000
+CODEX_ECHO_BEAT_MS = 300
 # How much of the task's first line must show up. Short, so an input box that
 # wraps the line still draws it in one piece.
 TASK_ECHO_CHARS = 12
-# What Claude draws instead of the text when it collapses a long paste
-# ("[Pasted text #1 +12 lines]"), despaced like the output it is matched in.
-_PASTED_PLACEHOLDER = "[pastedtext"
+# What Claude and Codex draw instead of the text when they collapse a long
+# paste ("[Pasted text #1 +12 lines]", "[Pasted Content 1234 chars]"),
+# despaced like the output it is matched in.
+_PASTED_PLACEHOLDERS = ("[pastedtext", "[pastedcontent")
+
+
+def _echo_wait_ms(provider: str) -> int:
+    """The longest a typed task's Enter waits for the CLI to draw the text,
+    0 for a CLI whose Enter goes at the plain beat."""
+    if provider == "claude":
+        return TASK_ECHO_TIMEOUT_MS
+    if provider == "openai":
+        return TASK_ECHO_TIMEOUT_MS + CODEX_ECHO_BEAT_MS
+    return 0
 
 
 def _echo_needle(text: str) -> str:
-    """The part of `text` Claude's input box must show before Enter may
+    """The part of `text` the CLI's input box must show before Enter may
     follow: the start of its first non-blank line, despaced like the output
     it is compared with (the classic renderer moves the cursor instead of
     writing spaces, see TerminalAgent._has_ready_hint)."""
@@ -442,11 +460,13 @@ class _PendingSubmit:
     gen: int          # TerminalAgent._submit_gen when it was typed
     needle: str
     tail: str = ""    # escape-stripped output since it was typed
-    echoed: bool = False
+    seen: bool = False    # the text has been drawn
+    echoed: bool = False  # ...and `beat_ms` has passed since
     floor: bool = False   # TASK_SUBMIT_MS has passed
-    # Claude only: the Enter also waits for the echo. Other TUIs submit at
-    # the floor.
+    # Claude and Codex: the Enter also waits for the echo. Other TUIs submit
+    # at the floor.
     wait_echo: bool = True
+    beat_ms: int = 0      # Codex: how long after the echo the Enter goes
     # told once whether the Enter was written (True) or dropped (False)
     on_done: "Callable[[bool], None] | None" = None
     # walltime after which the Enter is dropped instead of written (0: none).
@@ -1784,8 +1804,8 @@ class TerminalAgent(QObject):
             self._typed_left = False   # the user sent what was in the box
             # ...including text AI Hive typed and had not submitted yet:
             # that Enter was the submit, so none follows it into the next
-            # prompt, and its sender hears it went in. Not for Claude text
-            # it has not drawn yet: Claude may read this CR as part of the
+            # prompt, and its sender hears it went in. Not for text Claude
+            # or Codex has not drawn yet: it may read this CR as part of the
             # paste (TASK_SUBMIT_MS), so AI Hive's own Enter still goes.
             for pending in [p for p in self._pending_submits
                             if p.echoed or not p.wait_echo]:
@@ -2831,9 +2851,9 @@ class TerminalAgent(QObject):
         was written, False when it was dropped. A `deadline` (walltime) drops
         an Enter that would go after it; the text stays in the box. Closer
         to its deadline than the Enter may take, nothing is typed at all:
-        TASK_SUBMIT_MS, or for Claude TASK_ECHO_TIMEOUT_MS, since its Enter
-        waits for the echo and an Enter dropped there leaves the text in
-        the box, blocking every later nudge.
+        TASK_SUBMIT_MS, or for Claude and Codex `_echo_wait_ms`, since
+        their Enter waits for the echo and an Enter dropped there leaves the
+        text in the box, blocking every later nudge.
 
         A nudge is a message inside work the agent already has (the
         auto-continue after a plan-limit reset, a scheduled send), so it never
@@ -2850,8 +2870,7 @@ class TerminalAgent(QObject):
             return False
         if self._pending_submits or self._typed_left:
             return False
-        reach_ms = (TASK_ECHO_TIMEOUT_MS if self.spec.provider == "claude"
-                    else TASK_SUBMIT_MS)
+        reach_ms = _echo_wait_ms(self.spec.provider) or TASK_SUBMIT_MS
         if deadline and time.time() + reach_ms / 1000 >= deadline:
             return False    # its Enter might not go out in time: type nothing
         return self._write_task_to_pty(text, on_done, deadline)
@@ -3050,8 +3069,8 @@ class TerminalAgent(QObject):
             body = "\x1b[200~" + body + "\x1b[201~"
         if not self.worker.write(body):
             return False
-        # submit AFTER a beat, and for Claude only once it has drawn the text:
-        # a CR it reads in the same chunk as the text counts as part of a paste
+        # submit AFTER a beat, and for Claude and Codex only once they have
+        # drawn the text: a CR read along with it counts as part of a paste
         # (see TASK_SUBMIT_MS). Guard on the submit generation so a restart
         # inside the window (which bumps _submit_gen) can't fire this stray CR
         # into a fresh session. We deliberately do NOT also gate on
@@ -3060,18 +3079,21 @@ class TerminalAgent(QObject):
         # sensitive path. The generation check alone covers the restart race.
         # Every provider's Enter is tracked the same way, so `nudge` can see
         # it in flight and a restart can tell `on_done` it was dropped.
-        claude = self.spec.provider == "claude"
+        echo_ms = _echo_wait_ms(self.spec.provider)
         pending = _PendingSubmit(self._submit_gen,
-                                 _echo_needle(text) if claude else "",
-                                 wait_echo=claude, on_done=on_done,
+                                 _echo_needle(text) if echo_ms else "",
+                                 wait_echo=bool(echo_ms), on_done=on_done,
+                                 beat_ms=(CODEX_ECHO_BEAT_MS
+                                          if self.spec.provider == "openai"
+                                          else 0),
                                  deadline=deadline)
         self._pending_submits.append(pending)
         # bound to self: a card closed meanwhile deletes the agent, and its
         # timers go with it
         QTimer.singleShot(TASK_SUBMIT_MS, self,
                           lambda: self._submit_floor(pending))
-        if claude:
-            QTimer.singleShot(TASK_ECHO_TIMEOUT_MS, self,
+        if echo_ms:
+            QTimer.singleShot(echo_ms, self,
                               lambda: self._submit_pending(pending))
         return True
 
@@ -3122,19 +3144,27 @@ class TerminalAgent(QObject):
             done(ok)
 
     def _watch_task_echo(self, stripped: str) -> None:
-        """Mark typed tasks whose text Claude has now drawn. Only output that
+        """Mark typed tasks whose text the CLI has now drawn. Only output that
         arrived AFTER the text was typed counts, so a screen that already
         showed the same words can't release the Enter early."""
         for pending in list(self._pending_submits):
-            if pending.echoed or not pending.wait_echo:
+            if pending.seen or not pending.wait_echo:
                 continue
             pending.tail = (pending.tail + stripped)[-2000:]
             low = _despace(pending.tail)
             if (pending.needle and pending.needle in low) \
-                    or _PASTED_PLACEHOLDER in low:
-                pending.echoed = True
-                if pending.floor:
-                    self._submit_pending(pending)
+                    or any(p in low for p in _PASTED_PLACEHOLDERS):
+                pending.seen = True
+                if pending.beat_ms:
+                    QTimer.singleShot(pending.beat_ms, self,
+                                      lambda p=pending: self._echo_done(p))
+                else:
+                    self._echo_done(pending)
+
+    def _echo_done(self, pending: _PendingSubmit) -> None:
+        pending.echoed = True
+        if pending.floor:
+            self._submit_pending(pending)
 
     def send_command(self, text: str) -> None:
         if self.is_pty:  # pty terminals take raw keystrokes, not line commands
