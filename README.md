@@ -493,7 +493,7 @@ focused terminal.
 | Ctrl+Shift+L | Open or close the event log |
 | Ctrl+Shift+J | Jump to the next agent that needs you |
 | F11 | Fullscreen, only the agent grid |
-| Esc | Close the window or dialog in front (the button that opened a window like Log or Map closes it too) |
+| Esc | Close the window or dialog in front; holding it does the same as a tap (the button that opened a window like Log or Map closes it too) |
 | Ctrl+F | Find in the conversation |
 | Ctrl+Shift+Enter | Send what you typed later |
 | Ctrl+C | Copy the selection, or interrupt when nothing is selected |

@@ -260,8 +260,9 @@ batch of green lanes in separate areas can be larger.
     merged: `git -C <main checkout> switch main` (only if it sits on a
     branch whose commits are all on main) and
     `git -C <main checkout> pull --ff-only`. Skip it and tell the user if
-    the main checkout has uncommitted changes or commits main lacks. Never
-    edit files there.
+    the main checkout has uncommitted changes to tracked files or commits
+    main lacks. Untracked files are no reason to skip: a fast-forward leaves
+    them alone, and git refuses if one is in the way. Never edit files there.
 11. Report in a few plain sentences: which lanes shipped, the version, the
     PR link, and anything you skipped or couldn't fix.
 

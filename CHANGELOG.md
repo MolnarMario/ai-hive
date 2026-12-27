@@ -8,6 +8,14 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.86.3
+
+- Holding Esc now does the same as tapping it, however long you hold it. Before,
+  a long press could close a window and then interrupt the agent behind it, or
+  close a second window.
+- In fullscreen, a gold line separates the header that slides in from the
+  agent cards under it.
+
 ## 0.86.2
 
 - The button that opened a window now closes it too: Log, Map, the "?" beside

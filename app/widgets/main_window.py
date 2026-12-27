@@ -48,6 +48,7 @@ from ..limit_banner import LIMIT_PROVIDERS, SEVEN_DAY_WINDOWS
 from .. import scheduled_send
 from .. import session_hook
 from .. import terminals
+from .. import esc_hold
 from .. import tooltips
 from .. import transcripts
 from .. import ui_theme
@@ -12923,6 +12924,7 @@ class MainWindow(QMainWindow):
         # pass of the event loop after the show, so neither one's storm of
         # palette, font and style events goes through Python (tooltips.install)
         QTimer.singleShot(0, tooltips.install)
+        QTimer.singleShot(0, esc_hold.install)
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
