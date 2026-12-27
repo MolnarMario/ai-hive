@@ -1349,6 +1349,7 @@ def test_auto_continue_waits_for_claude_own_timer():
 def test_limit_blocked_agent_does_not_chime():
     """The limit banner never rings the chime: nothing a sleeping user can
     answer. An ordinary prompt still does."""
+    from app.event_hub import QUESTION_SETTLE_MS
     from app.session_store import SessionStore
     from main import create_main_window
     from PySide6.QtWidgets import QApplication
@@ -1370,9 +1371,11 @@ def test_limit_blocked_agent_does_not_chime():
         settle(loud, "1. Yes\n❯ 2. No\n")
         w3.agents.extend([quiet, loud])
         win3._on_agent_waiting(w3.id, quiet.id)
+        pump(QUESTION_SETTLE_MS + 200)
         check("limit-chime: a limit-blocked agent does not ring the chime",
               rung["n"] == 0)
         win3._on_agent_waiting(w3.id, loud.id)
+        pump(QUESTION_SETTLE_MS + 200)
         check("limit-chime: an ordinary prompt still rings the chime",
               rung["n"] == 1)
         win3.close()
