@@ -7246,6 +7246,179 @@ def test_ship_wakes_only_the_asleep_integrator():
             _drop_lane_folder(lane["root"])
     shutil.rmtree(tmp, ignore_errors=True)
 
+def test_ship_right_after_clear():
+    """A /clear on the integrator redraws Claude, which reads as busy for a
+    few seconds. Ship finished lanes takes the click anyway and sends the
+    request once the prompt is free, into the new conversation. A real turn
+    still refuses it, and the open chip menu follows the integrator instead
+    of staying grey until it is reopened."""
+    from PySide6.QtWidgets import QApplication
+    from app import lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app import terminal_agent as ta
+    from app.widgets import terminal_card as tc
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-ship-clear-"))
+    work = _make_repo(tmp)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    made = []
+
+    def laned(name, uid):
+        lane = _lane_for(work, name, uid)
+        made.append(lane)
+        spec = build_spec(AgentKind.CLAUDE, name, cwd=lane["root"], pty=True)
+        spec.uid = uid
+        spec.lane = lane
+        return win.manager.add_terminal(ws.id, spec, autostart=False)
+
+    with _stub_starts():
+        a = laned("Agent A", "5d1e01" + "0" * 26)
+        i = laned("Integrator", "5d1eee" + "0" * 26)
+        app.processEvents()
+        win.lane_service.blockSignals(True)
+        uid = i.spec.uid
+        delivered, told, audit = [], [], []
+        i.nudge = lambda text: (delivered.append(text), True)[1]
+        i.worker.is_running = lambda: True
+        i.worker.write = lambda data: True
+        i._prompt_ready = True
+        win._store_audit = audit.append
+        win._lane_message = lambda title, text: told.append(text)
+        win._confirm_ship = lambda agent, done: True
+        win._toggle_integrator(ws.id, i)
+
+        def flag(done):
+            win._on_lanes_changed(ws.id, {a.spec.uid: lanes.LaneView(
+                uid=a.spec.uid, branch=a.spec.lane["branch"],
+                root=a.spec.lane["root"], ahead=1, done=done)})
+        flag("a" * 40)
+        card = win._pages[ws.id].card_for(i.id)
+
+        def submit(line):
+            """The user types `line` and Enter, and Claude starts drawing."""
+            i.write("\r")
+            card._on_prompt_submitted(line, 0)
+            i._busy = True
+
+        def settle(stop=False):
+            """2 s of quiet, after the Stop hook of a real turn."""
+            if stop:
+                i._close_awaited_turn()
+            i._on_idle_timeout()
+
+        submit("fix the parser")
+        _l, enabled, tip = win._ship_offer(ws, i)
+        check("ship clear: a real turn still refuses it",
+              not enabled and "finished its turn" in tip, tip)
+        submit("/clear")
+        check("ship clear: a /clear queued behind an open turn is no clear "
+              "yet", not i.is_clearing()
+              and not win._ship_offer(ws, i)[1])
+        settle(stop=True)
+
+        i.set_turn_waiting(True)        # its last reply ended on a question
+        submit("/clear")
+        i.set_turn_waiting(False)       # the redraw's first output
+        check("ship clear: Ship is offered while Claude redraws",
+              i.is_busy() and win._ship_offer(ws, i)[1],
+              win._ship_offer(ws, i))
+        win._ship_lanes(ws.id, i)
+        check("ship clear: the click is held, not refused",
+              delivered == [] and told == [] and uid in win._ship_waking
+              and any(ln.startswith("LANE-SHIP-WAIT") for ln in audit),
+              (delivered, told, audit))
+        _l, enabled, tip = win._ship_offer(ws, i)
+        check("ship clear: a second click waits for the first",
+              not enabled and "clearing its conversation" in tip, tip)
+        i.spec.session_id = "5d1e0a00-0000-4000-8000-0000000000ff"
+        win._ship_wake_tick(uid)
+        check("ship clear: nothing is typed while it still draws",
+              delivered == [] and uid in win._ship_waking)
+        settle()
+        win._ship_wake_tick(uid)
+        check("ship clear: the free prompt gets the request once, in the new "
+              "conversation", len(delivered) == 1 and "a" * 12 in delivered[0]
+              and uid not in win._ship_waking and told == [],
+              (delivered, told))
+        delivered.clear()
+
+        submit("/clear")
+        win._ship_lanes(ws.id, i)
+        settle()
+        i._last_submit_ts = time.time() + 5
+        win._ship_wake_tick(uid)
+        i._last_submit_ts = 0.0
+        check("ship clear: a line the user sent meanwhile cancels it",
+              delivered == [] and uid not in win._ship_waking and told
+              and "while it cleared its conversation" in told[-1], told)
+
+        # Claude's Stop hook never fires for a /clear: the settle ends it
+        told.clear()
+        submit("/clear")
+        submit("/clear")
+        check("ship clear: a second /clear while the first one draws counts",
+              i.is_clearing())
+        settle()
+        check("ship clear: the drawn /clear leaves no turn open",
+              not i.turn_pending())
+        i._busy = True      # a background task finished: Claude replies
+        check("ship clear: a reply Claude starts on its own later is a turn",
+              not i.is_clearing() and not win._ship_offer(ws, i)[1])
+        settle()
+        submit("/clear")
+        check("ship clear: a second /clear soon after counts too",
+              i.is_clearing() and win._ship_offer(ws, i)[1])
+        i._last_submit_ts -= ta.CLEAR_REDRAW_S
+        check("ship clear: ...but not for good, if it never settled",
+              not i.is_clearing())
+        i._last_submit_ts = time.time()
+        win._ship_lanes(ws.id, i)
+        i.worker.restart = lambda: None
+        i.restart()
+        i._busy, i._prompt_ready = False, True
+        win._ship_wake_tick(uid)
+        check("ship clear: a restart meanwhile cancels it",
+              delivered == [] and uid not in win._ship_waking and told
+              and "restarted while" in told[-1], (delivered, told))
+
+        # the menu, opened mid-turn, comes alive by itself
+        submit("another task")
+        menu = card._lane_menu()
+        act = next(x for x in menu.actions()
+                   if x.text().startswith("Ship finished lanes"))
+        opened = act.isEnabled()
+        menu.popup(card.mapToGlobal(card.rect().topLeft()))
+        settle(stop=True)
+        pump(tc.LANE_MENU_REFRESH_MS + 200)
+        check("ship clear: an open menu enables Ship once the turn ends",
+              not opened and act.isEnabled(), (opened, act.toolTip()))
+        flag("")
+        pump(tc.LANE_MENU_REFRESH_MS + 200)
+        check("ship clear: ...and disables it once nothing is left to ship",
+              not act.isEnabled() and act.text() == "Ship finished lanes",
+              act.text())
+        menu.close()
+        flag("a" * 40)
+        pump(tc.LANE_MENU_REFRESH_MS + 200)
+        check("ship clear: a closed menu stops looking", not act.isEnabled())
+
+        win.lane_service.blockSignals(False)
+        for agent in list(ws.agents):
+            win._close_agent(ws.id, agent.id)
+        win.lane_ops.drain(60)
+    win.close()
+    app.processEvents()
+    for lane in made:
+        if os.path.isdir(lane["root"]):
+            _drop_lane_folder(lane["root"])
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_ship_confirm_dont_ask_again():
     """Ticking "Don't ask again" on the Ship finished lanes dialog and
     pressing OK skips that dialog from then on, and the choice survives a

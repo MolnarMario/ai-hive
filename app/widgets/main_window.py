@@ -317,6 +317,8 @@ SCHEDULE_GIVE_UP_S = 900
 # seconds; a long conversation replays through pyte for longer, and a prompt
 # that never frees up (a menu left on screen) must not hold the request for
 # good. Past the timeout the user is told and nothing is sent.
+# The same wait serves a click right after the user's /clear (_wait_to_ship):
+# Claude's redraw reads as busy for a few seconds, with no turn running.
 SHIP_WAKE_POLL_MS = 500
 SHIP_WAKE_TIMEOUT_S = 120
 # Slack past a reset time READ OFF THE SCREEN before acting on it. The account
@@ -4368,7 +4370,8 @@ class MainWindow(QMainWindow):
         # uids whose lane Close merged agents is reading again right now
         self._close_merged_reading: set[str] = set()
         # integrator uid -> the ship request waiting for it to wake
-        # (_wake_to_ship). Transient: a close drops it unsent.
+        # (_wake_to_ship) or to finish a /clear (_wait_to_ship). Transient:
+        # a close drops it unsent.
         self._ship_waking: dict[str, dict] = {}
         # auto-ship (app/auto_ship.py): ws_id -> the flags it is waiting out
         # (_check_auto_ship). Transient: a restart waits them out again.
@@ -8311,12 +8314,14 @@ class MainWindow(QMainWindow):
         return found
 
     def _ship_state(self, ws, agent, waking: bool = False,
-                    only=None) -> tuple:
+                    only=None, can_wait: bool = False) -> tuple:
         """(finished lanes, why the integrator can't take a ship request
         now or ""). An integrator asleep to free memory can take one: Ship
         wakes it first (_wake_to_ship). `waking` is that wake's own look,
         which the request already waiting for it would otherwise refuse.
-        `only`: the agent uids auto-ship names; None for every lane."""
+        `only`: the agent uids auto-ship names; None for every lane.
+        `can_wait`: the caller holds the request while Claude redraws after
+        the user's /clear (_wait_to_ship), so that is no reason to refuse."""
         done = self._finished_lanes(ws, agent)
         if only is not None:
             done = [(a, v) for a, v in done
@@ -8324,7 +8329,10 @@ class MainWindow(QMainWindow):
         if not done:
             why = "No lane has a \"Task done\" commit that the base lacks."
         elif not waking and agent.spec.uid in self._ship_waking:
-            why = ("The integrator is waking up to take your last ship "
+            why = ("The integrator is clearing its conversation, then takes "
+                   "your last ship request."
+                   if self._ship_waking[agent.spec.uid].get("clearing") else
+                   "The integrator is waking up to take your last ship "
                    "request.")
         elif self._emptying_for_ship(agent):
             why = ("The integrator's input box is being cleared for your "
@@ -8344,7 +8352,8 @@ class MainWindow(QMainWindow):
             why = (f"A scheduled message that could not be submitted left "
                    f"its text in the integrator's input box. "
                    f"{LEFT_TEXT_HELP} Then ship again.")
-        elif agent.is_busy() or agent.is_waiting():
+        elif agent.is_waiting() or (agent.is_busy() and not (
+                can_wait and agent.is_clearing())):
             why = "Wait until the integrator has finished its turn."
         elif not agent.prompt_ready():
             why = "The integrator is still starting."
@@ -8361,7 +8370,7 @@ class MainWindow(QMainWindow):
     def _ship_offer(self, ws, agent) -> tuple:
         """(label, enabled, tooltip) for the integrator chip's Ship finished
         lanes."""
-        done, why = self._ship_state(ws, agent)
+        done, why = self._ship_state(ws, agent, can_wait=True)
         label = (f"Ship finished lanes ({len(done)})" if done
                  else "Ship finished lanes")
         if why:
@@ -8381,12 +8390,13 @@ class MainWindow(QMainWindow):
         flagged again) after the click waits for the next ask. Only this
         click types into the integrator; a flag never does
         (_log_done_lanes). An integrator asleep to free memory is woken
-        for it (_wake_to_ship). The lanes' own agents are not: what ships
-        is their commits."""
+        for it (_wake_to_ship), and one still redrawing after a /clear gets
+        it once that is done (_wait_to_ship). The lanes' own agents are not
+        woken: what ships is their commits."""
         ws = self.manager.workspace(ws_id)
         if ws is None or agent is None or not self.manager.is_integrator(agent):
             return
-        done, why = self._ship_state(ws, agent)
+        done, why = self._ship_state(ws, agent, can_wait=True)
         if why:
             self._lane_message("Nothing shipped", why)
             return
@@ -8394,7 +8404,7 @@ class MainWindow(QMainWindow):
             return
         # the dialog ran its own event loop: a scheduled send may have
         # started a turn, or a lane poll moved a flag, meanwhile
-        again, why = self._ship_state(ws, agent)
+        again, why = self._ship_state(ws, agent, can_wait=True)
         if not why and ([(a.spec.uid, v.done) for a, v in again]
                         != [(a.spec.uid, v.done) for a, v in done]):
             why = ("The finished lanes changed while the dialog was open. "
@@ -8406,6 +8416,9 @@ class MainWindow(QMainWindow):
             return
         if agent.is_asleep():
             self._wake_to_ship(ws_id, agent, done)
+            return
+        if agent.is_busy():
+            self._wait_to_ship(ws_id, agent, done)
             return
         self._send_ship(agent, done)
 
@@ -8564,24 +8577,40 @@ class MainWindow(QMainWindow):
                 f"{name} could not be woken. Click its card to resume it, "
                 f"then ship again.")
             return
+        self._store_audit(f"LANE-SHIP-WAKE agent={name!r}")
+        self._hold_ship(ws_id, agent, done, only, sid=sid)
+
+    def _wait_to_ship(self, ws_id: str, agent, done: list) -> None:
+        """Ship finished lanes right after the user's /clear: Claude is
+        still redrawing (TerminalAgent.is_clearing), so send the request
+        once its prompt is free. The new conversation is the one the user
+        wants it in, so its id moving meanwhile drops nothing."""
+        self._store_audit(f"LANE-SHIP-WAIT agent={agent.spec.name!r}")
+        self._hold_ship(ws_id, agent, done, None, clearing=True)
+
+    def _hold_ship(self, ws_id: str, agent, done: list, only,
+                   sid: str = "", clearing: bool = False) -> None:
+        """Keep a ship request until the integrator's prompt is free
+        (_ship_wake_tick)."""
         uid = agent.spec.uid
         timer = QTimer(self)
         timer.setInterval(SHIP_WAKE_POLL_MS)
         timer.timeout.connect(lambda u=uid: self._ship_wake_tick(u))
         self._ship_waking[uid] = {
             "ws_id": ws_id, "agent": agent, "sid": sid,
+            "clearing": clearing, "launched": agent.launched_at(),
             "done": [(a.spec.uid, v.done) for a, v in done],
             "only": only,
             "woke_at": time.time(),
             "deadline": time.monotonic() + SHIP_WAKE_TIMEOUT_S,
             "timer": timer}
-        self._store_audit(f"LANE-SHIP-WAKE agent={name!r}")
         timer.start()
         # the start itself may already have moved it onto a new conversation
         self._ship_wake_tick(uid)
 
     def _ship_wake_tick(self, uid: str) -> None:
-        """One look at an integrator woken for a ship request. It sends the
+        """One look at an integrator woken for a ship request, or clearing
+        its conversation before one (`clearing`). It sends the
         request once the prompt is free, waits while the integrator boots,
         and drops the request, saying why, once it can no longer go in as
         the user confirmed it."""
@@ -8591,6 +8620,8 @@ class MainWindow(QMainWindow):
         agent = entry["agent"]
         ws = self.manager.workspace(entry["ws_id"])
         name = agent.spec.name
+        clearing = entry.get("clearing", False)
+        did = "cleared its conversation" if clearing else "woke up"
         if self._closing or ws is None or agent not in ws.agents:
             # a close, of the window or of the card, drops it unsent
             self._end_ship_wake(uid, "")
@@ -8613,7 +8644,13 @@ class MainWindow(QMainWindow):
                 uid, f"Auto-ship was turned off while {name} woke up, so it "
                      f"was not asked to ship.")
             return
-        if agent.spec.session_id != entry["sid"]:
+        if clearing and agent.launched_at() != entry["launched"]:
+            # the /clear moves the session id, but only a restart the child
+            self._end_ship_wake(
+                uid, f"{name} restarted while it {did}, so it was not asked "
+                     f"to ship. Ship again once it is at its prompt.")
+            return
+        if not clearing and agent.spec.session_id != entry["sid"]:
             self._end_ship_wake(
                 uid, f"{name} could not resume its conversation and started "
                      f"a new one, so it was not asked to ship. Only the old "
@@ -8623,7 +8660,7 @@ class MainWindow(QMainWindow):
         if agent.last_submit_at() > entry["woke_at"]:
             # typed by the user or a scheduled message of theirs coming due
             self._end_ship_wake(
-                uid, f"{name} got another message while it woke up, so it "
+                uid, f"{name} got another message while it {did}, so it "
                      f"was not asked to ship. Ship again once it has "
                      f"answered.")
             return
@@ -8636,7 +8673,7 @@ class MainWindow(QMainWindow):
             # asleep agent still reads as exited until its new child spawns.
             # Waiting out the deadline would end in the wrong reason.
             self._end_ship_wake(
-                uid, f"{name} stopped while it woke up, so it was not asked "
+                uid, f"{name} stopped while it {did}, so it was not asked "
                      f"to ship. Check its card, then ship again.")
             return
         if "auto_sig" in entry:
@@ -8661,7 +8698,7 @@ class MainWindow(QMainWindow):
                                      only=entry.get("only"))
         if [(a.spec.uid, v.done) for a, v in done] != entry["done"]:
             self._end_ship_wake(
-                uid, f"The finished lanes changed while {name} woke up. Open "
+                uid, f"The finished lanes changed while {name} {did}. Open "
                      f"the menu again to see the new list.")
             return
         card = self._card_for_agent(agent.id)
@@ -8679,7 +8716,8 @@ class MainWindow(QMainWindow):
             if time.monotonic() >= entry["deadline"]:
                 self._end_ship_wake(
                     uid, f"{name} did not reach a free prompt within "
-                         f"{SHIP_WAKE_TIMEOUT_S} seconds of waking up, so it "
+                         f"{SHIP_WAKE_TIMEOUT_S} seconds"
+                         f"{'' if clearing else ' of waking up'}, so it "
                          f"was not asked to ship. Ship again once it is at "
                          f"its prompt.")
             return
