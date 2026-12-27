@@ -8,6 +8,14 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.86.1
+
+- Keep the PC awake now keeps the screen on too, so Windows no longer turns it
+  off or locks the PC because you are away. You come back to the PC as you left
+  it. This applies at once if the switch is already on, also on battery: anyone
+  near the PC can use it, so press Win+L when you want it locked. Before, the
+  screen went dark and locked on its usual timer.
+
 ## 0.86.0
 
 - Claude cards keep their scrollback after you resize them on a busy PC.
