@@ -20,7 +20,13 @@ holds the display, and so does this, but only in that one case (`wanted`).
 The caller watches the power source while it holds the system there.
 
 User-initiated sleep (lid, power button, Start > Sleep) still sleeps. That
-is Windows' rule for every power request, and the right one.
+is Windows' rule for every power request, and the right one. But it also ENDS
+the request for good: "power requests are terminated upon user-initiated
+system sleep entry" (same docs). One lid close used to leave the switch on
+and nothing held, and the PC slept on its next idle. So `DisplayWatch`
+reports the display turning on, which every wake does, and the caller asks
+again (`rearm`). Never ask again on a timer instead: a tick that lands just
+after the lid closes would hold a shut laptop awake in its bag.
 
 Qt-free and stdlib-only, like `taskbar_overlay.py`. Nothing here raises: off
 Windows, or when a call fails, it reports False and the app carries on.
@@ -30,12 +36,37 @@ from __future__ import annotations
 
 import functools
 import sys
+from typing import Callable
 
 _IS_WIN = sys.platform == "win32"
 
 if _IS_WIN:
     import ctypes
     from ctypes import wintypes
+
+    class _GUID(ctypes.Structure):
+        _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD), ("Data4", ctypes.c_ubyte * 8)]
+
+    # POWERBROADCAST_SETTING, with the one DWORD this setting carries
+    class _PowerSetting(ctypes.Structure):
+        _fields_ = [("PowerSetting", _GUID), ("DataLength", wintypes.DWORD),
+                    ("Data", wintypes.DWORD)]
+
+    # DEVICE_NOTIFY_CALLBACK_ROUTINE(context, type, setting)
+    _NOTIFY = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p,
+                                 wintypes.ULONG, ctypes.c_void_p)
+
+    class _Subscribe(ctypes.Structure):
+        _fields_ = [("Callback", _NOTIFY), ("Context", ctypes.c_void_p)]
+
+    # {6fe69556-704a-47a0-8f24-c28d936fda47}: 0 off, 1 on, 2 dimmed
+    _GUID_CONSOLE_DISPLAY_STATE = _GUID(
+        0x6FE69556, 0x704A, 0x47A0,
+        (ctypes.c_ubyte * 8)(0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47))
+
+_DEVICE_NOTIFY_CALLBACK = 2
+_PBT_POWERSETTINGCHANGE = 0x8013
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -86,6 +117,69 @@ def hold(system: bool, display: bool = False) -> bool:
 
 def release() -> bool:
     return hold(False, False)
+
+
+def rearm(system: bool, display: bool = False) -> bool:
+    """hold(), as a new request. Windows may have ended the old one while
+    this thread's state still names it, and setting the same state again is
+    no change, so the state is cleared first."""
+    release()
+    return hold(system, display)
+
+
+class DisplayWatch:
+    """Calls `on_display_on()` each time the display turns on, and once at
+    start if it is on already. The call comes on a Windows thread, so it must
+    only hand over to the GUI thread. No window message, no polling."""
+
+    def __init__(self, on_display_on: Callable[[], None]):
+        self._on_display_on = on_display_on
+        self._handle = None
+        self._subscribe = None      # Windows holds a pointer to it
+
+    def start(self) -> bool:
+        if not _IS_WIN:
+            return False
+        if self._handle is not None:
+            return True
+
+        def notify(_context, kind, setting):
+            try:
+                if kind == _PBT_POWERSETTINGCHANGE and setting:
+                    if _PowerSetting.from_address(setting).Data == 1:
+                        self._on_display_on()
+            except Exception:
+                pass                # e.g. the window is already gone
+            return 0
+
+        try:
+            self._subscribe = _Subscribe(_NOTIFY(notify), None)
+            handle = wintypes.HANDLE()
+            fn = ctypes.WinDLL("powrprof").PowerSettingRegisterNotification
+            fn.argtypes = [ctypes.POINTER(_GUID), wintypes.DWORD,
+                           ctypes.POINTER(_Subscribe),
+                           ctypes.POINTER(wintypes.HANDLE)]
+            fn.restype = wintypes.DWORD
+            if fn(ctypes.byref(_GUID_CONSOLE_DISPLAY_STATE),
+                  _DEVICE_NOTIFY_CALLBACK, ctypes.byref(self._subscribe),
+                  ctypes.byref(handle)) != 0:
+                return False
+            self._handle = handle
+            return True
+        except Exception:
+            return False
+
+    def stop(self) -> None:
+        if self._handle is None:
+            return
+        try:
+            fn = ctypes.WinDLL("powrprof").PowerSettingUnregisterNotification
+            fn.argtypes = [wintypes.HANDLE]
+            fn.restype = wintypes.DWORD
+            if fn(self._handle) == 0:
+                self._handle = None
+        except Exception:
+            pass
 
 
 def on_battery() -> bool:

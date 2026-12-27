@@ -35,6 +35,7 @@ from .. import custom_fonts
 from .. import claude_usage
 from .. import codex_usage
 from .. import grok_usage
+from .. import keep_awake
 from .. import fsopen
 from .. import lanes
 from .. import limit_ledger
@@ -1876,9 +1877,10 @@ class TopBar(QFrame):
             "still turns off and locks as usual. On battery, a laptop with "
             "Modern Standby also keeps its screen on, since Windows would "
             "sleep anyway 5 minutes after its sleep timeout. Closing the lid "
-            "or pressing the power button still sleeps. It costs one Windows "
-            "call, plus a power-source check once a minute on a Modern "
-            "Standby laptop.\nClick to turn off."
+            "or pressing the power button still sleeps, and the PC is kept "
+            "awake again once you wake it. It costs one Windows call each "
+            "time the screen comes on, plus a power-source check once a "
+            "minute on a Modern Standby laptop.\nClick to turn off."
             if self._keep_awake else
             "Keep the PC awake: OFF. Windows sleeps on its normal timer, "
             "which stops every agent until the PC wakes.\nClick to turn on.")
@@ -4139,6 +4141,7 @@ class MainWindow(QMainWindow):
     workspaceCloneFinished = Signal(str, str, str, str, bool)
     # event, a workspace_sync.Result copy, launch sync? (worker -> GUI)
     workspaceSyncProgress = Signal(str, object, bool)
+    _displayTurnedOn = Signal()         # keep_awake.DisplayWatch's thread -> GUI
 
     def __init__(self, manager: WorkspaceManager, store: SessionStore,
                  session: dict | None = None):
@@ -4300,6 +4303,10 @@ class MainWindow(QMainWindow):
         self._keep_awake_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
         self._keep_awake_timer.setInterval(self.KEEP_AWAKE_POLL_MS)
         self._keep_awake_timer.timeout.connect(self._apply_keep_awake)
+        self._display_watch = keep_awake.DisplayWatch(
+            self._displayTurnedOn.emit)
+        self._displayTurnedOn.connect(self._rearm_keep_awake,
+                                      Qt.ConnectionType.QueuedConnection)
         # "Lanes in every workspace". Default OFF, assigned here for the same
         # reason. Read it only through lane_default(ws).
         self._agent_lanes = False     # user preference (persisted)
@@ -7103,8 +7110,10 @@ class MainWindow(QMainWindow):
         and nothing after it. A Modern Standby laptop must also hold the
         screen on battery, so while the switch is on the timer reads the
         power source once a minute: an unplug is caught well inside the 5
-        minutes Windows allows after its sleep timeout."""
-        from .. import keep_awake
+        minutes Windows allows after its sleep timeout.
+
+        Closing the lid ends the hold behind our back, so while the switch
+        is on every display-on asks again (_rearm_keep_awake)."""
         on = self._keep_awake and not self._closing
         standby = on and keep_awake.modern_standby()
         battery = standby and keep_awake.on_battery()
@@ -7125,6 +7134,21 @@ class MainWindow(QMainWindow):
                 self._keep_awake_timer.start()
         else:
             self._keep_awake_timer.stop()
+        if not on:
+            self._display_watch.stop()
+        elif not self._display_watch.start():
+            self.store.audit("KEEP-AWAKE display watch FAILED")
+
+    def _rearm_keep_awake(self) -> None:
+        """The display came on, maybe out of a sleep the user started, which
+        ended the hold (keep_awake docstring): ask Windows again."""
+        if not any(self._keep_awake_held):
+            return              # off, closing, or never held
+        ok = keep_awake.rearm(*self._keep_awake_held)
+        self.store.audit(f"KEEP-AWAKE rearm{'' if ok else ' FAILED'}")
+        if not ok:
+            self._keep_awake_held = (False, False)
+        self._apply_keep_awake()
 
     # ------------------------------------------------------- agent lanes ---
     # Lane scopes. Two
