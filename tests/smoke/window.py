@@ -7509,78 +7509,50 @@ def test_windows_close_from_their_button_and_esc():
 def test_held_esc_is_one_tap():
     """A held Esc closed the event log and its repeats then went to the
     terminal behind it, interrupting the agent. Two dialogs on top of each
-    other both closed."""
-    from PySide6.QtCore import QEvent, Qt
-    from PySide6.QtGui import QKeyEvent
-    from PySide6.QtWidgets import QApplication, QDialog
+    other both closed. The filter judges the Windows message itself: a first
+    version asked for the key's state now, and a busy UI thread then dropped
+    a real tap."""
+    import ctypes
+    from PySide6.QtWidgets import QApplication
     from app import esc_hold
-    from app.widgets.terminal_view import TerminalView
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
+
+    flt = esc_hold.EscHoldFilter()
+
+    def dropped(message, key, lparam):
+        msg = esc_hold.MSG(None, message, key, lparam)
+        return flt.nativeEventFilter(b"windows_dispatcher_MSG",
+                                     ctypes.addressof(msg))[0]
+
+    # lParam as Windows sends it: bit 30 = was down, bit 31 = going up
+    first, held, up = 0x00010001, 0x40010001, 0xC0010001 - (1 << 32)
+    esc, down, keyup = 0x1B, 0x0100, 0x0101
+    check("held esc: the first press goes through",
+          not dropped(down, esc, first))
+    check("held esc: every repeat is dropped, whoever took the first press",
+          dropped(down, esc, held) and dropped(down, esc, held))
+    check("held esc: the release goes through", not dropped(keyup, esc, up))
+    check("held esc: the next tap goes through",
+          not dropped(down, esc, first))
+    check("held esc: other keys still repeat",
+          not dropped(down, 0x08, held) and not dropped(down, 0x28, held))
 
     app = QApplication.instance() or QApplication([])
-    esc_hold.install(app)
-    esc_hold.install(app)
-    flt = app.findChildren(esc_hold.EscHoldFilter)
-    check("held esc: the filter goes on once", len(flt) == 1)
-    flt = flt[0]
-
-    def send(target, repeat=False, kind=QEvent.Type.KeyPress):
-        ev = QKeyEvent(kind, Qt.Key.Key_Escape,
-                       Qt.KeyboardModifier.NoModifier,
-                       "" if kind == QEvent.Type.ShortcutOverride else "\x1b",
-                       repeat)
-        ev.ignore()
-        QApplication.sendEvent(target, ev)
-        return ev
-
-    view = TerminalView()
-    sent = []
-    view.keyInput.connect(sent.append)
-    under, over = QDialog(), QDialog()
-    real_down, down = esc_hold._esc_down, [False]
-    esc_hold._esc_down = lambda: down[0]
+    setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-held-esc-"))
+    real_install, installs = esc_hold.install, []
+    esc_hold.install = lambda: installs.append(1)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
     try:
-        view.show()
-        under.show()
-        over.show()
-        pump(30)
-        send(over)
-        for _ in range(5):
-            send(under, repeat=True)
-        check("held esc: closes the dialog in front, not the next one",
-              not over.isVisible() and under.isVisible())
-        for _ in range(5):
-            send(view, repeat=True)
-        check("held esc: its repeats never reach the agent", sent == [], sent)
-        check("held esc: a repeat can't fire an Esc shortcut either",
-              send(view, True, QEvent.Type.ShortcutOverride).isAccepted())
-        send(view)
-        send(view, kind=QEvent.Type.KeyRelease)
-        send(view)
-        check("held esc: every tap still reaches the agent",
-              sent == ["\x1b", "\x1b"], sent)
-
-        # the first press closed a window Qt never saw (the folder picker):
-        # its first repeat looks like a new press
-        sent.clear()
-        down[0] = True
-        QApplication.sendEvent(view, QEvent(QEvent.Type.WindowActivate))
-        send(view)
-        send(view, repeat=True)
-        pump(60)
-        send(view)
-        check("held esc: a hold that began in another window is dropped "
-              "until the key is up", sent == [], sent)
-        down[0] = False
-        pump(60)
-        send(view)
-        check("held esc: the next tap counts again", sent == ["\x1b"], sent)
+        win.show()
+        pump(50)
+        check("held esc: the main window installs the filter", bool(installs))
     finally:
-        esc_hold._esc_down = real_down
-        flt._set_foreign(False)
-        for w in (view, under, over):
-            w.close()
-            w.deleteLater()
-        pump(30)
+        esc_hold.install = real_install
+        win.close()
+        pump(50)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def shiboken_visible(widget) -> bool:

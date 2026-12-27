@@ -3,78 +3,53 @@
 Windows repeats a held key about 30 times a second. Esc closes the window in
 front, the keyboard goes back to the window behind, and the rest of the hold
 lands there: it interrupted the agent in the focused terminal, or closed a
-second dialog. One application-wide filter drops every Esc press but the
-first, so no window, menu or terminal has to think about it.
+second dialog. This filter drops every Esc key-down but the first before Qt
+sees it, so no window, menu or terminal has to think about it.
 
-Qt marks the repeats (`isAutoRepeat`) only when it saw the first press. It
-doesn't when that press closed a native dialog (the folder picker), the Start
-menu or another program: the first repeat then reaches AI Hive as a new
-press. So when one of our windows becomes active with Esc already down, the
-hold belongs to whatever closed, and nothing of it counts until the key is up.
-That key-up is polled, since Qt doesn't report the release of a key it never
-saw go down.
+It reads the Windows message itself, whose lParam says whether the key was
+already down. Two other sources look usable and are not:
+
+* `QKeyEvent.isAutoRepeat()` is Qt's own guess. When the first press closed
+  something Qt never saw (the folder picker, another program), the first
+  repeat arrives as a new press.
+* `GetAsyncKeyState` tells about now, not about the message. On a busy UI
+  thread the two differ, and a real tap meant to stop an agent got dropped.
 """
 from __future__ import annotations
 
+import ctypes
 import sys
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
+from PySide6.QtCore import QAbstractNativeEventFilter
 from PySide6.QtWidgets import QApplication
 
-_VK_ESCAPE = 0x1B
-_POLL_MS = 15       # well under the gap between two taps
+WM_KEYDOWN = 0x0100
+VK_ESCAPE = 0x1B
+WAS_DOWN = 1 << 30      # lParam: the key was down before this message
 
 
-def _esc_down() -> bool:
-    """Is the Esc key physically down right now?"""
-    if sys.platform != "win32" or QApplication.platformName() != "windows":
-        return False        # the headless suite must not see the real keyboard
-    import ctypes
-    return bool(ctypes.windll.user32.GetAsyncKeyState(_VK_ESCAPE) & 0x8000)
+class MSG(ctypes.Structure):
+    """The start of the Win32 MSG, as far as the filter reads it."""
+    _fields_ = [("hwnd", ctypes.c_void_p), ("message", ctypes.c_uint),
+                ("wParam", ctypes.c_size_t), ("lParam", ctypes.c_ssize_t)]
 
 
-class EscHoldFilter(QObject):
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self._foreign = False       # the hold began in a window now gone
-        self._poll = QTimer(self)
-        self._poll.setInterval(_POLL_MS)
-        self._poll.timeout.connect(self._check_released)
-
-    def _set_foreign(self, on: bool) -> None:
-        self._foreign = on
-        if on:
-            self._poll.start()
-        else:
-            self._poll.stop()
-
-    def _check_released(self) -> None:
-        if not _esc_down():
-            self._set_foreign(False)
-
-    def eventFilter(self, obj, event) -> bool:
-        kind = event.type()
-        if kind == QEvent.Type.WindowActivate:
-            if not self._foreign and _esc_down():
-                self._set_foreign(True)
-        elif kind in (QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride):
-            if event.key() == Qt.Key.Key_Escape \
-                    and (self._foreign or event.isAutoRepeat()):
-                # an accepted ShortcutOverride also keeps Esc shortcuts quiet
-                event.accept()
-                return True
-        elif kind == QEvent.Type.KeyRelease:
-            if self._foreign and event.key() == Qt.Key.Key_Escape \
-                    and not event.isAutoRepeat():
-                self._set_foreign(False)
-        return False
+class EscHoldFilter(QAbstractNativeEventFilter):
+    def nativeEventFilter(self, _kind, message):
+        msg = MSG.from_address(int(message))
+        return (msg.message == WM_KEYDOWN and msg.wParam == VK_ESCAPE
+                and bool(msg.lParam & WAS_DOWN)), 0
 
 
-def install(app: QApplication | None = None) -> None:
-    """Install the filter once per QApplication, later calls do nothing.
-    After the window build, for the cost `tooltips.install` explains."""
-    app = app or QApplication.instance()
-    if app is None or app.property("aihiveEscHoldFilter"):
+_installed: EscHoldFilter | None = None     # Qt keeps no reference of its own
+
+
+def install() -> None:
+    """Install the filter once, later calls do nothing. After the window
+    build, like `tooltips.install`: every native message goes through it."""
+    global _installed
+    app = QApplication.instance()
+    if app is None or _installed is not None or sys.platform != "win32":
         return
-    app.installEventFilter(EscHoldFilter(app))
-    app.setProperty("aihiveEscHoldFilter", True)
+    _installed = EscHoldFilter()
+    app.installNativeEventFilter(_installed)
