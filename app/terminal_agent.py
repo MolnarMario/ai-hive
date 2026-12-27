@@ -17,7 +17,8 @@ from typing import Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import accounts, providers, scheduled_send, transcripts
+from . import (accounts, prompt_cache, providers, scheduled_send,
+               transcripts)
 from .ansi_parser import _PARTIAL_RE as _ESC_PARTIAL_RE
 from .coordination import sanitize_text
 from .scheduled_send import MISSED, PENDING, SENT, ScheduledMessage
@@ -690,6 +691,7 @@ class TerminalAgent(QObject):
     summary_changed = Signal(str)       # displayed summary (AI title or task)
     tokens_changed = Signal(str)        # context-usage badge text ("" = hide)
     model_changed = Signal(str)         # live model/effort badge text ("" = hide)
+    cache_changed = Signal(str)         # prompt_cache state ("" = unknown)
     limit_blocked_changed = Signal(bool)  # cut off by the plan limit (latched)
     # idle (not streaming output) but a background command it started is
     # still running -- see poll_bg_shell(). Transient, like activity/waiting.
@@ -772,6 +774,11 @@ class TerminalAgent(QObject):
         self._ai_title = ""                 # Claude's live conversation title
         self._token_used = 0                # last-turn context occupancy (tokens)
         self._token_window = 0              # sized context window for the model
+        # is the conversation still in Claude's prompt cache (prompt_cache).
+        # Transient, like the badge it sits beside
+        self._cache_reading = None
+        self._cache_login = None            # the account that turn ran on
+        self._cache_state = ""              # last state emitted
         # what the agent is ACTUALLY running on, which the user can change
         # mid-session with /model and /effort. Seeded from the launch flags so
         # the card is never blank, then kept true by the manager's transcript
@@ -831,6 +838,9 @@ class TerminalAgent(QObject):
         # walltime of the current process launch; lets session_sync tell which
         # transcript was written DURING this run when reconciling a drifted pin
         self._session_started = 0.0
+        # the account it was launched on: spec.account moves before the
+        # restart that applies it
+        self._launch_login = spec.account
         # resolves sibling agents' pinned ids in this cwd (set by the manager),
         # so recovery never lands on a peer's conversation
         self._sibling_sessions = None
@@ -1326,6 +1336,7 @@ class TerminalAgent(QObject):
             # binds the new id once the CLI has written the session.
             self.spec.session_id = ""
         self._session_started = time.time()
+        self._launch_login = self.spec.account
         self._note_conversation(launch=True)
         self.worker.start()
         # resume + verify are one-shot restore aids: a manual restart later is
@@ -1713,6 +1724,7 @@ class TerminalAgent(QObject):
         elif self.spec.provider in ("openai", "muse"):
             self.spec.session_id = ""  # the CLI chooses its own new id
         self._session_started = time.time()
+        self._launch_login = self.spec.account
         self._note_conversation(launch=True)
         # a restart is a fresh conversation: the next reply worth stamping is
         # the next one somebody asks for (see _note_submit)
@@ -2631,6 +2643,45 @@ class TerminalAgent(QObject):
         else:
             win = f"{self._token_window // 1000}K"
         return f"{pct}% of {win}"
+
+    def set_cache_reading(self, reading) -> None:
+        """Adopt what the transcript says about the last turn's prompt cache
+        (transcripts.latest_cache_reading), and which account that turn ran
+        on: the running child's, unless the turn is older than the child. A
+        turn that ended just before an account switch can be read only after
+        it, so an older one keeps the account known until then."""
+        if reading is not None and (self._cache_login is None
+                                    or reading.at >= self._session_started):
+            self._cache_login = self._launch_login
+        self._cache_reading = reading
+        self.refresh_cache_state()
+
+    def refresh_cache_state(self) -> None:
+        """Re-judge the cache by the clock; emits only when it changed."""
+        state = self.cache_state()
+        if state != self._cache_state:
+            self._cache_state = state
+            self.cache_changed.emit(state)
+
+    def _cache_reason(self, now: float) -> str:
+        reading = self._cache_reading
+        if reading is None:
+            return ""
+        model = prompt_cache.model_now(
+            reading, self._session_started,
+            transcripts.claude_model_label(self.spec.model))
+        return prompt_cache.reason(reading, now, model,
+                                   self._cache_login != self.spec.account)
+
+    def cache_state(self) -> str:
+        """prompt_cache.CACHED, UNCACHED, or "" when nothing says."""
+        return prompt_cache.state(self._cache_reason(time.time()))
+
+    def cache_tip(self) -> str:
+        """The header icon's tooltip as of now."""
+        now = time.time()
+        return prompt_cache.tip(self._cache_reason(now), self._cache_reading,
+                                now, self._token_used)
 
     def _seed_live_state(self) -> None:
         """Set the live model, effort and permission mode from the launch spec,

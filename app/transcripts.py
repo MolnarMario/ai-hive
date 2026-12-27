@@ -32,7 +32,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from . import limit_banner
+from . import limit_banner, prompt_cache
 
 _ENCODE_RE = re.compile(r"[^A-Za-z0-9]")
 
@@ -1019,30 +1019,63 @@ def latest_token_usage(cwd: str, session_id: str) -> tuple[int, int]:
     return _read_latest_token_usage(transcript_path(cwd, session_id))
 
 
+def latest_cache_reading(cwd: str, session_id: str
+                         ) -> "prompt_cache.CacheReading | None":
+    """When this conversation's last main turn was sent, how long the prompt
+    cache keeps it and which model it ran on (app/prompt_cache.py). None when
+    there is no turn yet or it reported no caching. The same read as
+    latest_token_usage, so asking for both costs one. Never raises."""
+    if not session_id or not cwd:
+        return None
+    return _read_latest_cache_reading(transcript_path(cwd, session_id))
+
+
 def _read_latest_token_usage(path: str) -> tuple[int, int]:
+    used, window, _reading = _read_usage(path)
+    return used, window
+
+
+def _read_latest_cache_reading(path: str) -> "prompt_cache.CacheReading | None":
+    return _read_usage(path)[2]
+
+
+def _read_usage(path: str) -> tuple:
+    """(used, window, CacheReading or None), out of one resumable scan."""
     state = _scan_jsonl(path, _USAGE_CACHE,
-                        (b'"usage"', b'"compact_boundary"', b'"isCompactSummary"'),
-                        _scan_usage, (0, 0, 0, False, -1, 0))
+                        (b'"usage"', b'"compact_boundary"',
+                         b'"isCompactSummary"', b"Set model to"),
+                        _scan_usage, _USAGE_START)
     if state is None:
-        return (0, 0)
-    last, window, floor, _, summary, kept = state
+        return 0, 0, None
+    last, window, floor, _, summary, kept = state[0]
     used = floor + (kept or summary // 4) if summary >= 0 and floor else last
+    _turn, at, ttl, model, cold, pick, pick_at = state[1]
+    reading = (prompt_cache.CacheReading(at, ttl, model_display(model), cold,
+                                         pick, pick_at)
+               if at and ttl else None)
     # A real turn that overflowed the sized window proves the larger beta
     # is active. Compaction changes the reading, not the window.
-    return used, 1_000_000 if last > window else window
+    return used, 1_000_000 if last > window else window, reading
+
+
+# _scan_usage's state: the context reading, then the prompt cache one
+_USAGE_START = ((0, 0, 0, False, -1, 0), (None, 0.0, 0, "", False, "", 0.0))
 
 
 def _scan_usage(records, state):
     # Keep the real reading separate from the estimate. The floor is the
     # smallest prompt before the first compaction. Summary is a character
     # count since the boundary (-1 for none), kept is its postTokens.
-    last, window, floor, compacted, summary, kept = state
+    last, window, floor, compacted, summary, kept = state[0]
+    # The last turn's message id, when it began, its cache lifetime and its
+    # model. Then what happened since it: a compaction, a /model pick.
+    turn, at, ttl, model, cold, pick, pick_at = state[1]
     for rec in records:
         if rec.get("isSidechain"):
             continue  # a sub-agent's context, not this conversation's
         if (rec.get("type") == "system"
                 and rec.get("subtype") == "compact_boundary"):
-            summary, compacted = 0, True
+            summary, compacted, cold = 0, True, True
             post = (rec.get("compactMetadata") or {}).get("postTokens")
             kept = post if isinstance(post, int) and post > 0 else 0
             continue
@@ -1053,6 +1086,12 @@ def _scan_usage(records, state):
             continue
         usage = msg.get("usage")
         if not isinstance(usage, dict):
+            # the same record _scan_model_effort reads the pick from
+            said = msg.get("content")
+            if isinstance(said, str) and "Set model to" in said:
+                picked = _parse_set_model(said)[0]
+                if picked:
+                    pick, pick_at = picked, _record_epoch(rec)
             continue
         prompt = (usage.get("input_tokens", 0)
                   + usage.get("cache_creation_input_tokens", 0)
@@ -1065,7 +1104,15 @@ def _scan_usage(records, state):
         if prompt > 0 and not compacted:
             floor = min(floor, prompt) if floor else prompt
         summary = -1   # a real reading supersedes any estimate
-    return last, window, floor, compacted, summary, kept
+        # one turn is several records (a block each) with one id.
+        # The first is the nearest to when the cache was renewed
+        if msg.get("id") is None or msg.get("id") != turn:
+            turn, at = msg.get("id"), _record_epoch(rec)
+        ttl = prompt_cache.split_ttl(usage, ttl)
+        model = msg.get("model", "")
+        cold, pick, pick_at = False, "", 0.0
+    return ((last, window, floor, compacted, summary, kept),
+            (turn, at, ttl, model, cold, pick, pick_at))
 
 
 def _parse_varint(data: bytes, pos: int) -> tuple[int | None, int]:

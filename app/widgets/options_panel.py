@@ -93,6 +93,7 @@ ICON_FULLSCREEN = ""
 ICON_CLOCK = ""
 ICON_MESSAGE = ""
 ICON_BOOK = ""
+ICON_BOX = ""
 
 ICON_FONTS = ("Segoe Fluent Icons", "Segoe MDL2 Assets")
 _icon_family: str | None = None

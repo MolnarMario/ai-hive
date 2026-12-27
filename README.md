@@ -91,7 +91,10 @@ switching projects never pauses anything.
 - **A card header that tells the truth.** Conversation title, model,
   effort, permission mode and context-window fill, read live from the
   conversation, so `/model`, `/effort` and Shift+Tab changes show up within
-  seconds.
+  seconds. On Claude cards a small box beside the context percentage shows
+  whether the conversation is still cached. An X in it means your next
+  message re-reads all of it and uses more of your limit (Options > Cache
+  status).
 - **Event log** (Ctrl+Shift+L). One timeline across every workspace:
   prompts, questions and how long they waited, finished replies, limit
   cut-offs, crashes. Filter it to **Needs you** to see only what's blocked.

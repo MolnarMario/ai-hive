@@ -693,6 +693,7 @@ class TopBar(QFrame):
     usageLeftToggled = Signal(bool)        # usage pills say "% left", not "% used"
     usageCompactToggled = Signal(bool)     # short usage pills, number in the ring
     replyStampsToggled = Signal(bool)      # date/time under each finished reply
+    cacheMarksToggled = Signal(bool)       # prompt cache icon on Claude cards
     tooltipsToggled = Signal(bool)         # hover tooltips, app-wide
     boldWordStartsToggled = Signal(bool)   # first half of each word in bold
     wordStrengthDelta = Signal(int)        # -1 / +1 Contrast level
@@ -1048,6 +1049,13 @@ class TopBar(QFrame):
         self.reply_stamps_btn = ToggleSwitch(self)
         self.reply_stamps_btn.clicked.connect(self._on_reply_stamps_clicked)
         self._refresh_reply_stamps_btn()
+        # "Cache status": the icon beside a Claude card's context badge that
+        # says whether the conversation is still cached. Default ON.
+        self._cache_marks = True
+        self.cache_marks_label = toggle_label(op.ICON_BOX)
+        self.cache_marks_btn = ToggleSwitch(self)
+        self.cache_marks_btn.clicked.connect(self._on_cache_marks_clicked)
+        self._refresh_cache_marks_btn()
         # "Fullscreen": the same toggle as F11, for whoever looks for it in
         # the menu. MainWindow's FullscreenController reflects its state.
         self._fullscreen = False
@@ -1204,6 +1212,8 @@ class TopBar(QFrame):
                                           self.fullscreen_btn)
         self.options_panel.add_switch_row(self.reply_stamps_label,
                                           self.reply_stamps_btn)
+        self.options_panel.add_switch_row(self.cache_marks_label,
+                                          self.cache_marks_btn)
         self.options_panel.add_switch_row(self.tooltips_label,
                                           self.tooltips_btn)
         self.options_panel.add_switch_row(self.bold_word_starts_label,
@@ -1484,6 +1494,31 @@ class TopBar(QFrame):
             "back.\nClick to show them.")
         self.reply_stamps_btn.setToolTip(tip)
         self.reply_stamps_label.setToolTip(tip)
+
+    def _on_cache_marks_clicked(self) -> None:
+        self.set_cache_marks(not self._cache_marks)
+        self.cacheMarksToggled.emit(self._cache_marks)
+
+    def set_cache_marks(self, on: bool) -> None:
+        """Reflect the "Cache status" switch (no signal emitted)."""
+        self._cache_marks = bool(on)
+        self._refresh_cache_marks_btn()
+
+    def _refresh_cache_marks_btn(self) -> None:
+        self.cache_marks_btn.setChecked(self._cache_marks)
+        self.cache_marks_label.setText("Cache status")
+        tip = (
+            "Cache status: ON. A box beside each Claude agent's context "
+            "percentage shows whether its conversation is still cached. A "
+            "box with an X means it is not, so your next message re-reads "
+            "the whole conversation and uses more of your limit.\n"
+            "Click to hide the icon."
+            if self._cache_marks else
+            "Cache status: OFF. Claude agents don't show whether their "
+            "conversation is still cached.\nClick to show an icon beside "
+            "the context percentage.")
+        self.cache_marks_btn.setToolTip(tip)
+        self.cache_marks_label.setToolTip(tip)
 
     def _on_fullscreen_clicked(self) -> None:
         # the panel would float over a window that is changing size under
@@ -4279,6 +4314,7 @@ class MainWindow(QMainWindow):
         # "Reply times". Default ON, assigned above _restore_ui_state like the
         # other preferences or the restored value is clobbered.
         self._reply_stamps = True     # user preference (persisted)
+        self._cache_marks = True      # user preference (persisted)
         self._tooltips = True         # user preference (persisted)
         self._bold_word_starts = False   # user preference (persisted)
         # Options > Contrast, a level per terminal font id (persisted); a
@@ -4851,6 +4887,7 @@ class MainWindow(QMainWindow):
         self.top_bar.usageCompactToggled.connect(
             self._on_usage_compact_toggled)
         self.top_bar.replyStampsToggled.connect(self._on_reply_stamps_toggled)
+        self.top_bar.cacheMarksToggled.connect(self._on_cache_marks_toggled)
         self.top_bar.tooltipsToggled.connect(self._on_tooltips_toggled)
         self.top_bar.boldWordStartsToggled.connect(
             self._on_bold_word_starts_toggled)
@@ -7063,6 +7100,14 @@ class MainWindow(QMainWindow):
         SESSION_VERSION bump), saved on the debounced timer."""
         self._reply_stamps = bool(enabled)
         TerminalView.set_reply_stamps_enabled(self._reply_stamps)
+        self._schedule_save()
+
+    def _on_cache_marks_toggled(self, enabled: bool) -> None:
+        """User flipped "Cache status". Every card shows or hides its icon
+        at once. An additive optional key under "ui" (no SESSION_VERSION
+        bump), saved on the debounced timer."""
+        self._cache_marks = bool(enabled)
+        TerminalCard.set_cache_marks_enabled(self._cache_marks)
         self._schedule_save()
 
     def _on_tooltips_toggled(self, enabled: bool) -> None:
@@ -10260,6 +10305,10 @@ class MainWindow(QMainWindow):
         self._reply_stamps = bool(ui.get("reply_stamps", True))
         self.top_bar.set_reply_stamps(self._reply_stamps)
         TerminalView.set_reply_stamps_enabled(self._reply_stamps)
+        # the prompt cache icon on Claude cards (default ON)
+        self._cache_marks = bool(ui.get("cache_marks", True))
+        self.top_bar.set_cache_marks(self._cache_marks)
+        TerminalCard.set_cache_marks_enabled(self._cache_marks)
         # hover tooltips (default ON)
         self._tooltips = bool(ui.get("tooltips", True))
         self.top_bar.set_tooltips(self._tooltips)
@@ -13298,6 +13347,7 @@ class MainWindow(QMainWindow):
             "usage_left": self._usage_left,
             "usage_compact": self._usage_compact,
             "reply_stamps": self._reply_stamps,
+            "cache_marks": self._cache_marks,
             "tooltips": self._tooltips,
             "bold_word_starts": self._bold_word_starts,
             "bold_word_strength": dict(self._word_strengths),

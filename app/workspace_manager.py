@@ -160,11 +160,12 @@ def _read_ai_titles(targets):
     rows = []
     for target in targets:
         _, provider, cwd, sid, running = target
-        usage = None
+        usage = cache = None
         if provider == "claude":
             title = transcripts.latest_ai_title(cwd, sid)
             if running:
                 usage = transcripts.latest_token_usage(cwd, sid)
+                cache = transcripts.latest_cache_reading(cwd, sid)
         elif provider == "gemini":
             title = transcripts.latest_gemini_ai_title(cwd, sid)
             if running:
@@ -179,7 +180,7 @@ def _read_ai_titles(targets):
                 usage = used, window
         else:
             continue
-        rows.append((target, title, usage))
+        rows.append((target, title, usage, cache))
     return rows
 
 
@@ -1282,14 +1283,22 @@ class WorkspaceManager(QObject):
             read = self.ai_title_reader()
             rows = read() if read else []
         agents = {a.id: a for a in self.all_agents()}
-        for target, title, usage in rows:
+        for target, title, usage, cache in rows:
             agent = agents.get(target[0])
             if agent is None or _title_target(agent) != target:
                 continue
             if title:
                 agent.set_ai_title(title)
+            claude = agent.spec.provider == "claude"
             if usage is not None:
+                if claude:
+                    # before the badge, which shows the icon beside it
+                    agent.set_cache_reading(cache)
                 agent.set_token_usage(*usage)
+            if claude:
+                # a cache runs out with nothing written, and on a stopped
+                # agent too
+                agent.refresh_cache_state()
 
     @perf_section("model_sync")
     def refresh_model_effort(self) -> None:

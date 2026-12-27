@@ -2812,7 +2812,8 @@ def test_transcript_incremental_reads():
     def read(path):
         return (tx._read_latest_ai_title(str(path)),
                 tx._read_latest_token_usage(str(path)),
-                tx._read_limit_cut_off(str(path)))
+                tx._read_limit_cut_off(str(path)),
+                tx._read_latest_cache_reading(str(path)))
 
     def row(record):
         return json.dumps(record, ensure_ascii=False).encode() + b"\n"
@@ -2821,6 +2822,10 @@ def test_transcript_incremental_reads():
         path = Path(tmp) / "live"
         title = {"type": "ai-title", "aiTitle": "First"}
         usage = {"type": "assistant", "message": {"usage": {"input_tokens": 70}}}
+        cached = _reply("cached", 105)
+        cached["message"].update(id="turn", model="claude-opus-5-6", usage={
+            "input_tokens": 100, "cache_creation_input_tokens": 900,
+            "cache_creation": {"ephemeral_1h_input_tokens": 900}})
         path.write_bytes(row(title) + row(usage) * 100)
         read(path)
         split = row(dict(title, aiTitle="caf\u00e9"))
@@ -2832,6 +2837,11 @@ def test_transcript_incremental_reads():
             b"\n" + split[:-4],
             split[-4:],
             row(_user("continue", 103)) + row(_reply("done", 104)),
+            # the prompt cache reading resumes from the same checkpoint
+            row(cached),
+            row(_user("<local-command-stdout>Set model to `Sonnet 5.6`"
+                      "</local-command-stdout>", 106)),
+            row({"type": "system", "subtype": "compact_boundary"}),
         ]
         for n, data in enumerate(chunks):
             with path.open("ab") as fh:
@@ -2844,6 +2854,11 @@ def test_transcript_incremental_reads():
             check(f"incremental: append {n} matches a full scan without "
                   "reparsing history", got == read(reference)
                   and parse.call_count <= 5, (got, parse.call_count))
+        check("incremental: the cache reading carries the turn, the pick and "
+              "the compaction across appends",
+              got[3] and (got[3].at, got[3].ttl, got[3].pick, got[3].pick_at,
+                          got[3].compacted)
+              == (105.0, 3600, "Sonnet 5.6", 106.0, True), got[3])
         path.write_bytes(row(dict(title, aiTitle="New")) + b"\n" * 20000)
         check("incremental: a longer rewrite drops the old reading",
               read(path)[:2] == ("New", (0, 0)))
