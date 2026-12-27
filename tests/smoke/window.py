@@ -7320,9 +7320,13 @@ def test_ctrl_tab_cycles_agents():
               and "Ctrl+Tab" in boxes[0].text())
         win.top_bar.shortcuts_btn.click()
         pump(50)
-        check("shortcuts help: a second click reuses the open list",
-              len(win.findChildren(QMessageBox, "ShortcutsHelp")) == 1)
-        boxes[0].done(0)     # OK: hidden now, deleted only later
+        check("shortcuts help: a second click closes the list",
+              not [b for b in win.findChildren(QMessageBox, "ShortcutsHelp")
+                   if b.isVisible()])
+        win.top_bar.shortcuts_btn.click()
+        pump(50)
+        for b in win.findChildren(QMessageBox, "ShortcutsHelp"):
+            b.done(0)     # OK: hidden now, deleted only later
         win.top_bar.shortcuts_btn.click()
         pump(50)
         shown = [b for b in win.findChildren(QMessageBox, "ShortcutsHelp")
@@ -7335,6 +7339,172 @@ def test_ctrl_tab_cycles_agents():
         pump(100)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_windows_close_from_their_button_and_esc():
+    """The button that opened a window could only bring it forward, and Esc
+    did nothing in the event log and the agent map: closing one meant a trip
+    to its X. The Layout palette and the log's scope list closed on a second
+    press and opened again, since Qt replayed the press to the button."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent, QShortcut
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QMessageBox
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-window-toggle-"))
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+
+    def esc():
+        target = QApplication.activePopupWidget() or \
+            QApplication.activeWindow()
+        QTest.keyClick(target.focusWidget() or target, Qt.Key.Key_Escape)
+        pump(30)
+
+    def press_anchor(popup, anchor):
+        """The press Qt's popup grab hands the popup (QTest skips it)."""
+        g = anchor.mapToGlobal(anchor.rect().center())
+        QApplication.sendEvent(popup, QMouseEvent(
+            QEvent.Type.MouseButtonPress, QPointF(popup.mapFromGlobal(g)),
+            QPointF(g), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier))
+        return popup.testAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
+
+    try:
+        win.show()
+        a = win.manager.create_workspace("one", str(tmp))
+        b = win.manager.create_workspace("two", str(tmp))
+        pump(100)
+        page_a, page_b = win._pages[a.id], win._pages[b.id]
+
+        # --- the event log
+        log_btn = win.top_bar.log_btn
+        log_btn.click()
+        pump(30)
+        log = win._event_log_window
+        check("toggle: Log opens the event log", log.isVisible())
+        log_btn.click()
+        pump(30)
+        check("toggle: Log again closes it", not log.isVisible())
+        log_btn.click()
+        pump(30)
+        check("toggle: a third click opens the same window",
+              win._event_log_window is log and log.isVisible())
+        esc()
+        check("esc: closes the event log", not log.isVisible())
+        log_btn.click()
+        pump(30)
+        log.search.setFocus()
+        log.search.setText("abc")
+        esc()
+        check("esc: a typed search is cleared first",
+              log.isVisible() and log.search.text() == "")
+        log.scope_btn.click()
+        pump(30)
+        esc()
+        check("esc: with the scope list open closes only the list",
+              log.isVisible() and not log.scope.isVisible())
+        log.scope_btn.click()
+        pump(30)
+        check("toggle: a press on the scope button closes its list for good",
+              press_anchor(log.scope, log.scope_btn))
+        log.scope.close()
+        log.showMinimized()
+        pump(30)
+        log_btn.click()
+        pump(30)
+        check("toggle: Log brings a minimized log back",
+              log.isVisible() and not log.isMinimized())
+        QTest.keyClick(log, Qt.Key.Key_L, Qt.KeyboardModifier.ControlModifier
+                       | Qt.KeyboardModifier.ShiftModifier)
+        pump(30)
+        check("toggle: Ctrl+Shift+L closes the log from inside it",
+              not log.isVisible())
+        main_key = [s for s in win.findChildren(
+            QShortcut, options=Qt.FindChildOption.FindDirectChildrenOnly)
+            if s.key().toString() == "Ctrl+Shift+L"]
+        check("toggle: a held Ctrl+Shift+L does not flap the log",
+              len(main_key) == 1 and not main_key[0].autoRepeat())
+
+        # --- the agent map
+        page_a.map_btn.click()
+        pump(30)
+        amap = win._map_window
+        page_b.map_btn.click()
+        pump(30)
+        check("toggle: another workspace's Map switches the open map",
+              amap.isVisible() and amap.workspace_id() == b.id)
+        page_b.map_btn.click()
+        pump(30)
+        check("toggle: the same Map button closes it", not amap.isVisible())
+        page_b.map_btn.click()
+        pump(30)
+        esc()
+        check("esc: closes the agent map", not amap.isVisible())
+
+        # --- the lanes explainer
+        def explainers():
+            return [x for x in win.findChildren(QMessageBox, "LanesExplainer")
+                    if x.isVisible()]
+        page_a.lanes_help_btn.click()
+        pump(30)
+        check("toggle: ? opens the lanes explainer", len(explainers()) == 1)
+        page_a.lanes_help_btn.click()
+        pump(30)
+        check("toggle: ? again closes it", not explainers())
+
+        # --- accounts, and the token history inside it
+        win.top_bar.accounts_btn.click()
+        pump(30)
+        dlg = win._accounts_dialog
+        check("toggle: Manage opens the accounts", dlg.isVisible())
+        dlg._history_reader = lambda *_a, **_k: None
+        dlg.open_history("claude")
+        hist = dlg._history
+        dlg.open_history("openai")
+        check("toggle: another provider switches the token history",
+              hist.isVisible() and hist.provider == "openai")
+        dlg.open_history("openai")
+        check("toggle: the same provider closes it",
+              not shiboken_visible(hist))
+        win.open_accounts()
+        check("toggle: a usage pill's menu never closes the accounts",
+              dlg.isVisible())
+        win.top_bar.accounts_btn.click()
+        check("toggle: Manage again closes them", not shiboken_visible(dlg))
+        pump(30)
+
+        # --- the Layout palette
+        page = win.stack.currentWidget()
+        page.grid_button.click()
+        pump(30)
+        popup = QApplication.activePopupWidget()
+        check("toggle: a press on Layout closes its palette for good",
+              popup is not None and press_anchor(popup, page.grid_button))
+        if popup is not None and shiboken_visible(popup):
+            popup.close()
+        pump(30)
+
+        # --- the one notice whose buttons gave Esc nothing to press
+        win._show_lane_kept("A", {"root": str(tmp), "branch": "hive/a"},
+                            None, "test")
+        pump(30)
+        check("esc: the lane kept notice opens", len(win._lane_boxes) == 1)
+        esc()
+        check("esc: closes the lane kept notice", not win._lane_boxes)
+    finally:
+        win.close()
+        pump(100)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def shiboken_visible(widget) -> bool:
+    """isVisible() of a widget that may already be deleted."""
+    import shiboken6
+    return shiboken6.isValid(widget) and widget.isVisible()
 
 
 def test_new_agent_spawns_at_card_size():

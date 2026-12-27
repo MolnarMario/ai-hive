@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QGridLayout, QToolButton, QWidget
 
 from ..ui_theme import Palette
 from .header_icons import IconToolButton
-from .ornaments import anchored_popup_pos
+from .ornaments import anchored_popup_pos, close_on_anchor_press
 
 # (label "W×H", layout string, rows, cols). "auto" draws a special glyph.
 LAYOUTS = [
@@ -112,6 +112,7 @@ class GridButton(IconToolButton):
         popup = GridSelectorPopup(self._current, self)
         popup.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)  # no leak
         popup.selected.connect(self._on_selected)
+        close_on_anchor_press(popup, self)
         popup.adjustSize()
         popup.move(self._popup_position(popup.size()))
         popup.show()

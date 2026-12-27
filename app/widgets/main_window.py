@@ -75,6 +75,7 @@ from .event_log_window import EventLogWindow
 from .fullscreen import FullscreenController
 from .lanes_help import help_link as lanes_help_link
 from .shortcuts_help import show_shortcuts_help
+from .window_toggle import bring_up, close_if_open
 from . import ornaments
 from .ornaments import (DropDownComboBox, LogoRoundel,
                         PageBorder, PlanUsageBadge, RefreshGlyphButton,
@@ -4944,7 +4945,9 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+N"), self,
                   self._on_add_workspace_clicked)
         QShortcut(QKeySequence("Ctrl+Shift+B"), self, self._toggle_sidebar)
-        QShortcut(QKeySequence("Ctrl+Shift+L"), self, self.open_event_log)
+        # no auto-repeat: a held key would flap the window open and closed
+        QShortcut(QKeySequence("Ctrl+Shift+L"), self,
+                  self.toggle_event_log).setAutoRepeat(False)
         QShortcut(QKeySequence("Ctrl+Shift+J"), self,
                   self._jump_to_waiting_agent)
         # The two exceptions to the Ctrl+Shift rule, at the user's request.
@@ -4966,10 +4969,11 @@ class MainWindow(QMainWindow):
         # entering reparents the bar the click came from
         self.top_bar.fullscreenToggled.connect(
             lambda: QTimer.singleShot(0, self._fullscreen.toggle))
-        self.top_bar.eventLogClicked.connect(self.open_event_log)
+        self.top_bar.eventLogClicked.connect(self.toggle_event_log)
         self.top_bar.appUpdateClicked.connect(self.check_for_app_update)
-        self.top_bar.shortcutsHelpRequested.connect(self.open_shortcuts_help)
-        self.top_bar.accountsRequested.connect(self.open_accounts)
+        self.top_bar.shortcutsHelpRequested.connect(
+            self.toggle_shortcuts_help)
+        self.top_bar.accountsRequested.connect(self.toggle_accounts)
 
     # ------------------------------------------------------------- sidebar ---
 
@@ -9679,6 +9683,7 @@ class MainWindow(QMainWindow):
         open_btn = box.addButton("Open folder",
                                  QMessageBox.ButtonRole.ActionRole)
         box.setDefaultButton(keep)
+        box.setEscapeButton(keep)     # Qt finds none here, and Esc did nothing
         box.setModal(False)
         open_btn.clicked.connect(
             lambda _=False, p=lane["root"]: fsopen.open_path(p))
@@ -10477,7 +10482,7 @@ class MainWindow(QMainWindow):
         page.repoActivityRequested.connect(self._load_repo_activity)
         page.changePathRequested.connect(self._change_workspace_folder)
         page.activityToggled.connect(self._toggle_activity)
-        page.mapRequested.connect(self._open_agent_map)
+        page.mapRequested.connect(self._toggle_agent_map)
         page.scheduleRequested.connect(self._on_schedule_message)
         page.fileActivated.connect(self._reveal_file_in_tree)
         page.reorderCommitted.connect(self.manager.reorder_agents)
@@ -10610,17 +10615,21 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------- agent map ---
 
-    def _open_agent_map(self, ws_id: str) -> None:
+    def _toggle_agent_map(self, ws_id: str) -> None:
+        """The header's Map button: open the map, or close it when it already
+        shows this workspace. Another workspace's map switches to this one."""
         ws = self.manager.workspace(ws_id)
         if ws is None:
+            return
+        if (self._map_window is not None
+                and self._map_window.workspace_id() == ws_id
+                and close_if_open(self._map_window)):
             return
         if self._map_window is None:   # lazy, parented so theme switch repaints it
             self._map_window = AgentFileMapWindow(self)
             self._map_window.agentActivated.connect(self._focus_agent_from_map)
         self._map_window.set_workspace(ws)
-        self._map_window.show()
-        self._map_window.raise_()
-        self._map_window.activateWindow()
+        bring_up(self._map_window)
 
     def _focus_agent_from_map(self, ws_id: str, agent_id: str) -> None:
         self._reveal_agent(ws_id, agent_id)
@@ -10629,17 +10638,23 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------- accounts dialog ---
 
+    def toggle_accounts(self) -> None:
+        """Options > Accounts and Integrations: a second click closes it."""
+        if close_if_open(getattr(self, "_accounts_dialog", None)):
+            self.top_bar.options_panel.hide()
+            return
+        self.open_accounts()
+
     def open_accounts(self) -> None:
-        """Options > Accounts and Integrations (app/widgets/accounts_dialog).
-        One at a time: a second click brings the open one forward."""
+        """Show Accounts and Integrations (app/widgets/accounts_dialog). One
+        at a time: a usage pill's menu brings the open one forward."""
         from .accounts_dialog import AccountsDialog
         self.top_bar.options_panel.hide()
         dlg = getattr(self, "_accounts_dialog", None)
         if dlg is not None:
             try:
                 if dlg.isVisible():
-                    dlg.raise_()
-                    dlg.activateWindow()
+                    bring_up(dlg)
                     return
             except RuntimeError:        # closed: WA_DeleteOnClose freed it
                 pass
@@ -11507,20 +11522,15 @@ class MainWindow(QMainWindow):
         if self.manager.reviewers_dir:
             self.manager.reapply_reviewers()
 
-    def open_shortcuts_help(self) -> None:
+    def toggle_shortcuts_help(self) -> None:
         self.top_bar.options_panel.hide()
-        box = getattr(self, "_shortcuts_help", None)
-        if box is not None:
-            try:
-                # OK or Escape hides the box and frees it only later, so a
-                # hidden one is as good as gone
-                if box.isVisible():
-                    box.raise_()
-                    box.activateWindow()
-                    return
-            except RuntimeError:      # closed: WA_DeleteOnClose freed it
-                pass
-        self._shortcuts_help = show_shortcuts_help(self)
+        if not close_if_open(getattr(self, "_shortcuts_help", None)):
+            self._shortcuts_help = show_shortcuts_help(self)
+
+    def toggle_event_log(self) -> None:
+        """The Log button and Ctrl+Shift+L: open the window or close it."""
+        if not close_if_open(self._event_log_window):
+            self.open_event_log()
 
     def open_event_log(self) -> None:
         """Show the event log window (created on first use, then reused).
@@ -11535,9 +11545,7 @@ class MainWindow(QMainWindow):
             win.workspaceActivated.connect(self._reveal_workspace)
             win.stateChanged.connect(self._schedule_save)
             self._event_log_window = win
-        self._event_log_window.show()
-        self._event_log_window.raise_()
-        self._event_log_window.activateWindow()
+        bring_up(self._event_log_window)
 
     def _reveal_workspace(self, ws_id: str) -> None:
         if self.manager.workspace(ws_id) is None:

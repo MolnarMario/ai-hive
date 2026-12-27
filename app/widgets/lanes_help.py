@@ -11,6 +11,8 @@ dialogs.
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QMessageBox
 
+from .window_toggle import close_if_open
+
 TITLE = "What are lanes?"
 
 _ROWS = (
@@ -80,6 +82,16 @@ def explainer_html() -> str:
         "which removes the lane when it holds nothing unmerged.</p>")
 
 
+def toggle_lanes_explainer(parent) -> None:
+    """Open the explainer over `parent`, or close the one it has open."""
+    for box in parent.findChildren(
+            QMessageBox, "LanesExplainer",
+            Qt.FindChildOption.FindDirectChildrenOnly):
+        if close_if_open(box):
+            return
+    show_lanes_explainer(parent)
+
+
 def show_lanes_explainer(parent=None) -> QMessageBox:
     """Open the explainer without blocking (like the lane notices) and
     return it. It deletes itself when closed."""
@@ -97,9 +109,10 @@ def show_lanes_explainer(parent=None) -> QMessageBox:
 
 def help_link(parent) -> QLabel:
     """The "What are lanes?" link the New Agent and New Workspace dialogs
-    put beside their lane box. It opens the explainer over `parent`."""
+    put beside their lane box. It opens the explainer over `parent`, and a
+    second click closes it."""
     link = QLabel("<a href='lanes'>What are lanes?</a>", parent)
     link.setObjectName("LanesHelpLink")
     link.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse)
-    link.linkActivated.connect(lambda _href: show_lanes_explainer(parent))
+    link.linkActivated.connect(lambda _href: toggle_lanes_explainer(parent))
     return link

@@ -58,6 +58,7 @@ from ..filetypes import EMOJI_FONT as _EMOJI_FONT
 from ..filetypes import file_icon as _file_icon
 from ..terminal_agent import AgentStatus
 from ..ui_theme import Palette
+from .window_toggle import close_on_keys
 
 _ERROR = {AgentStatus.EXITED_ERR, AgentStatus.CRASHED, AgentStatus.FAILED}
 
@@ -722,6 +723,10 @@ class AgentFileMapWindow(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(self.REFRESH_MS)
         self._timer.timeout.connect(self.refresh)
+        close_on_keys(self, "Escape")
+
+    def workspace_id(self) -> str | None:
+        return self._ws_id
 
     def _on_agent_activated(self, agent_id: str) -> None:
         if self._ws_id:
