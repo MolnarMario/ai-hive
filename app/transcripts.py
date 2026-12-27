@@ -29,16 +29,100 @@ import re
 import shutil
 import glob
 import threading
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from . import limit_banner
 
 _ENCODE_RE = re.compile(r"[^A-Za-z0-9]")
 
-# cache for latest_ai_title: transcript path -> (mtime, size, title). Claude
-# rewrites the title as a conversation evolves; we re-read only when the file
-# actually changed so polling several agents stays cheap.
-_TITLE_CACHE: dict[str, tuple[float, int, str]] = {}
+
+@dataclass(frozen=True)
+class _Scan:
+    stamp: tuple
+    offset: int         # immediately after the last complete newline
+    head: bytes
+    tail: bytes
+    state: object       # through offset, safe to resume
+    result: object      # includes a valid last record without a newline
+
+
+# Independent cursors so reading a stopped card's title doesn't require
+# parsing every assistant record. Never hold the lock over I/O or parsing.
+_SCAN_LOCK = threading.Lock()
+_TITLE_CACHE: dict[str, _Scan] = {}
+_USAGE_CACHE: dict[str, _Scan] = {}
+_LIMIT_CACHE: dict[str, _Scan] = {}
+
+
+def _stamp(st):
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
+
+
+def _scan_jsonl(path, cache, markers, consume, initial):
+    """Continue an append-only Claude transcript from a small checkpoint.
+    A replacement, shrink, same-size edit or changed bytes at either end of
+    the old prefix invalidates it. Bound reads to the size we opened on.
+    A split UTF-8 character or JSON record is retried on the next append.
+    """
+    try:
+        stamp = _stamp(os.stat(path))
+    except OSError:
+        return None
+    with _SCAN_LOCK:
+        cached = cache.get(path)
+    if cached and cached.stamp == stamp:
+        return cached.result
+    try:
+        with open(path, "rb") as fh:
+            stamp = _stamp(os.fstat(fh.fileno()))
+            size = stamp[-1]
+            offset, state = 0, initial
+            if (cached and cached.stamp[:2] == stamp[:2]
+                    and size > cached.stamp[-1]
+                    and fh.read(len(cached.head)) == cached.head):
+                fh.seek(cached.offset - len(cached.tail))
+                if fh.read(len(cached.tail)) == cached.tail:
+                    offset, state = cached.offset, cached.state
+            fh.seek(offset)
+            partial = None
+
+            def records():
+                nonlocal offset, partial
+                while offset < size:
+                    line = fh.readline(size - offset)
+                    if not line:
+                        raise OSError("transcript truncated during read")
+                    complete = line.endswith(b"\n")
+                    if complete:
+                        offset += len(line)
+                    if any(marker in line for marker in markers):
+                        try:
+                            rec = json.loads(line.decode("utf-8"))
+                        except (ValueError, RecursionError):
+                            rec = None
+                        if isinstance(rec, dict):
+                            if complete:
+                                yield rec
+                            else:
+                                partial = rec
+                    if not complete:
+                        break
+
+            state = consume(records(), state)
+            result = consume((partial,), state) if partial is not None else state
+            fh.seek(0)
+            head = fh.read(min(offset, 256))
+            fh.seek(max(0, offset - 256))
+            tail = fh.read(min(offset, 256))
+    except OSError:
+        return cached.result if cached else None
+    with _SCAN_LOCK:
+        # A concurrent reader may already have published a newer version.
+        if cache.get(path) is cached:
+            cache[path] = _Scan(stamp, offset, head, tail, state, result)
+    return result
+
 
 # cache for latest_recap: transcript path -> (mtime, size, recap text).
 _RECAP_CACHE: dict[str, tuple[float, int, str]] = {}
@@ -50,9 +134,6 @@ _RECAP_TAIL_BYTES = 256 * 1024
 # what Claude appends to some recaps, a hint for the terminal and not part
 # of the recap itself
 _RECAP_HINT_RE = re.compile(r"\s*\(disable recaps in /config\)\s*$")
-
-# cache for latest_token_usage: transcript path -> (mtime, size, used, window).
-_USAGE_CACHE: dict[str, tuple[float, int, int, int]] = {}
 
 # cache for Gemini token usage: db path -> (mtime, size, used, window).
 _GEMINI_USAGE_CACHE: dict[str, tuple[float, int, int, int]] = {}
@@ -70,14 +151,6 @@ _GEMINI_PROMPT_CACHE: dict[str, tuple[float, int, list]] = {}
 _GEMINI_REPLY_CACHE: dict[str, tuple[float, int, list]] = {}
 # codex_reply_times: path -> (mtime, size, replies, bytes read so far)
 _CODEX_REPLY_CACHE: dict[str, tuple[float, int, list, int]] = {}
-
-# cache for limit_cut_off: path -> (mtime, size, verdict dict). The launch's
-# limit scan reads on a worker thread (MainWindow.recover_blocked_at_startup)
-# while the GUI thread may read too. The lock covers each lookup and each
-# store, not the parse between them: two threads that miss together both
-# parse the file and store the same verdict for the same mtime and size.
-_LIMIT_CACHE: dict[str, tuple[float, int, dict]] = {}
-_LIMIT_LOCK = threading.Lock()
 
 # cache for typed_prompts: path -> (mtime, size, [prompt text, ...]).
 _PROMPT_CACHE: dict[str, tuple[float, int, list]] = {}
@@ -192,30 +265,13 @@ def latest_ai_title(cwd: str, session_id: str) -> str:
 
 
 def _read_latest_ai_title(path: str) -> str:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return ""
-    cached = _TITLE_CACHE.get(path)
-    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
-        return cached[2]
-    title = ""
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                # cheap prefilter before the JSON parse (most lines aren't titles)
-                if '"ai-title"' not in line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue  # a partial last line while Claude is writing
-                if rec.get("type") == "ai-title" and rec.get("aiTitle"):
-                    title = rec["aiTitle"]
-    except OSError:
-        return cached[2] if cached else ""
-    _TITLE_CACHE[path] = (st.st_mtime, st.st_size, title)
-    return title
+    def titles(records, title):
+        for rec in records:
+            if rec.get("type") == "ai-title" and rec.get("aiTitle"):
+                title = rec["aiTitle"]
+        return title
+
+    return _scan_jsonl(path, _TITLE_CACHE, (b'"ai-title"',), titles, "") or ""
 
 
 def latest_recap(cwd: str, session_id: str) -> str:
@@ -627,6 +683,22 @@ def ended_on_limit(cwd: str, session_id: str) -> tuple[bool, float, float]:
     return (True, info["at"], info["resets_at"])
 
 
+def cached_limit_cut_off(cwd: str, session_id: str) -> dict | None:
+    """A periodic scan can only act on a verdict still current on disk.
+    Defer changed transcripts to the next pass without parsing on the GUI."""
+    if not cwd or not session_id:
+        return None
+    path = transcript_path(cwd, session_id)
+    with _SCAN_LOCK:
+        cached = _LIMIT_CACHE.get(path)
+    try:
+        if cached and cached.stamp == _stamp(os.stat(path)):
+            return dict(cached.result[0])
+    except OSError:
+        pass
+    return None
+
+
 def limit_cut_off(cwd: str, session_id: str) -> dict | None:
     """The same verdict as `ended_on_limit`, but TRI-STATE and detailed.
 
@@ -784,136 +856,116 @@ def _read_limit_cut_off(path: str) -> dict | None:
         parked on a spent limit read as "carried on" and was either skipped
         at startup or dismissed as a PHANTOM at resume time.
     """
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    with _LIMIT_LOCK:
-        cached = _LIMIT_CACHE.get(path)
-    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
-        return cached[2]
-    found = _no_cut_off()
-    last_user_synthetic = False   # no evidence yet -> assume a real turn
-    grace_hold = False            # inside a grace window's wrap-up turn
-    # the record that last closed a cut-off (ordinary output, or the CLI's
-    # reset notice); its timestamp becomes `carried_on_at`. Kept as the record
-    # and parsed once at the end, because an active transcript is re-read
-    # every minute and has thousands of assistant records.
+    state = _scan_jsonl(path, _LIMIT_CACHE, (b'"assistant"', b'"user"', b'"system"'),
+                        _scan_limits, (_no_cut_off(), False, False))
+    return dict(state[0]) if state else None
+
+
+def _scan_limits(records, state):
+    found, last_user_synthetic, grace_hold = state
+    found = dict(found)  # never mutate the published verdict on an append
     closer = None
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                if ('"assistant"' not in line and '"user"' not in line
-                        and '"system"' not in line):
-                    continue      # cheap prefilter
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue  # a partial last line while Claude is writing
-                if rec.get("isSidechain"):
-                    continue
-                rtype = rec.get("type")
-                if rtype == "user":
-                    note = rec.get("usageLimitNote")
-                    if note == "wrap_up":
-                        # The grace window: the limit is spent and the agent
-                        # is being let finish its step. Nothing else on disk
-                        # marks this cut-off, so the note IS the record.
-                        found = _no_cut_off(cut_off=True,
-                                            at=_record_epoch(rec),
-                                            banner="Usage limit reached")
-                        grace_hold, closer = True, None
-                        continue
-                    if note == "release":
-                        found, grace_hold, closer = _no_cut_off(), False, None
-                        continue
-                    if rec.get("isMeta"):
-                        continue      # injected context, not a turn
-                    last_user_synthetic = _is_synthetic_user_turn(rec)
-                    if _is_real_prompt(rec):
-                        grace_hold = False
-                    continue
-                if rtype == "system":
-                    text = rec.get("content")
-                    if not isinstance(text, str):
-                        continue
-                    if limit_banner.is_reset_notice(text):
-                        found = _no_cut_off(self_resumed=True)
-                        grace_hold, closer = False, rec
-                        continue
-                    auto = limit_banner.auto_continue_state(text)
-                    banner = limit_banner.banner_line(text)
-                    if not banner:
-                        # Claude's timer re-armed, gave up or was cancelled:
-                        # news about the open cut-off, never a new one
-                        if auto and found["cut_off"]:
-                            found = dict(found, auto=auto,
-                                         auto_at=_record_epoch(rec),
-                                         auto_note=text.strip())
-                        continue      # away_summary, informational, ...
-                elif rtype == "assistant":
-                    auto = ""
-                    text = _message_text(rec)
-                    banner = (limit_banner.banner_line(text)
-                              if _is_api_error_record(rec) else "")
-                    if not banner:
-                        if not grace_hold:
-                            found, closer = _no_cut_off(), rec
-                        continue
-                else:
-                    continue
-                # A banner is only a genuine interruption when the turn it cut
-                # off was one the user (or a delivered task) actually asked
-                # for -- see `_is_synthetic_user_turn`. Otherwise nothing of
-                # the agent's assigned work was lost. `synthetic` is POSITIVE
-                # evidence and only that: a banner we DID see, refuted by the
-                # turn behind it, which keeps "the record isn't written yet"
-                # distinguishable from "this was never real work".
-                closer = None     # a banner: whatever carried on came before it
-                when = _record_epoch(rec)
-                resets_at, q_window = _quota_reset(rec)
-                exact = bool(resets_at)
-                if not resets_at and limit_banner.banner_due_now(text):
-                    resets_at, exact = when, True
-                if not resets_at:
-                    resets_at = limit_banner.banner_reset_at(text, when) or 0.0
-                    exact = (bool(resets_at)
-                             and limit_banner.reset_is_dated(text))
-                window = q_window or limit_banner.banner_window(banner)
-                if last_user_synthetic:
-                    # A cut-off still OPEN from an earlier real turn stays
-                    # open. The plumbing turn hit the same spent limit, and
-                    # it refutes nothing: no real work has run since that
-                    # earlier cut-off, or it would have closed. On 2026-09-25
-                    # three agents stopped mid-task at 03:16, background
-                    # commands finished at 05:16 and hit the limit again, and
-                    # this branch replaced the real cut-off with the
-                    # synthetic one. AI Hive dismissed all three as PHANTOM
-                    # and would have left them idle if Claude Code had not
-                    # continued them itself. Only the later reset is kept,
-                    # since a still-spent limit answers with the current one.
-                    if not found["cut_off"]:
-                        found = _no_cut_off(synthetic=True)
-                    else:
-                        if resets_at > found["resets_at"]:
-                            found.update(resets_at=resets_at, exact=exact,
-                                         window=window or found["window"])
-                        if auto:
-                            found.update(auto=auto, auto_at=when,
-                                         auto_note=banner)
-                    continue
-                found = _no_cut_off(
-                    cut_off=True, at=when, banner=banner, window=window,
-                    resets_at=resets_at, exact=exact, auto=auto,
-                    auto_at=when if auto else 0.0,
-                    auto_note=banner if auto else "")
-    except OSError:
-        return cached[2] if cached else None
+    for rec in records:
+        if rec.get("isSidechain"):
+            continue
+        rtype = rec.get("type")
+        if rtype == "user":
+            note = rec.get("usageLimitNote")
+            if note == "wrap_up":
+                # The grace window: the limit is spent and the agent
+                # is being let finish its step. Nothing else on disk
+                # marks this cut-off, so the note IS the record.
+                found = _no_cut_off(cut_off=True,
+                                    at=_record_epoch(rec),
+                                    banner="Usage limit reached")
+                grace_hold, closer = True, None
+                continue
+            if note == "release":
+                found, grace_hold, closer = _no_cut_off(), False, None
+                continue
+            if rec.get("isMeta"):
+                continue      # injected context, not a turn
+            last_user_synthetic = _is_synthetic_user_turn(rec)
+            if _is_real_prompt(rec):
+                grace_hold = False
+            continue
+        if rtype == "system":
+            text = rec.get("content")
+            if not isinstance(text, str):
+                continue
+            if limit_banner.is_reset_notice(text):
+                found = _no_cut_off(self_resumed=True)
+                grace_hold, closer = False, rec
+                continue
+            auto = limit_banner.auto_continue_state(text)
+            banner = limit_banner.banner_line(text)
+            if not banner:
+                # Claude's timer re-armed, gave up or was cancelled:
+                # news about the open cut-off, never a new one
+                if auto and found["cut_off"]:
+                    found = dict(found, auto=auto,
+                                 auto_at=_record_epoch(rec),
+                                 auto_note=text.strip())
+                continue      # away_summary, informational, ...
+        elif rtype == "assistant":
+            auto = ""
+            text = _message_text(rec)
+            banner = (limit_banner.banner_line(text)
+                      if _is_api_error_record(rec) else "")
+            if not banner:
+                if not grace_hold:
+                    found, closer = _no_cut_off(), rec
+                continue
+        else:
+            continue
+        # A banner is only a genuine interruption when the turn it cut
+        # off was one the user (or a delivered task) actually asked
+        # for -- see `_is_synthetic_user_turn`. Otherwise nothing of
+        # the agent's assigned work was lost. `synthetic` is POSITIVE
+        # evidence and only that: a banner we DID see, refuted by the
+        # turn behind it, which keeps "the record isn't written yet"
+        # distinguishable from "this was never real work".
+        closer = None     # a banner: whatever carried on came before it
+        when = _record_epoch(rec)
+        resets_at, q_window = _quota_reset(rec)
+        exact = bool(resets_at)
+        if not resets_at and limit_banner.banner_due_now(text):
+            resets_at, exact = when, True
+        if not resets_at:
+            resets_at = limit_banner.banner_reset_at(text, when) or 0.0
+            exact = (bool(resets_at)
+                     and limit_banner.reset_is_dated(text))
+        window = q_window or limit_banner.banner_window(banner)
+        if last_user_synthetic:
+            # A cut-off still OPEN from an earlier real turn stays
+            # open. The plumbing turn hit the same spent limit, and
+            # it refutes nothing: no real work has run since that
+            # earlier cut-off, or it would have closed. On 2026-09-25
+            # three agents stopped mid-task at 03:16, background
+            # commands finished at 05:16 and hit the limit again, and
+            # this branch replaced the real cut-off with the
+            # synthetic one. AI Hive dismissed all three as PHANTOM
+            # and would have left them idle if Claude Code had not
+            # continued them itself. Only the later reset is kept,
+            # since a still-spent limit answers with the current one.
+            if not found["cut_off"]:
+                found = _no_cut_off(synthetic=True)
+            else:
+                if resets_at > found["resets_at"]:
+                    found.update(resets_at=resets_at, exact=exact,
+                                 window=window or found["window"])
+                if auto:
+                    found.update(auto=auto, auto_at=when,
+                                 auto_note=banner)
+            continue
+        found = _no_cut_off(
+            cut_off=True, at=when, banner=banner, window=window,
+            resets_at=resets_at, exact=exact, auto=auto,
+            auto_at=when if auto else 0.0,
+            auto_note=banner if auto else "")
     if closer is not None:
         found["carried_on_at"] = _record_epoch(closer)
-    with _LIMIT_LOCK:
-        _LIMIT_CACHE[path] = (st.st_mtime, st.st_size, found)
-    return found
+    return found, last_user_synthetic, grace_hold
 
 
 def _message_text(rec: dict) -> str:
@@ -968,68 +1020,52 @@ def latest_token_usage(cwd: str, session_id: str) -> tuple[int, int]:
 
 
 def _read_latest_token_usage(path: str) -> tuple[int, int]:
-    try:
-        st = os.stat(path)
-    except OSError:
+    state = _scan_jsonl(path, _USAGE_CACHE,
+                        (b'"usage"', b'"compact_boundary"', b'"isCompactSummary"'),
+                        _scan_usage, (0, 0, 0, False, -1, 0))
+    if state is None:
         return (0, 0)
-    cached = _USAGE_CACHE.get(path)
-    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
-        return (cached[2], cached[3])
-    used, window = 0, 0
-    last = 0           # the last real reading, which sizes the window
-    floor = 0          # the smallest prompt before the first compaction
-    compacted = False
-    summary = -1       # summary characters since the last boundary, -1: none
-    kept = 0           # the last boundary's postTokens, 0: not recorded
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                # cheap prefilter before JSON parse
-                if ('"usage"' not in line and '"compact_boundary"' not in line
-                        and '"isCompactSummary"' not in line):
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue  # a partial last line while Claude is writing
-                if rec.get("isSidechain"):
-                    continue  # a sub-agent's context, not this conversation's
-                if (rec.get("type") == "system"
-                        and rec.get("subtype") == "compact_boundary"):
-                    summary, compacted = 0, True
-                    post = (rec.get("compactMetadata") or {}).get("postTokens")
-                    kept = post if isinstance(post, int) and post > 0 else 0
-                    continue
-                msg = rec.get("message") or {}
-                if rec.get("isCompactSummary"):
-                    if summary >= 0:
-                        summary += len(_message_text(rec))
-                    continue
-                usage = msg.get("usage")
-                if not isinstance(usage, dict):
-                    continue
-                prompt = (usage.get("input_tokens", 0)
-                          + usage.get("cache_creation_input_tokens", 0)
-                          + usage.get("cache_read_input_tokens", 0))
-                total = prompt + usage.get("output_tokens", 0)
-                if total <= 0:
-                    continue
-                used = last = total
-                window = context_window_for(msg.get("model", ""))
-                if prompt > 0 and not compacted:
-                    floor = min(floor, prompt) if floor else prompt
-                summary = -1   # a real reading supersedes any estimate
-    except OSError:
-        return (cached[2], cached[3]) if cached else (0, 0)
-    if summary >= 0 and floor:
-        used = floor + (kept or summary // 4)
-    # a turn that overflowed the sized window means the larger beta is
-    # active. The real reading decides it: a compaction doesn't shrink the
-    # window, only what is in it.
-    if last > window:
-        window = 1_000_000
-    _USAGE_CACHE[path] = (st.st_mtime, st.st_size, used, window)
-    return (used, window)
+    last, window, floor, _, summary, kept = state
+    used = floor + (kept or summary // 4) if summary >= 0 and floor else last
+    # A real turn that overflowed the sized window proves the larger beta
+    # is active. Compaction changes the reading, not the window.
+    return used, 1_000_000 if last > window else window
+
+
+def _scan_usage(records, state):
+    # Keep the real reading separate from the estimate. The floor is the
+    # smallest prompt before the first compaction. Summary is a character
+    # count since the boundary (-1 for none), kept is its postTokens.
+    last, window, floor, compacted, summary, kept = state
+    for rec in records:
+        if rec.get("isSidechain"):
+            continue  # a sub-agent's context, not this conversation's
+        if (rec.get("type") == "system"
+                and rec.get("subtype") == "compact_boundary"):
+            summary, compacted = 0, True
+            post = (rec.get("compactMetadata") or {}).get("postTokens")
+            kept = post if isinstance(post, int) and post > 0 else 0
+            continue
+        msg = rec.get("message") or {}
+        if rec.get("isCompactSummary"):
+            if summary >= 0:
+                summary += len(_message_text(rec))
+            continue
+        usage = msg.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        prompt = (usage.get("input_tokens", 0)
+                  + usage.get("cache_creation_input_tokens", 0)
+                  + usage.get("cache_read_input_tokens", 0))
+        total = prompt + usage.get("output_tokens", 0)
+        if total <= 0:
+            continue
+        last = total
+        window = context_window_for(msg.get("model", ""))
+        if prompt > 0 and not compacted:
+            floor = min(floor, prompt) if floor else prompt
+        summary = -1   # a real reading supersedes any estimate
+    return last, window, floor, compacted, summary, kept
 
 
 def _parse_varint(data: bytes, pos: int) -> tuple[int | None, int]:

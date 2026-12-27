@@ -3755,7 +3755,7 @@ def _read_cut_offs(targets) -> list[tuple]:
     """`transcripts.agent_cut_off` for each (agent id, cwd, session id,
     provider; Claude when left out) in `targets`, returned as
     (agent id, cwd, session id, verdict). Runs on the
-    startup scan's worker thread, so plain data in and out."""
+    startup or periodic scan's worker thread, so plain data in and out."""
     return [(agent_id, cwd, session_id,
              transcripts.agent_cut_off(provider[0] if provider else "claude",
                                        cwd, session_id))
@@ -4224,6 +4224,7 @@ class MainWindow(QMainWindow):
         self._heartbeat_timer.timeout.connect(self._heartbeat_save)
 
         # keep pinned session ids tracking the live conversations
+        self._title_scan = None
         self._session_sync_timer = QTimer(self)
         self._session_sync_timer.setInterval(SESSION_SYNC_MS)
         self._session_sync_timer.timeout.connect(self._sync_live_sessions)
@@ -4537,6 +4538,7 @@ class MainWindow(QMainWindow):
         # the network-free auto-continue trigger: resume a cut-off agent once
         # the reset time ITS OWN banner stated has passed, whatever the API is
         # doing (or not doing)
+        self._limit_scan = None
         self._limit_watch_timer = QTimer(self)
         self._limit_watch_timer.setInterval(LIMIT_WATCH_MS)
         self._limit_watch_timer.timeout.connect(self._check_limit_resets)
@@ -5109,7 +5111,7 @@ class MainWindow(QMainWindow):
     def arm_stall_probe(self) -> None:
         """Log event-loop stalls to session.log as `PERF stall` lines, and
         the GUI thread's stack in a block of seconds as a `PERF hang` line,
-        from faulthandler's dumps in hang.log beside the session file
+        from the sampler's snapshots in hang.log beside the session file
         (app/perf_audit.py). OPT-IN, called by main.py only, like
         `start_usage_polling`: the suite builds many windows per process and
         must never write these lines or run the timer unless a test arms it
@@ -5658,10 +5660,35 @@ class MainWindow(QMainWindow):
         """
         if self._closing or not self._ready:
             return
-        # The second detector runs first, so a cut-off it adopts is judged by
-        # the very same `due` below on this same tick.
-        self._sweep_transcript_cut_offs()
-        self._clear_carried_on_latches()
+        # Warm the limit cache off-thread. The GUI rechecks current pins,
+        # eligibility and file stamps when the reads land. Never queue scans
+        # behind a slow disk or strand other providers if a scan gets stuck.
+        targets = [(a.id, a.spec.cwd, a.spec.session_id)
+                   for a in self.manager.all_agents()
+                   if a.spec.provider == "claude" and a.spec.session_id
+                   and (a.is_limit_blocked() or (
+                       a.is_pty and a.is_running() and not a.is_busy()))]
+        if targets and self._limit_scan is None:
+            from .self_update_dialog import Job
+            self._limit_scan = Job(lambda: _read_cut_offs(targets), self,
+                                   name="ai-hive-limit-watch", poll_ms=15)
+            self._limit_scan.finished.connect(self._on_limit_scan)
+            self._limit_scan.start()
+        else:
+            self._finish_limit_check()
+
+    def _on_limit_scan(self, results) -> None:
+        self._limit_scan = None
+        if not self._closing and self._ready:
+            if isinstance(results, Exception):
+                self._limit_audit(f"LIMIT-SCAN failed: {results!r}")
+            self._finish_limit_check()
+
+    @perf_section("limit_watch")
+    def _finish_limit_check(self) -> None:
+        # A newly adopted cut-off gets its due check in the same pass.
+        self._sweep_transcript_cut_offs(transcripts.cached_limit_cut_off)
+        self._clear_carried_on_latches(transcripts.cached_limit_cut_off)
         self._sweep_codex_cut_offs()
         now = time.time()
         # Late-fill a due time for anything still lacking one (the account
@@ -5990,7 +6017,13 @@ class MainWindow(QMainWindow):
         its usual schedule, and the log says why, once."""
         if agent.spec.provider != "claude":
             return False
-        info = transcripts.limit_cut_off(agent.spec.cwd, agent.spec.session_id)
+        # The periodic worker normally just read this. For a changed file
+        # or a separate account-clear trigger, check again before allowing
+        # a nudge that could cancel Claude's own timer.
+        spec = agent.spec
+        info = transcripts.cached_limit_cut_off(spec.cwd, spec.session_id)
+        if info is None:
+            info = transcripts.limit_cut_off(spec.cwd, spec.session_id)
         if not info or not info["cut_off"] or not info.get("auto"):
             return False
         state, said_at = info["auto"], info["auto_at"]
@@ -6060,7 +6093,7 @@ class MainWindow(QMainWindow):
                           f"for Enter after the reset)")
         return False
 
-    def _sweep_transcript_cut_offs(self) -> int:
+    def _sweep_transcript_cut_offs(self, lookup=transcripts.limit_cut_off) -> int:
         """The SECOND detector: latch any idle Claude agent whose conversation
         on disk ends on a cut-off the live screen never latched. Returns how
         many it adopted.
@@ -6089,7 +6122,7 @@ class MainWindow(QMainWindow):
                     or not agent.is_running() or agent.is_busy()
                     or agent.is_limit_blocked() or not spec.session_id):
                 continue
-            info = transcripts.limit_cut_off(spec.cwd, spec.session_id)
+            info = lookup(spec.cwd, spec.session_id)
             if not info or not info["cut_off"] or not info["at"]:
                 continue
             if info["at"] < self._launched_at - LIMIT_SWEEP_SLACK_S:
@@ -6120,7 +6153,7 @@ class MainWindow(QMainWindow):
             adopted += 1
         return adopted
 
-    def _clear_carried_on_latches(self) -> int:
+    def _clear_carried_on_latches(self, lookup=transcripts.limit_cut_off) -> int:
         """Drop any Claude latch the conversation on disk has already moved
         past. Returns how many it cleared.
 
@@ -6156,7 +6189,7 @@ class MainWindow(QMainWindow):
                     or agent.limit_attempts() or not spec.session_id
                     or agent.id in self._resume_pending):
                 continue
-            info = transcripts.limit_cut_off(spec.cwd, spec.session_id)
+            info = lookup(spec.cwd, spec.session_id)
             if not info or info["cut_off"]:
                 continue
             # counted from the later of the latch and the agent's last work:
@@ -13349,7 +13382,23 @@ class MainWindow(QMainWindow):
             self.store.audit(f"SESSION-SYNC agent={agent_id} {old} -> {new}")
         # same tick: refresh each agent's summary from Claude's live AI title
         # (transient; drives the card header + sidebar agent list, never saves)
-        self.manager.refresh_ai_titles()
+        if self._title_scan is not None:
+            return
+        read = self.manager.ai_title_reader()
+        if read:
+            from .self_update_dialog import Job
+            self._title_scan = Job(read, self, name="ai-hive-titles")
+            self._title_scan.finished.connect(self._on_title_scan)
+            self._title_scan.start()
+
+    def _on_title_scan(self, results) -> None:
+        self._title_scan = None
+        if self._closing or not self._ready:
+            return
+        if isinstance(results, Exception):
+            self.store.audit(f"TITLE-SCAN failed: {results!r}")
+            return
+        self.manager.refresh_ai_titles(results)
 
     # -------------------------------------------------------------- close ---
 

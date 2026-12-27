@@ -155,6 +155,39 @@ class Workspace:
     auto_ship: dict = field(default_factory=auto_ship.clean)
 
 
+def _read_ai_titles(targets):
+    """Plain data only. This runs on the session polling worker."""
+    rows = []
+    for target in targets:
+        _, provider, cwd, sid, running = target
+        usage = None
+        if provider == "claude":
+            title = transcripts.latest_ai_title(cwd, sid)
+            if running:
+                usage = transcripts.latest_token_usage(cwd, sid)
+        elif provider == "gemini":
+            title = transcripts.latest_gemini_ai_title(cwd, sid)
+            if running:
+                usage = transcripts.latest_gemini_token_usage(cwd, sid)
+        elif provider == "openai" and not running:
+            title = transcripts.latest_codex_title(sid)
+        elif provider == "muse" and not running:
+            title = transcripts.latest_muse_title(sid)
+        elif provider == "grok":
+            title, _, _, _, used, window = transcripts.latest_grok_state(sid)
+            if running and used and window:
+                usage = used, window
+        else:
+            continue
+        rows.append((target, title, usage))
+    return rows
+
+
+def _title_target(agent):
+    spec = agent.spec
+    return agent.id, spec.provider, spec.cwd, spec.session_id, agent.is_running()
+
+
 class WorkspaceManager(QObject):
     workspaceAdded = Signal(object)          # Workspace
     workspaceRemoved = Signal(str)           # ws_id
@@ -1233,52 +1266,30 @@ class WorkspaceManager(QObject):
                 if a is not agent and a.spec.provider == agent.spec.provider
                 and key in _mate_folders(a)]
 
-    @perf_section("ai_titles")
-    def refresh_ai_titles(self) -> None:
-        """Refresh conversation titles and live Claude/Gemini/Grok context
-        usage.
+    def ai_title_reader(self):
+        """Snapshot pins on the GUI thread. Running Codex and Muse cards
+        get their titles from refresh_model_effort instead."""
+        targets = [_title_target(a) for a in self.all_agents()
+                   if a.spec.session_id and not (
+                       a.spec.provider in ("openai", "muse") and a.is_running())]
+        return functools.partial(_read_ai_titles, targets) if targets else None
 
-        Running Codex agents get both from refresh_model_effort, which also
-        finds their thread id. Stopped cards can read their saved thread name
-        directly from the resume index.
-        """
-        for w in self._workspaces:
-            for a in w.agents:
-                spec = a.spec
-                if not spec.session_id:
-                    continue
-                if spec.provider == "claude":
-                    title = transcripts.latest_ai_title(spec.cwd, spec.session_id)
-                    if title:
-                        a.set_ai_title(title)
-                    if a.is_running():
-                        used, window = transcripts.latest_token_usage(
-                            spec.cwd, spec.session_id)
-                        a.set_token_usage(used, window)
-                elif spec.provider == "gemini":
-                    title = transcripts.latest_gemini_ai_title(spec.cwd, spec.session_id)
-                    if title:
-                        a.set_ai_title(title)
-                    if a.is_running():
-                        used, window = transcripts.latest_gemini_token_usage(
-                            spec.cwd, spec.session_id)
-                        a.set_token_usage(used, window)
-                elif spec.provider == "openai" and not a.is_running():
-                    title = transcripts.latest_codex_title(spec.session_id)
-                    if title:
-                        a.set_ai_title(title)
-                elif spec.provider == "muse" and not a.is_running():
-                    # a running one gets it from refresh_model_effort
-                    title = transcripts.latest_muse_title(spec.session_id)
-                    if title:
-                        a.set_ai_title(title)
-                elif spec.provider == "grok":
-                    title, _m, _e, _mode, used, window = (
-                        transcripts.latest_grok_state(spec.session_id))
-                    if title:
-                        a.set_ai_title(title)
-                    if a.is_running() and used and window:
-                        a.set_token_usage(used, window)
+    @perf_section("ai_titles")
+    def refresh_ai_titles(self, rows=None) -> None:
+        """Apply a completed poll, or refresh immediately for direct callers.
+        Ignore cards closed, repinned or stopped during a read."""
+        if rows is None:
+            read = self.ai_title_reader()
+            rows = read() if read else []
+        agents = {a.id: a for a in self.all_agents()}
+        for target, title, usage in rows:
+            agent = agents.get(target[0])
+            if agent is None or _title_target(agent) != target:
+                continue
+            if title:
+                agent.set_ai_title(title)
+            if usage is not None:
+                agent.set_token_usage(*usage)
 
     @perf_section("model_sync")
     def refresh_model_effort(self) -> None:
