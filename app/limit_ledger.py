@@ -172,6 +172,18 @@ def closed_keys(records: list[dict]) -> set:
             if r.get("event") in TERMINAL}
 
 
+def closed_at(records: list[dict]) -> dict:
+    """{key: when its last terminal outcome was filed}. For a caller that can
+    date a cut-off exactly: one that happened after its key was closed is a
+    new cut-off in the same window, not the one that was closed."""
+    out: dict = {}
+    for r in records:
+        if r.get("event") in TERMINAL:
+            key = tuple(r.get("key") or ())
+            out[key] = max(out.get(key, 0.0), float(r.get("at") or 0.0))
+    return out
+
+
 def open_cut_offs(session_dir: str) -> list[dict]:
     """Cut-offs still awaiting an outcome, newest last, one per key.
 
