@@ -2524,9 +2524,11 @@ def test_picked_login_moves_pill_reviewers_and_models():
 
 
 def test_review_codex_sandbox_per_login():
-    """Codex's Windows sandbox is set up once per CODEX_HOME. A picked
-    login whose folder never had it reviews on the agent's own login and
-    says how to set it up; one whose sandbox fails anyway is rerun there;
+    """Codex's Windows sandbox is set up per CODEX_HOME. A picked login
+    whose folder never had it reviews on the agent's own login and says how
+    to set it up; one whose sandbox fails anyway is rerun there; neither
+    moves to an own login without the reviewer's model (an Astra review once
+    died on a Go login with "model is not supported");
     and a Codex reviewer that never got a shell does not count as finished
     though it exits 0 (every review on a fresh extra login failed that way,
     with error 1223, and was still recorded as a review)."""
@@ -2549,18 +2551,25 @@ def test_review_codex_sandbox_per_login():
             " exited -1 in 0ms:\nFailed to create unified exec process: "
             "orchestrator_helper_launch_canceled: ShellExecuteExW failed to "
             "launch setup helper: 1223\ncodex\nI could not inspect the diff.")
-    runs, answers = [], {}
+    runs, models, answers = [], [], {}
 
     def fake_run(r, base, program, out, procs, env=None):
         home = (env or {}).get("CODEX_HOME", "")
         runs.append(home)
+        models.append(r["model"])
         out["code"], out["text"] = answers.get(home, (0, "NO FINDINGS"))
+
+    def offers(home, *slugs):
+        (home / "models_cache.json").write_text(json.dumps({"models": [
+            {"slug": s, "visibility": "list", "priority": i}
+            for i, s in enumerate(slugs)]}))
 
     old_home = os.environ.get("CODEX_HOME")
     os.environ["CODEX_HOME"] = str(own)
 
     def review():
         runs.clear()
+        models.clear()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             code = run_stubbed_review(path, fake_run)
@@ -2586,6 +2595,25 @@ def test_review_codex_sandbox_per_login():
               code == 0 and runs == [str(plus)], runs)
         (plus / "config.toml").write_text('[windows]\nsandbox = "elevated"\n')
 
+        (plus / "config.toml").write_text(
+            '[windows]\nsandbox = "elevated"\n[features]\nprefer_mxc = true\n')
+        code, _text = review()
+        check("review sandbox: a login that prefers MXC needs no marker "
+              "either", code == 0 and runs == [str(plus)], runs)
+        (plus / "config.toml").write_text('[windows]\nsandbox = "elevated"\n')
+
+        offers(plus, "gpt-6.2-sol", "gpt-6-luna")
+        offers(own, "gpt-6-luna")
+        code, text = review()
+        check("review sandbox: a picked login never set up does not move to "
+              "an own login without the model",
+              code == 1 and runs == []
+              and "never set up for the account Plus" in text
+              and "doesn't offer GPT-6.2-Sol" in text
+              and f"CODEX_HOME set to {plus}" in text
+              and "recorded this review" not in text, (runs, text[-900:]))
+        offers(own, "gpt-6.2-sol", "gpt-6-luna")
+
         code, text = review()
         check("review sandbox: a picked login never set up reviews on the "
               "agent's own login and says how to set it up",
@@ -2594,7 +2622,7 @@ def test_review_codex_sandbox_per_login():
               and str(plus) in text, (runs, text[-500:]))
         check("review sandbox: ...and that review counts",
               code == 0 and "recorded this review" in text
-              and len(reviewers.read_receipts(str(Path(path).parent))) == 2,
+              and len(reviewers.read_receipts(str(Path(path).parent))) == 3,
               text[-300:])
 
         (plus / reviewers.CODEX_SANDBOX_MARKER).write_text("{}")
@@ -2607,8 +2635,23 @@ def test_review_codex_sandbox_per_login():
         check("review sandbox: a picked login whose sandbox fails anyway is "
               "rerun on the agent's own login",
               code == 0 and runs == [str(plus), ""]
-              and "could not start on the account Plus" in text,
-              (runs, text[-500:]))
+              and models == ["gpt-6.2-sol"] * 2
+              and "could not start on the account Plus" in text
+              and "has to be done again" in text,
+              (runs, models, text[-500:]))
+
+        offers(own, "gpt-6-luna")
+        code, text = review()
+        check("review sandbox: ...but not when the own login lacks the "
+              "model: the failure names the picked login and the new setup",
+              code == 1 and runs == [str(plus)]
+              and "The sandbox failed on the account Plus" in text
+              and "has to be done again" in text
+              and "running it on" not in text
+              and "recorded this review" not in text,
+              (runs, text[-900:]))
+        for home in (own, plus):
+            (home / "models_cache.json").unlink()
 
         answers[""] = (0, fail)
         login["openai"]["env"] = {"CODEX_HOME": str(own)}
@@ -2629,6 +2672,7 @@ def test_review_codex_sandbox_per_login():
         check("review sandbox: a reviewer that never got a shell did not "
               "finish, though it exited 0",
               code == 1 and "could not start Codex's sandbox" in text
+              and "The sandbox failed on this agent's own login" in text
               and "every reviewer finished" not in text
               and "recorded this review" not in text
               and "pick other reviewers" not in text, text[-600:])
