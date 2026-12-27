@@ -1494,6 +1494,119 @@ def _lane_for(work: Path, name: str, uid: str) -> dict:
     return lanes.create_lane(plan.lane_dict())
 
 
+def test_reviews_are_pragmatic_and_remember():
+    """Reviews went up to 13 rounds on one task: Codex had no brief from AI
+    Hive, and each run started from zero, raising ignored findings again.
+    Every reviewer now gets the bar for what matters and the commit
+    messages that say what was ignored, and one that finished a review of
+    this work is pointed at what changed since. The prompt goes to stdin,
+    and a finished review prints how to act on it."""
+    import contextlib
+    import io
+    import subprocess as sp
+    from unittest.mock import patch
+    from app import reviewers
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-pragmatic-"))
+    work = _make_repo(tmp)
+    lane = _lane_for(work, "Agent A", "d0e7a2" + "0" * 26)
+    root = lane["root"]
+    base = "origin/main"
+    codex = {"provider": "openai", "model": "gpt-6.2-sol", "effort": "high"}
+    claude = {"provider": "claude", "model": "claude-opus-5-6",
+              "effort": "high"}
+    asked, prompts = [], {}
+
+    class FakeProc:
+        pid = 0
+
+        def __init__(self, argv, stdin=None, stdout=None, **_kw):
+            asked.append(argv)
+            prompts[argv[0]] = stdin.read().decode("utf-8")
+            # as Codex does, print the prompt back first
+            stdout.write(prompts[argv[0]].encode("utf-8") + b"\nNO FINDINGS")
+
+        def wait(self):
+            return 0
+
+        def poll(self):
+            return 0
+
+    def review(rs):
+        """One aihive-review in the lane, its CLIs faked."""
+        path = tmp / "r.json"
+        path.write_text(json.dumps({"version": reviewers.FILE_VERSION,
+                                    "reviewers": rs}))
+        prompts.clear()
+        out, here = io.StringIO(), os.getcwd()
+        real = sp.Popen
+
+        def popen(argv, *a, **kw):
+            if str(argv[0]).startswith("fake-"):
+                return FakeProc(argv, *a, **kw)
+            return real(argv, *a, **kw)
+        env = {reviewers.REVIEWERS_ENV: str(path),
+               "NoDefaultCurrentDirectoryInExePath": "1"}
+        os.chdir(root)
+        try:
+            with (patch.dict(os.environ, env),
+                  patch.object(reviewers.subprocess, "Popen", popen),
+                  patch.object(reviewers, "_program",
+                               lambda p, programs: "fake-" + p),
+                  contextlib.redirect_stdout(out)):
+                code = reviewers.main(["--base", base])
+        finally:
+            os.chdir(here)
+        return code, out.getvalue()
+
+    _commit(root, "f.txt", "1\n", "feature 100% {done}")
+    first = _git(root, "rev-parse", "HEAD")
+    code, text = review([codex, claude])
+    check("pragmatic review: every reviewer is told the bar and that no "
+          "findings is a good result, on stdin and never in its command",
+          code == 0 and len(prompts) == 2
+          and all(reviewers.REVIEW_BAR in p and "NO FINDINGS" in p
+                  and "feature 100% {done}" in p
+                  and "already reviewed" not in p for p in prompts.values())
+          and not any(reviewers.REVIEW_BAR in a for v in asked for a in v)
+          and asked and all("--base" not in v for v in asked),
+          (code, prompts, asked, text))
+    check("pragmatic review: a finished review prints how to act on it",
+          reviewers.REVIEW_RULES in text, text)
+
+    _commit(root, "f.txt", "2\n", "fix\n\nIgnored: rename x, only style")
+    _code, _text = review([codex, claude])
+    check("pragmatic review: the next one looks at what changed since and "
+          "gets what was ignored",
+          all(f"up to commit {first}" in p and "only style" in p
+              for p in prompts.values()) and len(prompts) == 2, prompts)
+    review([codex, claude])
+    check("pragmatic review: one run again on the same files reads "
+          "everything", len(prompts) == 2 and not any(
+              "already reviewed" in p for p in prompts.values()), prompts)
+
+    _commit(root, "f.txt", "3\n", "fix 2\n\nYou've hit your usage limit.")
+    asks = reviewers.review_prompt(codex, base, root)
+    check("pragmatic review: a commit message that quotes a limit error "
+          "never reads as one, and the prompt Codex prints back is left out",
+          "hit your usage limit" in asks and not reviewers.hit_limit(asks)
+          and "Be pragmatic" not in text
+          and "[the review brief]" in text, text)
+    other = {**codex, "model": "gpt-6.2-astra"}
+    check("pragmatic review: a reviewer new to this work reads everything",
+          "already reviewed" not in reviewers.review_prompt(
+              other, base, root)
+          and "already reviewed" in reviewers.review_prompt(
+              codex, base, root))
+    _git(root, "commit", "-q", "--amend", "-m", "rewritten")
+    _git(root, "reset", "-q", "--soft", base)
+    _git(root, "commit", "-q", "-m", "squashed")
+    check("pragmatic review: history rewritten past the reviewed commit "
+          "gets a full review", "already reviewed" not in
+          reviewers.review_prompt(codex, base, root))
+    _drop_lane_folder(root)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _commit(cwd, path: str, text: str, msg: str = "change") -> None:
     p = Path(cwd) / path
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -8309,7 +8422,7 @@ def test_lane_prompt():
     check). How it acts on the findings is coordination.REVIEW_RULES, one
     source that the integrator prompt and integration.md share: agents went
     round after round treating every finding as an order."""
-    from app import coordination, session_hook
+    from app import coordination, reviewers, session_hook
 
     board = "C:/p/.aihive/board.md"
 
@@ -8343,13 +8456,17 @@ def test_lane_prompt():
           and "codex review" not in prompt, prompt)
 
     rules = coordination.REVIEW_RULES
-    check("lane-prompt: REVIEW_RULES has the agent judge and decide when "
-          "the review is clean, on one short line with no round cap",
-          "findings are suggestions for you to judge, not orders" in rules
-          and "When nothing left is worth fixing, the review is clean"
-          in rules and "you skipped and why" in rules
-          and len(rules) < 400 and "\n" not in rules
-          and "\u2014" not in rules and "round" not in rules, rules)
+    check("lane-prompt: REVIEW_RULES has the agent judge by the reviewers' "
+          "bar and stop when nothing is worth fixing, on one short line "
+          "with no round cap",
+          "The reviewer suggests, you decide" in rules
+          and reviewers.REVIEW_BAR in rules
+          and "When nothing is worth fixing, the review is clean: change "
+          "nothing, do not review again" in rules
+          and "you ignored and why" in rules
+          and len(rules) < 1000 and "round" not in rules
+          and not set(rules) & set(coordination.CMD_UNSAFE + "\u2014"),
+          rules)
     for base in ("main", "master", "develop"):
         text = coordination.system_prompt_text(
             "WS", "Agent 1", board, lane=lane(base), aware=True)
@@ -9515,7 +9632,7 @@ def test_reviewers_pick_persist_and_reach_the_runner():
                             "model": "-c x"}, "x"]) is None
           and reviewers.resolve(None) == list(reviewers.DEFAULT_REVIEWERS))
     argv = reviewers.argv({"provider": "openai", "model": "gpt-6.2-sol",
-                           "effort": "high"}, "origin/main", "codex")
+                           "effort": "high"}, "codex")
     check("reviewers: the default Codex review is read-only Sol at high",
           "sandbox_mode=read-only" in argv and "review_model=gpt-6.2-sol"
           in argv and "model_reasoning_effort=high" in argv, argv)
