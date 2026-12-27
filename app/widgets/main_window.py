@@ -706,8 +706,8 @@ class TopBar(QFrame):
     # newer AI Hive while the app runs (MainWindow.start_app_update_checks)
     appAutoUpdateToggled = Signal(bool)
     workspaceAutoSyncToggled = Signal(bool)
-    # "Keep the PC awake": hold off Windows sleep while AI Hive runs
-    # (MainWindow._apply_keep_awake, app/keep_awake.py)
+    # "Keep the PC awake": no idle sleep, dark screen or lock while AI Hive
+    # runs (MainWindow._apply_keep_awake, app/keep_awake.py)
     keepAwakeToggled = Signal(bool)
     # "Lanes in every workspace": does every new agent start with Own lane
     agentLanesToggled = Signal(bool)
@@ -1910,18 +1910,17 @@ class TopBar(QFrame):
         self.keep_awake_label.setText("Keep the PC awake")
         tip = (
             "Keep the PC awake: ON. While AI Hive is open, Windows does not "
-            "sleep on its idle timer, the way it stays awake for a playing "
-            "video, so agents keep working while you are away. The screen "
-            "still turns off and locks as usual. On battery, a laptop with "
-            "Modern Standby also keeps its screen on, since Windows would "
-            "sleep anyway 5 minutes after its sleep timeout. Closing the lid "
-            "or pressing the power button still sleeps, and the PC is kept "
-            "awake again once you wake it. It costs one Windows call each "
-            "time the screen comes on, plus a power-source check once a "
-            "minute on a Modern Standby laptop.\nClick to turn off."
+            "sleep, turn the screen off or lock because you are away, the "
+            "way it stays on for a playing video. Agents keep working and "
+            "you come back to the PC as you left it. The screen stays lit, "
+            "on battery too, and anyone near the PC can use it: press Win+L "
+            "to lock it yourself. Closing the lid or pressing the power "
+            "button still does what Windows is set to do, and the PC is "
+            "kept awake again once you wake it.\nClick to turn off."
             if self._keep_awake else
-            "Keep the PC awake: OFF. Windows sleeps on its normal timer, "
-            "which stops every agent until the PC wakes.\nClick to turn on.")
+            "Keep the PC awake: OFF. Windows turns the screen off, locks and "
+            "sleeps on its normal timers, and sleep stops every agent until "
+            "the PC wakes.\nClick to turn on.")
         self.keep_awake_btn.setToolTip(tip)
         self.keep_awake_label.setToolTip(tip)
 
@@ -4336,18 +4335,12 @@ class MainWindow(QMainWindow):
         self._app_auto_update = True  # user preference (persisted)
         self._workspace_auto_sync = False  # user preference (persisted)
         # "Keep the PC awake". Default OFF, assigned here for the same reason.
-        # _keep_awake_held is what this thread asked Windows for last, as
-        # (system, display); the timer runs only while the display half may
-        # be needed (_apply_keep_awake).
+        # _keep_awake_held is what this thread asked Windows for last
+        # (_apply_keep_awake).
         self._keep_awake = False      # user preference (persisted)
-        self._keep_awake_held = (False, False)
-        self._keep_awake_timer = QTimer(self)
-        self._keep_awake_timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
-        self._keep_awake_timer.setInterval(self.KEEP_AWAKE_POLL_MS)
-        self._keep_awake_timer.timeout.connect(self._apply_keep_awake)
+        self._keep_awake_held = False
         self._display_watch = keep_awake.DisplayWatch(
             self._displayChanged.emit)
-        self._display_off = False
         self._displayChanged.connect(self._on_display_changed,
                                      Qt.ConnectionType.QueuedConnection)
         # "Lanes in every workspace". Default OFF, assigned here for the same
@@ -7198,10 +7191,6 @@ class MainWindow(QMainWindow):
         if self._app_auto_update:
             self._app_auto_update_tick()
 
-    # how often a Modern Standby machine holding the system reads its power
-    # source; Windows allows 5 minutes past its sleep timeout on battery
-    KEEP_AWAKE_POLL_MS = 60_000
-
     def _on_keep_awake_toggled(self, enabled: bool) -> None:
         """User flipped "Keep the PC awake". An additive optional key under
         "ui" (no SESSION_VERSION bump). It takes effect at once."""
@@ -7210,58 +7199,36 @@ class MainWindow(QMainWindow):
         self._apply_keep_awake()
 
     def _apply_keep_awake(self) -> None:
-        """Ask Windows for what the switch and the power source need now
-        (keep_awake.wanted), calling it only when that changes.
-
-        A desktop, or any machine without Modern Standby, needs one call
-        and nothing after it. A Modern Standby laptop must also hold the
-        screen on battery, so while the switch is on the timer reads the
-        power source once a minute: an unplug is caught well inside the 5
-        minutes Windows allows after its sleep timeout.
-
-        Closing the lid ends the hold behind our back, so while the switch
-        is on every display-on asks again (_on_display_changed). With the
-        display off nothing new is asked: the user may have just put the PC
-        to sleep, and unplugging it then must not keep it awake."""
+        """Ask Windows for what the switch says, calling it only when that
+        changes. Closing the lid ends the hold behind our back, so while the
+        switch is on every display-on asks again (_on_display_changed)."""
         on = self._keep_awake and not self._closing
-        standby = on and keep_awake.modern_standby()
-        battery = standby and keep_awake.on_battery()
-        want = keep_awake.wanted(on, battery, standby)
-        if want != self._keep_awake_held and not (on and self._display_off):
-            ok = keep_awake.hold(*want)
-            self.store.audit(
-                f"KEEP-AWAKE system={int(want[0])} display={int(want[1])}"
-                f"{'' if ok else ' FAILED'}")
+        if on != self._keep_awake_held:
+            ok = keep_awake.hold(on)
+            self.store.audit(f"KEEP-AWAKE {'on' if on else 'off'}"
+                             f"{'' if ok else ' FAILED'}")
             # a failed call changes nothing, so the last state that took is
-            # still held. Recording the wish would stop later ticks from
-            # trying again, and recording (False, False) would let a
-            # switch-off skip the release of a hold still in force.
+            # still held: the next display-on or switch-off tries again
             if ok:
-                self._keep_awake_held = want
-        if standby:
-            if not self._keep_awake_timer.isActive():
-                self._keep_awake_timer.start()
-        else:
-            self._keep_awake_timer.stop()
+                self._keep_awake_held = on
         if not on:
             self._display_watch.stop()
-            self._display_off = False       # unknown from here on
         elif not self._display_watch.start():
             self.store.audit("KEEP-AWAKE display watch FAILED")
 
     def _on_display_changed(self, state: int) -> None:
         """The display came on, maybe out of a sleep the user started, which
-        ended the hold (keep_awake docstring): ask Windows again."""
+        ended the hold (keep_awake docstring): ask Windows again. Never on
+        display-off, which may be the user putting the PC to sleep."""
         if not self._keep_awake or self._closing:
             return              # a late notice, after the switch went off
-        self._display_off = state == keep_awake.DISPLAY_OFF
         if state != keep_awake.DISPLAY_ON:
             return
-        if any(self._keep_awake_held):
-            ok = keep_awake.rearm(*self._keep_awake_held)
+        if self._keep_awake_held:
+            ok = keep_awake.rearm()
             self.store.audit(f"KEEP-AWAKE rearm{'' if ok else ' FAILED'}")
             if not ok:
-                self._keep_awake_held = (False, False)
+                self._keep_awake_held = False
         self._apply_keep_awake()
 
     # ------------------------------------------------------- agent lanes ---
@@ -13542,7 +13509,7 @@ class MainWindow(QMainWindow):
         self._bg_shell_timer.stop()
         self._sleep_timer.stop()
         self._limit_watch_timer.stop()
-        # let the PC sleep again (_closing is set, so this releases). Exit
+        # let the PC idle again (_closing is set, so this releases). Exit
         # would release it too, but teardown below can take seconds.
         self._apply_keep_awake()
         # queued agents stay queued, so the final save records them running

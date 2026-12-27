@@ -6358,10 +6358,12 @@ def test_options_panel():
 
 def test_keep_awake():
     """Options > Keep the PC awake (app/keep_awake.py): off by default, one
-    Windows call per change and none repeated, the screen held only on a
-    Modern Standby laptop on battery, and released when the switch goes off
-    or the window closes. The Windows calls are stubbed for the window part,
-    so the suite never holds the test machine awake."""
+    Windows call per change and none repeated, the screen held with the
+    system, and both released when the switch goes off or the window closes.
+    Holding only the system on AC power let the screen go dark and Windows
+    lock after 10 minutes, which the user reported as the PC sleeping. The
+    Windows calls are stubbed for the window part, so the suite never holds
+    the test machine awake."""
     from PySide6.QtWidgets import QApplication
     from app import keep_awake
     from app.session_store import SessionStore
@@ -6370,23 +6372,24 @@ def test_keep_awake():
     app = QApplication.instance() or QApplication([])
     setup_application(app)
 
-    # -- the policy -----------------------------------------------------------
-    check("keep-awake: off holds nothing, whatever the machine",
-          keep_awake.wanted(False, True, True) == (False, False))
-    check("keep-awake: on holds the system, not the screen, on AC power",
-          keep_awake.wanted(True, False, True) == (True, False))
-    check("keep-awake: ...and on battery without Modern Standby",
-          keep_awake.wanted(True, True, False) == (True, False))
-    check("keep-awake: a Modern Standby laptop on battery holds the screen "
-          "too", keep_awake.wanted(True, True, True) == (True, True))
     if sys.platform == "win32":
-        # harmless on the real machine: released on the next line, and the
-        # state belongs to this test process anyway
-        check("keep-awake: the real Windows calls succeed",
-              keep_awake.hold(True) and keep_awake.release())
-        check("keep-awake: the machine facts read as bools",
-              isinstance(keep_awake.modern_standby(), bool)
-              and isinstance(keep_awake.on_battery(), bool))
+        # harmless on the real machine: released at once, and the state
+        # belongs to this test process anyway. The call returns the state
+        # this thread had, so it reads back what hold() really asked for.
+        import ctypes
+        state = ctypes.WinDLL("kernel32").SetThreadExecutionState
+        state.argtypes, state.restype = [ctypes.c_uint32], ctypes.c_uint32
+        held = keep_awake.hold(True)
+        asked = state(keep_awake.ES_CONTINUOUS)
+        check("keep-awake: on asks Windows for the system and the screen",
+              held and asked == (keep_awake.ES_CONTINUOUS
+                                 | keep_awake.ES_SYSTEM_REQUIRED
+                                 | keep_awake.ES_DISPLAY_REQUIRED), hex(asked))
+        rearmed, released = keep_awake.rearm(), keep_awake.hold(False)
+        asked = state(keep_awake.ES_CONTINUOUS)
+        check("keep-awake: off asks for nothing",
+              rearmed and released and asked == keep_awake.ES_CONTINUOUS,
+              hex(asked))
         watch = keep_awake.DisplayWatch(lambda state: None)
         started = watch.start()
         watch.stop()
@@ -6395,10 +6398,10 @@ def test_keep_awake():
 
     # -- the window, with Windows stubbed -------------------------------------
     calls = []
-    fake = {"ok": True, "standby": False, "battery": False}
+    fake = {"ok": True}
 
-    def fake_hold(system, display=False):
-        calls.append((system, display))
+    def fake_hold(on):
+        calls.append(on)
         return fake["ok"]
 
     class FakeWatch:
@@ -6412,12 +6415,9 @@ def test_keep_awake():
         def stop(self):
             self.running = False
 
-    saved = (keep_awake.hold, keep_awake.modern_standby,
-             keep_awake.on_battery, keep_awake.DisplayWatch)
+    saved = (keep_awake.hold, keep_awake.DisplayWatch)
     keep_awake.DisplayWatch = FakeWatch
     keep_awake.hold = fake_hold
-    keep_awake.modern_standby = lambda: fake["standby"]
-    keep_awake.on_battery = lambda: fake["battery"]
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-awake-"))
     try:
         win = create_main_window(SessionStore(path=tmp / "s.json"))
@@ -6439,16 +6439,14 @@ def test_keep_awake():
               emitted == [] and calls == [])
 
         tb.keep_awake_btn.click()
-        check("keep-awake: on holds the system once and saves it",
-              win._keep_awake and calls == [(True, False)]
+        check("keep-awake: on asks Windows once and saves it",
+              win._keep_awake and calls == [True]
               and emitted == [True]
               and win._session_payload()["ui"]["keep_awake"] is True
               and "ON" in tb.keep_awake_btn.toolTip(), calls)
-        check("keep-awake: without Modern Standby nothing runs after that",
-              not win._keep_awake_timer.isActive())
         win._apply_keep_awake()
         check("keep-awake: an unchanged need makes no second call",
-              calls == [(True, False)], calls)
+              calls == [True], calls)
 
         # closing the lid ends the hold without a word, so waking up (the
         # display turns on) must ask again. It once stayed lost until a
@@ -6462,105 +6460,41 @@ def test_keep_awake():
               watch.running and calls == [], calls)
         pump(30)
         check("keep-awake: the display coming on asks for the hold afresh",
-              calls == [(False, False), (True, False)]
-              and win._keep_awake_held == (True, False), calls)
+              calls == [False, True] and win._keep_awake_held, calls)
+        # lid closed: a request here would hold a shut laptop awake in its bag
+        del calls[:]
+        watch.fire(0); pump(30)
+        check("keep-awake: the display going off asks for nothing",
+              calls == [], calls)
         fake["ok"] = False
         watch.fire(1); pump(30)
         check("keep-awake: a failed re-ask is not taken for a hold",
-              win._keep_awake_held == (False, False))
+              not win._keep_awake_held)
         fake["ok"] = True
-        win._apply_keep_awake()
+        watch.fire(1); pump(30)
+        check("keep-awake: ...so the next display-on tries again",
+              calls[-1] is True and win._keep_awake_held, calls)
 
         tb.keep_awake_btn.click()
         check("keep-awake: off releases", not win._keep_awake
-              and calls[-1] == (False, False), calls)
+              and calls[-1] is False and not win._keep_awake_held, calls)
         del calls[:]
         watch.fire(1); pump(30)
         check("keep-awake: off, the display coming on holds nothing",
               not watch.running and calls == [], calls)
 
-        fake["standby"] = True
-        del calls[:]
-        tb.keep_awake_btn.click()
-        check("keep-awake: a Modern Standby laptop on AC holds only the "
-              "system and watches the power source",
-              calls == [(True, False)] and win._keep_awake_timer.isActive()
-              and win._keep_awake_timer.interval()
-              == win.KEEP_AWAKE_POLL_MS, calls)
-        fake["battery"] = True
-        win._keep_awake_timer.timeout.emit()
-        check("keep-awake: unplugged, the next tick holds the screen too",
-              calls[-1] == (True, True), calls)
-        fake["battery"] = False
-        win._keep_awake_timer.timeout.emit()
-        check("keep-awake: plugged back in, it lets the screen go",
-              calls[-1] == (True, False), calls)
-
-        # lid closed, then unplugged: a new request here would hold a shut
-        # laptop awake in its bag
-        del calls[:]
-        watch.fire(0); pump(30)
-        fake["battery"] = True
-        win._keep_awake_timer.timeout.emit()
-        check("keep-awake: with the display off nothing new is asked, "
-              "unplugged or not", calls == [], calls)
-        watch.fire(1); pump(30)
-        check("keep-awake: the display back on, it asks for what is needed",
-              calls[-1] == (True, True), calls)
-        fake["battery"] = False
-        win._keep_awake_timer.timeout.emit()
-
-        # switched off with the display off still releases, and a stale
-        # "off" does not block the next switch-on
-        watch.fire(0); pump(30)
-        tb.keep_awake_btn.click()
-        check("keep-awake: off releases with the display off too",
-              calls[-1] == (False, False), calls)
-        tb.keep_awake_btn.click()
-        check("keep-awake: ...and on again holds",
-              calls[-1] == (True, False), calls)
-
-        fake["ok"] = False
-        fake["battery"] = True
-        win._keep_awake_timer.timeout.emit()
-        check("keep-awake: a failed call keeps the last hold that took",
-              win._keep_awake_held == (True, False))
-        fake["ok"] = True
-        win._keep_awake_timer.timeout.emit()
-        check("keep-awake: ...so the next tick tries again",
-              calls[-1] == (True, True)
-              and win._keep_awake_held == (True, True), calls)
-
-        # a failed change leaves the screen hold in force, so the
-        # switch-off below must still release it
-        fake["ok"] = False
-        fake["battery"] = False
-        win._keep_awake_timer.timeout.emit()
-        fake["ok"] = True
-        del calls[:]
-        tb.keep_awake_btn.click()
-        check("keep-awake: off after a failed change still releases",
-              calls == [(False, False)], calls)
-        tb.keep_awake_btn.click()
-        tb.keep_awake_btn.click()
-        check("keep-awake: off releases and stops the timer",
-              calls[-1] == (False, False)
-              and not win._keep_awake_timer.isActive(), calls)
-
-        fake["standby"] = False
         del calls[:]
         win._restore_ui_state({"ui": {"keep_awake": True}})
-        check("keep-awake: a saved ON holds the system at load",
+        check("keep-awake: a saved ON holds at load",
               win._keep_awake and tb.keep_awake_btn.isChecked()
-              and calls == [(True, False)], calls)
+              and calls == [True], calls)
         win.close(); pump(30)
         check("keep-awake: closing the window releases it",
-              calls[-1] == (False, False)
+              calls[-1] is False
               and not win._display_watch.running, calls)
         win.deleteLater(); pump(30)
     finally:
-        (keep_awake.hold, keep_awake.modern_standby,
-         keep_awake.on_battery, keep_awake.DisplayWatch) = saved
+        keep_awake.hold, keep_awake.DisplayWatch = saved
         shutil.rmtree(tmp, ignore_errors=True)
 
 
