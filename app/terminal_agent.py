@@ -1848,8 +1848,10 @@ class TerminalAgent(QObject):
         MOVING that turn's one mark to where the reply really ended, rather
         than either falling silent or littering the turn with stamps. For
         Claude that movement ends at the Stop hook: see note_reply_stopped."""
-        # read before this submit opens a turn of its own
-        self._idle_submit = not self._busy and not self.turn_pending()
+        # read before this submit opens a turn of its own. A /clear fires no
+        # Stop hook, so the turn its submit opened stays pending: not a real one
+        self._idle_submit = not self._busy and (
+            self._only_cleared or not self.turn_pending())
         self._only_cleared = False
         self._last_submit_ts = time.time()
         self._bg_submitted = True

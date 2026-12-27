@@ -7354,6 +7354,25 @@ def test_ship_right_after_clear():
               delivered == [] and uid not in win._ship_waking and told
               and "while it cleared its conversation" in told[-1], told)
 
+        # Claude's Stop hook never fires for a /clear, so its submit still
+        # reads as an open turn when the next one comes
+        told.clear()
+        submit("/clear")
+        i._busy = False
+        check("ship clear: (the first /clear's turn still reads as open)",
+              i.turn_pending())
+        submit("/clear")
+        check("ship clear: a second /clear soon after counts too",
+              i.is_clearing() and win._ship_offer(ws, i)[1])
+        win._ship_lanes(ws.id, i)
+        i.worker.restart = lambda: None
+        i.restart()
+        i._busy, i._prompt_ready = False, True
+        win._ship_wake_tick(uid)
+        check("ship clear: a restart meanwhile cancels it",
+              delivered == [] and uid not in win._ship_waking and told
+              and "restarted while" in told[-1], (delivered, told))
+
         # the menu, opened mid-turn, comes alive by itself
         submit("another task")
         menu = card._lane_menu()

@@ -8488,7 +8488,7 @@ class MainWindow(QMainWindow):
         timer.timeout.connect(lambda u=uid: self._ship_wake_tick(u))
         self._ship_waking[uid] = {
             "ws_id": ws_id, "agent": agent, "sid": sid,
-            "clearing": clearing,
+            "clearing": clearing, "launched": agent.launched_at(),
             "done": [(a.spec.uid, v.done) for a, v in done],
             "only": only,
             "woke_at": time.time(),
@@ -8533,6 +8533,12 @@ class MainWindow(QMainWindow):
             self._end_ship_wake(
                 uid, f"Auto-ship was turned off while {name} woke up, so it "
                      f"was not asked to ship.")
+            return
+        if clearing and agent.launched_at() != entry["launched"]:
+            # the /clear moves the session id, but only a restart the child
+            self._end_ship_wake(
+                uid, f"{name} restarted while it {did}, so it was not asked "
+                     f"to ship. Ship again once it is at its prompt.")
             return
         if not clearing and agent.spec.session_id != entry["sid"]:
             self._end_ship_wake(
