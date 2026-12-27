@@ -1142,7 +1142,18 @@ def resolve_muse() -> str:
     return fallback if os.path.isfile(fallback) else "muse"
 
 
-def start_muse_update(now: float | None = None) -> bool:
+def muse_channel_url() -> str:
+    """The public file naming the newest Muse version, as its launcher picks
+    it (MUSE_CHANNEL). "" when the launcher would not update: the user opted
+    out, or the channel is one it refuses."""
+    channel = os.environ.get("MUSE_CHANNEL", "").strip() or "muse-stable"
+    if (os.environ.get("MUSE_NO_AUTO_UPDATE") == "1"
+            or channel not in ("muse-stable", "muse-canary")):
+        return ""
+    return f"https://api.meta.ai/muse-code/channels/{channel}"
+
+
+def start_muse_update(now: float | None = None, force: bool = False) -> bool:
     """Run Muse's own background update, as its launcher would. Returns
     True when one was started.
 
@@ -1153,9 +1164,13 @@ def start_muse_update(now: float | None = None) -> bool:
     PowerShell runs the launcher with MUSE_INTERNAL_UPDATE=1, which updates
     the launcher and the binary and exits. Same hourly interval
     (MUSE_UPDATE_INTERVAL_SECONDS overrides it) and the same opt-out
-    (MUSE_NO_AUTO_UPDATE=1). The new binary sits beside the running one, so
-    nothing a card runs is touched; its next start picks it up. main.py
-    alone calls this: the smoke suite must never update a real CLI."""
+    (MUSE_NO_AUTO_UPDATE=1). `force` skips the interval, for the startup gate
+    once it has SEEN a newer version (`cli_update.check_background`); the
+    launcher's own lock turns a second run at once into a no-op. The new
+    binary sits beside the running one, so
+    nothing a card runs is touched; its next start picks it up. Only main.py
+    and the gate it runs call this: the smoke suite must never update a real
+    CLI."""
     import subprocess
     import time
     if os.environ.get("MUSE_NO_AUTO_UPDATE") == "1":
@@ -1174,7 +1189,8 @@ def start_muse_update(now: float | None = None) -> bool:
     try:
         with open(stamp, "r", encoding="utf-8") as fh:
             previous = fh.read().strip()
-        if previous.isdigit() and now - int(previous) < interval:
+        if (not force and previous.isdigit()
+                and now - int(previous) < interval):
             return False
     except OSError:
         pass

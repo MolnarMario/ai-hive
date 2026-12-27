@@ -79,8 +79,19 @@ run, and a background updater of their own. Both of their own installers also
 put a new binary somewhere the running one is not (Codex a new release
 folder, Grok a rename of the running file), so neither counts a process
 unless it was installed through an npm shim, which replaces its package
-folder in place (`_codex_target`, `_grok_target`). Muse stays out of the gate
-(see `default_targets`).
+folder in place (`_codex_target`, `_grok_target`).
+
+MUSE IS CHECKED HERE BUT DOWNLOADED IN THE BACKGROUND
+-----------------------------------------------------
+Muse has no `update` subcommand. Its launcher reads a small public file that
+names the newest version, downloads that binary (400 MB) beside the running
+one and switches over when it is complete, so it needs neither the lock-free
+moment nor the user's wait. The gate reads the same file (`check_background`,
+measured 0.4s) and, when it names another version, starts the launcher's own
+updater and moves on (`Status.BACKGROUND`). It never emits "install", which
+would hold Muse agents back on Skip for a download that cannot hurt them. A
+check that fails is quiet (`Status.UNCHECKED`): `main.py` runs Muse's updater
+after the gate anyway (`providers.start_muse_update`).
 
 `run_gate` checks and installs every target in parallel, one thread each, so
 a launch with four CLIs waits for the slowest one rather than for all four in
@@ -90,6 +101,7 @@ package, so no two installers share a file or winget's database.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -132,7 +144,7 @@ CLAUDE_WINGET_ID = "Anthropic.ClaudeCode"
 # the user skipped mid-flight is exactly the case with no outcome to read a
 # label from.
 LABELS = {"claude": "Claude Code", "gemini": "Gemini (agy)",
-          "openai": "Codex CLI", "grok": "Grok CLI"}
+          "openai": "Codex CLI", "grok": "Grok CLI", "muse": "Muse Code"}
 
 
 class Status(str, Enum):
@@ -148,6 +160,8 @@ class Status(str, Enum):
     TIMEOUT = "timeout"
     NOT_INSTALLED = "not-installed"
     DISABLED = "disabled"
+    BACKGROUND = "background"    # a newer version is downloading by itself
+    UNCHECKED = "unchecked"      # could not ask; the CLI's own updater will
 
 
 # The statuses that earn the quiet top-bar pill. UPDATED/UP_TO_DATE/TIMEOUT/
@@ -166,7 +180,8 @@ class Target:
     the only evidence this module accepts, and it must be the same file the
     agents will launch. Empty means not installed, which is skipped silently.
 
-    Exactly one of `winget_id` / `self_update` is set. `process_names` are the
+    Exactly one of `winget_id` / `self_update` / `start_update` is set.
+    `process_names` are the
     images to LOOK for, not the identity: which of them actually lock this
     binary is decided against `exe` by path (see `count_processes`), because an
     image name is shared by unrelated programs.
@@ -183,6 +198,11 @@ class Target:
     # `.cmd` shim (an npm install), where the running image is some
     # vendor `.exe` inside the package folder, never the shim itself.
     lock_dirs: tuple = ()
+    # A CLI that downloads its update in the background (Muse): starts that
+    # updater and returns whether it started. `latest_url` is the JSON file
+    # whose "version" names the newest release.
+    start_update: object = None      # Callable[[], bool]
+    latest_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -451,6 +471,50 @@ def check(target: Target, runner, budget: float = CHECK_TIMEOUT_S,
     return replace(out, available=parse_version(text))
 
 
+# the version in a Muse binary's own name, and the shape its launcher accepts
+# in the release file. The build after -R counts: it can move on its own.
+_MUSE_EXE_RE = re.compile(r"muse-bin-(.+)\.exe", re.I)
+_MUSE_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-R[0-9]+(\.[0-9]+)?")
+
+
+def latest_argv(target: Target) -> list:
+    """Fetch the release file with Windows' own curl, so the read goes through
+    the injected `Runner` like every other command here."""
+    return [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                         "System32", "curl.exe"), "-fsS", target.latest_url]
+
+
+def check_background(target: Target, runner,
+                     budget: float = CHECK_TIMEOUT_S) -> Outcome:
+    """The whole gate for a `start_update` target: compare versions and, when
+    they differ, start its updater without waiting for it. ANY difference
+    counts, not only a newer number, because that is the launcher's own rule
+    (a pulled release moves the file back)."""
+    name = _MUSE_EXE_RE.fullmatch(os.path.basename(target.exe))
+    before = name.group(1) if name else ""
+    out = Outcome(target.key, Status.UP_TO_DATE, label=target.label,
+                  before=before, after=before, self_updating=True)
+    rc, text = runner(latest_argv(target), budget)
+    if rc == RC_TIMEOUT:
+        return replace(out, status=Status.TIMEOUT, detail=_timeout_detail(budget))
+    if rc != 0:
+        return replace(out, status=Status.UNCHECKED, detail=_fail_detail(rc, text))
+    try:
+        latest = json.loads(text).get("version")
+    except (ValueError, AttributeError):
+        latest = None
+    if not (isinstance(latest, str) and _MUSE_VERSION_RE.fullmatch(latest)):
+        return replace(out, status=Status.UNCHECKED,
+                       detail="the release file names no version")
+    out = replace(out, available=latest)
+    if latest == before:
+        return out
+    if not target.start_update():
+        return replace(out, status=Status.FAILED,
+                       detail="its updater did not start")
+    return replace(out, status=Status.BACKGROUND)
+
+
 def needs_apply(target: Target, outcome: Outcome) -> bool:
     """Should the INSTALL phase run? Only a clean check continues."""
     if outcome.status is not Status.UP_TO_DATE:
@@ -531,13 +595,16 @@ def run_gate(targets, runner, enabled: bool = True, on_event=None,
     def one(index: int, target: Target) -> None:
         _emit(on_event, "start", target)
         try:
-            outcome = check(target, runner, budget)
-            if needs_apply(target, outcome):
-                _emit(on_event, "install", target)
-                outcome = apply(target, outcome, runner, install_timeout)
+            if target.start_update is not None:
+                outcome = check_background(target, runner, budget)
+            else:
+                outcome = check(target, runner, budget)
+                if needs_apply(target, outcome):
+                    _emit(on_event, "install", target)
+                    outcome = apply(target, outcome, runner, install_timeout)
         except Exception as e:  # noqa: BLE001 - one CLI must not sink the rest
             outcome = Outcome(target.key, Status.FAILED, label=target.label,
-                              self_updating=bool(target.self_update),
+                              self_updating=not target.winget_id,
                               detail=f"{type(e).__name__}: {e}"[:160])
         results[index] = outcome
         _emit(on_event, "outcome", outcome)
@@ -586,6 +653,12 @@ def audit_lines(outcome: Outcome) -> list:
                         if outcome.available else ""))
     if outcome.status is Status.UPDATED:
         lines.append(f"UPDATE {key} {outcome.before or '?'} -> {outcome.after}")
+    elif outcome.status is Status.BACKGROUND:
+        lines.append(f"UPDATE-START {key} {outcome.before or '?'} -> "
+                     f"{outcome.available} (in the background)")
+    elif outcome.status is Status.UNCHECKED:
+        lines.append(f"UPDATE-UNCHECKED {key} {outcome.detail}"
+                     " (self-updating, left to the CLI)")
     elif outcome.status is Status.BLOCKED_PROCESSES:
         lines.append(f"UPDATE-SKIP {key} ({outcome.detail})"
                      + (" (self-updating, left to the CLI)"
@@ -680,6 +753,8 @@ _STATE_TEXT = {
     Status.TIMEOUT: "took too long, skipped",
     Status.NOT_INSTALLED: "not installed",
     Status.DISABLED: "off",
+    Status.BACKGROUND: "updating in the background",
+    Status.UNCHECKED: "left to its own updater",
 }
 
 # A self-updating CLI that we did not manage to check is NOT a missed update:
@@ -701,7 +776,10 @@ def state_text(outcome) -> str:
     if outcome.status is Status.UPDATED:
         return f"updated {outcome.before or '?'} to {outcome.after}"
     if outcome.status is Status.UP_TO_DATE and outcome.before:
-        return f"up to date ({outcome.before})"
+        # Muse's build suffix (1.5.5-R11585.1) stays in the audit line only
+        return f"up to date ({parse_version(outcome.before) or outcome.before})"
+    if outcome.status is Status.BACKGROUND:
+        return f"downloading {parse_version(outcome.available)} in background"
     return base
 
 
@@ -919,6 +997,20 @@ def _grok_target(exe: str) -> Target:
     return Target(**common)
 
 
+def _muse_target(exe: str) -> Target | None:
+    """Muse Code, or None when its own updater would not run: the user opted
+    out (MUSE_NO_AUTO_UPDATE=1), the channel is one its launcher refuses, or
+    `exe` is not the launcher's versioned binary."""
+    from . import providers
+
+    url = providers.muse_channel_url()
+    if not url or not _MUSE_EXE_RE.fullmatch(os.path.basename(exe or "")):
+        return None
+    return Target(
+        key="muse", label=LABELS["muse"], exe=exe, latest_url=url,
+        start_update=lambda: providers.start_muse_update(force=True))
+
+
 def default_targets() -> list:
     """Every updatable CLI, resolved to the SAME binaries the agents launch.
 
@@ -928,11 +1020,8 @@ def default_targets() -> list:
     (Google.AntigravityIDE is the separate IDE), so it self-updates, and so
     do Codex and Grok (`_codex_target`, `_grok_target`).
 
-    Muse is deliberately absent: its launcher writes each new binary beside
-    the running one and updates in the BACKGROUND
-    (`providers.start_muse_update`, started by `main.py` under the same
-    switch), so it needs neither the lock-free moment nor the splash, and a
-    400 MB download should not hold up the window.
+    Muse is only checked here and downloads in the background
+    (`_muse_target`, `check_background`).
     """
     from . import providers
 
@@ -964,6 +1053,10 @@ def default_targets() -> list:
         providers.detected("grok") else ""
     if _self_updatable(grok, "grok"):
         targets.append(_grok_target(grok))
+    muse = _muse_target(providers.resolve_program("muse")) if \
+        providers.detected("muse") else None
+    if muse is not None:
+        targets.append(muse)
     return targets
 
 
