@@ -1816,10 +1816,11 @@ class TopBar(QFrame):
         # Manage button, on the row below (`note_install_state`).
         tip = (
             "Startup check: ON. Next time AI Hive starts, it checks every "
-            "installed CLI (Claude Code, Codex, Gemini (agy) and Grok) for a "
-            "newer version, all at the same time, and installs it BEFORE any "
-            "agent launches, which is the only moment those files are not "
-            "locked. Muse updates itself in the background.\n"
+            "installed CLI (Claude Code, Codex, Gemini (agy), Grok and Muse) "
+            "for a newer version, all at the same time, and installs it "
+            "BEFORE any agent launches, which is the only moment those files "
+            "are not locked. Muse is a large download that locks nothing, so "
+            "it arrives in the background instead.\n"
             "Click to turn off."
             if self._auto_update else
             "Startup check: OFF. Startup is untouched, so you keep whatever "

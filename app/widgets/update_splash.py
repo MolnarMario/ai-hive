@@ -78,7 +78,7 @@ _SUBTITLE_SELF = "Making sure a new version has landed before agents start."
 
 def subtitle_for(targets) -> str:
     for target in targets or ():
-        if not target.self_update:
+        if target.winget_id:
             return _SUBTITLE_LOCKED
     return _SUBTITLE_SELF
 
