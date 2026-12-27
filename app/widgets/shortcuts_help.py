@@ -30,7 +30,7 @@ WINDOW_ROWS = (
     ("Ctrl+Up", "Maximize the selected agent"),
     ("Ctrl+Down", "Show every agent again"),
     ("Ctrl+Shift+B", "Show or hide the sidebar"),
-    ("Ctrl+Shift+L", "Open the event log"),
+    ("Ctrl+Shift+L", "Open or close the event log"),
     ("Ctrl+Shift+J",
      "Jump to the next agent that needs you, in any workspace. "
      "Press again for the one after that"),

@@ -87,6 +87,7 @@ from .loading_notice import LoadingNotice
 from .self_update_dialog import Job
 from .usage_meter import (FULL_PCT, WARN_PCT, UsageMeter, countdown,
                           provider_ink)
+from .window_toggle import bring_up, close_if_open
 from ..perf_sections import perf_section
 
 # (key, text, tooltip) of the account fallback switches
@@ -871,15 +872,16 @@ class AccountsDialog(QDialog):
 
     def open_history(self, provider: str | None) -> None:
         """The token history, for one provider or (None) all of them. One
-        window at a time: a second click shows that provider in it."""
+        window at a time: a click for another provider shows that one in it,
+        and a click for the one it shows closes it."""
         from .usage_history_dialog import UsageHistoryDialog
         dlg = self._history
         if dlg is not None:
             try:
+                if dlg.provider == provider and close_if_open(dlg):
+                    return
                 dlg.set_provider(provider)
-                dlg.show()
-                dlg.raise_()
-                dlg.activateWindow()
+                bring_up(dlg)
                 return
             except RuntimeError:        # closed: WA_DeleteOnClose freed it
                 self._history = None

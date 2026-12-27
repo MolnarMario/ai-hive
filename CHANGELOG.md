@@ -8,6 +8,19 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.86.2
+
+- The button that opened a window now closes it too: Log, Map, the "?" beside
+  Lanes, Keyboard shortcuts, Accounts and Integrations, and the token history.
+  Before, a second click only brought the window forward. If you minimized the
+  window, the button brings it back.
+- Ctrl+Shift+L closes the event log as well as opening it, also from inside the
+  log.
+- Esc closes the event log, the agent map and the notice that a lane was kept.
+  In the event log, Esc clears your search first.
+- Clicking Layout, or the event log's workspace filter, while its list is open
+  now closes the list. Before, it closed and opened again.
+
 ## 0.86.1
 
 - Keep the PC awake now keeps the screen on too, so Windows no longer turns it
