@@ -48,7 +48,7 @@ from ..workspace_manager import Workspace
 from .grid_selector import GridButton
 from .header_icons import (PATH_ICON_SIZE, IconLabel, IconToolButton,
                            PathIconButton)
-from .lanes_help import show_lanes_explainer
+from .lanes_help import toggle_lanes_explainer
 from .ornaments import (ToggleSwitch, anchored_popup_pos,
                         close_on_anchor_press)
 from .terminal_card import CARD_REORDER_MIME, TerminalCard
@@ -565,7 +565,7 @@ class WorkspacePage(QWidget):
             lambda: self.activityToggled.emit(self.workspace.id))
         self.lanes_switch.clicked.connect(self._on_lanes_clicked)
         self.lanes_help_btn.clicked.connect(
-            lambda: show_lanes_explainer(self.window()))
+            lambda: toggle_lanes_explainer(self.window()))
         self.reviewers_btn.clicked.connect(
             lambda: self.reviewersRequested.emit(self.workspace.id))
         return header

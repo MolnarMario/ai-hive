@@ -33,6 +33,8 @@ from .. import event_log as el
 from .. import ui_theme
 from ..ui_theme import Palette
 from ..perf_sections import perf_section
+from .ornaments import close_on_anchor_press
+from .window_toggle import close_on_keys
 
 HEADER, EVENT = 0, 1
 RecordRole = Qt.ItemDataRole.UserRole + 1
@@ -588,6 +590,10 @@ class EventLogWindow(QWidget):
 
         self.scope = ScopePopup(self)
         self.scope.changed.connect(self._on_scope_changed)
+        close_on_anchor_press(self.scope, self.scope_btn)
+        close_on_keys(self, "Escape", run=self._escape)
+        # the main window's Ctrl+Shift+L can't fire while this one is active
+        close_on_keys(self, "Ctrl+Shift+L")
 
         self._tick = QTimer(self)
         self._tick.setInterval(self.TICK_MS)
@@ -673,6 +679,13 @@ class EventLogWindow(QWidget):
     def _on_needs(self, on: bool) -> None:
         self.flt.needs_you = on
         self._changed()
+
+    def _escape(self) -> None:
+        """Esc in a search clears it first, as in View changes."""
+        if self.search.hasFocus() and self.search.text():
+            self.search.clear()
+        else:
+            self.close()
 
     def _on_search(self, text: str) -> None:
         self.flt.text = text.strip()
