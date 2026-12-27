@@ -17,7 +17,8 @@ from typing import Callable
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import accounts, providers, scheduled_send, transcripts
+from . import (accounts, prompt_cache, providers, scheduled_send,
+               transcripts)
 from .ansi_parser import _PARTIAL_RE as _ESC_PARTIAL_RE
 from .coordination import sanitize_text
 from .scheduled_send import MISSED, PENDING, SENT, ScheduledMessage
@@ -670,6 +671,7 @@ class TerminalAgent(QObject):
     summary_changed = Signal(str)       # displayed summary (AI title or task)
     tokens_changed = Signal(str)        # context-usage badge text ("" = hide)
     model_changed = Signal(str)         # live model/effort badge text ("" = hide)
+    cache_changed = Signal(str)         # prompt_cache state ("" = unknown)
     limit_blocked_changed = Signal(bool)  # cut off by the plan limit (latched)
     # idle (not streaming output) but a background command it started is
     # still running -- see poll_bg_shell(). Transient, like activity/waiting.
@@ -752,6 +754,12 @@ class TerminalAgent(QObject):
         self._ai_title = ""                 # Claude's live conversation title
         self._token_used = 0                # last-turn context occupancy (tokens)
         self._token_window = 0              # sized context window for the model
+        # is the conversation still in Claude's prompt cache (prompt_cache).
+        # Transient, like the badge it sits beside
+        self._cache_reading = None
+        self._cache_model = ""              # the model it is on now
+        self._cache_launch = ("", "")       # login and model of that turn
+        self._cache_state = ""              # last state emitted
         # what the agent is ACTUALLY running on, which the user can change
         # mid-session with /model and /effort. Seeded from the launch flags so
         # the card is never blank, then kept true by the manager's transcript
@@ -2611,6 +2619,42 @@ class TerminalAgent(QObject):
         else:
             win = f"{self._token_window // 1000}K"
         return f"{pct}% of {win}"
+
+    def set_cache_reading(self, reading, model: str = "") -> None:
+        """Adopt what the transcript says about the last turn's prompt cache
+        (transcripts.latest_cache_reading) and the model the conversation is
+        on now. A new turn ran on the login and launch model the agent has at
+        this moment; a later change of either loses the cache."""
+        old = self._cache_reading
+        if reading is not None and (old is None or reading.at != old.at):
+            self._cache_launch = (self.spec.account, self.spec.model)
+        self._cache_reading = reading
+        self._cache_model = model
+        self.refresh_cache_state()
+
+    def refresh_cache_state(self) -> None:
+        """Re-judge the cache by the clock; emits only when it changed."""
+        state = self.cache_state()
+        if state != self._cache_state:
+            self._cache_state = state
+            self.cache_changed.emit(state)
+
+    def _cache_reason(self, now: float) -> str:
+        login, model = self._cache_launch
+        moved = (prompt_cache.LOGIN if login != self.spec.account
+                 else prompt_cache.MODEL if model != self.spec.model else "")
+        return prompt_cache.reason(self._cache_reading, now,
+                                   self._cache_model, moved)
+
+    def cache_state(self) -> str:
+        """prompt_cache.CACHED, UNCACHED, or "" when nothing says."""
+        return prompt_cache.state(self._cache_reason(time.time()))
+
+    def cache_tip(self) -> str:
+        """The header icon's tooltip as of now."""
+        now = time.time()
+        return prompt_cache.tip(self._cache_reason(now), self._cache_reading,
+                                now, self._token_used)
 
     def _seed_live_state(self) -> None:
         """Set the live model, effort and permission mode from the launch spec,

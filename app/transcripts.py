@@ -31,7 +31,7 @@ import glob
 import threading
 from datetime import datetime, timedelta, timezone
 
-from . import limit_banner
+from . import limit_banner, prompt_cache
 
 _ENCODE_RE = re.compile(r"[^A-Za-z0-9]")
 
@@ -51,8 +51,9 @@ _RECAP_TAIL_BYTES = 256 * 1024
 # of the recap itself
 _RECAP_HINT_RE = re.compile(r"\s*\(disable recaps in /config\)\s*$")
 
-# cache for latest_token_usage: transcript path -> (mtime, size, used, window).
-_USAGE_CACHE: dict[str, tuple[float, int, int, int]] = {}
+# cache for latest_token_usage and latest_cache_reading, which come out of one
+# read: transcript path -> (mtime, size, used, window, CacheReading or None).
+_USAGE_CACHE: dict[str, tuple] = {}
 
 # cache for Gemini token usage: db path -> (mtime, size, used, window).
 _GEMINI_USAGE_CACHE: dict[str, tuple[float, int, int, int]] = {}
@@ -967,6 +968,20 @@ def latest_token_usage(cwd: str, session_id: str) -> tuple[int, int]:
     return _read_latest_token_usage(transcript_path(cwd, session_id))
 
 
+def latest_cache_reading(cwd: str, session_id: str
+                         ) -> "prompt_cache.CacheReading | None":
+    """When this conversation's last main turn was sent, how long the prompt
+    cache keeps it and which model it ran on (app/prompt_cache.py). None when
+    there is no turn yet or it reported no caching. The same read as
+    latest_token_usage, so asking for both costs one. Never raises."""
+    if not session_id or not cwd:
+        return None
+    path = transcript_path(cwd, session_id)
+    _read_latest_token_usage(path)
+    cached = _USAGE_CACHE.get(path)
+    return cached[4] if cached else None
+
+
 def _read_latest_token_usage(path: str) -> tuple[int, int]:
     try:
         st = os.stat(path)
@@ -981,6 +996,9 @@ def _read_latest_token_usage(path: str) -> tuple[int, int]:
     compacted = False
     summary = -1       # summary characters since the last boundary, -1: none
     kept = 0           # the last boundary's postTokens, 0: not recorded
+    turn, at = None, 0.0   # the last turn's message id and when it began
+    ttl, model = 0, ""     # its cache lifetime and model
+    cold = False       # compacted since that turn
     try:
         with open(path, "r", encoding="utf-8") as fh:
             for line in fh:
@@ -996,7 +1014,7 @@ def _read_latest_token_usage(path: str) -> tuple[int, int]:
                     continue  # a sub-agent's context, not this conversation's
                 if (rec.get("type") == "system"
                         and rec.get("subtype") == "compact_boundary"):
-                    summary, compacted = 0, True
+                    summary, compacted, cold = 0, True, True
                     post = (rec.get("compactMetadata") or {}).get("postTokens")
                     kept = post if isinstance(post, int) and post > 0 else 0
                     continue
@@ -1019,6 +1037,13 @@ def _read_latest_token_usage(path: str) -> tuple[int, int]:
                 if prompt > 0 and not compacted:
                     floor = min(floor, prompt) if floor else prompt
                 summary = -1   # a real reading supersedes any estimate
+                # one turn is several records (a block each) with one id.
+                # The first is the nearest to when the cache was renewed
+                if msg.get("id") is None or msg.get("id") != turn:
+                    turn, at = msg.get("id"), _record_epoch(rec)
+                ttl = prompt_cache.split_ttl(usage, ttl)
+                model = msg.get("model", "")
+                cold = False
     except OSError:
         return (cached[2], cached[3]) if cached else (0, 0)
     if summary >= 0 and floor:
@@ -1028,7 +1053,9 @@ def _read_latest_token_usage(path: str) -> tuple[int, int]:
     # window, only what is in it.
     if last > window:
         window = 1_000_000
-    _USAGE_CACHE[path] = (st.st_mtime, st.st_size, used, window)
+    reading = (prompt_cache.CacheReading(at, ttl, model_display(model), cold)
+               if at and ttl else None)
+    _USAGE_CACHE[path] = (st.st_mtime, st.st_size, used, window, reading)
     return (used, window)
 
 

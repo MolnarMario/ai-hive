@@ -2,11 +2,12 @@
 usage pills in the top bar."""
 
 import os
+import shutil
 import tempfile
 import time
 from pathlib import Path
 
-from .harness import SCRATCH_CWD, check
+from .harness import SCRATCH_CWD, check, pump
 
 
 def test_token_usage_badge():
@@ -3204,3 +3205,244 @@ def test_token_usage_window():
           and DailyChart.ticks(0) == [0.0, 1.0])
     dlg.close()
     app.processEvents()
+
+
+def _cache_turn(at, model="claude-opus-5-6", ident="m1", long=900, short=0,
+                read=277_000, side=False):
+    """An assistant record sent at epoch `at`, with its cache usage."""
+    from datetime import datetime, timezone
+    stamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+    return {"type": "assistant", "isSidechain": side,
+            "timestamp": stamp.replace("+00:00", "Z"),
+            "message": {"id": ident, "model": model, "role": "assistant",
+                        "usage": {"input_tokens": 100,
+                                  "cache_creation_input_tokens": long + short,
+                                  "cache_read_input_tokens": read,
+                                  "output_tokens": 300,
+                                  "cache_creation": {
+                                      "ephemeral_1h_input_tokens": long,
+                                      "ephemeral_5m_input_tokens": short}}}}
+
+
+def test_prompt_cache_reading():
+    """What a transcript says about the prompt cache: when the last main
+    turn was sent, the lifetime it asked for, and what loses it early."""
+    import json as _json
+    import time as _time
+    from app import prompt_cache as pc, transcripts
+
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-cache-"))
+    now = float(int(_time.time()))
+
+    def read(name, *recs):
+        p = tmp / name
+        p.write_text("\n".join(_json.dumps(r) for r in recs) + "\n",
+                     encoding="utf-8")
+        transcripts._read_latest_token_usage(str(p))
+        return transcripts._USAGE_CACHE[str(p)][4]
+
+    r = read("plain.jsonl", _cache_turn(now - 600, ident="a"),
+             _cache_turn(now - 300, ident="b"),
+             _cache_turn(now - 200, ident="b"),
+             _cache_turn(now - 10, ident="s", side=True))
+    check("cache: read from the last main turn's first record, never a "
+          "sidechain's", r == pc.CacheReading(now - 300, 3600, "Opus 5.6",
+                                              False), r)
+    check("cache: a turn within the hour is cached",
+          pc.reason(r, now, "Opus 5.6") == pc.FRESH)
+    check("cache: it runs out one hour after the turn",
+          pc.reason(r, now + 3299, "Opus 5.6") == pc.FRESH
+          and pc.reason(r, now + 3300, "Opus 5.6") == pc.EXPIRED)
+    r5 = read("short.jsonl", _cache_turn(now, long=0, short=900))
+    check("cache: a 5 minute turn runs out after 5 minutes",
+          r5.ttl == 300 and pc.reason(r5, now + 299) == pc.FRESH
+          and pc.reason(r5, now + 300) == pc.EXPIRED, r5)
+    kept = read("kept.jsonl", _cache_turn(now - 60, ident="a"),
+                _cache_turn(now, ident="b", long=0))
+    check("cache: a turn that only read the cache renews the same lifetime",
+          kept.at == now and kept.ttl == 3600, kept)
+    check("cache: a turn that reports no caching says nothing",
+          read("none.jsonl", _cache_turn(now, long=0, read=0)) is None
+          and pc.reason(None, now) == "" and pc.state("") == "")
+    boundary = {"type": "system", "subtype": "compact_boundary",
+                "compactMetadata": {"postTokens": 9000}}
+    check("cache: a compaction loses it",
+          pc.reason(read("comp.jsonl", _cache_turn(now), boundary), now)
+          == pc.COMPACTED)
+    check("cache: ...until the next turn",
+          pc.reason(read("comp2.jsonl", _cache_turn(now - 60, ident="a"),
+                         boundary, _cache_turn(now, ident="b")), now)
+          == pc.FRESH)
+    check("cache: another model has its own",
+          pc.reason(r, now, "Sonnet 5.6") == pc.MODEL
+          and pc.reason(r, now, "Sonnet") == pc.MODEL)
+    same = ["Opus 5.6", "Opus 5.6 (1M)", "Opus", "Opus Plan", "Default", ""]
+    check("cache: the same model under another name, or one that can't be "
+          "told, does not lose it",
+          [m for m in same if pc.reason(r, now, m) != pc.FRESH] == [])
+
+    late = now - 300 + 4 * 3600 + 20 * 60
+    tip = pc.tip(pc.EXPIRED, r, late, 278_300)
+    check("cache: the expired tooltip says how long ago and how much",
+          "4h 20m ago" in tip and "1 hour" in tip and "278K tokens" in tip,
+          tip)
+    check("cache: the cached tooltip says what is left",
+          "Expires in about 55 min" in pc.tip(pc.FRESH, r, now, 278_300),
+          pc.tip(pc.FRESH, r, now, 278_300))
+    check("cache: every reason has a tooltip that starts with the state",
+          pc.tip(pc.FRESH, r, now, 1).startswith("Cached:")
+          and all(pc.tip(w, r, late, 1).startswith("Not cached:")
+                  for w in (pc.EXPIRED, pc.COMPACTED, pc.MODEL, pc.LOGIN)))
+
+
+def test_prompt_cache_mark():
+    """The card's cache icon: shown beside the context badge on a Claude card
+    only, turned over by the clock and by a move to another account, with its
+    own Options switch that survives a reopen."""
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    from app import prompt_cache as pc, transcripts
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.terminal_agent import TerminalAgent
+    from app.widgets.main_window import TopBar
+    from app.widgets.terminal_card import TerminalCard
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    now = _time.time()
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-cachemark-"))
+    try:
+        agent = TerminalAgent(build_spec(AgentKind.CLAUDE, "Cache",
+                                         cwd=SCRATCH_CWD))
+        card = TerminalCard(agent)
+        card.resize(700, 300)
+        card.show()
+        mark = card.cache_mark
+        reading = pc.CacheReading(now - 60, 3600, "Opus 5.6", False)
+        agent.set_cache_reading(reading, "Opus 5.6")
+        check("cache icon: never without the context badge",
+              mark.isHidden() and mark.toolTip() == "")
+        agent.set_token_usage(278_300, 1_000_000)
+        pump(20)
+        check("cache icon: a cached conversation shows the plain box",
+              mark.isVisible() and mark.state() == pc.CACHED
+              and mark.toolTip().startswith("Cached:"), mark.state())
+        check("cache icon: it sits between the badge and the close button",
+              card.token_label.geometry().right() < mark.x()
+              and mark.geometry().right() < card.btn_close.x())
+        cached_img = mark.grab().toImage()
+
+        seen = []
+        agent.cache_changed.connect(seen.append)
+        real_time = _time.time
+        try:
+            _time.time = lambda: now + 3600
+            agent.refresh_cache_state()
+            agent.refresh_cache_state()
+            check("cache icon: the clock alone turns it over, once",
+                  seen == [pc.UNCACHED] and mark.state() == pc.UNCACHED, seen)
+            check("cache icon: uncached looks different",
+                  mark.grab().toImage() != cached_img)
+            _time.time = lambda: now + 3 * 3600
+            mark.refresh_tip()       # what the pointer arriving does
+            check("cache icon: the tooltip is as of the hover",
+                  "3h 1m ago" in mark.toolTip(), mark.toolTip())
+        finally:
+            _time.time = real_time
+        agent.refresh_cache_state()
+        agent.spec.account = "other"
+        agent.set_cache_reading(reading, "Opus 5.6")
+        check("cache icon: a move to another account loses the cache",
+              mark.state() == pc.UNCACHED and "account" in mark.toolTip(),
+              mark.toolTip())
+        agent.set_cache_reading(reading._replace(at=now), "Opus 5.6")
+        check("cache icon: a turn on that account brings it back",
+              mark.state() == pc.CACHED)
+
+        # a narrow card keeps the icon whole
+        for w in (420, 340):
+            card.resize(w, 300)
+            pump(20)
+            check(f"cache icon: not squeezed at {w}px",
+                  mark.width() == mark.SIZE + 4 and mark.isVisible(),
+                  mark.width())
+
+        bar = TopBar()
+        emitted = []
+        bar.cacheMarksToggled.connect(emitted.append)
+        check("cache option: on by default, with a row in Options",
+              bar.cache_marks_btn.isChecked()
+              and bar.options_panel.isAncestorOf(bar.cache_marks_btn))
+        on_tip = bar.cache_marks_btn.toolTip()
+        bar.cache_marks_btn.click()
+        check("cache option: a click turns it off and emits False",
+              emitted == [False] and not bar.cache_marks_btn.isChecked())
+        check("cache option: switch and caption both explain each state",
+              on_tip.startswith("Cache status: ON")
+              and bar.cache_marks_btn.toolTip().startswith("Cache status: OFF")
+              and bar.cache_marks_label.toolTip()
+              == bar.cache_marks_btn.toolTip())
+        bar.deleteLater()
+
+        win = create_main_window(SessionStore(path=tmp / "session.json"))
+        win._save_timer.stop()
+        win._on_cache_marks_toggled(False)
+        check("cache option: off hides the icon and keeps the badge",
+              mark.isHidden() and not card.token_label.isHidden())
+        check("cache option: flipping it schedules a save",
+              win._save_timer.isActive()
+              and win._session_payload()["ui"]["cache_marks"] is False)
+        win._on_cache_marks_toggled(True)
+        check("cache option: on shows the current state at once",
+              not mark.isHidden() and mark.state() == pc.CACHED)
+
+        # the manager's poll is what feeds it
+        ws = win.manager.create_workspace("Cache", SCRATCH_CWD)
+        polled = win.manager.add_terminal(
+            ws.id, build_spec(AgentKind.CLAUDE, "Polled", cwd=SCRATCH_CWD),
+            autostart=False)
+        polled.spec.session_id = "cache-test"
+        polled.is_running = lambda: True
+        old = (transcripts.latest_token_usage,
+               transcripts.latest_cache_reading,
+               transcripts.latest_model_effort)
+        try:
+            transcripts.latest_token_usage = lambda *_a: (5000, 1_000_000)
+            transcripts.latest_cache_reading = lambda *_a: reading
+            transcripts.latest_model_effort = lambda *_a: ("Sonnet 5.6", "",
+                                                           "")
+            win.manager.refresh_ai_titles()
+        finally:
+            (transcripts.latest_token_usage,
+             transcripts.latest_cache_reading,
+             transcripts.latest_model_effort) = old
+        check("cache icon: the poll reads it, and a /model switch loses it",
+              polled.cache_state() == pc.UNCACHED
+              and "Opus 5.6" in polled.cache_tip(), polled.cache_tip())
+        del polled.is_running
+
+        win._on_cache_marks_toggled(False)
+        win.top_bar.set_cache_marks(False)
+        win._save_session()
+        win.close()
+        app.processEvents()
+        TerminalCard.set_cache_marks_enabled(True)
+        again = create_main_window(SessionStore(path=tmp / "session.json"))
+        check("cache option: off survives a close and reopen",
+              not again._cache_marks
+              and not again.top_bar.cache_marks_btn.isChecked()
+              and not TerminalCard.cache_marks_enabled())
+        again._restore_ui_state({"ui": {}})
+        check("cache option: a session that predates it defaults on",
+              again._cache_marks and TerminalCard.cache_marks_enabled())
+        again._save_timer.stop()
+        again.close()
+        app.processEvents()
+        card.detach()
+        card.deleteLater()
+        agent.dispose()
+    finally:
+        TerminalCard.set_cache_marks_enabled(True)   # the flag is global
+        shutil.rmtree(tmp, ignore_errors=True)
