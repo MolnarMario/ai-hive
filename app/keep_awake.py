@@ -24,9 +24,11 @@ is Windows' rule for every power request, and the right one. But it also ENDS
 the request for good: "power requests are terminated upon user-initiated
 system sleep entry" (same docs). One lid close used to leave the switch on
 and nothing held, and the PC slept on its next idle. So `DisplayWatch`
-reports the display turning on, which every wake does, and the caller asks
-again (`rearm`). Never ask again on a timer instead: a tick that lands just
-after the lid closes would hold a shut laptop awake in its bag.
+reports the display, which turns on when the user wakes the PC, and the
+caller asks again then (`rearm`). It never makes a new request while the
+display is off: the user may have just put the PC to sleep, and a request
+made then would hold a shut laptop awake in its bag. Nothing here can wake
+a PC, and a request does not outlive sleep, hibernation or shutdown.
 
 Qt-free and stdlib-only, like `taskbar_overlay.py`. Nothing here raises: off
 Windows, or when a call fails, it reports False and the app carries on.
@@ -60,10 +62,13 @@ if _IS_WIN:
     class _Subscribe(ctypes.Structure):
         _fields_ = [("Callback", _NOTIFY), ("Context", ctypes.c_void_p)]
 
-    # {6fe69556-704a-47a0-8f24-c28d936fda47}: 0 off, 1 on, 2 dimmed
+    # {6fe69556-704a-47a0-8f24-c28d936fda47}
     _GUID_CONSOLE_DISPLAY_STATE = _GUID(
         0x6FE69556, 0x704A, 0x47A0,
         (ctypes.c_ubyte * 8)(0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47))
+
+DISPLAY_OFF = 0
+DISPLAY_ON = 1
 
 _DEVICE_NOTIFY_CALLBACK = 2
 _PBT_POWERSETTINGCHANGE = 0x8013
@@ -128,12 +133,13 @@ def rearm(system: bool, display: bool = False) -> bool:
 
 
 class DisplayWatch:
-    """Calls `on_display_on()` each time the display turns on, and once at
-    start if it is on already. The call comes on a Windows thread, so it must
-    only hand over to the GUI thread. No window message, no polling."""
+    """Calls `on_state(state)` each time the display changes, and once at
+    start: DISPLAY_OFF, DISPLAY_ON or 2 for dimmed. The call comes on a
+    Windows thread, so it must only hand over to the GUI thread. No window
+    message, no polling."""
 
-    def __init__(self, on_display_on: Callable[[], None]):
-        self._on_display_on = on_display_on
+    def __init__(self, on_state: Callable[[int], None]):
+        self._on_state = on_state
         self._handle = None
         self._subscribe = None      # Windows holds a pointer to it
 
@@ -146,8 +152,8 @@ class DisplayWatch:
         def notify(_context, kind, setting):
             try:
                 if kind == _PBT_POWERSETTINGCHANGE and setting:
-                    if _PowerSetting.from_address(setting).Data == 1:
-                        self._on_display_on()
+                    self._on_state(
+                        int(_PowerSetting.from_address(setting).Data))
             except Exception:
                 pass                # e.g. the window is already gone
             return 0

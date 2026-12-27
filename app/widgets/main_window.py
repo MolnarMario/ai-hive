@@ -4141,7 +4141,7 @@ class MainWindow(QMainWindow):
     workspaceCloneFinished = Signal(str, str, str, str, bool)
     # event, a workspace_sync.Result copy, launch sync? (worker -> GUI)
     workspaceSyncProgress = Signal(str, object, bool)
-    _displayTurnedOn = Signal()         # keep_awake.DisplayWatch's thread -> GUI
+    _displayChanged = Signal(int)       # keep_awake.DisplayWatch's thread -> GUI
 
     def __init__(self, manager: WorkspaceManager, store: SessionStore,
                  session: dict | None = None):
@@ -4304,9 +4304,10 @@ class MainWindow(QMainWindow):
         self._keep_awake_timer.setInterval(self.KEEP_AWAKE_POLL_MS)
         self._keep_awake_timer.timeout.connect(self._apply_keep_awake)
         self._display_watch = keep_awake.DisplayWatch(
-            self._displayTurnedOn.emit)
-        self._displayTurnedOn.connect(self._rearm_keep_awake,
-                                      Qt.ConnectionType.QueuedConnection)
+            self._displayChanged.emit)
+        self._display_off = False
+        self._displayChanged.connect(self._on_display_changed,
+                                     Qt.ConnectionType.QueuedConnection)
         # "Lanes in every workspace". Default OFF, assigned here for the same
         # reason. Read it only through lane_default(ws).
         self._agent_lanes = False     # user preference (persisted)
@@ -7113,12 +7114,14 @@ class MainWindow(QMainWindow):
         minutes Windows allows after its sleep timeout.
 
         Closing the lid ends the hold behind our back, so while the switch
-        is on every display-on asks again (_rearm_keep_awake)."""
+        is on every display-on asks again (_on_display_changed). With the
+        display off nothing new is asked: the user may have just put the PC
+        to sleep, and unplugging it then must not keep it awake."""
         on = self._keep_awake and not self._closing
         standby = on and keep_awake.modern_standby()
         battery = standby and keep_awake.on_battery()
         want = keep_awake.wanted(on, battery, standby)
-        if want != self._keep_awake_held:
+        if want != self._keep_awake_held and not (on and self._display_off):
             ok = keep_awake.hold(*want)
             self.store.audit(
                 f"KEEP-AWAKE system={int(want[0])} display={int(want[1])}"
@@ -7136,18 +7139,23 @@ class MainWindow(QMainWindow):
             self._keep_awake_timer.stop()
         if not on:
             self._display_watch.stop()
+            self._display_off = False       # unknown from here on
         elif not self._display_watch.start():
             self.store.audit("KEEP-AWAKE display watch FAILED")
 
-    def _rearm_keep_awake(self) -> None:
+    def _on_display_changed(self, state: int) -> None:
         """The display came on, maybe out of a sleep the user started, which
         ended the hold (keep_awake docstring): ask Windows again."""
-        if not any(self._keep_awake_held):
-            return              # off, closing, or never held
-        ok = keep_awake.rearm(*self._keep_awake_held)
-        self.store.audit(f"KEEP-AWAKE rearm{'' if ok else ' FAILED'}")
-        if not ok:
-            self._keep_awake_held = (False, False)
+        if not self._keep_awake or self._closing:
+            return              # a late notice, after the switch went off
+        self._display_off = state == keep_awake.DISPLAY_OFF
+        if state != keep_awake.DISPLAY_ON:
+            return
+        if any(self._keep_awake_held):
+            ok = keep_awake.rearm(*self._keep_awake_held)
+            self.store.audit(f"KEEP-AWAKE rearm{'' if ok else ' FAILED'}")
+            if not ok:
+                self._keep_awake_held = (False, False)
         self._apply_keep_awake()
 
     # ------------------------------------------------------- agent lanes ---
