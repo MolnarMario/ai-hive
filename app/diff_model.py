@@ -40,7 +40,11 @@ def shown_text(raw: str) -> str:
 
 def raw_slice(raw: str, start: int, end: int | None) -> str:
     """The raw text behind columns [start, end) of `shown_text(raw)`.
-    `end` None: to the end of the line, with what the cut left out."""
+    `end` None: to the end of the line, with what the cut left out. So is
+    an `end` inside the note that stands for what was cut."""
+    if end is not None and len(raw) > SHOWN_CHARS \
+            and end > len(raw[:SHOWN_CHARS].expandtabs(TAB)):
+        end = None
     if "\t" not in raw[:SHOWN_CHARS]:
         return raw[start:end]
     out, col = [], 0

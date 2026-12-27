@@ -220,12 +220,16 @@ def _subprocess_git(args: list, cwd: str, timeout: float) -> GitResult:
     try:
         proc = subprocess.run(
             [_git_exe(args), *args], cwd=cwd or None,
-            capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout, env=env,
+            capture_output=True, timeout=timeout, env=env,
             creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0)
     except (OSError, subprocess.SubprocessError) as exc:
         return GitResult(-1, "", f"{type(exc).__name__}: {exc}")
-    return GitResult(proc.returncode, proc.stdout.strip(), proc.stderr.strip())
+    # Not text mode: it turns a carriage return inside a line into a line
+    # break, and a diff's line then falls apart into pieces with no sign.
+    out = proc.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+    err = proc.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
+    return GitResult(proc.returncode, out.strip(),
+                     err.replace("\r", "\n").strip())
 
 
 # callable(args, cwd, timeout) -> GitResult. Replaced by tests.

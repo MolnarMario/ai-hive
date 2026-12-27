@@ -4439,6 +4439,8 @@ class MainWindow(QMainWindow):
         # four agents (burning half their retry budget and dropping a stray
         # message into freshly started work).
         self._resume_pending: set[str] = set()
+        # agents whose nudge went in and is still to be judged by its verify
+        self._limit_verifying: set[str] = set()
         # consecutive "TUI not ready" watchdog ticks per agent id, so a latched
         # agent that never gets a frame is eventually asked for one rather than
         # waited on forever (see LIMIT_REPAINT_AFTER_WAITS)
@@ -6210,8 +6212,11 @@ class MainWindow(QMainWindow):
             if not info:
                 continue
             if agent.is_limit_blocked():
-                # one already nudged is its verify's to judge
-                if (not info["cut_off"] and not agent.limit_attempts()
+                # A nudge is its verify's to judge, but only until that ran:
+                # one the limit refused leaves the latch up for hours, and
+                # the user can carry the agent on by hand meanwhile.
+                if (not info["cut_off"]
+                        and agent.id not in self._limit_verifying
                         and info["carried_on_at"] > agent.limit_cut_off_at()):
                     self._limit_audit(f"CARRIED-ON agent={spec.name} (a new "
                                       f"turn began after the cut-off)")
@@ -6445,6 +6450,7 @@ class MainWindow(QMainWindow):
                                   f"({why})")
                 return
             agent.note_limit_attempt()
+            self._limit_verifying.add(agent.id)
             # released only now: from here the attempt counter is what keeps a
             # second trigger away (`limit_retry_ready`), so the claim and the
             # count are never both absent
@@ -6457,6 +6463,7 @@ class MainWindow(QMainWindow):
             # single attempt and left the agent parked for good. The banner is
             # gone once it is genuinely going again.
             def verify():
+                self._limit_verifying.discard(agent.id)
                 if self._closing:
                     return
                 # capture the cut-off's identity before recheck_limit can clear

@@ -9792,7 +9792,7 @@ def test_lane_diff_reads_what_the_lane_adds():
     out. Then the uncommitted diff, the untracked files by name, renames
     and binary files counted, and a diff past the cap cut at a file
     boundary."""
-    from app import lanes
+    from app import diff_model, lanes
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-lane-diff-"))
     work = _make_repo(tmp)
     lane = _lane_for(work, "Differ", "d1ff00" + "0" * 26)
@@ -9883,6 +9883,19 @@ def test_lane_diff_reads_what_the_lane_adds():
                            capture_output=True, text=True)
         check("lane-diff: a patch ending in blank lines still applies",
               r.returncode == 0, r.stderr)
+        # a carriage return inside a line is part of it, not a line break
+        _git(root, "config", "core.autocrlf", "false")
+        Path(root, "cr.txt").write_bytes(b"a\rb\rc\nlast\n")
+        _git(root, "add", "cr.txt")
+        _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit",
+             "-q", "-m", "cr")
+        Path(root, "cr.txt").write_bytes(b"a\rB\rc\nlast\n")
+        d = lanes.lane_diff(lane)
+        got = [(x.kind, x.raw) for x in diff_model.parse_patch(
+            next(f.patch for f in d.uncommitted if f.path == "cr.txt")
+            ).hunks[0].lines]
+        check("lane-diff: a change behind a carriage return is shown",
+              got == [("-", "a\rb\rc"), ("+", "a\rB\rc"), (" ", "last")], got)
     finally:
         _drop_lane_folder(root)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -9917,6 +9930,12 @@ def test_diff_model_parses_a_patch():
     long = diff_model.shown_text("x" * 900_000)
     check("diff-model: a huge line is cut for display",
           len(long) < 2100 and "more characters" in long)
+    raw = "\t" + "x" * 5000 + "end"
+    shown = len(diff_model.shown_text(raw))
+    check("diff-model: a huge line selected to its end is copied whole",
+          diff_model.raw_slice(raw, 0, shown) == raw
+          and diff_model.raw_slice(raw[1:], 5, shown) == raw[6:]
+          and diff_model.raw_slice(raw, 4, 9) == "xxxxx")
     for head, note in (("Binary files a/x and b/x differ", "Binary"),
                        ("similarity index 100%", "renamed")):
         got = diff_model.parse_patch(
@@ -10009,6 +10028,12 @@ def test_diff_canvas():
         win.set_diff(d)
         check("diff-view: a file that changed is not Viewed any more",
               not v.sections[2].viewed)
+        whole = win.summary.text()
+        d.truncated = True
+        win.set_diff(d)
+        check("diff-view: a diff cut at the cap says so",
+              "too large" not in whole and "too large" in win.summary.text(),
+              win.summary.text())
         win.filter_edit.setText("src z")
         check("diff-view: the filter keeps matching files",
               [i.isHidden() for i in win.files.items] == [True, True, False])

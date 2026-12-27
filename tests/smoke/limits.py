@@ -3110,6 +3110,18 @@ def test_codex_cut_off_latched_from_disk():
                   transcripts.codex_limit_cut_off("c-still")) is True
               and still.is_limit_blocked() and still.limit_attempts() == 1
               and still.limit_resets_at() == ahead)
+        # the user carries it on by hand before that reset
+        home.write("c-still", [_codex_cut(now + 40, text(ahead)),
+                               _codex_rec("task_started", now + 50)])
+        win._limit_verifying.add(still.id)
+        win._check_limit_resets()
+        held = still.is_limit_blocked()
+        win._limit_verifying.discard(still.id)
+        win._check_limit_resets()
+        check("codex-latch: ...and a turn begun by hand after that drops the "
+              "latch, once the continue was judged",
+              held and not still.is_limit_blocked()
+              and not win._limit_verifying)
 
         # an AI Hive restart: found on disk and armed, as Claude's are
         check("codex-latch: a cut-off from before the launch is armed by "

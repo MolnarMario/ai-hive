@@ -1411,6 +1411,10 @@ class DiffWindow(QWidget):
             parts.append(f"{_files(len(diff.new_files))} new and not added "
                          f"to git")
             groups.append(("new", "New, not added to git", diff.new_files))
+        if diff.truncated:
+            parts.append("The diff is too large to show in full: the last "
+                         "files are listed without their changes, and Copy "
+                         "diff leaves them out")
         sections, budget = [], AUTO_LOAD_TOTAL
         for key, _title, files in groups:
             for f in files:
