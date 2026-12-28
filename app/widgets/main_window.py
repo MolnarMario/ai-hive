@@ -36,6 +36,7 @@ from .. import claude_usage
 from .. import codex_usage
 from .. import grok_usage
 from .. import keep_awake
+from .. import lane_team
 from .. import fsopen
 from .. import lanes
 from .. import limit_ledger
@@ -74,6 +75,7 @@ from .agent_file_map import AgentFileMapWindow
 from .diff_view import DiffWindow
 from .event_log_window import EventLogWindow
 from .fullscreen import FullscreenController
+from .lane_team_panel import LaneTeamPanel
 from .lanes_help import help_link as lanes_help_link
 from .shortcuts_help import show_shortcuts_help
 from .window_toggle import bring_up, close_if_open
@@ -2549,6 +2551,9 @@ class AddTerminalDialog(QDialog):
         # claude saves /effort per model, so the effort Default follows it
         self.model_combo.currentIndexChanged.connect(
             lambda _i: self._name_effort_default())
+        # a Grok model takes the efforts its catalog lists
+        self.model_combo.currentIndexChanged.connect(
+            lambda _i: self._follow_grok_efforts())
         self.program_edit.textChanged.connect(self._validate)
         self.command_edit.textChanged.connect(self._validate)
         self.browse_btn.clicked.connect(self._browse)
@@ -2918,9 +2923,19 @@ class AddTerminalDialog(QDialog):
                          "agy is installed and signed in, then open New "
                          "Agent again.")
 
+    def _follow_grok_efforts(self) -> None:
+        if self._kind() != AgentKind.GROK or not self.effort_combo.count():
+            return
+        was = self.effort_combo.currentData()
+        self._populate_efforts(providers.get("grok"))
+        self._select_enabled(self.effort_combo, was)
+
     def _populate_efforts(self, prov) -> None:
         self.effort_combo.clear()
-        for tok in prov.efforts:
+        home = (accounts.home_of(self._picked_account("grok"))
+                if prov.key == "grok" else "")
+        for tok in providers.provider_efforts(
+                prov.key, self.model_combo.currentData() or "", home):
             self.effort_combo.addItem(tok.capitalize() if tok else "Default", tok)
         if prov.key == "claude":
             self._effort_picked = False
@@ -3842,6 +3857,16 @@ class NewWorkspaceDialog(QDialog):
     ticked and locked and sets nothing, so turning that switch off later
     leaves the workspace as the user left it.
 
+    While the box is ticked the team panel (app/widgets/lane_team_panel.py)
+    sits under it: start with an integrator, how many implementers of each
+    CLI on which model and effort, and who reviews them. The panel is made
+    when first shown, so a workspace without lanes never asks the CLIs
+    anything. Make this the default (`default`, lane_team.clean_team) saves
+    the team, and every later New Workspace opens with Lanes ticked and
+    that team. Saved with Lanes unticked it clears the default. A folder
+    inside a larger repository starts unticked even then: its lanes would
+    copy the whole repository, which the user should choose knowingly.
+
     A full path to a folder that does not exist yet, as the project folder
     or as the GitHub page's Clone into folder, turns the button into Create
     folder and workspace, and the main window makes the folder
@@ -3855,16 +3880,24 @@ class NewWorkspaceDialog(QDialog):
     CREATE_FOLDER_TEXT = "Create folder and workspace"
 
     @perf_section("dialog")
-    def __init__(self, start_dir: str, parent=None, lanes_forced: bool = False):
+    def __init__(self, start_dir: str, parent=None, lanes_forced: bool = False,
+                 default=None, agent_default=None):
         super().__init__(parent)
         self.setWindowTitle("New Workspace")
         self.setMinimumWidth(480)
         self._lanes_forced = bool(lanes_forced)
-        self._lanes_wanted = False  # the user's tick, kept while greyed out
-        # {role: list} the user picked with Reviewers..., {} for the default
-        # (app/reviewers.py); ask_reviewers is MainWindow._ask_reviewers
-        self.reviewers: dict = {}
-        self.ask_reviewers = getattr(parent, "_ask_reviewers", None)
+        self._default = lane_team.clean_team(default)
+        self._agent_default = clean_agent_default(agent_default)
+        # the user's tick, kept while greyed out; it starts at the default's
+        self._lanes_wanted = bool(self._default)
+        self._lanes_touched = False     # ticked or unticked by hand
+        self._repo_root = ""    # of the picked folder, "" for a clone
+        self._nested_in = ""    # the larger repository the folder is in
+        self._muse_checked = ("", False)    # (repo, tracks its AGENTS.md)
+        self.team_panel = None  # made when Lanes is first ticked
+        # the reviewer rows' models (MainWindow._reviewer_dialog_inputs)
+        self._reviewer_inputs = getattr(parent, "_reviewer_dialog_inputs",
+                                        None)
 
         root = QVBoxLayout(self)
         form = QFormLayout()
@@ -3914,18 +3947,15 @@ class NewWorkspaceDialog(QDialog):
         self.lanes_check.toggled.connect(self._on_lanes_toggled)
         lanes_row = QHBoxLayout()
         lanes_row.addWidget(self.lanes_check)
-        # who reviews the lanes, picked before the first agent starts; the
-        # workspace header's Reviewers button changes it later
-        self.reviewers_btn = QPushButton("Reviewers…", self)
-        self.reviewers_btn.setToolTip(
-            "Who reviews this workspace's lanes and its integrator. "
-            "Default: " + reviewers.summary(None) + ".")
-        self.reviewers_btn.clicked.connect(self._pick_reviewers)
-        self.reviewers_btn.setEnabled(False)
-        lanes_row.addWidget(self.reviewers_btn)
         lanes_row.addStretch(1)
         lanes_row.addWidget(lanes_help_link(self))
         root.addLayout(lanes_row)
+        self._team_lay = QVBoxLayout()
+        root.addLayout(self._team_lay, 1)
+        self.default_check = QCheckBox(
+            "Make this the default for new workspaces", self)
+        self.default_check.setVisible(False)
+        root.addWidget(self.default_check)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Cancel |
@@ -3962,27 +3992,74 @@ class NewWorkspaceDialog(QDialog):
         self.pages.setCurrentIndex(index)
         self.pages.updateGeometry()
         self._refresh_folder_state()
-        if self.isVisible():
-            self.resize(self.width(), self.sizeHint().height())
+        self._fit_height()
 
     def _on_lanes_toggled(self, on: bool) -> None:
         if self.lanes_check.isEnabled():
             self._lanes_wanted = bool(on)
-        self.reviewers_btn.setEnabled(bool(on))
+            self._lanes_touched = True
+        self._refresh_team()
 
-    def _pick_reviewers(self) -> None:
-        if self.ask_reviewers is None:
+    def _refresh_team(self) -> None:
+        """Show the team panel while Lanes is ticked, and the default box
+        while it has something to save or a default to clear."""
+        on = self.lanes_check.isChecked()
+        if on and self.team_panel is None:
+            self.team_panel = LaneTeamPanel(
+                self._default, self._agent_default, self._reviewer_inputs,
+                MAX_AGENTS_PER_WORKSPACE, self)
+            self.team_panel.resized.connect(self._fit_height)
+            self._team_lay.addWidget(self.team_panel)
+        if self.team_panel is not None:
+            self.team_panel.setVisible(on)
+            if on:
+                self._tell_team_repo()
+                self.team_panel.fit()
+        self.default_check.setVisible(
+            on or (bool(self._default) and self.lanes_check.isEnabled()))
+        self.default_check.setToolTip(
+            "New Workspace opens with Lanes ticked and this integrator, "
+            "these agents and these reviewers from now on. Tick it again on "
+            "another setup to change the default." if on else
+            "New Workspace opens with Lanes unticked again from now on.")
+        self._fit_height()
+
+    def _tell_team_repo(self) -> None:
+        """Tell the panel why Muse can't have a lane in this folder. The
+        tracked AGENTS.md check is one git read, asked once per folder and
+        only with Muse installed."""
+        panel, why = self.team_panel, ""
+        root = self._repo_root
+        if "muse" in panel.providers and root:
+            if self._nested_in:
+                why = ("Muse reads its lane rules at its workspace's top "
+                       "folder, so a Muse agent gets a lane only in a "
+                       "workspace at the repository's top folder.")
+            else:
+                if self._muse_checked[0] != root:
+                    self._muse_checked = (root, _muse_lane_blocked(root))
+                if self._muse_checked[1]:
+                    why = ("This repository tracks its own AGENTS.md, the "
+                           "file Muse reads its rules from, so a Muse agent "
+                           "can't be given its lane rules here.")
+        panel.set_repo(self._nested_in, why)
+
+    def _fit_height(self) -> None:
+        """As tall as its content, and never narrower than it: a minimum
+        width set by hand replaces the layout's own, which cut the team
+        rows off at the right."""
+        self.layout().activate()
+        self.setMinimumWidth(max(480, self.layout().minimumSize().width()))
+        if not self.isVisible():
             return
-        got = self.ask_reviewers(
-            "Reviewers: new workspace", MainWindow.REVIEWERS_INTRO,
-            MainWindow.reviewer_sections(self.reviewers))
-        if got is not None:
-            self.reviewers = {role: rs for role, rs in got.items()
-                              if rs and not reviewers.is_default(rs)}
-            self.reviewers_btn.setToolTip(
-                "Implementers: " + reviewers.summary(self.reviewers.get("lane"))
-                + "\nIntegrator: "
-                + reviewers.summary(self.reviewers.get("integrator")))
+        self.resize(self.width(), self.sizeHint().height())
+        # a dialog that grew stays on the screen, buttons included
+        screen = self.screen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            over = self.frameGeometry().bottom() - avail.bottom()
+            if over > 0:
+                self.move(self.x(), max(avail.top(), self.y() - over))
 
     def _settle_lanes(self) -> None:
         """Run the check the debounce still holds, so OK never reads a box
@@ -4032,9 +4109,13 @@ class NewWorkspaceDialog(QDialog):
         cb.blockSignals(True)
         # a relative path, "" included, would resolve against AI Hive's own
         # working folder
-        if (self.source_combo.currentIndex() == 0
-                and not (os.path.isabs(folder)
-                         and lanes.find_repo_root(folder))):
+        existing = self.source_combo.currentIndex() == 0
+        self._repo_root = (lanes.find_repo_root(folder)
+                           if existing and os.path.isabs(folder) else "")
+        self._nested_in = (
+            "" if not self._repo_root
+            or lanes.same_path(self._repo_root, folder) else self._repo_root)
+        if existing and not self._repo_root:
             cb.setText("Lanes (needs a git repository)")
             cb.setChecked(False)
             cb.setEnabled(False)
@@ -4051,7 +4132,8 @@ class NewWorkspaceDialog(QDialog):
                 "workspace.")
         else:
             cb.setText(self.LANES_TEXT)
-            cb.setChecked(self._lanes_wanted)
+            cb.setChecked(self._lanes_wanted and (
+                self._lanes_touched or not self._nested_in))
             cb.setEnabled(True)
             cb.setToolTip(
                 "Turns on this workspace's Lanes toggle: the New Agent dialog "
@@ -4061,8 +4143,7 @@ class NewWorkspaceDialog(QDialog):
                 "integrator to ship their finished work.\nThe toggle in the "
                 "workspace header changes it later.")
         cb.blockSignals(False)
-        # forced on counts: those lanes get reviewed too
-        self.reviewers_btn.setEnabled(cb.isChecked())
+        self._refresh_team()
 
     def wants_lanes(self) -> bool:
         """Should the new workspace start with its Lanes toggle on?"""
@@ -4100,18 +4181,30 @@ class NewWorkspaceDialog(QDialog):
                     "name": os.path.basename(os.path.normpath(path)) or "Workspace",
                     "lanes": self.wants_lanes(),
                     "create": self.folder_is_missing(),
-                    "reviewers": self.picked_reviewers()}
+                    "team": self.team()}
         return {"mode": "github", "url": self.repo_edit.text().strip(),
                 "name": self.repo_name_edit.text().strip(),
                 "parent": self.parent_edit.text().strip(),
                 "lanes": self.wants_lanes(),
                 "create": self.folder_is_missing(),
-                "reviewers": self.picked_reviewers()}
+                "team": self.team()}
 
-    def picked_reviewers(self) -> dict:
-        """The reviewers picked here, only for a workspace with lanes."""
+    def team(self) -> dict:
+        """The team to start the workspace with (app/lane_team.py), {} for
+        one without lanes. Under the Options switch the locked box counts:
+        those agents get lanes too."""
         self._settle_lanes()
-        return dict(self.reviewers) if self.lanes_check.isChecked() else {}
+        return (self.team_panel.team() if self.lanes_check.isChecked()
+                and self.team_panel is not None else {})
+
+    def default_setup(self):
+        """What OK makes the default for new workspaces: a team, {} for
+        starting without lanes again, or None when the box is not ticked."""
+        self._settle_lanes()
+        if self.default_check.isHidden() or not self.default_check.isChecked():
+            return None
+        return (self.team_panel.setup() if self.lanes_check.isChecked()
+                and self.team_panel is not None else {})
 
 
 class ConnectRepoDialog(QDialog):
@@ -4218,8 +4311,8 @@ class MainWindow(QMainWindow):
         self.workspaceCloneFinished.connect(self._on_workspace_clone_finished)
         self.workspaceSyncProgress.connect(self._on_workspace_sync_progress)
         self._clone_progress: QProgressDialog | None = None
-        # New Workspace's reviewers for a clone still running, by folder
-        self._pending_reviewers: dict = {}
+        # New Workspace's team for a clone still running, by folder
+        self._pending_team: dict = {}
         self._map_window: AgentFileMapWindow | None = None  # lazy, reused
         self._event_log_window: EventLogWindow | None = None  # lazy, reused
         self._diff_windows: dict = {}   # agent uid -> DiffWindow (View changes)
@@ -4361,6 +4454,10 @@ class MainWindow(QMainWindow):
         # default" box (process_worker.clean_agent_default). {} = the
         # dialog's built-in start pick. Persisted.
         self._agent_default: dict = {}
+        # the team New Workspace opens on, saved by its own "Make this the
+        # default" box (lane_team.clean_team). {} = Lanes starts unticked.
+        # Persisted.
+        self._workspace_default: dict = {}
         # Options > Free up RAM (persisted user preferences)
         self._sleep_idle = False
         self._sleep_hours = SLEEP_HOURS_DEFAULT
@@ -10398,6 +10495,8 @@ class MainWindow(QMainWindow):
             dict(saved) if spec_from_template(saved, "Agent", "") is not None
             else {})
         self._agent_default = clean_agent_default(ui.get("agent_default"))
+        self._workspace_default = lane_team.clean_team(
+            ui.get("workspace_default"))
         # Free up RAM (default OFF: it stops processes the user started)
         self._sleep_idle = ui.get("sleep_idle") is True
         hours = ui.get("sleep_hours")
@@ -12038,11 +12137,75 @@ class MainWindow(QMainWindow):
             return None
         return made
 
-    def _apply_new_reviewers(self, ws_id: str, picked) -> None:
-        """The reviewers the New Workspace dialog picked, onto the new
-        workspace."""
-        for role, rs in (picked or {}).items():
-            self.manager.set_workspace_reviewers(ws_id, role, rs)
+    def _start_team(self, ws, team) -> None:
+        """Open the team New Workspace picked (app/lane_team.py) in the new
+        workspace: its reviewers first, then the integrator, then the
+        implementers, each through the path New Agent's Own lane takes. The
+        integrator gets its role before its worktree exists, like a Make
+        integrator that waits for its lane, so its first launch already
+        carries the role; a lane that then fails takes the role back
+        (_on_lane_created)."""
+        team = lane_team.clean_team(team)
+        if not team:
+            return
+        for role, rs in lane_team.workspace_reviewers(team).items():
+            self.manager.set_workspace_reviewers(ws.id, role, rs)
+        if not lane_team.agent_count(team):
+            return
+        repo = lanes.find_repo_root(ws.project_path)
+        muse = any(r["provider"] == "muse" and r["count"]
+                   for r in team["rows"])
+        if muse and (not lanes.same_path(repo, ws.project_path)
+                     or _muse_lane_blocked(repo)):
+            # only a clone gets here (the dialog knows an existing folder).
+            # In the workspace folder they would share one checkout, which
+            # is not what was picked, so they are left out
+            for row in team["rows"]:
+                if row["provider"] == "muse":
+                    row["count"] = 0
+            self._lane_message(
+                "Muse agents not opened",
+                "This repository tracks its own AGENTS.md, the file Muse "
+                "reads its rules from, so a Muse agent can't have a lane "
+                "here. The rest of the team was opened. New Agent can still "
+                "add a Muse agent without a lane.")
+        resolve = functools.cache(providers.resolve_program)
+        registry = accounts.load()
+
+        def open_one(provider, model, effort, own=()):
+            kind = next(k for k, key in AI_KINDS.items() if key == provider)
+            default = self._agent_default
+            mode = (default.get("permission_mode", "")
+                    if default.get("kind") == kind.value else "")
+            spec = build_spec(kind, self.manager.next_agent_name(ws.id),
+                              cwd=ws.project_path, model=model, effort=effort,
+                              permission_mode=mode, resolve=resolve)
+            if (provider in accounts.SWITCHABLE
+                    and len(registry.accounts(provider)) > 1):
+                spec.account = registry.active(provider)
+            # before the add, whose own save and prompt then carry them
+            spec.reviewers = list(own)
+            return self._add_new_agent(ws, spec, repo)
+
+        if team["integrator"]:
+            agent = open_one("claude", team["integrator_model"],
+                             team["integrator_effort"])
+            if agent is None:
+                return
+            if self.manager.can_integrate(agent):
+                agent.notice("[not the integrator: that needs a lane of its "
+                             "own]")
+            else:
+                self._make_integrator(ws.id, agent)
+        shared = self.manager.workspace_reviewers(ws.id, "lane")
+        for row in team["rows"]:
+            own = row["reviewers"] if team["own_reviewers"] else []
+            if own == shared:
+                own = []        # the workspace's list says the same
+            for _ in range(row["count"]):
+                if open_one(row["provider"], row["model"], row["effort"],
+                            own) is None:
+                    return
 
     def _on_add_workspace_clicked(self) -> None:
         start_dir = os.path.expanduser("~")
@@ -12050,10 +12213,17 @@ class MainWindow(QMainWindow):
         if active and os.path.isdir(active.project_path):
             start_dir = active.project_path
         dialog = NewWorkspaceDialog(start_dir, self,
-                                    lanes_forced=self._agent_lanes)
+                                    lanes_forced=self._agent_lanes,
+                                    default=self._workspace_default,
+                                    agent_default=self._agent_default)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         data = dialog.result_data()
+        default = dialog.default_setup()
+        if default is not None:
+            # the user's tick: saved even if the workspace can't be made
+            self._workspace_default = default
+            self._schedule_save()
         if data["mode"] == "folder":
             path, name = data["path"], data["name"]
             if data.get("create"):
@@ -12076,8 +12246,8 @@ class MainWindow(QMainWindow):
                 return
             ws = self.manager.create_workspace(name, path,
                                                lanes=data["lanes"])
-            self._apply_new_reviewers(ws.id, data.get("reviewers"))
             self.manager.set_active(ws.id)
+            self._start_team(ws, data.get("team"))
             self.sidebar.begin_rename(ws.id)
             return
 
@@ -12121,10 +12291,10 @@ class MainWindow(QMainWindow):
             if made is None:
                 return
 
-        # this attempt's picks, set even when empty, so an abandoned
-        # attempt's never reach a retry
-        self._pending_reviewers[os.path.normcase(destination)] = \
-            data.get("reviewers") or {}
+        # this attempt's team, set even when empty, so an abandoned
+        # attempt's never reaches a retry
+        self._pending_team[os.path.normcase(destination)] = \
+            data.get("team") or {}
         progress = QProgressDialog(
             f"Cloning {repo_url}…", "", 0, 0, self)
         progress.setWindowTitle("Creating GitHub workspace")
@@ -12153,8 +12323,8 @@ class MainWindow(QMainWindow):
             self._clone_progress.close()
             self._clone_progress.deleteLater()
             self._clone_progress = None
-        # this clone's picks, whatever happens: a retry starts fresh
-        picked = self._pending_reviewers.pop(os.path.normcase(path), None)
+        # this clone's team, whatever happens: a retry starts fresh
+        team = self._pending_team.pop(os.path.normcase(path), None)
         if error:
             QMessageBox.warning(self, "GitHub clone failed", error)
             return
@@ -12163,8 +12333,8 @@ class MainWindow(QMainWindow):
                                 "Git reported success, but the cloned folder was not found.")
             return
         ws = self.manager.create_workspace(name, path, lanes=want_lanes)
-        self._apply_new_reviewers(ws.id, picked)
         self.manager.set_active(ws.id)
+        self._start_team(ws, team)
 
     # ------------------------------------------------- sync with GitHub ---
     # Fetch and fast-forward every workspace's folder from the branch it
@@ -13404,6 +13574,9 @@ class MainWindow(QMainWindow):
             "last_agent_setup": dict(self._last_agent_setup),
             # the New Agent dialog's default. Read with a check too.
             "agent_default": dict(self._agent_default),
+            # ...and New Workspace's
+            "workspace_default": lane_team.clean_team(
+                self._workspace_default),
             "sleep_idle": self._sleep_idle,
             "sleep_hours": self._sleep_hours,
             "sleep_at_startup": self._sleep_at_startup,

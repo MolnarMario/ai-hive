@@ -1447,7 +1447,9 @@ QFrame#ReviewerSection {{
     background: {p.BG_CARD}; border: 1px solid {p.BORDER_SOFT};
     border-radius: 6px;
 }}
-QLabel#ReviewerSectionTitle {{ font-weight: 600; font-size: 14px; }}
+QLabel#ReviewerSectionTitle, QCheckBox#TeamIntegrator {{
+    font-weight: 600; font-size: 14px;
+}}
 QLabel#ReviewerSectionNote, QLabel#ReviewerChoiceNote {{
     color: {p.TEXT_DIM}; font-size: 12px;
 }}
