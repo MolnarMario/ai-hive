@@ -12153,10 +12153,22 @@ class MainWindow(QMainWindow):
         if not lane_team.agent_count(team):
             return
         repo = lanes.find_repo_root(ws.project_path)
-        muse_ok = bool(repo and lanes.same_path(repo, ws.project_path)
-                       and not (any(r["provider"] == "muse" and r["count"]
-                                    for r in team["rows"])
-                                and _muse_lane_blocked(repo)))
+        muse = any(r["provider"] == "muse" and r["count"]
+                   for r in team["rows"])
+        if muse and (not lanes.same_path(repo, ws.project_path)
+                     or _muse_lane_blocked(repo)):
+            # only a clone gets here (the dialog knows an existing folder).
+            # In the workspace folder they would share one checkout, which
+            # is not what was picked, so they are left out
+            for row in team["rows"]:
+                if row["provider"] == "muse":
+                    row["count"] = 0
+            self._lane_message(
+                "Muse agents not opened",
+                "This repository tracks its own AGENTS.md, the file Muse "
+                "reads its rules from, so a Muse agent can't have a lane "
+                "here. The rest of the team was opened. New Agent can still "
+                "add a Muse agent without a lane.")
         resolve = functools.cache(providers.resolve_program)
         registry = accounts.load()
 
@@ -12173,12 +12185,7 @@ class MainWindow(QMainWindow):
                 spec.account = registry.active(provider)
             # before the add, whose own save and prompt then carry them
             spec.reviewers = list(own)
-            lane_repo = repo if provider != "muse" or muse_ok else ""
-            agent = self._add_new_agent(ws, spec, lane_repo)
-            if agent is not None and not lane_repo:
-                agent.notice("[no lane: this agent works in the workspace "
-                             "folder]")
-            return agent
+            return self._add_new_agent(ws, spec, repo)
 
         if team["integrator"]:
             agent = open_one("claude", team["integrator_model"],

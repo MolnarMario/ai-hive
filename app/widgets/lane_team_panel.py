@@ -14,6 +14,10 @@ The panel only collects the choice. `team()` is what the user sees and what
 OK opens; `setup()` also keeps what this repository rules out (a Muse row
 where Muse can't have a lane), so saving it as the default loses nothing.
 
+In a folder inside a larger repository a saved team opens no agents until
+the user picks some there: each lane would copy the whole repository, so a
+default never decides that (`_hold_default`).
+
 Which models a login's plan includes is asked of the CLIs in the background
 (`codex debug models`, `agy models`), as in New Agent. A saved model stays
 picked until such an answer says the login lacks it.
@@ -297,6 +301,10 @@ class LaneTeamPanel(QWidget):
         self._pending = {p for p in ("openai", "gemini")
                          if p in self.providers}
         self._muse_why = self._nested_in = ""
+        # a saved team nobody changed yet, and its counts while a nested
+        # folder holds them back (_hold_default)
+        self._untouched = bool(team)
+        self._held = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -386,7 +394,7 @@ class LaneTeamPanel(QWidget):
         self.integrator_reviewers.resized.connect(self._later_fit)
         inner.addWidget(self.integrator_reviewers)
         box.addWidget(self._integrator_body)
-        self.integrator_check.toggled.connect(lambda _on: self._sync())
+        self.integrator_check.clicked.connect(lambda _on: self._touch())
 
     def _build_implementers(self, body, team: dict) -> None:
         box = self._section(body)
@@ -455,7 +463,7 @@ class LaneTeamPanel(QWidget):
                        pending=provider in self._pending,
                        parent=self._body)
         _no_auto_default(row)
-        row.changed.connect(self._sync)
+        row.changed.connect(self._touch)
         row.removeRequested.connect(self._remove_row)
         at = len(self.rows) if at is None else at
         self.rows.insert(at, row)
@@ -479,7 +487,7 @@ class LaneTeamPanel(QWidget):
                   if r.provider == provider), default=len(self.rows) - 1) + 1
         row = self._add_row(provider, removable=True,
                             count=1 if self._room() > 0 else 0, at=at)
-        self._sync()
+        self._touch()
         return row
 
     def _remove_row(self, row) -> None:
@@ -488,7 +496,7 @@ class LaneTeamPanel(QWidget):
         self.rows.remove(row)
         row.setParent(None)
         row.deleteLater()
-        self._sync()
+        self._touch()
 
     # --------------------------------------------------------------- state ---
 
@@ -501,7 +509,29 @@ class LaneTeamPanel(QWidget):
         can't have a lane here."""
         self._muse_why = muse_why
         self._nested_in = nested_in
+        self._hold_default(bool(nested_in))
         self._sync()
+
+    def _touch(self) -> None:
+        """The user changed who the team is: it is their pick now, in any
+        folder."""
+        self._untouched = False
+        self._sync()
+
+    def _hold_default(self, hold: bool) -> None:
+        """Open no agents from an untouched saved team while `hold`, and
+        bring its counts back after."""
+        if not self._untouched or hold == (self._held is not None):
+            return
+        if hold:
+            self._held = (self.integrator_check.isChecked(),
+                          [row.count for row in self.rows])
+            integrator, counts = False, [0] * len(self.rows)
+        else:
+            (integrator, counts), self._held = self._held, None
+        self.integrator_check.setChecked(integrator)
+        for row, count in zip(self.rows, counts):
+            row.count = count
 
     def _sync(self) -> None:
         self._integrator_body.setVisible(self.integrator_check.isChecked())
@@ -534,7 +564,7 @@ class LaneTeamPanel(QWidget):
             f"Opens {n} agent{'' if n == 1 else 's'}, "
             + ("in its own lane." if n == 1 else "each in its own lane."))
         notes = []
-        if self._nested_in and n:
+        if self._nested_in:
             notes.append(f"This folder is inside the repository at "
                          f"{self._nested_in}. Each lane copies the whole "
                          f"repository.")

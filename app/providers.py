@@ -1073,6 +1073,20 @@ def parse_gemini_models(stdout: str) -> tuple[tuple[str, str], ...]:
     return (("Default", ""),) + tuple(entries) if entries else ()
 
 
+def _run_gemini_models(program: str) -> str:
+    """`agy models`'s stdout, "" on any failure. Replaced in the test
+    suite, which never starts a real AI CLI."""
+    import subprocess
+    try:
+        res = subprocess.run(
+            [program, "models"], capture_output=True, text=True, timeout=15,
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    return res.stdout if res.returncode == 0 else ""
+
+
 def fetch_gemini_models() -> tuple[tuple[str, str], ...]:
     """Ask `agy models` which models the signed-in plan includes (about a
     second, so call it off the GUI thread). Caches and returns the live list.
@@ -1083,16 +1097,7 @@ def fetch_gemini_models() -> tuple[tuple[str, str], ...]:
     entries: tuple = ()
     prog = resolve_program("gemini")
     if prog and detected("gemini"):
-        try:
-            import subprocess
-            res = subprocess.run(
-                [prog, "models"], capture_output=True, text=True, timeout=15,
-                encoding="utf-8", errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            if res.returncode == 0:
-                entries = parse_gemini_models(res.stdout)
-        except Exception:
-            entries = ()
+        entries = parse_gemini_models(_run_gemini_models(prog))
     _GEMINI_MODELS_CACHE = entries or None
     return entries
 

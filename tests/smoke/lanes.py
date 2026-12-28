@@ -10553,6 +10553,19 @@ def test_new_workspace_team_panel():
             check("team: ...ticked by hand it says so",
                   "whole repository" in nested.team_panel.note.text(),
                   nested.team_panel.note.text())
+            check("team default: ...and opens no agents until some are "
+                  "picked there", lane_team.agent_count(nested.team()) == 0)
+            nested.folder_edit.setText(str(repo))
+            check("team default: ...back at the repository's top folder the "
+                  "team returns", nested.team() == saved, nested.team())
+            nested.folder_edit.setText(str(repo / "sub"))
+            nested._settle_lanes()
+            nested.team_panel.rows[0].plus.click()
+            nested.folder_edit.setText(str(repo))
+            nested._settle_lanes()
+            nested.folder_edit.setText(str(repo / "sub"))
+            check("team: ...but agents picked there by hand stay",
+                  lane_team.agent_count(nested.team()) == 1, nested.team())
             row = next(r for r in nested.team_panel.rows
                        if r.provider == "muse")
             check("team: ...and Muse, which can't have a lane there, is off",
@@ -10561,6 +10574,13 @@ def test_new_workspace_team_panel():
             check("team: under Lanes in every workspace the panel is there "
                   "too", forced.result_data()["lanes"] is False
                   and forced.result_data()["team"] == saved)
+            forced.folder_edit.setText(str(repo / "sub"))
+            check("team default: ...and in a nested folder it opens no "
+                  "agents on its own, though Lanes is locked on",
+                  forced.result_data()["lanes"] is False
+                  and forced.lanes_check.isChecked()
+                  and lane_team.agent_count(forced.team()) == 0,
+                  forced.team())
 
         # a saved model waits for the CLI's answer, never silently swapped
         gone = {**saved, "rows": [{"provider": "openai", "model": "gpt-gone",
@@ -10716,7 +10736,21 @@ def test_new_workspace_team_starts():
             ws3 = create(clear)
             check("team default: cleared, with no agents opened",
                   ws3.agents == [] and win._workspace_default == {})
-            for w in (ws, ws2):
+            # a clone that turns out to track AGENTS.md: only known now
+            (work / "AGENTS.md").write_text("rules")
+            _git(work, "add", "AGENTS.md")
+            ws4 = win.manager.create_workspace("Clone", str(work), lanes=True)
+            told = []
+            win._lane_message = lambda title, text: told.append(title)
+            win._start_team(ws4, {"rows": [
+                {"provider": "muse", "count": 2},
+                {"provider": "claude", "count": 1}]})
+            win.lane_ops.drain(60)
+            check("team start: Muse agents that can't have a lane are left "
+                  "out, never put in the main folder, and the user is told",
+                  [a.spec.provider for a in ws4.agents] == ["claude"]
+                  and told == ["Muse agents not opened"], told)
+            for w in (ws, ws2, ws4):
                 for a in list(w.agents):
                     win._close_agent(w.id, a.id)
             win.lane_ops.drain(60)
