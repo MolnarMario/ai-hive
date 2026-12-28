@@ -29,7 +29,11 @@ leaves nothing behind, so a line that might send someone looking for a problem
 gets `LINGER_CLOSE_MS` instead, and the durable copy lives in the Updates panel
 (`cli_update.last_check_summary`). Reported live: "took too long, skipped"
 flashed past on a launch where nothing was wrong, with nowhere to check
-afterwards.
+afterwards. For the same reason a row says it is checking until a newer version
+is known (`cli_update` "found"), and only then that it is installing: a
+self-updating CLI checks and installs in one command, so "install" alone would
+announce an install on every launch, updates or not. An updater that stays busy
+without naming a version gets words that fit either case (`QUIET_MS`).
 
 Everything is themed from the live `Palette` at paint time, like
 `ornaments.BootVeil`, so the splash follows every skin and introduces no QSS
@@ -40,6 +44,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEventLoop,
                             QRectF, Qt, QTimer, QVariantAnimation, Signal)
@@ -58,6 +63,10 @@ AUTO_CLOSE_MS = 700
 # alarming: too brief to read, too final to check. Only `worth_reading`
 # outcomes pay this, so a clean launch is exactly as quick as before.
 LINGER_CLOSE_MS = 2600
+# An up-to-date CLI answers within a second or two. One still busy after this
+# is probably downloading, and not every updater says so (a native Claude Code
+# names the version only when it is done), so its row stops saying "checking".
+QUIET_MS = 5000
 POLL_MS = 60
 
 # the phrases live in the Qt-free module so the Updates panel can reuse them
@@ -108,7 +117,7 @@ class UpdateSplash(QWidget):
         self._rows = [[t.key, t.label, "waiting", False] for t in targets]
         self._subtitle = subtitle_for(targets)
         self._angle = 0.0
-        self.setFixedSize(420, self._PAD * 2 + 34 + self._ROW_H * len(self._rows)
+        self.setFixedSize(460, self._PAD * 2 + 34 + self._ROW_H * len(self._rows)
                           + 40)
 
         self.skip_btn = QPushButton("Skip", self)
@@ -239,10 +248,12 @@ class UpdateSplash(QWidget):
 
 
 def run_update_gate(store=None, targets=None, runner=None,
+                    stream=None,
                     budget: float = cli_update.CHECK_TIMEOUT_S,
                     install_timeout: float = cli_update.INSTALL_TIMEOUT_S,
                     auto_close_ms: int = AUTO_CLOSE_MS,
                     linger_ms: int = LINGER_CLOSE_MS,
+                    quiet_ms: int = QUIET_MS,
                     show: bool = True) -> cli_update.GateResult:
     """Run the gate with the splash up, and return what happened.
 
@@ -254,7 +265,9 @@ def run_update_gate(store=None, targets=None, runner=None,
         cli_update.default_targets()
     if not targets:
         return cli_update.GateResult()
-    runner = runner or cli_update.subprocess_runner
+    if runner is None:
+        runner = cli_update.subprocess_runner
+        stream = stream or cli_update.streaming_runner
 
     events: queue.Queue = queue.Queue()
 
@@ -263,7 +276,7 @@ def run_update_gate(store=None, targets=None, runner=None,
             cli_update.run_gate(
                 targets, runner, enabled=True,
                 on_event=lambda kind, payload: events.put((kind, payload)),
-                budget=budget, install_timeout=install_timeout)
+                budget=budget, install_timeout=install_timeout, stream=stream)
         finally:
             # the loop is waiting on this: a crashed gate must still launch
             events.put(("done", None))
@@ -271,6 +284,7 @@ def run_update_gate(store=None, targets=None, runner=None,
     splash = UpdateSplash(targets) if show else None
     outcomes: list = []
     installing: set = set()
+    unnamed: dict = {}      # installing, no version named yet: key -> since
     finished = {"done": False}
     loop = QEventLoop()
 
@@ -284,14 +298,20 @@ def run_update_gate(store=None, targets=None, runner=None,
             except queue.Empty:
                 break
             if kind == "start" and splash is not None:
-                splash.set_state(payload.key, "checking", True)
+                splash.set_state(payload.key, "checking for updates", True)
             elif kind == "install":
                 installing.add(payload.key)
+                unnamed[payload.key] = time.monotonic()
+            elif kind == "found":
+                target, version = payload
+                unnamed.pop(target.key, None)
                 if splash is not None:
-                    splash.set_state(payload.key,
-                                     "installing, this can take a while", True)
+                    splash.set_state(
+                        target.key,
+                        f"installing {version}, this can take a while", True)
             elif kind == "outcome":
                 installing.discard(payload.target)
+                unnamed.pop(payload.target, None)
                 outcomes.append(payload)
                 if splash is not None:
                     splash.set_state(payload.target, state_text(payload), False)
@@ -303,6 +323,12 @@ def run_update_gate(store=None, targets=None, runner=None,
                         pass
             elif kind == "done":
                 finished["done"] = True
+        for key, since in list(unnamed.items()):
+            if (time.monotonic() - since) * 1000 >= quiet_ms:
+                del unnamed[key]
+                if splash is not None:
+                    splash.set_state(
+                        key, "still working, this can take a while", True)
         if finished["done"]:
             poll.stop()
             # a row nobody could have read is the same as a row that was never

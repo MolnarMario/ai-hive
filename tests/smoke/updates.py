@@ -3,6 +3,7 @@ Hive itself."""
 
 import os
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -1796,6 +1797,75 @@ def test_cli_update_splash():
           "managed, where it is both true and the reason to wait",
           "not in use" in subtitle_for([claude, agy]),
           subtitle_for([claude, agy]))
+
+    # a self-updating CLI checks and installs in one command: the row may only
+    # say "installing" once its updater has named a newer version
+    seen = []
+    real_set = UpdateSplash.set_state
+    UpdateSplash.set_state = lambda self, key, text, spinning=False: (
+        seen.append(text), real_set(self, key, text, spinning))[1]
+    current, newer = "2.1.224 (Claude Code)", "2.1.231 (Claude Code)"
+    try:
+        for target, versions, said, expected in (
+                (native_claude, (current,),
+                 ["Current version: 2.1.224", "up to date (2.1.224)"],
+                 ["checking for updates", "up to date (2.1.224)"]),
+                (native_claude, (current, newer),
+                 ["Current version: 2.1.224",
+                  "New version available: 2.1.231 (current: 2.1.224)",
+                  "Successfully updated from 2.1.224 to version 2.1.231"],
+                 ["checking for updates",
+                  "installing 2.1.231, this can take a while",
+                  "updated, now up to date (2.1.231)"]),
+                (claude, (current, newer), [],
+                 ["checking for updates",
+                  "installing 2.1.231, this can take a while",
+                  "updated, now up to date (2.1.231)"])):
+            def stream(argv, timeout, on_line, said=said):
+                for line in said:
+                    on_line(line)
+                return 0, "\n".join(said)
+            seen.clear()
+            run_update_gate(None, targets=[target], stream=stream,
+                            runner=_FakeCli(versions=versions,
+                                            available="2.1.231"),
+                            auto_close_ms=0)
+            check("cli-update splash: a row says installing only for a "
+                  f"version that is newer ({len(versions)} versions, "
+                  f"winget={bool(target.winget_id)})", seen == expected, seen)
+
+        # a native Claude Code names the version only once it is installed
+        def quiet(argv, timeout, on_line):
+            time.sleep(1)
+            on_line("Successfully updated from 2.1.224 to version 2.1.231")
+            return 0, ""
+        seen.clear()
+        run_update_gate(None, targets=[native_claude], stream=quiet,
+                        runner=_FakeCli(versions=(current, newer)),
+                        auto_close_ms=0, quiet_ms=200)
+        check("cli-update splash: an updater that stays busy without naming a "
+              "version stops saying it is checking",
+              seen[:2] == ["checking for updates",
+                           "still working, this can take a while"]
+              and seen[-1] == "updated, now up to date (2.1.231)", seen)
+    finally:
+        UpdateSplash.set_state = real_set
+
+    # the runner behind it: lines arrive while the child still runs
+    from app import cli_update
+    script = ("import sys, time; print('one', flush=True); time.sleep(1); "
+              "print('two', file=sys.stderr); sys.exit(3)")
+    at = []
+    rc, text = cli_update.streaming_runner(
+        [sys.executable, "-c", script], 30,
+        lambda line: at.append((line.strip(), time.time())))
+    check("cli-update stream: each line is handed over as it is printed",
+          [w for w, _ in at] == ["one", "two"] and at[1][1] - at[0][1] > 0.5
+          and (rc, text) == (3, "one\ntwo\n"), (rc, text, at))
+    check("cli-update stream: a command that hangs is stopped and reported",
+          cli_update.streaming_runner(
+              [sys.executable, "-c", "import time; time.sleep(60)"], 1,
+              at.append) == (cli_update.RC_TIMEOUT, ""))
 
     # the linger, end to end through the real event loop. A long linger and a
     # threshold just under it: a 400ms linger against a 350ms line failed the

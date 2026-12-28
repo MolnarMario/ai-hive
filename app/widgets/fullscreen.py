@@ -10,7 +10,8 @@ without its identity block (sidebar button, logo, name, version, update button) 
 active page's header, lent to the overlay while it shows. Resting
 it on the left edge shows the left overlay: the sidebar at the width it
 had before F11, or the thin workspace rail when the sidebar was collapsed.
-Moving the cursor off an overlay hides it again.
+Moving the cursor off an overlay hides it again. A shadow under the top
+overlay (`_Shade`) fades the cards out beneath its gold line.
 
 The overlays float, never push. Showing chrome inside the layout would
 resize every terminal on each reveal, and each resize makes Claude redraw.
@@ -46,8 +47,10 @@ import sys
 from ctypes import wintypes
 
 from PySide6.QtCore import QObject, Qt, QTimer
-from PySide6.QtGui import QCursor, QGuiApplication
-from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QVBoxLayout
+from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QLinearGradient,
+                           QPainter)
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QVBoxLayout,
+                               QWidget)
 
 from .sidebar import WorkspaceRail
 
@@ -55,6 +58,7 @@ REVEAL_MS = 750         # cursor rest on an edge before the chrome shows
 EDGE_PX = 2             # how close to the edge counts as "on" it
 POLL_MS = 100
 CONCEAL_GRACE_MS = 400  # cursor away from an overlay before it hides
+SHADE_PX = 52           # height of the shadow under the top overlay
 
 
 class _WINDOWPLACEMENT(ctypes.Structure):
@@ -179,6 +183,24 @@ class _Overlay(QFrame):
         self.hide()
 
 
+class _Shade(QWidget):
+    """The shadow the top overlay casts on the cards. A sibling of the
+    overlay, not part of it: the cursor over it counts as off the overlay,
+    and clicks go through to the card."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.hide()
+
+    def paintEvent(self, _event) -> None:
+        fade = QLinearGradient(0, 0, 0, self.height())
+        # eased, so the shadow has no visible lower edge
+        for at, alpha in ((0.0, 225), (0.35, 135), (0.7, 40), (1.0, 0)):
+            fade.setColorAt(at, QColor(0, 0, 0, alpha))
+        QPainter(self).fillRect(self.rect(), fade)
+
+
 class FullscreenController(QObject):
     """Owns F11 for one MainWindow. The window keeps its widgets; this
     only moves them between the window's layouts and the overlays."""
@@ -196,6 +218,7 @@ class FullscreenController(QObject):
         self._left_held = False     # pinned by Ctrl+Shift+B, not the edge
         self._top_dwell = self._left_dwell = 0
         self._top_away = self._left_away = 0
+        self.shade = _Shade(win._central)
         self.top = _Overlay(win._central, vertical=True)
         self.left = _Overlay(win._central, vertical=False)
         self._timer = QTimer(self)
@@ -317,11 +340,14 @@ class FullscreenController(QObject):
             self._lent = (page, page.header)
         self._top_away = 0
         self._place()
+        self.shade.show()
+        self.shade.raise_()
         self.top.show()
         self.top.raise_()
 
     def conceal_top(self) -> None:
         self.top.hide()
+        self.shade.hide()
         if self._lent is not None:
             page, header = self._lent
             self._lent = None
@@ -336,6 +362,7 @@ class FullscreenController(QObject):
         self.left.show()
         self.left.raise_()
         if self.top.isVisible():
+            self.shade.raise_()
             self.top.raise_()
 
     def conceal_left(self) -> None:
@@ -373,7 +400,9 @@ class FullscreenController(QObject):
 
     def _place(self) -> None:
         c = self._win._central
-        self.top.setGeometry(0, 0, c.width(), self.top.sizeHint().height())
+        height = self.top.sizeHint().height()
+        self.top.setGeometry(0, 0, c.width(), height)
+        self.shade.setGeometry(0, height, c.width(), SHADE_PX)
         self.left.setGeometry(0, 0, self.left.width(), c.height())
 
     # -------------------------------------------------------------- poll ---

@@ -53,6 +53,14 @@ run, so for a self-updating target checking and installing are the SAME act
 unchanged version after a self-update reads as UP_TO_DATE rather than as the
 REPORTED_BUT_UNCHANGED that the same reading means for winget.
 
+It also means the "install" event says nothing about whether there is anything
+to install. Most updaters name the newer version before they download it, so
+the output is read line by line (`streaming_runner`, `newer_version`) and a
+"found" event carries that version. Until then the splash says it is checking.
+Not all do: a native Claude Code names it only once the install is over, and
+npm never does, so a quiet updater's row changes after a few seconds
+(`update_splash.QUIET_MS`).
+
 THAT DIFFERENCE REACHES THE WORDS, NOT JUST THE COMMANDS
 --------------------------------------------------------
 A skipped check means opposite things in the two shapes, so `Outcome` carries
@@ -279,6 +287,15 @@ def needs_update(installed: str, available: str) -> bool:
     if not left or not right:
         return False
     return left < right
+
+
+def newer_version(line: str, installed: str) -> str:
+    """The first version in `line` that is newer than `installed`, or "".
+    An updater's line can name both ("Updating Codex CLI from X to Y")."""
+    for match in _VERSION_RE.finditer(line or ""):
+        if needs_update(installed, match.group(0)):
+            return match.group(0)
+    return ""
 
 
 # ------------------------------------------------------------ processes ---
@@ -525,16 +542,34 @@ def needs_apply(target: Target, outcome: Outcome) -> bool:
 
 
 def apply(target: Target, outcome: Outcome, runner,
-          timeout: float = INSTALL_TIMEOUT_S) -> Outcome:
+          timeout: float = INSTALL_TIMEOUT_S, stream=None,
+          on_found=None) -> Outcome:
     """The INSTALL phase, and then the only question that matters: did the FILE
     change? Success is decided by `--version` on the resolved binary, never by
-    what the installer said about itself."""
+    what the installer said about itself.
+
+    `on_found(version)` is called once, when a newer version is known to be
+    installing: at once for winget, whose check already named it, and for a
+    self-updating CLI when its own output does (which takes `stream`, see
+    `streaming_runner`). It only feeds the splash's words."""
     from . import providers
 
     argv = upgrade_argv(target)
     if not argv:
         return outcome
-    rc, text = runner(argv, timeout)
+    found = []
+
+    def note(version: str) -> None:
+        if version and not found and on_found is not None:
+            found.append(version)
+            on_found(version)
+
+    if target.self_update and stream is not None:
+        rc, text = stream(argv, timeout, lambda line: note(
+            newer_version(line, outcome.before)))
+    else:
+        note(outcome.available)
+        rc, text = runner(argv, timeout)
     providers.forget_claude()   # the binary may have moved
 
     vrc, vtext = runner(version_argv(target), CHECK_TIMEOUT_S)
@@ -566,7 +601,7 @@ def apply(target: Target, outcome: Outcome, runner,
 
 def run_gate(targets, runner, enabled: bool = True, on_event=None,
              budget: float = CHECK_TIMEOUT_S,
-             install_timeout: float = INSTALL_TIMEOUT_S) -> list:
+             install_timeout: float = INSTALL_TIMEOUT_S, stream=None) -> list:
     """Check then, if needed, install every target, ALL AT ONCE.
 
     Each target gets its own thread, so the gate costs the slowest CLI
@@ -582,8 +617,11 @@ def run_gate(targets, runner, enabled: bool = True, on_event=None,
     taking the others down with it. `on_event(kind, payload)` reports
     progress to the splash and the audit trail from the worker threads, so
     it must be thread safe (the splash hands in a `queue.Queue.put`):
-    "start"/"install" carry the Target, "outcome" an Outcome, "audit" one
-    `session.log` line. One target's lines always arrive together, after its
+    "start"/"install" carry the Target, "found" a (Target, version) pair once
+    a newer version is known to be installing, "outcome" an Outcome, "audit"
+    one `session.log` line. "install" comes first and does not promise there
+    is anything to install: it marks when the CLI's files may start to change.
+    One target's lines always arrive together, after its
     "outcome". The returned list is in `targets` order, whatever order the
     targets finished in."""
     targets = list(targets or ())
@@ -601,7 +639,9 @@ def run_gate(targets, runner, enabled: bool = True, on_event=None,
                 outcome = check(target, runner, budget)
                 if needs_apply(target, outcome):
                     _emit(on_event, "install", target)
-                    outcome = apply(target, outcome, runner, install_timeout)
+                    outcome = apply(
+                        target, outcome, runner, install_timeout, stream,
+                        lambda v: _emit(on_event, "found", (target, v)))
         except Exception as e:  # noqa: BLE001 - one CLI must not sink the rest
             outcome = Outcome(target.key, Status.FAILED, label=target.label,
                               self_updating=not target.winget_id,
@@ -774,7 +814,7 @@ def state_text(outcome) -> str:
         return _SELF_UPDATING_TEXT[outcome.status]
     base = _STATE_TEXT.get(outcome.status, str(outcome.status))
     if outcome.status is Status.UPDATED:
-        return f"updated {outcome.before or '?'} to {outcome.after}"
+        return f"updated, now up to date ({outcome.after})"
     if outcome.status is Status.UP_TO_DATE and outcome.before:
         # Muse's build suffix (1.5.5-R11585.1) stays in the audit line only
         return f"up to date ({parse_version(outcome.before) or outcome.before})"
@@ -1097,3 +1137,40 @@ def subprocess_runner(argv, timeout: float = CHECK_TIMEOUT_S) -> tuple:
     except (OSError, ValueError, subprocess.SubprocessError) as e:
         return 127, str(e)
     return res.returncode, (res.stdout or "") + (res.stderr or "")
+
+
+def streaming_runner(argv, timeout: float, on_line) -> tuple:
+    """`subprocess_runner` that also hands over each output line as it is
+    printed, for an updater whose words say what it is doing (`apply`)."""
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW",
+                                          0x08000000)
+    try:
+        proc = subprocess.Popen(
+            list(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+            errors="replace", **kwargs)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return 127, str(e)
+    late = threading.Event()
+
+    def give_up():
+        late.set()
+        proc.kill()
+
+    timer = threading.Timer(timeout, give_up)
+    timer.daemon = True
+    timer.start()
+    lines = []
+    try:
+        with proc.stdout:
+            for line in proc.stdout:
+                lines.append(line)
+                on_line(line)
+        rc = proc.wait()
+    except (OSError, ValueError) as e:
+        return 127, str(e)
+    finally:
+        timer.cancel()
+    return (RC_TIMEOUT, "") if late.is_set() else (rc, "".join(lines))

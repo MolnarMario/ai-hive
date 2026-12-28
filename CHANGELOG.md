@@ -8,6 +8,16 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.86.4
+
+- The update window at startup says "checking for updates" and names the version
+  once it knows it is installing a newer one. A CLI that stays busy without
+  naming a version says it is still working. Each row ends on the version that
+  is up to date. Before, some CLIs said "installing, this can take a while" on
+  every launch, even with nothing to install.
+- In fullscreen, the header that slides in casts a shadow, so the agent cards
+  fade out beneath it.
+
 ## 0.86.3
 
 - Holding Esc now does the same as tapping it, however long you hold it. Before,
