@@ -217,13 +217,23 @@ class EventWaits(QObject):
             return "Agent is starting"
         if agent.is_waiting():
             return "Answer its question first"
-        if not wait.bypass and (agent.is_busy() or agent.turn_pending()):
+        if agent.is_busy() or agent.turn_pending():
             return "Waiting for its turn to end"
-        if self.win._maybe_draft(agent):
+        if self._draft(agent):
             return "Finish your draft first"
         why = self.win._schedule_hold(agent)
         return ("Finish your draft first" if why.startswith("a draft")
                 else why[:1].upper() + why[1:])
+
+    def _draft(self, agent) -> bool:
+        """_maybe_draft takes any key in Codex's box as a draft until a line
+        is sent. The Escape that clears a scheduled text is one too, so a
+        box that is seen to be empty decides."""
+        if not self.win._maybe_draft(agent):
+            return False
+        card = self.win._card_for_agent(agent.id)
+        return not (agent.spec.provider == "openai" and card is not None
+                    and card.codex_box_empty())
 
     def _deliver(self, agent, wait) -> None:
         if wait.id in self._updating:
@@ -461,12 +471,12 @@ class EventWaits(QObject):
     def shares_lane(self, agent) -> bool:
         return bool(self.win.manager.lane_mates(agent))
 
-    def cycle(self, agent, keys: list, ignore: str = "") -> str:
+    def cycle(self, agent, mode: str, keys: list, ignore: str = "") -> str:
         """Why waiting for these lanes would be a loop, or "". `ignore`: the
         wait being edited."""
         me = (auto_ship.lane_key(agent.spec.lane["root"])
               if agent.spec.lane else "")
-        edges: dict = {}
+        waits: dict = {}
         names: dict = {}
         for a in self.win.manager.all_agents():
             if not a.spec.lane:
@@ -476,9 +486,9 @@ class EventWaits(QObject):
             for w in a.event_waits():
                 if (w.id != ignore and w.state == ew.WAITING
                         and not w.ready()):
-                    edges.setdefault(key, set()).update(
-                        s.key for s in w.unmet())
-        path = ew.find_cycle(me, keys, edges)
+                    waits.setdefault(key, []).append(
+                        (w.mode, [s.key for s in w.unmet()]))
+        path = ew.find_cycle(me, mode, keys, waits)
         if not path:
             return ""
         names[me] = agent.spec.name
@@ -498,7 +508,9 @@ class EventWaits(QObject):
                 or self.win.manager.integrator(ws.id) is None
                 or self.win.manager.is_integrator(agent)
                 or not auto_ship.is_on(ws.auto_ship)
-                or not ws.auto_ship["all"] or view.done
+                or not ws.auto_ship["all"]
+                # what auto_ship.plan ships: a verified flag at the tip
+                or (view.verified and view.head == view.done)
                 or not (view.ahead or view.dirty) or not pending):
             return ""
         names = ", ".join(name for _key, name in pending)

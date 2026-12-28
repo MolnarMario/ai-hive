@@ -242,8 +242,11 @@ class WhenPanel(QWidget):
         if stuck:
             return (f"{', '.join(stuck)} can't be waited for any more. Pick "
                     f"another lane.")
-        return self.events.cycle(self.agent, [k for k, _n in self.pending()],
-                                 self._wait_id)
+        pending = [k for k, _n in self.pending()]
+        mode = ew.ANY if self.any_btn.isChecked() else ew.ALL
+        if mode == ew.ANY and len(pending) < len(rows):
+            return ""           # one of them is there already
+        return self.events.cycle(self.agent, mode, pending, self._wait_id)
 
     def build(self, text: str):
         """The wait as picked, armed now, or None with a problem."""

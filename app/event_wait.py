@@ -396,7 +396,10 @@ def _see_done(src: Source, look: Look) -> None:
             or v.done not in [*f.flags, src.pinned]):
         src.settling = ()
         return
-    src.pinned = v.done
+    if not src.pinned:
+        # the oldest, as for a merge. A newer flag on top never replaces it,
+        # but its review covers everything below it, so it can verify it
+        src.pinned = f.flags[-1] if f.flags else v.done
     if v.head != v.done:
         src.settling = ()
         src.note = "has commits after its \"Task done\""
@@ -415,7 +418,7 @@ def _see_done(src: Source, look: Look) -> None:
     src.note = "done, checking that it stays so"
     if look.mono - mono >= SETTLE_S:
         if v.read_at >= wall + SETTLE_S:
-            _meet(src, v.done, look)
+            _meet(src, src.pinned, look)
         else:
             src.want_read = True
 
@@ -427,13 +430,27 @@ def _see_commit(src: Source, look: Look) -> None:
 
 # ------------------------------------------------------------- cycles ---
 
-def find_cycle(me: str, sources: list, edges: dict) -> list:
-    """The chain of lane keys that leads from one of `sources` back to `me`,
-    or []. `edges`: lane key -> the lane keys its agents' messages still
-    wait for. A lane that waits for itself is the shortest one."""
+def find_cycle(me: str, mode: str, sources: list, waits: dict) -> list:
+    """The chain of lane keys that leads from one of `sources` back to `me`
+    and keeps the message from ever going out, or []. `waits`: lane key ->
+    [(mode, lane keys)] of the messages its agents still wait for. A lane
+    can start once each of them can: ALL needs every source, ANY just one,
+    so an ANY with another way to start is no loop."""
     if not me:
         return []               # a recipient without a lane is no source
-    todo = [[s] for s in sources]
+    waits = {**waits, me: [*waits.get(me, ()), (mode, list(sources))]}
+    free: set = set()
+
+    def starts(key) -> bool:
+        return key not in waits or key in free
+    while True:
+        more = {k for k, held in waits.items() if k not in free and all(
+            (any if m == ANY else all)(starts(s) for s in keys)
+            for m, keys in held)}
+        if not more:
+            break
+        free |= more
+    todo = [[s] for s in sources if not starts(s)] if me not in free else []
     seen = set()
     while todo:
         path = todo.pop(0)
@@ -442,7 +459,8 @@ def find_cycle(me: str, sources: list, edges: dict) -> list:
         if path[-1] in seen:
             continue
         seen.add(path[-1])
-        todo += [path + [n] for n in edges.get(path[-1], ())]
+        todo += [path + [s] for _m, keys in waits[path[-1]]
+                 for s in keys if not starts(s)]
     return []
 
 

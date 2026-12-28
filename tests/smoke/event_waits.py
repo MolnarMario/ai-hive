@@ -100,6 +100,17 @@ def test_event_wait_lane_facts():
     f = lanes.work_facts(b, start, pinned=flag_b)
     check("event facts: ...and still is once its lane is gone",
           not f.exists and f.pin_landed, f)
+    c = _lane_for(work, "C", _uid(3))
+    c0 = _head(c["root"])
+    _commit(c["root"], "ew-c.txt", "c")
+    first = _flag(c["root"])
+    _commit(c["root"], "ew-c.txt", "c, fixed")
+    _flag(c["root"])
+    _reviewed(c["root"])
+    _merge(tmp, work, c)
+    f = lanes.work_facts(c, c0, pinned=first)
+    check("event facts: a reviewed flag on top verifies the first one",
+          f.pin_landed and f.pin_issues == [], f.pin_issues)
     real = lanes.RUNNER
     lanes.RUNNER = lambda args, cwd, t: (
         lanes.GitResult(-1, "", "timeout") if "--is-ancestor" in args
@@ -181,6 +192,17 @@ def test_event_wait_rules():
     check("event rules: a flag that was amended away is looked for again",
           not s.met and not s.pinned)
 
+    # This task, then the next one flagged on top before it had settled
+    s = _src(pinned="h", task=ew.THIS)
+    top = {"own": ["h2"], "plain": ["h2"], "flags": ["h2"], "pin_kept": True}
+    for t in (0, 2 * SETTLE_S):
+        ew.observe(s, ew.DONE, _look(
+            {**top, "head": "h2"},
+            {"head": "h2", "done": "h2", "read_at": t}, mono=t, now=t))
+        check("event rules: a newer flag never replaces the picked task",
+              s.pinned == "h", s)
+    check("event rules: ...its review covers that task too", s.met == "h", s)
+
     # ---- Merged
     s = _src()
     ew.observe(s, ew.MERGED, _look(flagged, {"ahead": 2, "done": "h"}))
@@ -229,11 +251,21 @@ def test_event_wait_rules():
     check("event rules: This task pins the finished work, Next task leaves "
           "it out", this.pinned == "f" and not nxt.pinned
           and nxt.since == 50.0 and nxt.start == "h")
+    every, some = ew.ALL, ew.ANY
     check("event rules: a cycle is found through other lanes",
-          ew.find_cycle("me", ["a"], {"a": {"b"}, "b": {"me"}})
+          ew.find_cycle("me", every, ["a"], {
+              "a": [(every, ["b"])], "b": [(every, ["me"])]})
           == ["a", "b", "me"]
-          and ew.find_cycle("me", ["a"], {"a": {"b"}, "b": {"a"}}) == []
-          and ew.find_cycle("", ["a"], {"a": {""}}) == [])
+          and ew.find_cycle("me", every, ["a"], {
+              "a": [(every, ["b"])], "b": [(every, ["a"])]}) == []
+          and ew.find_cycle("", every, ["a"], {"a": [(every, [""])]}) == [])
+    back = {"a": [(every, ["me"])]}
+    check("event rules: an Any with another way to start is no cycle",
+          ew.find_cycle("me", some, ["a", "c"], back) == []
+          and ew.find_cycle("me", every, ["a", "c"], back) == ["a", "me"]
+          and ew.find_cycle("me", some, ["a"], back) == ["a", "me"]
+          and ew.find_cycle("me", every, ["a"],
+                            {"a": [(some, ["me", "c"])]}) == [])
 
 
 def test_event_wait_persistence():
@@ -515,6 +547,11 @@ def test_event_wait_holds_and_attention():
             r.step(1)
             check("event hold: ...and a running turn",
                   "turn to end" in wait.status and r.typed(qa) == "")
+            wait.bypass = True
+            r.step(1)
+            check("event hold: ...which Send now waits out too",
+                  "turn to end" in wait.status and r.typed(qa) == "")
+            wait.bypass = False
             del qa.is_busy
             r.step()
             check("event hold: local work in the lane holds the update",
@@ -731,11 +768,17 @@ def test_event_wait_dialog():
                   and "QA waits for Filters, which waits for QA"
                   in panel.problem_label.text() and not ok.isEnabled()
                   and dlg.result_wait() is None, panel.problem_label.text())
+            panel.any_btn.click()
+            check("event dialog: ...Any with another lane is no loop",
+                  ok.isEnabled() and panel.problem_label.isHidden(),
+                  panel.problem_label.text())
             b.drop_event_wait(loop.id)
             dlg.reject()
             dlg.deleteLater()
 
             # every-lane Auto-ship waits for QA's own unfinished work
+            # (an earlier flag under it changes nothing)
+            _flag(qa.spec.lane["root"])
             _commit(qa.spec.lane["root"], "ew-q.txt", "q")
             win.manager.set_auto_ship(r.ws.id, {"on": True, "all": True})
             r.step(1)
@@ -829,3 +872,44 @@ def test_event_wait_dialog():
         finally:
             ScheduleMessageDialog.exec = real_exec
             r.close()
+
+
+def test_event_wait_codex_box():
+    """Codex's box is empty when only its faint hint is behind the caret, as
+    codex 0.180.0 draws it. The Escape that clears a scheduled text counts
+    as a key, and held the message as a draft until the next line went in."""
+    import tempfile as _tmp
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(_tmp.mkdtemp(prefix="ai-hive-ew-codex-"))
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
+    try:
+        win.show()
+        agent = win.manager.add_terminal(
+            win.manager.workspaces[0].id, build_spec(
+                AgentKind.OPENAI, "Cody", cwd=SCRATCH_CWD, pty=True),
+            autostart=False)
+        sent = []
+        agent.worker.is_running = lambda: True
+        agent.worker.write = lambda data: (sent.append(data), True)[1]
+        term = win._card_for_agent(agent.id).terminal
+        glyph = "\x1b[2J\x1b[H\x1b[1m\u203a\x1b[22m "
+        term.feed(glyph + "check the filters")
+        text = term._input_text()
+        win._clear_scheduled_draft(agent, text)
+        check("event codex: the text is still there, so it is a draft",
+              sent == ["\x1b\x1b"] and win.event_waits._draft(agent), text)
+        term.feed(glyph + "\x1b[2mAsk Codex to do anything\x1b[0m\x1b[1;3H")
+        check("event codex: a box that shows only its hint is no draft",
+              win._maybe_draft(agent)
+              and not win.event_waits._draft(agent))
+        term.feed(glyph + "Ask Codex to do anything\x1b[1;3H")
+        check("event codex: the same words typed in are one",
+              win.event_waits._draft(agent))
+    finally:
+        win.close()
+        shutil.rmtree(tmp, ignore_errors=True)

@@ -2354,9 +2354,21 @@ def work_facts(lane: dict, start: str = "", since: float = 0.0,
             elif not f.exists:
                 f.pin_issues = ["unreviewed"]   # its receipts went with it
             else:
-                f.pin_issues = _done_issues(root, LaneSnap(
-                    uid="", agent="", ws_id="", branch=branch, root=root,
-                    base_ref=f.base_ref, done=pinned), None)
+                # a flag made on top of it that landed too was reviewed with
+                # everything below it: the usual fix after a first review
+                for sha in [pinned, *reversed(f.flags)]:
+                    if sha != pinned and not (
+                            git(["merge-base", "--is-ancestor", pinned, sha],
+                                root).rc == 0
+                            and _in_commit(root, sha, f.base_head)):
+                        continue
+                    issues = _done_issues(root, LaneSnap(
+                        uid="", agent="", ws_id="", branch=branch, root=root,
+                        base_ref=f.base_ref, done=sha), None)
+                    if sha == pinned or not issues:
+                        f.pin_issues = issues
+                    if not issues:
+                        break
     if f.base_head:
         last = f.own[0] if f.own else seen
         f.seen_landed = bool(last) and _in_commit(cwd, last, f.base_head)

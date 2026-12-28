@@ -1714,6 +1714,10 @@ class TerminalCard(QFrame):
         """Claude's input box is drawn and empty (TerminalView.prompt_box_free)."""
         return self.is_pty and self.terminal.prompt_box_free()
 
+    def codex_box_empty(self) -> bool:
+        """Codex's input box is drawn and empty."""
+        return self.is_pty and self.terminal.codex_box_empty()
+
     def _resume_from_sleep(self) -> None:
         """A click on the sleep screen, or a key on a sleeping card. The
         child the sleep stopped may still be exiting (PtyWorker.stop's
