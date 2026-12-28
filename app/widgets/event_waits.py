@@ -487,7 +487,9 @@ class EventWaits(QObject):
                 if (w.id != ignore and w.state == ew.WAITING
                         and not w.ready()):
                     waits.setdefault(key, []).append(
-                        (w.mode, [s.key for s in w.unmet()]))
+                        # a closed lane is no other way for an Any to start
+                        (w.mode, [s.key for s in w.unmet()
+                                  if w.mode == ew.ALL or not s.broken]))
         path = ew.find_cycle(me, mode, keys, waits)
         if not path:
             return ""

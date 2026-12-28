@@ -2294,6 +2294,21 @@ def _in_commit(cwd: str, sha: str, commit: str) -> bool:
             or _landed(cwd, sha, commit))
 
 
+def _review_saw(root: str, flag: str, base_ref: str, sha: str) -> bool:
+    """The review behind `flag` had `sha` in its diff: the base it ran
+    against did not have that work yet. The next task's review, after `sha`
+    shipped, says nothing about it."""
+    from . import reviewers
+    g = git(["rev-parse", "--absolute-git-dir"], root)
+    t = git(["rev-parse", f"{flag}^{{tree}}"], root)
+    if not (g.ok and t.ok):
+        return False
+    bases = [r.get("base_sha") for r in reviewers.read_receipts(g.out)
+             if r.get("tree") == t.out and r.get("base") == base_ref]
+    return bool(bases and isinstance(bases[-1], str) and bases[-1]
+                and not _in_commit(root, sha, bases[-1]))
+
+
 def work_facts(lane: dict, start: str = "", since: float = 0.0,
                pinned: str = "", seen: str = "") -> WorkFacts:
     """Read one source lane for a waiting message. `start` is the lane's
@@ -2354,13 +2369,14 @@ def work_facts(lane: dict, start: str = "", since: float = 0.0,
             elif not f.exists:
                 f.pin_issues = ["unreviewed"]   # its receipts went with it
             else:
-                # a flag made on top of it that landed too was reviewed with
-                # everything below it: the usual fix after a first review
+                # a flag made on top of it that landed too can stand for it:
+                # the usual fix after a first review
                 for sha in [pinned, *reversed(f.flags)]:
                     if sha != pinned and not (
                             git(["merge-base", "--is-ancestor", pinned, sha],
                                 root).rc == 0
-                            and _in_commit(root, sha, f.base_head)):
+                            and _in_commit(root, sha, f.base_head)
+                            and _review_saw(root, sha, f.base_ref, pinned)):
                         continue
                     issues = _done_issues(root, LaneSnap(
                         uid="", agent="", ws_id="", branch=branch, root=root,

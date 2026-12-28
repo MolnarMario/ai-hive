@@ -111,6 +111,19 @@ def test_event_wait_lane_facts():
     f = lanes.work_facts(c, c0, pinned=first)
     check("event facts: a reviewed flag on top verifies the first one",
           f.pin_landed and f.pin_issues == [], f.pin_issues)
+    d = _lane_for(work, "D", _uid(4))
+    d0 = _head(d["root"])
+    _commit(d["root"], "ew-d.txt", "d")
+    first = _flag(d["root"])
+    _merge(tmp, work, d)
+    lanes.refresh_lane(d)
+    _commit(d["root"], "ew-d2.txt", "the next task")
+    _flag(d["root"])
+    _reviewed(d["root"])
+    _merge(tmp, work, d)
+    f = lanes.work_facts(d, d0, pinned=first)
+    check("event facts: ...but not the next task's, made after it shipped",
+          f.pin_landed and f.pin_issues == ["unreviewed"], f.pin_issues)
     real = lanes.RUNNER
     lanes.RUNNER = lambda args, cwd, t: (
         lanes.GitResult(-1, "", "timeout") if "--is-ancestor" in args
@@ -773,6 +786,14 @@ def test_event_wait_dialog():
                   ok.isEnabled() and panel.problem_label.isHidden(),
                   panel.problem_label.text())
             b.drop_event_wait(loop.id)
+            either = r.arm(b, [qa, a], task=ew.NEXT, mode=ew.ANY)
+            keys = [k for k, _n in panel.pending()]
+            free = win.event_waits.cycle(qa, ew.ALL, keys)
+            either.sources[1].broken = "Search removed before merge"
+            check("event dialog: a closed lane is no other way to start",
+                  free == "" and "loop" in win.event_waits.cycle(
+                      qa, ew.ALL, keys), (free, keys))
+            b.drop_event_wait(either.id)
             dlg.reject()
             dlg.deleteLater()
 
