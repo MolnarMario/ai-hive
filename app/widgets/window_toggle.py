@@ -37,8 +37,8 @@ def bring_up(window) -> None:
 
 
 def close_on_keys(window, *keys, run=None) -> None:
-    """Close `window` (or call `run`) on any of `keys`. No auto-repeat: a
-    held key would close it and then act on whatever is behind."""
+    """Close `window` (or call `run`) on any of `keys`, once per press. What
+    a held Esc does to the window behind is `app/esc_hold.py`'s job."""
     for key in keys:
         QShortcut(QKeySequence(key), window,
                   activated=run or window.close).setAutoRepeat(False)

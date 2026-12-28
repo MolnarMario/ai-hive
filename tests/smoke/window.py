@@ -6804,6 +6804,7 @@ def test_fullscreen_f11():
     from PySide6.QtWidgets import QApplication
 
     from app.session_store import SessionStore
+    from app.ui_theme import Palette
     from app.widgets import fullscreen
     from app.widgets.sidebar import WorkspaceRail
     from app.widgets.terminal_view import TerminalView
@@ -6891,6 +6892,10 @@ def test_fullscreen_f11():
               and fs.top.height() == win.top_bar.height()
               + page_a.header.height(),
               (win.stack.geometry(), grid, fs.top.geometry()))
+        shot = fs.top.grab().toImage()
+        edge = shot.pixelColor(shot.width() // 2, shot.height() - 1).name()
+        check("fullscreen: a gold line parts the floating header from the "
+              "cards", edge == Palette.ACCENT_GOLD.lower(), edge)
 
         mgr.set_active(wb.id)
         check("fullscreen: switching workspace lends the new header",
@@ -7498,6 +7503,55 @@ def test_windows_close_from_their_button_and_esc():
     finally:
         win.close()
         pump(100)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_held_esc_is_one_tap():
+    """A held Esc closed the event log and its repeats then went to the
+    terminal behind it, interrupting the agent. Two dialogs on top of each
+    other both closed. The filter judges the Windows message itself: a first
+    version asked for the key's state now, and a busy UI thread then dropped
+    a real tap."""
+    import ctypes
+    from PySide6.QtWidgets import QApplication
+    from app import esc_hold
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
+
+    flt = esc_hold.EscHoldFilter()
+
+    def dropped(message, key, lparam):
+        msg = esc_hold.MSG(None, message, key, lparam)
+        return flt.nativeEventFilter(b"windows_dispatcher_MSG",
+                                     ctypes.addressof(msg))[0]
+
+    # lParam as Windows sends it: bit 30 = was down, bit 31 = going up
+    first, held, up = 0x00010001, 0x40010001, 0xC0010001 - (1 << 32)
+    esc, down, keyup = 0x1B, 0x0100, 0x0101
+    check("held esc: the first press goes through",
+          not dropped(down, esc, first))
+    check("held esc: every repeat is dropped, whoever took the first press",
+          dropped(down, esc, held) and dropped(down, esc, held))
+    check("held esc: the release goes through", not dropped(keyup, esc, up))
+    check("held esc: the next tap goes through",
+          not dropped(down, esc, first))
+    check("held esc: other keys still repeat",
+          not dropped(down, 0x08, held) and not dropped(down, 0x28, held))
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-held-esc-"))
+    real_install, installs = esc_hold.install, []
+    esc_hold.install = lambda: installs.append(1)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    try:
+        win.show()
+        pump(50)
+        check("held esc: the main window installs the filter", bool(installs))
+    finally:
+        esc_hold.install = real_install
+        win.close()
+        pump(50)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
