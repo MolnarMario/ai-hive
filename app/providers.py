@@ -44,7 +44,7 @@ class Provider:
     display: str
     exe_names: tuple            # for shutil.which detection
     models: tuple              # ((label, value), ...); value "" = default
-    efforts: tuple = ()        # effort tokens (Claude only); "" prepended = default
+    efforts: tuple = ()        # effort tokens; "" prepended = default
     # ((label, value), ...) startup permission modes (Claude only). value "" =
     # launch with no --permission-mode flag (the CLI's own default), which is
     # exactly today's behavior. These mirror the modes the interactive TUI
@@ -58,8 +58,8 @@ class Provider:
     native_flags: bool = False  # True → --model/--effort (Claude); else template
     base_cmd: str = ""         # template providers, e.g. "codex"
     model_flag: str = ""       # template, e.g. "--model {model}" / "-m {model}"
-    # template providers with a reasoning-effort flag (Muse): the flag that
-    # takes one of `efforts`, e.g. "--reasoning-effort"
+    # template providers with a reasoning-effort flag (Codex, Grok, Muse):
+    # the arguments that carry one of `efforts`, "{effort}" being the token
     effort_flag: str = ""
     fallback_paths: tuple = ()  # known install paths (env vars expanded) —
     # the app may run with a PATH older than the CLI's install
@@ -166,6 +166,11 @@ CODEX_MODELS = (
     ("GPT-5.6-Luna", "gpt-5.6-luna"),
 )
 
+# Codex has no effort flag, only the config key: `-c
+# model_reasoning_effort=<token>`, the same override its reviewers use
+# (reviewers.argv). "" leaves the effort to the user's config.toml.
+CODEX_EFFORTS = ("", "low", "medium", "high", "xhigh")
+
 # grok's catalog as models_cache.json listed it on grok 1.0.92 (2026-11-30).
 # Used when that file is missing or unusable. The live file wins
 # (grok_available_models): a plan or a newer grok can list different ids.
@@ -178,6 +183,10 @@ GROK_MODELS = (
     ("Grok 4.6", "grok-4.6"),
     ("Grok 4.5", "grok-4.5"),
 )
+
+# grok --reasoning-effort's tokens (grok 1.0.116); "" omits the flag. Not
+# every model takes every one: provider_efforts reads which from the catalog.
+GROK_EFFORTS = ("", "low", "medium", "high", "xhigh")
 
 # Muse Code's catalog as `muse exec --list-models` listed it on muse 1.4.25
 # (2026-12-03). Values are the --model ids; "" omits the flag and runs the
@@ -320,8 +329,9 @@ PROVIDERS: dict[str, Provider] = {
         note="Anthropic Claude Code: full interactive agent."),
     "openai": Provider(
         key="openai", display="OpenAI (Codex CLI)", exe_names=("codex",),
-        models=CODEX_MODELS,
+        models=CODEX_MODELS, efforts=CODEX_EFFORTS,
         base_cmd="codex", model_flag="--model {model}",
+        effort_flag="-c model_reasoning_effort={effort}",
         note="Requires the OpenAI Codex CLI (`codex`) on PATH."),
     # Gemini runs ONLY through Google's Antigravity CLI (`agy`), never the
     # npm Gemini CLI (`gemini`). Since 2026-06-18 `gemini` refuses personal
@@ -346,8 +356,9 @@ PROVIDERS: dict[str, Provider] = {
         # The dialog asks grok_available_models, which reads grok's own
         # catalog. This tuple is the fallback. "" omits -m and uses the CLI's
         # own default. Model IDs are single tokens, so -m {model} is one arg.
-        models=GROK_MODELS,
+        models=GROK_MODELS, efforts=GROK_EFFORTS,
         base_cmd="grok", model_flag="-m {model}",
+        effort_flag="--reasoning-effort {effort}",
         # the xAI installer drops grok.exe under the user profile, which may not
         # be on the app's PATH (verified: %USERPROFILE%\.grok\bin\grok.exe)
         fallback_paths=(r"%USERPROFILE%\.grok\bin\grok.exe",),
@@ -356,7 +367,7 @@ PROVIDERS: dict[str, Provider] = {
         key="muse", display="Muse Code (Meta)", exe_names=("muse",),
         models=MUSE_MODELS, efforts=MUSE_EFFORTS,
         base_cmd="muse", model_flag="--model {model}",
-        effort_flag="--reasoning-effort",
+        effort_flag="--reasoning-effort {effort}",
         # the installer's folder may not be on the app's PATH yet
         fallback_paths=(MUSE_INSTALL_DIR + r"\muse.cmd",),
         note="Meta Muse Code CLI (`muse`): interactive Muse agent."),
@@ -973,6 +984,34 @@ def grok_available_models(grok_home: str) -> tuple[tuple[str, str], ...]:
     return (("Default", ""),) + tuple(entries)
 
 
+def provider_efforts(key: str, model: str = "", home: str = "") -> tuple:
+    """The effort tokens a picker offers for `model`, "" (the CLI's own
+    default) first; () for a provider with no effort choice (Gemini's is
+    part of its model names). Grok's catalog lists the efforts each model
+    takes (Grok 4.5 has no xhigh), and `home` is the Grok login to read it
+    from. With no model picked, or none listed, every token is offered."""
+    p = PROVIDERS.get(key)
+    if p is None:
+        return ()
+    if key != "grok" or not model or not home:
+        return p.efforts
+    models = _json_file(os.path.join(home, "models_cache.json")).get("models")
+    for entry_key, entry in (models.items() if isinstance(models, dict)
+                             else ()):
+        info = entry.get("info") if isinstance(entry, dict) else None
+        info = info if isinstance(info, dict) else {}
+        if model not in (info.get("id"), info.get("model"), entry_key):
+            continue
+        listed = info.get("reasoning_efforts")
+        takes = {e.get("value") for e in (listed if isinstance(listed, list)
+                                          else ()) if isinstance(e, dict)
+                 and isinstance(e.get("value"), str)}
+        if takes:
+            return tuple(e for e in p.efforts if not e or e in takes)
+        break
+    return p.efforts
+
+
 def gemini_user_default_settings() -> dict:
     """~/.gemini/antigravity-cli/settings.json as a dict, {} when missing.
     Cached by mtime+size, like the Claude settings (_json_file)."""
@@ -1386,7 +1425,8 @@ def build_invocation(key: str, model: str = "", effort: str = "",
         # only a token the provider declares, so a stale value never
         # reaches the CLI as an invalid flag
         if effort and p.effort_flag and effort in p.efforts:
-            args += [p.effort_flag, effort]
+            args += [t.format(effort=effort)
+                     for t in _split_command(p.effort_flag)]
     return program, args + extra_args
 
 

@@ -192,12 +192,15 @@ class ReviewerRow(QWidget):
 
 class ReviewerListEditor(QWidget):
     """An ordered list of ReviewerRow, at least one, at most MAX, under
-    CLI / Model / Effort column labels."""
+    CLI / Model / Effort column labels (`heads`; without them the rows sit
+    under another row's, as in the New Workspace team panel)."""
     resized = Signal()      # a row came or went
 
-    def __init__(self, value, choices=None, found=None, parent=None):
+    def __init__(self, value, choices=None, found=None, parent=None,
+                 heads: bool = True):
         super().__init__(parent)
         self._choices = choices
+        show_heads = heads
         self._found = found
         self.rows: list[ReviewerRow] = []
         self._lay = QVBoxLayout(self)
@@ -213,6 +216,9 @@ class ReviewerListEditor(QWidget):
         for head in (self._head_cli, self._head_model, self._head_effort):
             head.setObjectName("ReviewerColumn")
             head.setIndent(2)
+        for head in (self._head_cli, self._head_model, self._head_effort,
+                     self._head_pad):
+            head.setVisible(show_heads)
         heads.addWidget(self._head_cli)
         heads.addWidget(self._head_model, 1)
         heads.addWidget(self._head_effort)

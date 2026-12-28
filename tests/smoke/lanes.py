@@ -10418,3 +10418,343 @@ def test_view_changes_from_lane_chip():
     if os.path.isdir(lane["root"]):
         _drop_lane_folder(lane["root"])
     shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _team_providers(found, codex=()):
+    """Patch what the team panel asks of the machine: which CLIs are there,
+    and no CLI run for its model list."""
+    from unittest.mock import patch
+    from app import providers
+    stack = patch.multiple(
+        providers, detected=lambda key: key in found,
+        fetch_codex_models=lambda home: codex,
+        fetch_gemini_models=lambda: ())
+    return stack
+
+
+def _pick(combo, value):
+    combo.setCurrentIndex(combo.findData(value))
+    combo.activated.emit(combo.currentIndex())
+
+
+@outside_git()
+def test_new_workspace_team_panel():
+    """New Workspace with Lanes ticked: the panel picks an integrator, a
+    count per installed CLI with model and effort, and who reviews them,
+    one list for all or one each. Setting a workspace with lanes up meant
+    a New Agent dialog per agent and a Reviewers dialog per card."""
+    from PySide6.QtWidgets import QApplication
+    from app import lane_team
+    from app.widgets import main_window as mw
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-team-"))
+    repo = tmp / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "sub").mkdir()
+    dialogs = []
+
+    def open_dialog(folder=repo, **kw):
+        dialogs.append(mw.NewWorkspaceDialog(str(folder), **kw))
+        return dialogs[-1]
+
+    try:
+        with _team_providers(("claude", "openai", "gemini", "muse")):
+            dlg = open_dialog()
+            check("team: no panel and no default box while Lanes is off",
+                  dlg.team_panel is None and dlg.default_check.isHidden()
+                  and dlg.result_data()["team"] == {})
+            dlg.lanes_check.click()
+            panel = dlg.team_panel
+            check("team: ticking Lanes shows it, a row per installed CLI, "
+                  "with no agents yet",
+                  not panel.isHidden() and not dlg.default_check.isHidden()
+                  and [r.provider for r in panel.rows]
+                  == ["claude", "openai", "gemini", "muse"]
+                  and lane_team.agent_count(dlg.team()) == 0)
+            claude, codex, gemini, muse = panel.rows
+            check("team: Claude starts on New Agent's own pick",
+                  (claude.value()["model"], claude.value()["effort"])
+                  == ("opus", "high"), claude.value())
+            check("team: Codex has an effort, Gemini's is in its models",
+                  codex.effort.findData("xhigh") >= 0
+                  and not gemini.effort.isEnabled())
+            check("team: the integrator's setup hides until it is ticked",
+                  panel._integrator_body.isHidden())
+            panel.integrator_check.click()
+            claude.plus.click()
+            claude.plus.click()
+            codex.plus.click()
+            _pick(codex.effort, "high")
+            check("team: the summary counts the integrator too",
+                  "Opens 4 agents" in panel.summary.text(),
+                  panel.summary.text())
+            check("team: one reviewer list for all is the start",
+                  not panel._shared_body.isHidden()
+                  and codex.reviews.isHidden())
+            panel.own_radio.click()
+            check("team: separate reviewers show under each row that opens "
+                  "an agent", panel._shared_body.isHidden()
+                  and not codex.reviews.isHidden()
+                  and not claude.reviews.isHidden()
+                  and gemini.reviews.isHidden())
+            rows = dlg.team()["rows"]
+            check("team: a Codex row starts with a Claude reviewer, a Claude "
+                  "row with the default Codex one",
+                  [r["provider"] for r in rows[1]["reviewers"]] == ["claude"]
+                  and [r["provider"] for r in rows[0]["reviewers"]]
+                  == ["openai"], rows)
+            extra = panel.add_setup("claude")
+            _pick(extra.model, "sonnet")
+            check("team: a second setup of the same CLI sits under the first",
+                  panel.rows[1] is extra
+                  and [r["model"] for r in dlg.team()["rows"][:2]]
+                  == ["opus", "sonnet"])
+            for _ in range(20):
+                claude.plus.click()
+            check("team: the counts stop at the workspace's agent limit",
+                  lane_team.agent_count(dlg.team())
+                  == mw.MAX_AGENTS_PER_WORKSPACE
+                  and not codex.plus.isEnabled(),
+                  lane_team.agent_count(dlg.team()))
+            check("team: no button in the panel takes Enter from Create",
+                  not any(b.autoDefault() for b in
+                          panel.findChildren(mw.QPushButton)))
+            dlg.lanes_check.click()
+            check("team: unticking Lanes drops the team",
+                  dlg.result_data()["team"] == {} and panel.isHidden())
+            dlg.lanes_check.click()
+            check("team: ...and ticking it again brings the picks back",
+                  lane_team.agent_count(dlg.team())
+                  == mw.MAX_AGENTS_PER_WORKSPACE)
+
+            # --- the default -------------------------------------------
+            check("team default: unticked saves nothing",
+                  dlg.default_setup() is None)
+            dlg.default_check.setChecked(True)
+            saved = dlg.default_setup()
+            again = open_dialog(default=saved)
+            check("team default: the next dialog opens with Lanes ticked and "
+                  "the same team", again.lanes_check.isChecked()
+                  and again.team() == saved
+                  and not again.default_check.isChecked(), again.team())
+            again.lanes_check.click()
+            again.default_check.setChecked(True)
+            check("team default: saved with Lanes unticked it clears the "
+                  "default", not again.default_check.isHidden()
+                  and again.default_setup() == {})
+            nested = open_dialog(repo / "sub", default=saved)
+            check("team default: a folder inside a larger repository starts "
+                  "unticked, its lanes copy the whole repository",
+                  nested.lanes_check.isEnabled()
+                  and not nested.lanes_check.isChecked()
+                  and nested.team() == {})
+            nested.lanes_check.click()
+            check("team: ...ticked by hand it says so",
+                  "whole repository" in nested.team_panel.note.text(),
+                  nested.team_panel.note.text())
+            row = next(r for r in nested.team_panel.rows
+                       if r.provider == "muse")
+            check("team: ...and Muse, which can't have a lane there, is off",
+                  row.blocked and not row.plus.isEnabled())
+            forced = open_dialog(lanes_forced=True, default=saved)
+            check("team: under Lanes in every workspace the panel is there "
+                  "too", forced.result_data()["lanes"] is False
+                  and forced.result_data()["team"] == saved)
+
+        # a saved model waits for the CLI's answer, never silently swapped
+        gone = {**saved, "rows": [{"provider": "openai", "model": "gpt-gone",
+                                   "effort": "low", "count": 1,
+                                   "reviewers": []}]}
+        with _team_providers(("claude", "openai")):
+            dlg = open_dialog(default=gone)
+            pump(200)
+            check("team default: with no answer from Codex a saved model "
+                  "stays picked",
+                  dlg.team()["rows"][1]["model"] == "gpt-gone",
+                  dlg.team()["rows"])
+        with _team_providers(("claude", "openai"),
+                             (("Default", ""), ("Luna", "gpt-6-luna"))):
+            dlg = open_dialog(default=gone)
+            deadline = time.monotonic() + 10
+            while (dlg.team_panel._pending
+                   and time.monotonic() < deadline):
+                pump(20)
+            check("team default: a model the login turns out to lack falls "
+                  "back to the start pick",
+                  dlg.team()["rows"][1]["model"] == "",
+                  dlg.team()["rows"])
+        with _team_providers(("openai",)):
+            dlg = open_dialog(default=saved)
+            check("team: without Claude Code there is no integrator",
+                  not dlg.team_panel.integrator_check.isEnabled()
+                  and dlg.team()["integrator"] is False)
+    finally:
+        for d in dialogs:
+            d.deleteLater()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    check("team: a broken saved default is dropped",
+          all(lane_team.clean_team(bad) == {} for bad in
+              (None, [], {}, {"rows": 3}))
+          and lane_team.clean_team({"rows": [
+              {"provider": "nope", "count": 2}, 7,
+              {"provider": "claude", "count": True, "model": 3}]})["rows"]
+          == [{"provider": "claude", "model": "", "effort": "", "count": 0,
+               "reviewers": []}])
+
+
+def test_new_workspace_team_starts():
+    """OK opens the team: the integrator first, with its role before it
+    launches, then the implementers, each in its own lane with the model,
+    effort and reviewers picked. The default is saved in the session."""
+    from PySide6.QtWidgets import QApplication, QDialog
+    from app import lane_team, reviewers
+    from app.session_store import SessionStore
+    from app.widgets.main_window import NewWorkspaceDialog
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-team-win-"))
+    work = _make_repo(tmp)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    seen = []
+    opus = [{"provider": "claude", "model": "claude-opus-5-6",
+             "effort": "xhigh"}]
+
+    def create(setup):
+        orig = NewWorkspaceDialog.exec
+
+        def fake_exec(d):
+            seen.append(d)
+            d.folder_edit.setText(str(work))
+            d._settle_lanes()
+            setup(d)
+            return QDialog.DialogCode.Accepted
+        NewWorkspaceDialog.exec = fake_exec
+        try:
+            before = {w.id for w in win.manager.workspaces}
+            win._on_add_workspace_clicked()
+        finally:
+            NewWorkspaceDialog.exec = orig
+        return [w for w in win.manager.workspaces if w.id not in before][0]
+
+    def four(d):
+        d.lanes_check.click()
+        panel = d.team_panel
+        panel.integrator_check.click()
+        _pick(panel.integrator_row.model, "sonnet")
+        _pick(panel.integrator_row.effort, "max")
+        panel.integrator_reviewers.set_value(opus)
+        claude, codex = panel.rows
+        claude.plus.click()
+        claude.plus.click()
+        codex.plus.click()
+        _pick(codex.effort, "high")
+        panel.own_radio.click()
+        codex.editor.set_value(opus)
+        d.default_check.setChecked(True)
+
+    try:
+        with _team_providers(("claude", "openai")), _stub_starts() as starts:
+            ws = create(four)
+            check("team start: the integrator and three implementers, in "
+                  "order", [(a.spec.provider, a.spec.model, a.spec.effort)
+                            for a in ws.agents]
+                  == [("claude", "sonnet", "max"), ("claude", "opus", "high"),
+                      ("claude", "opus", "high"), ("openai", "", "high")],
+                  [(a.spec.name, a.spec.model) for a in ws.agents])
+            check("team start: nobody starts before their lane exists",
+                  starts.calls == [])
+            win.lane_ops.drain(60)
+            roots = {a.spec.lane.get("root") for a in ws.agents}
+            check("team start: each has its own lane and starts in it once",
+                  len(roots) == 4 and all(roots)
+                  and all(starts.cwds(a.spec.name) == [a.spec.lane["root"]]
+                          for a in ws.agents), starts.calls)
+            boss, one, two, codex = ws.agents
+            check("team start: the first one is the integrator, and its "
+                  "first launch already knows",
+                  win.manager.integrator(ws.id) is boss
+                  and any("integrator" in str(arg).lower()
+                          for c in starts.calls if c[0] == boss.spec.name
+                          for arg in c[2]))
+            runs = win.manager.effective_reviewers
+            check("team start: each runs the reviewers picked for it",
+                  runs(ws, boss) == opus and runs(ws, codex) == opus
+                  and runs(ws, one) == runs(ws, two)
+                  == list(reviewers.DEFAULT_REVIEWERS)
+                  and one.spec.reviewers == [], ws.reviewers)
+            check("team start: Codex gets its effort on the command line",
+                  "model_reasoning_effort=high" in next(
+                      c[2] for c in starts.calls if c[0] == codex.spec.name))
+            saved = win._session_payload()["ui"]["workspace_default"]
+            check("team default: saved in the session",
+                  lane_team.agent_count(saved) == 4
+                  and saved == win._workspace_default, saved)
+            win._workspace_default = {}
+            win._restore_ui_state({"ui": {"workspace_default": saved}})
+            check("team default: restore reads it back",
+                  win._workspace_default == saved)
+
+            ws2 = create(lambda d: d.team_panel.shared_radio.click()
+                         or d.team_panel.shared_reviewers.set_value(opus))
+            win.lane_ops.drain(60)
+            check("team start: the next workspace gets the default team, "
+                  "with one list for its implementers",
+                  len(ws2.agents) == 4 and ws2.lanes
+                  and ws2.reviewers.get("lane") == opus
+                  and all(a.spec.reviewers == [] for a in ws2.agents),
+                  ws2.reviewers)
+            check("team default: OK without the tick keeps it",
+                  win._workspace_default == saved)
+
+            def clear(d):
+                d.lanes_check.click()
+                d.default_check.setChecked(True)
+            ws3 = create(clear)
+            check("team default: cleared, with no agents opened",
+                  ws3.agents == [] and win._workspace_default == {})
+            for w in (ws, ws2):
+                for a in list(w.agents):
+                    win._close_agent(w.id, a.id)
+            win.lane_ops.drain(60)
+    finally:
+        for d in seen:
+            d.deleteLater()
+        win._save_timer.stop()
+        win.close()
+        app.processEvents()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_codex_and_grok_effort_flags():
+    """Codex and Grok agents take an effort level, in New Agent and in New
+    Workspace's team. Grok lists the efforts each model takes."""
+    from app import providers
+    from app.process_worker import AgentKind, build_spec
+
+    spec = build_spec(AgentKind.OPENAI, "C", model="gpt-6.2-sol",
+                      effort="high")
+    check("effort: Codex gets it as a config override",
+          spec.args == ["--model", "gpt-6.2-sol",
+                        "-c", "model_reasoning_effort=high"], spec.args)
+    spec = build_spec(AgentKind.GROK, "G", model="grok-4.7", effort="xhigh")
+    check("effort: Grok gets its flag",
+          spec.args == ["-m", "grok-4.7", "--reasoning-effort", "xhigh"],
+          spec.args)
+    check("effort: none and an unknown one add nothing",
+          build_spec(AgentKind.OPENAI, "C").args == []
+          and build_spec(AgentKind.GROK, "G", effort="turbo").args == [])
+    with tempfile.TemporaryDirectory(prefix="ai-hive-grok-eff-") as home:
+        Path(home, "models_cache.json").write_text(json.dumps({"models": {
+            "grok-4.5": {"info": {"id": "grok-4.5", "reasoning_efforts": [
+                {"value": "high"}, {"value": "medium"}, {"value": "low"}]}},
+            "plain": {"info": {"id": "plain"}}}}), encoding="utf-8")
+        got = providers.provider_efforts
+        check("effort: a Grok model offers what its catalog lists",
+              got("grok", "grok-4.5", home) == ("", "low", "medium", "high")
+              and got("grok", "plain", home) == providers.GROK_EFFORTS
+              and got("grok", "", home) == providers.GROK_EFFORTS
+              and got("gemini", "x") == ())

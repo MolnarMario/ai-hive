@@ -30,8 +30,8 @@ THE MODEL. The same model when the other login lists it. When it does not
 (a cheaper plan, or a Claude model whose own week is spent there), the
 offer starts on the first model that login does list, in the CLI's own
 order (Codex's models_cache.json priority, Claude's /model menu), which is
-the strongest it offers. The effort stays: Codex keeps its config.toml
-effort, Claude keeps the agent's --effort. The user can pick another model
+the strongest it offers. The effort stays: the agent's own, or with
+none picked the CLI's (Codex keeps its config.toml effort). The user can pick another model
 in the offer; the automatic move takes that first pick and says so on the
 card.
 

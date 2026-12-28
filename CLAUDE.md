@@ -57,8 +57,9 @@ This file holds only the rules that protect user data or fail silently.
   place, never swapped for the workspace folder. Every lane git mutation goes
   through `MainWindow.lane_ops` (one queue per repo). A lane is created
   only by the user's tick in the New Agent dialog, Ctrl+Shift+T repeating
-  that tick (`_repeat_last_agent`, top-level repo folders only) or the
-  card's Restart in own lane (Make integrator on a laneless agent goes
+  that tick (`_repeat_last_agent`, top-level repo folders only), the team
+  the user picked in New Workspace (`app/lane_team.py`,
+  `MainWindow._start_team`) or the card's Restart in own lane (Make integrator on a laneless agent goes
   through Restart in own lane); `lane_default(ws)` (the Options switch or
   the workspace toggle) only sets where the tick starts. Giving an agent a lane turns its
   workspace's toggle on (`_lanes_now_on`). The lane machinery (service, hooks,

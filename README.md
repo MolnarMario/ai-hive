@@ -201,6 +201,10 @@ switching projects never pauses anything.
 - **Your own default agent.** Tick **Make this the default for new agents**
   in the New Agent dialog and every new agent opens on that type, model,
   effort and mode instead of Claude on Opus 5.6 at High.
+- **A whole team from the New Workspace dialog.** Tick **Lanes** and pick an
+  integrator, how many agents of each CLI on which model and effort, and who
+  reviews them, one setup for all or one each. **Make this the default for
+  new workspaces** opens every later one with the same team.
 - **Layouts.** Auto tiling or any grid from 1x1 to 4x3. Drag cards to
   reorder them. Changing layout never restarts an agent.
 - **Find in a conversation** with Ctrl+F, and a scrollbar with a dot at
@@ -381,7 +385,9 @@ Keyboard shortcuts** for the full list.
 
 Lanes are for git projects where several agents change code at once.
 
-1. Turn on **Lanes** in the workspace header, or tick **Own lane** in the
+1. Tick **Lanes** in the New Workspace dialog to start with an integrator,
+   implementers and their reviewers in one go. In a workspace you already
+   have, turn on **Lanes** in its header, or tick **Own lane** in the
    New Agent dialog, for a Claude, Codex, Gemini, Grok or Muse agent. Each laned agent gets a
    worktree next to the repo
    (`<repo>.lanes\<name>-<id>`) on branch `hive/<name>-<id>`. To put
@@ -578,6 +584,7 @@ app/
   session_store.py      atomic session persistence and the save audit
   coordination.py       the shared board and agent prompts
   lanes.py, lane_ops.py, lane_service.py   agent lanes
+  lane_team.py          the team a new workspace starts with
   mcp_server.py         the log_activity MCP server (stdlib only)
   claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,
   muse_usage.py
