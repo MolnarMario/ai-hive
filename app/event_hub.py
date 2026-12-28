@@ -141,10 +141,16 @@ class EventHub(QObject):
         or conflicts with another lane or its base (app/lane_service.py)."""
         self._record(el.LANE, agent, text=text, data=data)
 
-    def scheduled(self, agent, sent: bool, text: str, why: str = "") -> None:
-        """MainWindow delivered (or gave up on) a scheduled message."""
+    def scheduled(self, agent, sent: bool, text: str, why: str = "",
+                  after: list | None = None) -> None:
+        """MainWindow delivered (or gave up on) a scheduled message. `after`:
+        the source revisions one that waited for lanes was sent on
+        (EventWait.revisions)."""
+        data = {"why": why} if why else {}
+        if after:
+            data["after"] = after
         self._record(el.SCHED_SENT if sent else el.SCHED_MISSED, agent,
-                     text=text, data={"why": why} if why else None)
+                     text=text, data=data or None)
 
     # ------------------------------------------------------------ wiring ---
 

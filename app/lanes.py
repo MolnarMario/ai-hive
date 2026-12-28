@@ -96,6 +96,10 @@ A lane with nothing the base lacks also reports its agent's newest own
 commit (from the branch's reflog) once the base has it (`_landed_commit`):
 the lane chip says "merged" (`LaneView.merged`), and the integrator chip's
 Close merged agents closes those agents.
+
+A message waiting for lanes (app/event_wait.py) builds on the same reads:
+`work_facts` answers what its LaneView can't, and `bring_in` updates the
+recipient's lane before it is sent.
 """
 
 from __future__ import annotations
@@ -153,7 +157,7 @@ REFLOG_SCAN = 500
 class LaneError(Exception):
     """A lane operation that did not happen. `code` says why, for the audit
     line: exists, base, git, dirty, local, unmerged, links, missing,
-    location, moved, partial."""
+    location, moved, partial, shared, absent."""
 
     def __init__(self, code: str, message: str = ""):
         super().__init__(message or code)
@@ -2254,6 +2258,139 @@ def _landed_commit(root: str, repo: str, branch: str, base: str,
         cache if known else None, ("landed", own, base_sha, local_sha),
         lambda: own if _in_base(root, own, local_sha if known else base,
                                 base_sha) else "")
+
+
+# -------------------------------------------------- event waits ---
+# What a message waiting for a lane (app/event_wait.py) needs to know that
+# the poll's LaneView can't say: which commits were made in the lane since
+# the wait was armed, and what became of one exact revision after the lane
+# moved on or its card closed.
+
+
+@dataclass
+class WorkFacts:
+    """One read of a source lane for a waiting message (work_facts)."""
+    exists: bool = False    # the lane's checkout is there
+    head: str = ""          # its HEAD at this read, "" without a checkout
+    base_ref: str = ""
+    base_head: str = ""     # the commit base_ref named
+    # commits made in the lane since the wait's start that its head still
+    # holds, newest first: all, those that did more than conclude a merge,
+    # and those flagged "Task done"
+    own: list = field(default_factory=list)
+    plain: list = field(default_factory=list)
+    flags: list = field(default_factory=list)
+    pin_kept: bool = False      # the head still holds the pinned revision
+    pin_landed: bool = False    # the base has it
+    # with pin_landed: what could not be verified about its flag
+    pin_issues: list = field(default_factory=list)
+    seen_landed: bool = False   # the base has the last work seen here
+    head_landed: bool = False   # ...and everything at the lane's head
+
+
+def _in_commit(cwd: str, sha: str, commit: str) -> bool:
+    """`commit` has `sha`, by ancestry or as other commits (_landed)."""
+    return (git(["merge-base", "--is-ancestor", sha, commit], cwd).rc == 0
+            or _landed(cwd, sha, commit))
+
+
+def work_facts(lane: dict, start: str = "", since: float = 0.0,
+               pinned: str = "", seen: str = "") -> WorkFacts:
+    """Read one source lane for a waiting message. `start` is the lane's
+    head when the wait was armed and `since` the wall time (0.0: any time):
+    only commits made in the lane after both count, by its branch's reflog.
+    A fast-forward to the base, a merge of it and another lane's flag that
+    came in with one were not made there, so none of them ever counts.
+
+    The base is the one lanes branch from (origin's when there is one), not
+    a local main that is ahead of it: a recipient's lane is updated from
+    there. Read-only, but it runs inside the lane, so it goes through
+    LaneOps. Raises LaneError when git gave no answer: a timeout must not
+    read as "not merged" or "the flag is gone"."""
+    root, repo, branch = lane["root"], lane["repo"], lane["branch"]
+    failed = getattr(_calls, "failed", 0)
+    f = WorkFacts()
+    f.exists, head = _worktree_head(root, repo)
+    if f.exists and not head:
+        raise LaneError("git", f"could not read the lane's HEAD at {root}")
+    cwd = root if f.exists else repo
+    f.head = (head or "") if f.exists else ""
+    f.base_ref, f.base_head, _local = _base_ref_sha(
+        repo, lane.get("base") or default_base(repo))
+    if f.head and start:
+        r = git(["log", "-g", f"--max-count={REFLOG_SCAN}", "--date=unix",
+                 "--format=%H%x09%gd%x09%gs", f"refs/heads/{branch}"], root)
+        made, joins = set(), set()
+        for line in r.out.splitlines() if r.ok else ():
+            sha, _tab, rest = line.partition("\t")
+            when, _tab, action = rest.partition("\t")
+            if not action.startswith(OWN_COMMIT_ACTIONS):
+                continue
+            stamp = when.rpartition("@{")[2].rstrip("}")
+            # reflog times are whole seconds
+            if since and stamp.isdigit() and int(stamp) < int(since):
+                continue
+            made.add(sha)
+            if action.startswith("commit (merge)"):
+                joins.add(sha)
+        if made:
+            r = git(["rev-list", "--topo-order", f.head, f"^{start}"], root)
+            f.own = [c for c in r.out.split() if c in made] if r.ok else []
+            f.plain = [c for c in f.own if c not in joins]
+        if f.own:
+            r = git(["log", "--topo-order", "--format=%H", "-i", "-E",
+                     f"--grep={DONE_GREP}", f.head, f"^{start}"], root)
+            f.flags = [c for c in r.out.split() if c in made] if r.ok else []
+    if pinned:
+        f.pin_kept = bool(f.head) and git(
+            ["merge-base", "--is-ancestor", pinned, f.head], cwd).rc == 0
+        f.pin_landed = bool(f.base_head) and _in_commit(cwd, pinned,
+                                                        f.base_head)
+        if f.pin_landed:
+            r = git(["log", "--no-walk", "--format=%H", "-i", "-E",
+                     f"--grep={DONE_GREP}", pinned], cwd)
+            if not r.out:
+                f.pin_issues = ["unflagged"]
+            elif not f.exists:
+                f.pin_issues = ["unreviewed"]   # its receipts went with it
+            else:
+                f.pin_issues = _done_issues(root, LaneSnap(
+                    uid="", agent="", ws_id="", branch=branch, root=root,
+                    base_ref=f.base_ref, done=pinned), None)
+    if f.base_head:
+        last = f.own[0] if f.own else seen
+        f.seen_landed = bool(last) and _in_commit(cwd, last, f.base_head)
+        f.head_landed = (bool(f.head) and f.seen_landed
+                         and _in_commit(cwd, f.head, f.base_head))
+    if getattr(_calls, "failed", 0) != failed:
+        raise LaneError("git", f"could not read the lane at {root}")
+    return f
+
+
+def bring_in(lane: dict, work: list, shared: bool = False) -> str:
+    """Make sure a lane holds finished work that landed on its base: `work`
+    is [(revision, the base commit it was found in)]. A lane that has it
+    already is left alone, whatever state it is in. Any other is
+    fast-forwarded to its base (refresh_lane, with all its refusals), never
+    while other agents share it, and checked again. Returns the ref it
+    moved to, "" when nothing had to move. Runs through LaneOps."""
+    root = lane["root"]
+
+    def missing():
+        for sha, landed_in in work:
+            if not any(c and git(["merge-base", "--is-ancestor", c, "HEAD"],
+                                 root).rc == 0 for c in (landed_in, sha)):
+                return True
+        return False
+    if not missing():
+        return ""
+    if shared:
+        raise LaneError("shared", "other agents work in this lane too")
+    moved = refresh_lane(lane)
+    if missing():
+        raise LaneError("absent", "its base does not have the finished work "
+                                  "yet")
+    return moved
 
 
 def _related(cache, cwd: str, a: str, b: str) -> bool:

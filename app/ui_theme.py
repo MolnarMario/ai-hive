@@ -991,6 +991,25 @@ TerminalCard[focused="true"] {{ border: 1px solid {p.ACCENT_ORANGE}; }}
 #SchedulePreset:hover {{
     border-color: {p.ACCENT_GOLD}; color: {p.ACCENT_GOLD};
 }}
+/* the schedule dialog's In / At / When segments and its All / Any pair */
+#ScheduleMode {{
+    background: {p.BG_INPUT}; color: {p.TEXT};
+    border: 1px solid {p.BORDER}; border-radius: 3px;
+    padding: 4px 12px; font-family: {BODY_FONT}; font-size: 12px;
+}}
+#ScheduleMode:hover {{ border-color: {p.ACCENT_GOLD}; }}
+#ScheduleMode:checked {{
+    border-color: {p.ACCENT_GOLD}; color: {p.ACCENT_GOLD}; font-weight: 700;
+}}
+#ScheduleMode:disabled {{ color: {p.TEXT_FAINT}; }}
+#EventPreview {{
+    background: {p.BG_INPUT}; border: 1px solid {p.BORDER};
+    border-radius: 4px;
+}}
+#EventPreview QLabel, #EventSources {{ background: transparent; }}
+#EventProgress {{ color: {p.ACCENT_GOLD}; font-weight: 700; }}
+#EventProblem {{ color: {p.RED}; }}
+#EventStatus {{ color: {p.TEXT_DIM}; }}
 #ScheduleWhen {{
     color: {p.TEXT_DIM}; font-family: {BODY_FONT}; font-size: 12px;
 }}

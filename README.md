@@ -185,6 +185,11 @@ switching projects never pauses anything.
   that limit resets.
 - **Scheduled messages.** Type a prompt and press Ctrl+Shift+Enter to send
   it in 20 minutes, or at 03:30. Chain agents while you sleep.
+- **Start an agent when another's work is ready.** In the same window pick
+  **When…** and one or more lanes: the message goes out once their work is
+  merged, marked done and verified, or just committed. For merged work the
+  agent's own lane is brought up to date first. It never types over a draft
+  and never sends twice, also after a restart.
 - **Remote control.** Remote control in a Claude or Gemini card's `⋯` hands that
   conversation to your phone or browser (the CLI's own `/remote-control`):
   carry on from the Claude app or claude.ai/code while the card keeps

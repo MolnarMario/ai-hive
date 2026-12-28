@@ -127,6 +127,19 @@ This file holds only the rules that protect user data or fail silently.
   only its own PR after a clean review from each of its reviewers and a
   passing full suite on the PR head, with `--merge --match-head-commit`
   (never a squash: lanes clear their flag and fast-forward by ancestry).
+- Messages waiting for lanes (`app/event_wait.py`, delivered by
+  `app/widgets/event_waits.py`): only the user arms one, in the schedule
+  dialog, and no bridge op may. The wait is SENDING on disk BEFORE its text
+  is typed (`_save_now`, which says whether it reached the disk) and is
+  dropped and saved right after its Enter; one that comes back SENDING, or
+  whose Enter was dropped, is UNSURE and only the user sends it again. Never
+  resend by code. A source remembers the finished revision (`pinned`,
+  `met`): the agent's next task never replaces it, and only commits the
+  lane's own reflog records count (`lanes.work_facts`), never a
+  fast-forward or an idle terminal. The recipient's lane moves only by
+  `lanes.bring_in` on `lane_ops`, fast-forward only, never a shared one. A
+  message goes only into the conversation it was armed for (`session`), and
+  Send now skips the condition, never a hold.
 - `request_repaint` takes a ROW away and gives it back, never a column.
   Claude redraws a width change from the home position with its old line
   choice, so one column narrower writes past the screen and leaves a copy

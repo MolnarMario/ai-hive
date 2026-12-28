@@ -19,9 +19,10 @@ from urllib.parse import urlparse
 from PySide6.QtCore import QEvent, QPoint, QProcess, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QKeySequence,
                            QShortcut)
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFileDialog, QFormLayout, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QMainWindow, QMenu,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QFileDialog, QFormLayout,
+                               QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QMainWindow, QMenu,
                                QMessageBox, QPlainTextEdit, QPushButton,
                                QProgressDialog, QScrollArea, QSizePolicy, QSplitter,
                                QStackedWidget, QToolButton, QVBoxLayout, QWidget)
@@ -30,6 +31,7 @@ from .. import __version__
 from .. import account_fallback
 from .. import accounts
 from .. import auto_ship
+from .. import event_wait
 from .. import chime
 from .. import custom_fonts
 from .. import claude_usage
@@ -68,6 +70,8 @@ from ..event_hub import QUESTION_SETTLE_MS, EventHub
 from ..lane_ops import LaneOps
 from .. import lane_service as lane_svc
 from ..lane_service import LaneService
+from .event_wait_panel import WhenPanel
+from .event_waits import EventWaits
 from ..orchestrator_bridge import OrchestratorBridge
 from .activity_panel import PANEL_WIDTH as ACTIVITY_PANEL_WIDTH, ActivityPanel
 from .agent_file_map import AgentFileMapWindow
@@ -3407,19 +3411,24 @@ class ScheduleMessageDialog(QDialog):
     rather than scheduled behind the user's back. That is the whole reason this
     is a dialog and not a silent hotkey.
 
-    Model-free like AddTerminalDialog: it produces a (text, due_ts) pair and the
-    window does the scheduling, so headless tests never need it.
+    Three ways to say when, one at a time: In a delay, At a clock time, or
+    When other agents' lanes are ready (`WhenPanel`, needs `events`, the
+    window's EventWaits). It produces a (text, due_ts) pair or an EventWait,
+    and the window does the scheduling, so headless tests never need it.
     """
 
     PRESETS = [("5m", 300), ("15m", 900), ("30m", 1800),
                ("1h", 3600), ("2h", 7200)]
 
     @perf_section("dialog")
-    def __init__(self, agent, parent=None, prefill: str = ""):
+    def __init__(self, agent, parent=None, prefill: str = "", events=None):
         super().__init__(parent)
         self.agent = agent
+        self.events = events
         self._due_ts = None
-        self.editing_id: str | None = None
+        self._wait = None
+        self.editing_id: str | None = None      # a timed message...
+        self.editing_wait: str | None = None    # ...or one waiting for lanes
         self.setWindowTitle(f"Send later to {agent.spec.name}")
         self.setMinimumWidth(460)
 
@@ -3427,10 +3436,33 @@ class ScheduleMessageDialog(QDialog):
         root.addWidget(QLabel("Message", self))
         self.text_edit = QPlainTextEdit(prefill or "", self)
         self.text_edit.setPlaceholderText(
-            "what to type into this agent when the countdown ends")
+            "what to type into this agent when it is time")
         self.text_edit.setMinimumHeight(90)
         root.addWidget(self.text_edit)
 
+        modes = QHBoxLayout()
+        modes.addWidget(QLabel("Start", self))
+        self.mode_in = QPushButton("In…", self)
+        self.mode_at = QPushButton("At…", self)
+        self.mode_when = QPushButton("When…", self)
+        self._modes = QButtonGroup(self)
+        for btn in (self.mode_in, self.mode_at, self.mode_when):
+            btn.setObjectName("ScheduleMode")
+            btn.setCheckable(True)
+            self._modes.addButton(btn)
+            modes.addWidget(btn, 1)
+        self.mode_in.setToolTip("After a delay")
+        self.mode_at.setToolTip("At a time of day")
+        self.mode_when.setToolTip(
+            "Once other agents' work is committed, done or merged"
+            if events is not None else "Not available here")
+        self.mode_when.setEnabled(events is not None)
+        root.addLayout(modes)
+
+        self.in_box = QWidget(self)
+        in_lay = QVBoxLayout(self.in_box)
+        in_lay.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.in_box)
         presets = QHBoxLayout()
         presets.addWidget(QLabel("Send in:", self))
         for label, seconds in self.PRESETS:
@@ -3440,9 +3472,14 @@ class ScheduleMessageDialog(QDialog):
                 lambda _checked=False, s=seconds: self._set_preset(s))
             presets.addWidget(btn)
         presets.addStretch(1)
-        root.addLayout(presets)
+        in_lay.addLayout(presets)
 
         custom = QHBoxLayout()
+        in_lay.addLayout(custom)
+        self.at_box = QWidget(self)
+        at_lay = QHBoxLayout(self.at_box)
+        at_lay.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.at_box)
         self.delay_edit = QLineEdit(self)
         self.delay_edit.setPlaceholderText("45m, 1h30, 2:15")
         self.delay_edit.setToolTip(
@@ -3453,9 +3490,13 @@ class ScheduleMessageDialog(QDialog):
             "A wall-clock time. A time already past today means tomorrow.")
         custom.addWidget(QLabel("or in", self))
         custom.addWidget(self.delay_edit, 1)
-        custom.addWidget(QLabel("or at", self))
-        custom.addWidget(self.clock_edit, 1)
-        root.addLayout(custom)
+        at_lay.addWidget(QLabel("Send at", self))
+        at_lay.addWidget(self.clock_edit, 1)
+
+        self.when_panel = None
+        if events is not None:
+            self.when_panel = WhenPanel(events, agent, self)
+            root.addWidget(self.when_panel)
 
         # says exactly when this will fire, so "at 3" is never ambiguous
         self.when_label = QLabel("", self)
@@ -3481,17 +3522,29 @@ class ScheduleMessageDialog(QDialog):
         self.delay_edit.textEdited.connect(lambda *_: self._on_time_edited(True))
         self.clock_edit.textEdited.connect(lambda *_: self._on_time_edited(False))
         self._set_preset(self.PRESETS[0][1])
+        self._modes.buttonClicked.connect(self._on_mode_clicked)
+        if self.when_panel is not None:
+            self.when_panel.changed.connect(self._revalidate)
+            # the lanes move while the user writes
+            self._lane_timer = QTimer(self)
+            self._lane_timer.setInterval(1000)
+            self._lane_timer.timeout.connect(self._refresh_lanes)
+            self._lane_timer.start()
         self.refresh_pending()
         # the list follows the queue while open: a Send now is done only
         # when its Enter goes in, after the click (_sent_now)
         agent.scheduled_changed.connect(self.refresh_pending)
         agent.scheduled_flight_changed.connect(self.refresh_pending)
+        agent.event_status_changed.connect(self.refresh_pending)
 
     def done(self, r: int) -> None:
+        if self.when_panel is not None:
+            self._lane_timer.stop()
         # the dialog outlives exec() (parented to the window), so a live
         # connection would rebuild a hidden list on every queue change
         for signal in (self.agent.scheduled_changed,
-                       self.agent.scheduled_flight_changed):
+                       self.agent.scheduled_flight_changed,
+                       self.agent.event_status_changed):
             try:
                 signal.disconnect(self.refresh_pending)
             except (RuntimeError, TypeError):
@@ -3499,6 +3552,35 @@ class ScheduleMessageDialog(QDialog):
         super().done(r)
 
     # ------------------------------------------------------------ helpers ---
+
+    def _set_mode(self, btn) -> None:
+        """Show one way to say when. The others keep what was typed, except
+        that In and At clear each other as they always did."""
+        btn.setChecked(True)
+        self.in_box.setVisible(btn is self.mode_in)
+        self.at_box.setVisible(btn is self.mode_at)
+        self.when_label.setVisible(btn is not self.mode_when)
+        if self.when_panel is not None:
+            self.when_panel.setVisible(btn is self.mode_when)
+        # the lane list and its preview sit side by side
+        self.setMinimumWidth(700 if btn is self.mode_when else 460)
+
+    def _on_mode_clicked(self, btn) -> None:
+        self._set_mode(btn)
+        if btn is self.mode_at:
+            self.delay_edit.clear()
+            self.clock_edit.setFocus()
+        elif btn is self.mode_in and not self.delay_edit.text():
+            self._set_preset(self.PRESETS[0][1])
+        self._revalidate()
+        self.adjustSize()
+
+    def _in_when_mode(self) -> bool:
+        return self.when_panel is not None and self.mode_when.isChecked()
+
+    def _refresh_lanes(self) -> None:
+        if self._in_when_mode():
+            self.when_panel.refresh()
 
     def _set_preset(self, seconds: int) -> None:
         # Write the preset in the DELAY vocabulary ("5m", "1h"), never the
@@ -3509,9 +3591,11 @@ class ScheduleMessageDialog(QDialog):
         self.delay_edit.setText(f"{seconds // 3600}h" if seconds % 3600 == 0
                                 else f"{seconds // 60}m")
         self.clock_edit.clear()
+        self._set_mode(self.mode_in)
         self._revalidate()
 
     def _on_time_edited(self, from_delay: bool) -> None:
+        self._set_mode(self.mode_in if from_delay else self.mode_at)
         if from_delay:
             self.clock_edit.clear()
         else:
@@ -3528,9 +3612,16 @@ class ScheduleMessageDialog(QDialog):
         return scheduled_send.parse_clock(self.clock_edit.text())
 
     def _revalidate(self) -> None:
-        self._due_ts = self._resolve_due()
+        when = self._in_when_mode()
+        self._due_ts = None if when else self._resolve_due()
         has_text = bool(self.text_edit.toPlainText().strip())
         ok = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        delay, clock = self.delay_edit.text(), self.clock_edit.text()
+        self.mode_in.setText(f"In {delay}" if delay else "In…")
+        self.mode_at.setText(f"At {clock}" if clock else "At…")
+        if when:
+            ok.setEnabled(has_text and not self.when_panel.problem())
+            return
         ok.setEnabled(has_text and self._due_ts is not None)
         if self._due_ts is None:
             self.when_label.setText("Enter a delay (45m, 1h30, 2:15) or a "
@@ -3550,11 +3641,15 @@ class ScheduleMessageDialog(QDialog):
             elif item.layout() is not None:
                 self._clear_layout(item.layout())
         held = self.agent.scheduled_messages()
-        if not held:
+        waits = self.agent.event_waits()
+        if not held and not waits:
             return
-        self.pending_box.addWidget(QLabel(f"Already queued ({len(held)})", self))
+        self.pending_box.addWidget(
+            QLabel(f"Already queued ({len(held) + len(waits)})", self))
         for msg in held:
             self.pending_box.addLayout(self._pending_row(msg))
+        for wait in waits:
+            self.pending_box.addLayout(self._wait_row(wait))
 
     def _clear_layout(self, layout) -> None:
         while layout.count():
@@ -3597,12 +3692,76 @@ class ScheduleMessageDialog(QDialog):
         row.addWidget(drop)
         return row
 
+    def _wait_row(self, wait):
+        """A message waiting for lanes: its state, then edit, send now and
+        cancel, unless it is being typed in."""
+        row = QHBoxLayout()
+        label = QLabel(f"{wait.status or wait.waiting_line()}  "
+                       f"{_snippet(wait.text, 60)}", self)
+        label.setWordWrap(True)
+        lines = [f"{s.name}: " + (f"{s.met[:7]}" if s.met
+                                  else s.broken or s.note or "waiting")
+                 for s in wait.sources]
+        label.setToolTip("\n".join(
+            [f"{event_wait.trigger_label(wait.trigger, 'its base branch')}, "
+             f"{wait.mode} of:", *lines, "", wait.text]))
+        row.addWidget(label, 1)
+        if wait.state == event_wait.SENDING:
+            return row
+        for text, tip, act in (
+                ("✏", "Edit this message or what it waits for",
+                 self._start_edit_wait),
+                ("send now", "Send it without waiting any longer",
+                 self._send_wait_now),
+                ("✕", "Cancel this message", self._cancel_wait)):
+            if self.events is None and act != self._cancel_wait:
+                continue
+            btn = QToolButton(self)
+            btn.setText(text)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _checked=False, a=act, w=wait: a(w))
+            row.addWidget(btn)
+        return row
+
+    def _start_edit_wait(self, wait) -> None:
+        self.editing_id, self.editing_wait = None, wait.id
+        self.text_edit.setPlainText(wait.text)
+        self.text_edit.setFocus()
+        self.when_panel.load(wait)
+        self._on_mode_clicked(self.mode_when)
+        self._show_editing()
+
+    def _cancel_wait(self, wait) -> None:
+        self.agent.drop_event_wait(wait.id)
+        if wait.id == self.editing_wait:
+            self._cancel_edit()
+        self.refresh_pending()
+
+    def _send_wait_now(self, wait) -> None:
+        """The user's own say-so, which skips the condition and nothing
+        else: a draft, a question or a limit still holds it (EventWaits)."""
+        warn = self.events.send_now_warning(self.agent, wait)
+        if warn and QMessageBox.question(
+                self, "Send now?", f"{warn}\n\nSend it anyway?"
+                ) != QMessageBox.StandardButton.Yes:
+            return
+        why = self.events.send_now(self.agent, wait)
+        if why:
+            QMessageBox.information(self, "Not sent", why)
+        elif wait.id == self.editing_wait:
+            self._cancel_edit()
+        self.refresh_pending()
+
+    def _show_editing(self) -> None:
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Save")
+        self.setWindowTitle(f"Edit message for {self.agent.spec.name}")
+
     def _start_edit(self, msg) -> None:
         """Load an already-queued message back into the compose form so its
         text and/or fire time can be changed in place, instead of
         cancel-and-recreate (which would silently lose its spot in the
         queue)."""
-        self.editing_id = msg.id
+        self.editing_id, self.editing_wait = msg.id, None
         self.text_edit.setPlainText(msg.text)
         self.text_edit.setFocus()
         self.text_edit.selectAll()
@@ -3610,14 +3769,14 @@ class ScheduleMessageDialog(QDialog):
         if remaining > 0:
             self.delay_edit.setText(f"{max(1, round(remaining / 60))}m")
             self.clock_edit.clear()
+            self._set_mode(self.mode_in)
             self._revalidate()
         else:
             self._set_preset(self.PRESETS[0][1])  # missed: the old time is gone
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Save")
-        self.setWindowTitle(f"Edit message for {self.agent.spec.name}")
+        self._show_editing()
 
     def _cancel_edit(self) -> None:
-        self.editing_id = None
+        self.editing_id = self.editing_wait = None
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText(
             "Schedule")
         self.setWindowTitle(f"Send later to {self.agent.spec.name}")
@@ -3649,6 +3808,49 @@ class ScheduleMessageDialog(QDialog):
         self.refresh_pending()
 
     # -------------------------------------------------------------- result ---
+
+    def accept(self) -> None:
+        if self._in_when_mode():
+            self.when_panel.refresh()       # armed on what the lanes hold now
+            wait = self.result_wait()
+            if wait is None:
+                self._revalidate()
+                return
+            if not self._settle_auto_ship(wait):
+                return
+            self._wait = wait
+        super().accept()
+
+    def _settle_auto_ship(self, wait) -> bool:
+        """Auto-ship would wait for this agent while this message waits for
+        Auto-ship: show it, and offer picked lanes instead. True to go on.
+        The user confirms any change in Auto-ship's own dialog."""
+        pending = self.when_panel.pending()
+        loop = self.events.auto_ship_loop(self.agent, wait, pending)
+        if not loop:
+            return True
+        box = QMessageBox(QMessageBox.Icon.Warning, "This may never be sent",
+                          loop, parent=self)
+        pick = box.addButton("Pick lanes for Auto-ship…",
+                             QMessageBox.ButtonRole.ActionRole)
+        anyway = box.addButton("Schedule anyway",
+                               QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is anyway:
+            return True
+        if box.clickedButton() is not pick:
+            return False
+        self.events.pick_auto_ship(self.agent, pending)
+        return not self.events.auto_ship_loop(self.agent, wait, pending)
+
+    def result_wait(self):
+        """The EventWait the user set up, or None (another way was picked,
+        or it is not complete)."""
+        if not self._in_when_mode():
+            return None
+        text = self.text_edit.toPlainText().strip()
+        return self._wait or (self.when_panel.build(text) if text else None)
 
     def result_message(self) -> tuple[str, float] | None:
         """(text, due_ts), or None when the dialog produced nothing usable."""
@@ -4454,6 +4656,8 @@ class MainWindow(QMainWindow):
             self.manager, self.lane_ops,
             skip=lambda uid: uid in self._lane_pending,
             audit=self._store_audit, parent=self)
+        # messages waiting for other agents' lanes (app/event_wait.py)
+        self.event_waits = EventWaits(self)
         # "Task done" lane commits already logged, as {(lane uid, sha)}.
         # Transient: after a restart an unmerged flag is logged once more.
         self._done_seen: set = set()
@@ -6667,8 +6871,13 @@ class MainWindow(QMainWindow):
         agent = self.manager.resolve_agent(agent_id)
         if agent is None:
             return
-        dialog = ScheduleMessageDialog(agent, parent=self, prefill=prefill)
+        dialog = ScheduleMessageDialog(agent, parent=self, prefill=prefill,
+                                       events=self.event_waits)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        wait = dialog.result_wait() if accepted else None
+        if wait is not None:
+            self._hold_for_lanes(agent, dialog, wait, prefill)
+            return
         result = dialog.result_message() if accepted else None
         if result is None:
             self._sync_schedule_timer()   # cancels made in the manage list
@@ -6691,6 +6900,49 @@ class MainWindow(QMainWindow):
                 f"“{agent.spec.name}” is already holding the maximum number of "
                 f"scheduled messages. Cancel one first.")
             return
+        if dialog.editing_wait and not agent.drop_event_wait(
+                dialog.editing_wait):
+            # it went out while the dialog was open: not a second time
+            agent.cancel_scheduled(msg.id)
+            self._sync_schedule_timer()
+            return
+        if not dialog.editing_wait:
+            self._clear_scheduled_draft(agent, prefill)
+        self._schedule_audit(
+            f"QUEUED agent={agent.spec.name} "
+            f"at={scheduled_send.format_clock(due_ts)} "
+            f"in={scheduled_send.format_countdown(due_ts - time.time())}")
+        self._sync_schedule_timer()
+
+    def _hold_for_lanes(self, agent, dialog, wait, prefill: str) -> None:
+        """The dialog's When…: hold the message until its lanes are ready
+        (EventWaits), or put the edited one in its old place."""
+        if dialog.editing_wait:
+            # as with a timed message, it may have gone out meanwhile
+            held = agent.replace_event_wait(dialog.editing_wait, wait)
+        else:
+            held = agent.add_event_wait(wait)
+            if not held:
+                QMessageBox.information(
+                    self, "Not scheduled",
+                    f"“{agent.spec.name}” is already holding the maximum "
+                    f"number of messages that wait for lanes. Cancel one "
+                    f"first.")
+            elif dialog.editing_id and not agent.cancel_scheduled(
+                    dialog.editing_id):
+                agent.drop_event_wait(wait.id)      # the timed one went out
+                held = False
+            elif not dialog.editing_id:
+                self._clear_scheduled_draft(agent, prefill)
+        if held:
+            self._schedule_audit(
+                f"EVENT ARMED agent={agent.spec.name} on={wait.trigger} "
+                f"mode={wait.mode} update={int(wait.update)} sources="
+                + ",".join(f"{s.branch}@{s.start[:7]}"
+                           for s in wait.sources))
+        self._sync_schedule_timer()
+
+    def _clear_scheduled_draft(self, agent, prefill: str) -> None:
         if prefill.strip():
             # The text now lives in AI Hive, so leaving a copy in the child's
             # input box would submit it twice the moment the user hits Enter.
@@ -6702,14 +6954,10 @@ class MainWindow(QMainWindow):
             # side effect, not the user saying no (see `_leave_to_claude`).
             self._app_esc_at[agent.id] = time.time()
             agent.write("\x1b\x1b")
-        self._schedule_audit(
-            f"QUEUED agent={agent.spec.name} "
-            f"at={scheduled_send.format_clock(due_ts)} "
-            f"in={scheduled_send.format_countdown(due_ts - time.time())}")
-        self._sync_schedule_timer()
 
     def _schedule_pending(self) -> bool:
-        return any(a.pending_scheduled() for a in self.manager.all_agents())
+        return any(a.pending_scheduled() or a.event_waits()
+                   for a in self.manager.all_agents())
 
     def _on_stats_for_timers(self, *_) -> None:
         self._sync_schedule_timer()
@@ -6757,6 +7005,8 @@ class MainWindow(QMainWindow):
                 card.refresh_schedule()
             for msg in agent.due_scheduled(now):
                 self._deliver_scheduled(agent, msg, now)
+        # after the timed ones, which have a moment to keep
+        self.event_waits.tick()
         self._sync_schedule_timer()
 
     def _deliver_scheduled(self, agent, msg, now: float) -> None:
@@ -8791,12 +9041,7 @@ class MainWindow(QMainWindow):
                 continue
             key = auto_ship.lane_key(agent.spec.lane.get("root", ""))
             view = getattr(agent, "lane_view", None)
-            # a read from before its last message can't say it is idle: a
-            # task typed in a moment ago may not have made any output yet
-            working = (agent.is_busy() or agent.is_waiting()
-                       or agent.turn_pending() or agent.submit_in_flight()
-                       or (view is not None
-                           and agent.last_submit_at() > view.read_at))
+            working = self._lane_agent_working(agent)
             ln = out.get(key)
             if ln is None:
                 out[key] = auto_ship.Lane(
@@ -8807,6 +9052,18 @@ class MainWindow(QMainWindow):
                 ln.uids += (agent.spec.uid,)
                 ln.working = ln.working or working
         return list(out.values())
+
+    @staticmethod
+    def _lane_agent_working(agent) -> bool:
+        """A laned agent is in the middle of something, as far as its last
+        lane read goes."""
+        view = getattr(agent, "lane_view", None)
+        # a read from before its last message can't say it is idle: a task
+        # typed in a moment ago may not have made any output yet
+        return (agent.is_busy() or agent.is_waiting()
+                or agent.turn_pending() or agent.submit_in_flight()
+                or (view is not None
+                    and agent.last_submit_at() > view.read_at))
 
     def _sync_auto_ship_timer(self) -> None:
         armed = (not getattr(self, "_closing", False)
@@ -8976,10 +9233,12 @@ class MainWindow(QMainWindow):
                 tip += "\n\nWaiting: " + "; ".join(waiting[:6]) + "."
         return (label, True, tip)
 
-    def _edit_auto_ship(self, ws_id: str, agent) -> None:
+    def _edit_auto_ship(self, ws_id: str, agent, preset=None) -> None:
         """The integrator chip's Auto-ship...: the user's own pick of when
         it ships on its own. Keeps the flagged commits already asked
-        about, so turning it off and on never asks about them again."""
+        about, so turning it off and on never asks about them again.
+        `preset`: agent uids the dialog opens with picked, instead of the
+        setting as it is (EventWaits.pick_auto_ship)."""
         ws = self.manager.workspace(ws_id)
         if ws is None or not self.manager.is_integrator(agent):
             return
@@ -8995,7 +9254,10 @@ class MainWindow(QMainWindow):
             else:
                 status = "not done"
             rows.append((ln.uids, ln.name, status))
-        got = self._ask_auto_ship(agent.spec.name, ws.auto_ship, rows)
+        shown = (ws.auto_ship if preset is None else
+                 {**ws.auto_ship, "on": True, "all": False,
+                  "uids": list(preset)})
+        got = self._ask_auto_ship(agent.spec.name, shown, rows)
         if got is None or not self.manager.is_integrator(agent):
             return
         # a lane's row stands for every agent in it
@@ -13325,9 +13587,10 @@ class MainWindow(QMainWindow):
         if not self._closing:
             self._save_timer.start()
 
-    def _save_now(self) -> None:
+    def _save_now(self) -> bool:
         """Immediate (non-debounced) save for structural changes, so a kill
-        can't lose a just-created agent/workspace."""
+        can't lose a just-created agent/workspace. True when it is on
+        disk."""
         if self._closing:
             # closeEvent already wrote the authoritative snapshot; teardown
             # mutations must not overwrite it. But NEVER do this silently: a
@@ -13335,10 +13598,11 @@ class MainWindow(QMainWindow):
             # accept new work forever while logging nothing — the exact
             # invisible-loss incident this whole subsystem exists to prevent.
             self.store.audit("SAVE-SKIP closing")
-            return
+            return False
         if not self._ready:
-            return  # mid-load; the post-load state is saved once _ready flips
-        self._save_session()
+            # mid-load; the post-load state is saved once _ready flips
+            return False
+        return self._save_session()
 
     @perf_section("save_payload")
     def _session_payload(self) -> dict:
@@ -13422,7 +13686,7 @@ class MainWindow(QMainWindow):
         return data
 
     @perf_section("save")
-    def _save_session(self) -> None:
+    def _save_session(self) -> bool:
         # Build the payload inside the try: to_session_dict / geometry reads
         # run BEFORE store.save(), so an exception here would bypass save()'s
         # own SAVE-FAIL logging and vanish without a trace.
@@ -13430,12 +13694,14 @@ class MainWindow(QMainWindow):
             payload = self._session_payload()
         except Exception as e:  # noqa: BLE001 - a lost save must never be silent
             self.store.audit(f"SAVE-FAIL payload {type(e).__name__}: {e}")
-            return
+            return False
         if self.store.save(payload):
             # remember what actually reached disk so the heartbeat can skip
             # redundant writes and only re-save genuine divergence
             import json
             self._last_saved_json = json.dumps(payload, sort_keys=True)
+            return True
+        return False
 
     @perf_section("heartbeat")
     def _heartbeat_save(self) -> None:
