@@ -322,6 +322,7 @@ def test_restore_missing_folders():
     keeps "running" so the autostart is not lost. Once the folder is back a
     start runs in it, and Change folder points a held agent at a new one."""
     import json as _json
+    import threading
     from PySide6.QtWidgets import QApplication
 
     from app import terminal_agent
@@ -359,7 +360,10 @@ def test_restore_missing_folders():
     real_ta_isdir = terminal_agent.os.path.isdir
 
     def ta_isdir(p):
-        looks.append(p)
+        # os.path is shared: the window's repo-state thread may look at the
+        # workspace folder meanwhile, and only the GUI thread's looks count
+        if threading.current_thread() is threading.main_thread():
+            looks.append(p)
         return real_ta_isdir(p)
     terminal_agent.os.path.isdir = ta_isdir
     # the restore's look must still count as recent here, and on a busy
