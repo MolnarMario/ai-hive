@@ -32,7 +32,8 @@ flashed past on a launch where nothing was wrong, with nowhere to check
 afterwards. For the same reason a row says it is checking until a newer version
 is known (`cli_update` "found"), and only then that it is installing: a
 self-updating CLI checks and installs in one command, so "install" alone would
-announce an install on every launch, updates or not.
+announce an install on every launch, updates or not. An updater that stays busy
+without naming a version gets words that fit either case (`QUIET_MS`).
 
 Everything is themed from the live `Palette` at paint time, like
 `ornaments.BootVeil`, so the splash follows every skin and introduces no QSS
@@ -43,6 +44,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEventLoop,
                             QRectF, Qt, QTimer, QVariantAnimation, Signal)
@@ -61,6 +63,10 @@ AUTO_CLOSE_MS = 700
 # alarming: too brief to read, too final to check. Only `worth_reading`
 # outcomes pay this, so a clean launch is exactly as quick as before.
 LINGER_CLOSE_MS = 2600
+# An up-to-date CLI answers within a second or two. One still busy after this
+# is probably downloading, and not every updater says so (a native Claude Code
+# names the version only when it is done), so its row stops saying "checking".
+QUIET_MS = 5000
 POLL_MS = 60
 
 # the phrases live in the Qt-free module so the Updates panel can reuse them
@@ -247,6 +253,7 @@ def run_update_gate(store=None, targets=None, runner=None,
                     install_timeout: float = cli_update.INSTALL_TIMEOUT_S,
                     auto_close_ms: int = AUTO_CLOSE_MS,
                     linger_ms: int = LINGER_CLOSE_MS,
+                    quiet_ms: int = QUIET_MS,
                     show: bool = True) -> cli_update.GateResult:
     """Run the gate with the splash up, and return what happened.
 
@@ -277,6 +284,7 @@ def run_update_gate(store=None, targets=None, runner=None,
     splash = UpdateSplash(targets) if show else None
     outcomes: list = []
     installing: set = set()
+    unnamed: dict = {}      # installing, no version named yet: key -> since
     finished = {"done": False}
     loop = QEventLoop()
 
@@ -293,13 +301,17 @@ def run_update_gate(store=None, targets=None, runner=None,
                 splash.set_state(payload.key, "checking for updates", True)
             elif kind == "install":
                 installing.add(payload.key)
-            elif kind == "found" and splash is not None:
+                unnamed[payload.key] = time.monotonic()
+            elif kind == "found":
                 target, version = payload
-                splash.set_state(
-                    target.key,
-                    f"installing {version}, this can take a while", True)
+                unnamed.pop(target.key, None)
+                if splash is not None:
+                    splash.set_state(
+                        target.key,
+                        f"installing {version}, this can take a while", True)
             elif kind == "outcome":
                 installing.discard(payload.target)
+                unnamed.pop(payload.target, None)
                 outcomes.append(payload)
                 if splash is not None:
                     splash.set_state(payload.target, state_text(payload), False)
@@ -311,6 +323,12 @@ def run_update_gate(store=None, targets=None, runner=None,
                         pass
             elif kind == "done":
                 finished["done"] = True
+        for key, since in list(unnamed.items()):
+            if (time.monotonic() - since) * 1000 >= quiet_ms:
+                del unnamed[key]
+                if splash is not None:
+                    splash.set_state(
+                        key, "still working, this can take a while", True)
         if finished["done"]:
             poll.stop()
             # a row nobody could have read is the same as a row that was never

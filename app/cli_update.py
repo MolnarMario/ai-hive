@@ -54,9 +54,12 @@ unchanged version after a self-update reads as UP_TO_DATE rather than as the
 REPORTED_BUT_UNCHANGED that the same reading means for winget.
 
 It also means the "install" event says nothing about whether there is anything
-to install. Each updater does name the newer version before it downloads it, so
-its output is read line by line (`streaming_runner`, `newer_version`) and a
+to install. Most updaters name the newer version before they download it, so
+the output is read line by line (`streaming_runner`, `newer_version`) and a
 "found" event carries that version. Until then the splash says it is checking.
+Not all do: a native Claude Code names it only once the install is over, and
+npm never does, so a quiet updater's row changes after a few seconds
+(`update_splash.QUIET_MS`).
 
 THAT DIFFERENCE REACHES THE WORDS, NOT JUST THE COMMANDS
 --------------------------------------------------------

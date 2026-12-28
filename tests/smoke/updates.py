@@ -1833,6 +1833,21 @@ def test_cli_update_splash():
             check("cli-update splash: a row says installing only for a "
                   f"version that is newer ({len(versions)} versions, "
                   f"winget={bool(target.winget_id)})", seen == expected, seen)
+
+        # a native Claude Code names the version only once it is installed
+        def quiet(argv, timeout, on_line):
+            time.sleep(1)
+            on_line("Successfully updated from 2.1.224 to version 2.1.231")
+            return 0, ""
+        seen.clear()
+        run_update_gate(None, targets=[native_claude], stream=quiet,
+                        runner=_FakeCli(versions=(current, newer)),
+                        auto_close_ms=0, quiet_ms=200)
+        check("cli-update splash: an updater that stays busy without naming a "
+              "version stops saying it is checking",
+              seen[:2] == ["checking for updates",
+                           "still working, this can take a while"]
+              and seen[-1] == "updated, now up to date (2.1.231)", seen)
     finally:
         UpdateSplash.set_state = real_set
 
