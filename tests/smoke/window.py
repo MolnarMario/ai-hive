@@ -6896,6 +6896,14 @@ def test_fullscreen_f11():
         edge = shot.pixelColor(shot.width() // 2, shot.height() - 1).name()
         check("fullscreen: a gold line parts the floating header from the "
               "cards", edge == Palette.ACCENT_GOLD.lower(), edge)
+        below = win._central.childAt(500, fs.top.height() + 2)
+        check("fullscreen: a shadow right under the line fades the cards, and "
+              "clicks go through it",
+              fs.shade.isVisible()
+              and fs.shade.geometry().top() == fs.top.height()
+              and fs.shade.width() == fs.top.width()
+              and below is not None and below is not fs.shade,
+              (fs.shade.geometry(), below))
 
         mgr.set_active(wb.id)
         check("fullscreen: switching workspace lends the new header",
@@ -6906,7 +6914,8 @@ def test_fullscreen_f11():
 
         rest(500, 400, fullscreen.CONCEAL_GRACE_MS)
         check("fullscreen: moving off the top overlay hides it again",
-              not fs.top.isVisible() and page_b.header.parent() is page_b
+              not fs.top.isVisible() and not fs.shade.isVisible()
+              and page_b.header.parent() is page_b
               and page_b.layout().indexOf(page_b.header) == 0
               and page_b.header.isHidden())
 
