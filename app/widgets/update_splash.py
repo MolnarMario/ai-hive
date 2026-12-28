@@ -29,7 +29,10 @@ leaves nothing behind, so a line that might send someone looking for a problem
 gets `LINGER_CLOSE_MS` instead, and the durable copy lives in the Updates panel
 (`cli_update.last_check_summary`). Reported live: "took too long, skipped"
 flashed past on a launch where nothing was wrong, with nowhere to check
-afterwards.
+afterwards. For the same reason a row says it is checking until a newer version
+is known (`cli_update` "found"), and only then that it is installing: a
+self-updating CLI checks and installs in one command, so "install" alone would
+announce an install on every launch, updates or not.
 
 Everything is themed from the live `Palette` at paint time, like
 `ornaments.BootVeil`, so the splash follows every skin and introduces no QSS
@@ -108,7 +111,7 @@ class UpdateSplash(QWidget):
         self._rows = [[t.key, t.label, "waiting", False] for t in targets]
         self._subtitle = subtitle_for(targets)
         self._angle = 0.0
-        self.setFixedSize(420, self._PAD * 2 + 34 + self._ROW_H * len(self._rows)
+        self.setFixedSize(460, self._PAD * 2 + 34 + self._ROW_H * len(self._rows)
                           + 40)
 
         self.skip_btn = QPushButton("Skip", self)
@@ -239,6 +242,7 @@ class UpdateSplash(QWidget):
 
 
 def run_update_gate(store=None, targets=None, runner=None,
+                    stream=None,
                     budget: float = cli_update.CHECK_TIMEOUT_S,
                     install_timeout: float = cli_update.INSTALL_TIMEOUT_S,
                     auto_close_ms: int = AUTO_CLOSE_MS,
@@ -254,7 +258,9 @@ def run_update_gate(store=None, targets=None, runner=None,
         cli_update.default_targets()
     if not targets:
         return cli_update.GateResult()
-    runner = runner or cli_update.subprocess_runner
+    if runner is None:
+        runner = cli_update.subprocess_runner
+        stream = stream or cli_update.streaming_runner
 
     events: queue.Queue = queue.Queue()
 
@@ -263,7 +269,7 @@ def run_update_gate(store=None, targets=None, runner=None,
             cli_update.run_gate(
                 targets, runner, enabled=True,
                 on_event=lambda kind, payload: events.put((kind, payload)),
-                budget=budget, install_timeout=install_timeout)
+                budget=budget, install_timeout=install_timeout, stream=stream)
         finally:
             # the loop is waiting on this: a crashed gate must still launch
             events.put(("done", None))
@@ -284,12 +290,14 @@ def run_update_gate(store=None, targets=None, runner=None,
             except queue.Empty:
                 break
             if kind == "start" and splash is not None:
-                splash.set_state(payload.key, "checking", True)
+                splash.set_state(payload.key, "checking for updates", True)
             elif kind == "install":
                 installing.add(payload.key)
-                if splash is not None:
-                    splash.set_state(payload.key,
-                                     "installing, this can take a while", True)
+            elif kind == "found" and splash is not None:
+                target, version = payload
+                splash.set_state(
+                    target.key,
+                    f"installing {version}, this can take a while", True)
             elif kind == "outcome":
                 installing.discard(payload.target)
                 outcomes.append(payload)
