@@ -10750,6 +10750,19 @@ def test_new_workspace_team_starts():
                   "out, never put in the main folder, and the user is told",
                   [a.spec.provider for a in ws4.agents] == ["claude"]
                   and told == ["Muse agents not opened"], told)
+            # `git init` and nothing else: no lane can start
+            bare = tmp / "new project"
+            bare.mkdir()
+            _git(bare, "init")
+            ws5 = win.manager.create_workspace("New", str(bare), lanes=True)
+            ran = len(starts.calls)
+            win._start_team(ws5, {"integrator": True, "rows": [
+                {"provider": "claude", "count": 2}]})
+            win.lane_ops.drain(60)
+            check("team start: a repository with no commits opens nobody in "
+                  "its shared folder, and the user is told",
+                  ws5.agents == [] and len(starts.calls) == ran
+                  and told[1:] == ["Team not opened"], told)
             for w in (ws, ws2, ws4):
                 for a in list(w.agents):
                     win._close_agent(w.id, a.id)

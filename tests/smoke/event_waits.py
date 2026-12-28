@@ -890,6 +890,22 @@ def test_event_wait_dialog():
             check("event dialog: ...and back",
                   not qa.pending_scheduled()
                   and [w.text for w in qa.event_waits()] == ["reworded"])
+
+            # cancelled while it was being edited: the next message must
+            # not go out on what the old one had seen
+            old = qa.event_waits()[0]
+            old.sources[0].met = old.sources[0].pinned = "e" * 40
+
+            def instead(d):
+                d._start_edit_wait(old)
+                d._cancel_wait(old)
+                d.text_edit.setPlainText("another one")
+            run(instead)
+            check("event dialog: a new message after a cancelled edit starts "
+                  "from nothing recorded",
+                  [(w.text, w.sources[0].name, w.sources[0].met)
+                   for w in qa.event_waits()] == [("another one", "Filters",
+                                                   "")], qa.event_waits())
         finally:
             ScheduleMessageDialog.exec = real_exec
             r.close()
@@ -931,6 +947,33 @@ def test_event_wait_codex_box():
         term.feed(glyph + "Ask Codex to do anything\x1b[1;3H")
         check("event codex: the same words typed in are one",
               win.event_waits._draft(agent))
+
+        # the other CLIs: no empty box to recognize, so our own Escape has
+        # to be the last key and the text gone from the box
+        for kind, name in ((AgentKind.GEMINI, "Gem"), (AgentKind.GROK, "Gro"),
+                           (AgentKind.MUSE, "Mu")):
+            other = win.manager.add_terminal(
+                win.manager.workspaces[0].id, build_spec(
+                    kind, name, cwd=SCRATCH_CWD, pty=True), autostart=False)
+            other.worker.is_running = lambda: True
+            other.worker.write = lambda data: True
+            box = win._card_for_agent(other.id).terminal
+            glyph = "\x1b[2J\x1b[H> "
+            box.feed(glyph + "check the filters")
+            other.write("s")
+            check(f"event {name}: typed text is a draft",
+                  win.event_waits._draft(other))
+            win._clear_scheduled_draft(other, box._input_text())
+            check(f"event {name}: still one while the box shows it",
+                  win.event_waits._draft(other))
+            box.feed(glyph + "Type your message\x1b[1;3H")
+            check(f"event {name}: none once the Escape cleared it",
+                  win._maybe_draft(other)
+                  and not win.event_waits._draft(other))
+            time.sleep(0.02)        # the clock's own step on Windows
+            other.write("n")
+            check(f"event {name}: the next key typed is one again",
+                  win.event_waits._draft(other))
     finally:
         win.close()
         shutil.rmtree(tmp, ignore_errors=True)

@@ -226,14 +226,21 @@ class EventWaits(QObject):
                 else why[:1].upper() + why[1:])
 
     def _draft(self, agent) -> bool:
-        """_maybe_draft takes any key in Codex's box as a draft until a line
-        is sent. The Escape that clears a scheduled text is one too, so a
-        box that is seen to be empty decides."""
+        """_maybe_draft takes any key in a box other than Claude's as a
+        draft until a line is sent. The Escape that clears a scheduled text
+        is one too, so in Codex a box that is seen to be empty decides. An
+        empty Gemini, Grok or Muse box is not recognized for sure, so there
+        it takes that Escape as the last key and its text gone."""
         if not self.win._maybe_draft(agent):
             return False
         card = self.win._card_for_agent(agent.id)
-        return not (agent.spec.provider == "openai" and card is not None
-                    and card.codex_box_empty())
+        if card is None or agent.spec.provider == "claude":
+            return True
+        if agent.spec.provider == "openai":
+            return not card.codex_box_empty()
+        at, text = self.win._draft_cleared.get(agent.id, (0.0, ""))
+        return (agent.last_key_at() != at or card.has_draft()
+                or card.input_box_shows(text))
 
     def _deliver(self, agent, wait) -> None:
         if wait.id in self._updating:

@@ -211,6 +211,15 @@ class WhenPanel(QWidget):
         self.rows = {}
         self.refresh()
 
+    def forget(self) -> None:
+        """The message being edited is out of the dialog (cancelled, sent,
+        or another one is edited): what its sources recorded is not the next
+        message's, which would go out on it early. The picks stay."""
+        self._kept, self._kept_trigger, self._wait_id = {}, "", ""
+        for row in self.rows.values():
+            row.kept = None
+        self.refresh()
+
     def picked(self) -> list:
         return [r for r in self.rows.values() if r.picked()]
 

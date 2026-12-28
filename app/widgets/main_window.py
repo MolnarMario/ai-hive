@@ -3777,6 +3777,8 @@ class ScheduleMessageDialog(QDialog):
         cancel-and-recreate (which would silently lose its spot in the
         queue)."""
         self.editing_id, self.editing_wait = msg.id, None
+        if self.when_panel is not None:
+            self.when_panel.forget()
         self.text_edit.setPlainText(msg.text)
         self.text_edit.setFocus()
         self.text_edit.selectAll()
@@ -3792,6 +3794,8 @@ class ScheduleMessageDialog(QDialog):
 
     def _cancel_edit(self) -> None:
         self.editing_id = self.editing_wait = None
+        if self.when_panel is not None:
+            self.when_panel.forget()
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText(
             "Schedule")
         self.setWindowTitle(f"Send later to {self.agent.spec.name}")
@@ -4806,6 +4810,9 @@ class MainWindow(QMainWindow):
         self._review_retry: dict[str, dict] = {}
         # when AI Hive itself last sent an agent Esc (see APP_ESC_WINDOW_S)
         self._app_esc_at: dict[str, float] = {}
+        # agent id -> (last_key_at of the Escapes that cleared a scheduled
+        # text, that text): EventWaits._draft
+        self._draft_cleared: dict[str, tuple] = {}
         # ledger keys already filed this run, so one cut-off is written once
         # however many times its latch is (re)raised
         self._ledger_seen: set[tuple] = set()
@@ -7051,6 +7058,7 @@ class MainWindow(QMainWindow):
             # side effect, not the user saying no (see `_leave_to_claude`).
             self._app_esc_at[agent.id] = time.time()
             agent.write("\x1b\x1b")
+            self._draft_cleared[agent.id] = (agent.last_key_at(), prefill)
 
     def _schedule_pending(self) -> bool:
         return any(a.pending_scheduled() or a.event_waits()
@@ -12415,6 +12423,15 @@ class MainWindow(QMainWindow):
         if not lane_team.agent_count(team):
             return
         repo = lanes.find_repo_root(ws.project_path)
+        if repo and not lanes.start_ref(repo, lanes.default_base(repo)):
+            # `git init` or a clone of an empty repository. Every lane would
+            # fail, and the whole team would start in one shared checkout
+            self._lane_message(
+                "Team not opened",
+                "This repository has no commits yet, and a lane needs one to "
+                "start from. Make the first commit, then open the agents "
+                "with New Agent and tick Own lane.")
+            return
         muse = any(r["provider"] == "muse" and r["count"]
                    for r in team["rows"])
         if muse and (not lanes.same_path(repo, ws.project_path)

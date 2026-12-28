@@ -4723,6 +4723,11 @@ class TerminalView(QWidget):
                 and self.screen.cursor.x == first + 2
                 and self._rows_all_faint([(cy, first + 1, last)]))
 
+    def input_box_shows(self, text: str) -> bool:
+        """`text`, once read from this box, is still painted in it. Spaces
+        don't count: a resize wraps it onto other rows."""
+        return "".join(text.split()) in "".join(self._painted_input().split())
+
     def _note_prompt_submit(self) -> None:
         """Record that the user just submitted a TYPED prompt, for the
         scrollbar's milestone dots.
