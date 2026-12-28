@@ -19,9 +19,10 @@ from urllib.parse import urlparse
 from PySide6.QtCore import QEvent, QPoint, QProcess, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QKeySequence,
                            QShortcut)
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFileDialog, QFormLayout, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QMainWindow, QMenu,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QFileDialog, QFormLayout,
+                               QFrame, QHBoxLayout, QLabel, QLineEdit,
+                               QMainWindow, QMenu,
                                QMessageBox, QPlainTextEdit, QPushButton,
                                QProgressDialog, QScrollArea, QSizePolicy, QSplitter,
                                QStackedWidget, QToolButton, QVBoxLayout, QWidget)
@@ -30,12 +31,14 @@ from .. import __version__
 from .. import account_fallback
 from .. import accounts
 from .. import auto_ship
+from .. import event_wait
 from .. import chime
 from .. import custom_fonts
 from .. import claude_usage
 from .. import codex_usage
 from .. import grok_usage
 from .. import keep_awake
+from .. import lane_team
 from .. import fsopen
 from .. import lanes
 from .. import limit_ledger
@@ -68,12 +71,15 @@ from ..event_hub import QUESTION_SETTLE_MS, EventHub
 from ..lane_ops import LaneOps
 from .. import lane_service as lane_svc
 from ..lane_service import LaneService
+from .event_wait_panel import WhenPanel
+from .event_waits import EventWaits
 from ..orchestrator_bridge import OrchestratorBridge
 from .activity_panel import PANEL_WIDTH as ACTIVITY_PANEL_WIDTH, ActivityPanel
 from .agent_file_map import AgentFileMapWindow
 from .diff_view import DiffWindow
 from .event_log_window import EventLogWindow
 from .fullscreen import FullscreenController
+from .lane_team_panel import LaneTeamPanel
 from .lanes_help import help_link as lanes_help_link
 from .shortcuts_help import show_shortcuts_help
 from .window_toggle import bring_up, close_if_open
@@ -2549,6 +2555,9 @@ class AddTerminalDialog(QDialog):
         # claude saves /effort per model, so the effort Default follows it
         self.model_combo.currentIndexChanged.connect(
             lambda _i: self._name_effort_default())
+        # a Grok model takes the efforts its catalog lists
+        self.model_combo.currentIndexChanged.connect(
+            lambda _i: self._follow_grok_efforts())
         self.program_edit.textChanged.connect(self._validate)
         self.command_edit.textChanged.connect(self._validate)
         self.browse_btn.clicked.connect(self._browse)
@@ -2918,9 +2927,19 @@ class AddTerminalDialog(QDialog):
                          "agy is installed and signed in, then open New "
                          "Agent again.")
 
+    def _follow_grok_efforts(self) -> None:
+        if self._kind() != AgentKind.GROK or not self.effort_combo.count():
+            return
+        was = self.effort_combo.currentData()
+        self._populate_efforts(providers.get("grok"))
+        self._select_enabled(self.effort_combo, was)
+
     def _populate_efforts(self, prov) -> None:
         self.effort_combo.clear()
-        for tok in prov.efforts:
+        home = (accounts.home_of(self._picked_account("grok"))
+                if prov.key == "grok" else "")
+        for tok in providers.provider_efforts(
+                prov.key, self.model_combo.currentData() or "", home):
             self.effort_combo.addItem(tok.capitalize() if tok else "Default", tok)
         if prov.key == "claude":
             self._effort_picked = False
@@ -3407,19 +3426,24 @@ class ScheduleMessageDialog(QDialog):
     rather than scheduled behind the user's back. That is the whole reason this
     is a dialog and not a silent hotkey.
 
-    Model-free like AddTerminalDialog: it produces a (text, due_ts) pair and the
-    window does the scheduling, so headless tests never need it.
+    Three ways to say when, one at a time: In a delay, At a clock time, or
+    When other agents' lanes are ready (`WhenPanel`, needs `events`, the
+    window's EventWaits). It produces a (text, due_ts) pair or an EventWait,
+    and the window does the scheduling, so headless tests never need it.
     """
 
     PRESETS = [("5m", 300), ("15m", 900), ("30m", 1800),
                ("1h", 3600), ("2h", 7200)]
 
     @perf_section("dialog")
-    def __init__(self, agent, parent=None, prefill: str = ""):
+    def __init__(self, agent, parent=None, prefill: str = "", events=None):
         super().__init__(parent)
         self.agent = agent
+        self.events = events
         self._due_ts = None
-        self.editing_id: str | None = None
+        self._wait = None
+        self.editing_id: str | None = None      # a timed message...
+        self.editing_wait: str | None = None    # ...or one waiting for lanes
         self.setWindowTitle(f"Send later to {agent.spec.name}")
         self.setMinimumWidth(460)
 
@@ -3427,10 +3451,33 @@ class ScheduleMessageDialog(QDialog):
         root.addWidget(QLabel("Message", self))
         self.text_edit = QPlainTextEdit(prefill or "", self)
         self.text_edit.setPlaceholderText(
-            "what to type into this agent when the countdown ends")
+            "what to type into this agent when it is time")
         self.text_edit.setMinimumHeight(90)
         root.addWidget(self.text_edit)
 
+        modes = QHBoxLayout()
+        modes.addWidget(QLabel("Start", self))
+        self.mode_in = QPushButton("In…", self)
+        self.mode_at = QPushButton("At…", self)
+        self.mode_when = QPushButton("When…", self)
+        self._modes = QButtonGroup(self)
+        for btn in (self.mode_in, self.mode_at, self.mode_when):
+            btn.setObjectName("ScheduleMode")
+            btn.setCheckable(True)
+            self._modes.addButton(btn)
+            modes.addWidget(btn, 1)
+        self.mode_in.setToolTip("After a delay")
+        self.mode_at.setToolTip("At a time of day")
+        self.mode_when.setToolTip(
+            "Once other agents' work is committed, done or merged"
+            if events is not None else "Not available here")
+        self.mode_when.setEnabled(events is not None)
+        root.addLayout(modes)
+
+        self.in_box = QWidget(self)
+        in_lay = QVBoxLayout(self.in_box)
+        in_lay.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.in_box)
         presets = QHBoxLayout()
         presets.addWidget(QLabel("Send in:", self))
         for label, seconds in self.PRESETS:
@@ -3440,9 +3487,14 @@ class ScheduleMessageDialog(QDialog):
                 lambda _checked=False, s=seconds: self._set_preset(s))
             presets.addWidget(btn)
         presets.addStretch(1)
-        root.addLayout(presets)
+        in_lay.addLayout(presets)
 
         custom = QHBoxLayout()
+        in_lay.addLayout(custom)
+        self.at_box = QWidget(self)
+        at_lay = QHBoxLayout(self.at_box)
+        at_lay.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.at_box)
         self.delay_edit = QLineEdit(self)
         self.delay_edit.setPlaceholderText("45m, 1h30, 2:15")
         self.delay_edit.setToolTip(
@@ -3453,9 +3505,13 @@ class ScheduleMessageDialog(QDialog):
             "A wall-clock time. A time already past today means tomorrow.")
         custom.addWidget(QLabel("or in", self))
         custom.addWidget(self.delay_edit, 1)
-        custom.addWidget(QLabel("or at", self))
-        custom.addWidget(self.clock_edit, 1)
-        root.addLayout(custom)
+        at_lay.addWidget(QLabel("Send at", self))
+        at_lay.addWidget(self.clock_edit, 1)
+
+        self.when_panel = None
+        if events is not None:
+            self.when_panel = WhenPanel(events, agent, self)
+            root.addWidget(self.when_panel)
 
         # says exactly when this will fire, so "at 3" is never ambiguous
         self.when_label = QLabel("", self)
@@ -3481,17 +3537,29 @@ class ScheduleMessageDialog(QDialog):
         self.delay_edit.textEdited.connect(lambda *_: self._on_time_edited(True))
         self.clock_edit.textEdited.connect(lambda *_: self._on_time_edited(False))
         self._set_preset(self.PRESETS[0][1])
+        self._modes.buttonClicked.connect(self._on_mode_clicked)
+        if self.when_panel is not None:
+            self.when_panel.changed.connect(self._revalidate)
+            # the lanes move while the user writes
+            self._lane_timer = QTimer(self)
+            self._lane_timer.setInterval(1000)
+            self._lane_timer.timeout.connect(self._refresh_lanes)
+            self._lane_timer.start()
         self.refresh_pending()
         # the list follows the queue while open: a Send now is done only
         # when its Enter goes in, after the click (_sent_now)
         agent.scheduled_changed.connect(self.refresh_pending)
         agent.scheduled_flight_changed.connect(self.refresh_pending)
+        agent.event_status_changed.connect(self.refresh_pending)
 
     def done(self, r: int) -> None:
+        if self.when_panel is not None:
+            self._lane_timer.stop()
         # the dialog outlives exec() (parented to the window), so a live
         # connection would rebuild a hidden list on every queue change
         for signal in (self.agent.scheduled_changed,
-                       self.agent.scheduled_flight_changed):
+                       self.agent.scheduled_flight_changed,
+                       self.agent.event_status_changed):
             try:
                 signal.disconnect(self.refresh_pending)
             except (RuntimeError, TypeError):
@@ -3499,6 +3567,35 @@ class ScheduleMessageDialog(QDialog):
         super().done(r)
 
     # ------------------------------------------------------------ helpers ---
+
+    def _set_mode(self, btn) -> None:
+        """Show one way to say when. The others keep what was typed, except
+        that In and At clear each other as they always did."""
+        btn.setChecked(True)
+        self.in_box.setVisible(btn is self.mode_in)
+        self.at_box.setVisible(btn is self.mode_at)
+        self.when_label.setVisible(btn is not self.mode_when)
+        if self.when_panel is not None:
+            self.when_panel.setVisible(btn is self.mode_when)
+        # the lane list and its preview sit side by side
+        self.setMinimumWidth(700 if btn is self.mode_when else 460)
+
+    def _on_mode_clicked(self, btn) -> None:
+        self._set_mode(btn)
+        if btn is self.mode_at:
+            self.delay_edit.clear()
+            self.clock_edit.setFocus()
+        elif btn is self.mode_in and not self.delay_edit.text():
+            self._set_preset(self.PRESETS[0][1])
+        self._revalidate()
+        self.adjustSize()
+
+    def _in_when_mode(self) -> bool:
+        return self.when_panel is not None and self.mode_when.isChecked()
+
+    def _refresh_lanes(self) -> None:
+        if self._in_when_mode():
+            self.when_panel.refresh()
 
     def _set_preset(self, seconds: int) -> None:
         # Write the preset in the DELAY vocabulary ("5m", "1h"), never the
@@ -3509,9 +3606,11 @@ class ScheduleMessageDialog(QDialog):
         self.delay_edit.setText(f"{seconds // 3600}h" if seconds % 3600 == 0
                                 else f"{seconds // 60}m")
         self.clock_edit.clear()
+        self._set_mode(self.mode_in)
         self._revalidate()
 
     def _on_time_edited(self, from_delay: bool) -> None:
+        self._set_mode(self.mode_in if from_delay else self.mode_at)
         if from_delay:
             self.clock_edit.clear()
         else:
@@ -3528,9 +3627,16 @@ class ScheduleMessageDialog(QDialog):
         return scheduled_send.parse_clock(self.clock_edit.text())
 
     def _revalidate(self) -> None:
-        self._due_ts = self._resolve_due()
+        when = self._in_when_mode()
+        self._due_ts = None if when else self._resolve_due()
         has_text = bool(self.text_edit.toPlainText().strip())
         ok = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        delay, clock = self.delay_edit.text(), self.clock_edit.text()
+        self.mode_in.setText(f"In {delay}" if delay else "In…")
+        self.mode_at.setText(f"At {clock}" if clock else "At…")
+        if when:
+            ok.setEnabled(has_text and not self.when_panel.problem())
+            return
         ok.setEnabled(has_text and self._due_ts is not None)
         if self._due_ts is None:
             self.when_label.setText("Enter a delay (45m, 1h30, 2:15) or a "
@@ -3550,11 +3656,15 @@ class ScheduleMessageDialog(QDialog):
             elif item.layout() is not None:
                 self._clear_layout(item.layout())
         held = self.agent.scheduled_messages()
-        if not held:
+        waits = self.agent.event_waits()
+        if not held and not waits:
             return
-        self.pending_box.addWidget(QLabel(f"Already queued ({len(held)})", self))
+        self.pending_box.addWidget(
+            QLabel(f"Already queued ({len(held) + len(waits)})", self))
         for msg in held:
             self.pending_box.addLayout(self._pending_row(msg))
+        for wait in waits:
+            self.pending_box.addLayout(self._wait_row(wait))
 
     def _clear_layout(self, layout) -> None:
         while layout.count():
@@ -3597,12 +3707,78 @@ class ScheduleMessageDialog(QDialog):
         row.addWidget(drop)
         return row
 
+    def _wait_row(self, wait):
+        """A message waiting for lanes: its state, then edit, send now and
+        cancel, unless it is being typed in."""
+        row = QHBoxLayout()
+        label = QLabel(f"{wait.status or wait.waiting_line()}  "
+                       f"{_snippet(wait.text, 60)}", self)
+        label.setWordWrap(True)
+        lines = [f"{s.name}: " + (f"{s.met[:7]}" if s.met
+                                  else s.broken or s.note or "waiting")
+                 for s in wait.sources]
+        label.setToolTip("\n".join(
+            [f"{event_wait.trigger_label(wait.trigger, 'its base branch')}, "
+             f"{wait.mode} of:", *lines, "", wait.text]))
+        row.addWidget(label, 1)
+        if wait.state == event_wait.SENDING:
+            return row
+        for text, tip, act in (
+                ("✏", "Edit this message or what it waits for",
+                 self._start_edit_wait),
+                ("send now", "Send it without waiting any longer",
+                 self._send_wait_now),
+                ("✕", "Cancel this message", self._cancel_wait)):
+            if self.events is None and act != self._cancel_wait:
+                continue
+            btn = QToolButton(self)
+            btn.setText(text)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _checked=False, a=act, w=wait: a(w))
+            row.addWidget(btn)
+        return row
+
+    def _start_edit_wait(self, wait) -> None:
+        self.editing_id, self.editing_wait = None, wait.id
+        self.text_edit.setPlainText(wait.text)
+        self.text_edit.setFocus()
+        self.when_panel.load(wait)
+        self._on_mode_clicked(self.mode_when)
+        self._show_editing()
+
+    def _cancel_wait(self, wait) -> None:
+        self.agent.drop_event_wait(wait.id)
+        if wait.id == self.editing_wait:
+            self._cancel_edit()
+        self.refresh_pending()
+
+    def _send_wait_now(self, wait) -> None:
+        """The user's own say-so, which skips the condition and nothing
+        else: a draft, a question or a limit still holds it (EventWaits)."""
+        warn = self.events.send_now_warning(self.agent, wait)
+        if warn and QMessageBox.question(
+                self, "Send now?", f"{warn}\n\nSend it anyway?"
+                ) != QMessageBox.StandardButton.Yes:
+            return
+        why = self.events.send_now(self.agent, wait)
+        if why:
+            QMessageBox.information(self, "Not sent", why)
+        elif wait.id == self.editing_wait:
+            self._cancel_edit()
+        self.refresh_pending()
+
+    def _show_editing(self) -> None:
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Save")
+        self.setWindowTitle(f"Edit message for {self.agent.spec.name}")
+
     def _start_edit(self, msg) -> None:
         """Load an already-queued message back into the compose form so its
         text and/or fire time can be changed in place, instead of
         cancel-and-recreate (which would silently lose its spot in the
         queue)."""
-        self.editing_id = msg.id
+        self.editing_id, self.editing_wait = msg.id, None
+        if self.when_panel is not None:
+            self.when_panel.forget()
         self.text_edit.setPlainText(msg.text)
         self.text_edit.setFocus()
         self.text_edit.selectAll()
@@ -3610,14 +3786,16 @@ class ScheduleMessageDialog(QDialog):
         if remaining > 0:
             self.delay_edit.setText(f"{max(1, round(remaining / 60))}m")
             self.clock_edit.clear()
+            self._set_mode(self.mode_in)
             self._revalidate()
         else:
             self._set_preset(self.PRESETS[0][1])  # missed: the old time is gone
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Save")
-        self.setWindowTitle(f"Edit message for {self.agent.spec.name}")
+        self._show_editing()
 
     def _cancel_edit(self) -> None:
-        self.editing_id = None
+        self.editing_id = self.editing_wait = None
+        if self.when_panel is not None:
+            self.when_panel.forget()
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText(
             "Schedule")
         self.setWindowTitle(f"Send later to {self.agent.spec.name}")
@@ -3649,6 +3827,49 @@ class ScheduleMessageDialog(QDialog):
         self.refresh_pending()
 
     # -------------------------------------------------------------- result ---
+
+    def accept(self) -> None:
+        if self._in_when_mode():
+            self.when_panel.refresh()       # armed on what the lanes hold now
+            wait = self.result_wait()
+            if wait is None:
+                self._revalidate()
+                return
+            if not self._settle_auto_ship(wait):
+                return
+            self._wait = wait
+        super().accept()
+
+    def _settle_auto_ship(self, wait) -> bool:
+        """Auto-ship would wait for this agent while this message waits for
+        Auto-ship: show it, and offer picked lanes instead. True to go on.
+        The user confirms any change in Auto-ship's own dialog."""
+        pending = self.when_panel.pending()
+        loop = self.events.auto_ship_loop(self.agent, wait, pending)
+        if not loop:
+            return True
+        box = QMessageBox(QMessageBox.Icon.Warning, "This may never be sent",
+                          loop, parent=self)
+        pick = box.addButton("Pick lanes for Auto-ship…",
+                             QMessageBox.ButtonRole.ActionRole)
+        anyway = box.addButton("Schedule anyway",
+                               QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is anyway:
+            return True
+        if box.clickedButton() is not pick:
+            return False
+        self.events.pick_auto_ship(self.agent, pending)
+        return not self.events.auto_ship_loop(self.agent, wait, pending)
+
+    def result_wait(self):
+        """The EventWait the user set up, or None (another way was picked,
+        or it is not complete)."""
+        if not self._in_when_mode():
+            return None
+        text = self.text_edit.toPlainText().strip()
+        return self._wait or (self.when_panel.build(text) if text else None)
 
     def result_message(self) -> tuple[str, float] | None:
         """(text, due_ts), or None when the dialog produced nothing usable."""
@@ -3842,6 +4063,16 @@ class NewWorkspaceDialog(QDialog):
     ticked and locked and sets nothing, so turning that switch off later
     leaves the workspace as the user left it.
 
+    While the box is ticked the team panel (app/widgets/lane_team_panel.py)
+    sits under it: start with an integrator, how many implementers of each
+    CLI on which model and effort, and who reviews them. The panel is made
+    when first shown, so a workspace without lanes never asks the CLIs
+    anything. Make this the default (`default`, lane_team.clean_team) saves
+    the team, and every later New Workspace opens with Lanes ticked and
+    that team. Saved with Lanes unticked it clears the default. A folder
+    inside a larger repository starts unticked even then: its lanes would
+    copy the whole repository, which the user should choose knowingly.
+
     A full path to a folder that does not exist yet, as the project folder
     or as the GitHub page's Clone into folder, turns the button into Create
     folder and workspace, and the main window makes the folder
@@ -3855,16 +4086,24 @@ class NewWorkspaceDialog(QDialog):
     CREATE_FOLDER_TEXT = "Create folder and workspace"
 
     @perf_section("dialog")
-    def __init__(self, start_dir: str, parent=None, lanes_forced: bool = False):
+    def __init__(self, start_dir: str, parent=None, lanes_forced: bool = False,
+                 default=None, agent_default=None):
         super().__init__(parent)
         self.setWindowTitle("New Workspace")
         self.setMinimumWidth(480)
         self._lanes_forced = bool(lanes_forced)
-        self._lanes_wanted = False  # the user's tick, kept while greyed out
-        # {role: list} the user picked with Reviewers..., {} for the default
-        # (app/reviewers.py); ask_reviewers is MainWindow._ask_reviewers
-        self.reviewers: dict = {}
-        self.ask_reviewers = getattr(parent, "_ask_reviewers", None)
+        self._default = lane_team.clean_team(default)
+        self._agent_default = clean_agent_default(agent_default)
+        # the user's tick, kept while greyed out; it starts at the default's
+        self._lanes_wanted = bool(self._default)
+        self._lanes_touched = False     # ticked or unticked by hand
+        self._repo_root = ""    # of the picked folder, "" for a clone
+        self._nested_in = ""    # the larger repository the folder is in
+        self._muse_checked = ("", False)    # (repo, tracks its AGENTS.md)
+        self.team_panel = None  # made when Lanes is first ticked
+        # the reviewer rows' models (MainWindow._reviewer_dialog_inputs)
+        self._reviewer_inputs = getattr(parent, "_reviewer_dialog_inputs",
+                                        None)
 
         root = QVBoxLayout(self)
         form = QFormLayout()
@@ -3914,18 +4153,15 @@ class NewWorkspaceDialog(QDialog):
         self.lanes_check.toggled.connect(self._on_lanes_toggled)
         lanes_row = QHBoxLayout()
         lanes_row.addWidget(self.lanes_check)
-        # who reviews the lanes, picked before the first agent starts; the
-        # workspace header's Reviewers button changes it later
-        self.reviewers_btn = QPushButton("Reviewers…", self)
-        self.reviewers_btn.setToolTip(
-            "Who reviews this workspace's lanes and its integrator. "
-            "Default: " + reviewers.summary(None) + ".")
-        self.reviewers_btn.clicked.connect(self._pick_reviewers)
-        self.reviewers_btn.setEnabled(False)
-        lanes_row.addWidget(self.reviewers_btn)
         lanes_row.addStretch(1)
         lanes_row.addWidget(lanes_help_link(self))
         root.addLayout(lanes_row)
+        self._team_lay = QVBoxLayout()
+        root.addLayout(self._team_lay, 1)
+        self.default_check = QCheckBox(
+            "Make this the default for new workspaces", self)
+        self.default_check.setVisible(False)
+        root.addWidget(self.default_check)
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Cancel |
@@ -3962,27 +4198,74 @@ class NewWorkspaceDialog(QDialog):
         self.pages.setCurrentIndex(index)
         self.pages.updateGeometry()
         self._refresh_folder_state()
-        if self.isVisible():
-            self.resize(self.width(), self.sizeHint().height())
+        self._fit_height()
 
     def _on_lanes_toggled(self, on: bool) -> None:
         if self.lanes_check.isEnabled():
             self._lanes_wanted = bool(on)
-        self.reviewers_btn.setEnabled(bool(on))
+            self._lanes_touched = True
+        self._refresh_team()
 
-    def _pick_reviewers(self) -> None:
-        if self.ask_reviewers is None:
+    def _refresh_team(self) -> None:
+        """Show the team panel while Lanes is ticked, and the default box
+        while it has something to save or a default to clear."""
+        on = self.lanes_check.isChecked()
+        if on and self.team_panel is None:
+            self.team_panel = LaneTeamPanel(
+                self._default, self._agent_default, self._reviewer_inputs,
+                MAX_AGENTS_PER_WORKSPACE, self)
+            self.team_panel.resized.connect(self._fit_height)
+            self._team_lay.addWidget(self.team_panel)
+        if self.team_panel is not None:
+            self.team_panel.setVisible(on)
+            if on:
+                self._tell_team_repo()
+                self.team_panel.fit()
+        self.default_check.setVisible(
+            on or (bool(self._default) and self.lanes_check.isEnabled()))
+        self.default_check.setToolTip(
+            "New Workspace opens with Lanes ticked and this integrator, "
+            "these agents and these reviewers from now on. Tick it again on "
+            "another setup to change the default." if on else
+            "New Workspace opens with Lanes unticked again from now on.")
+        self._fit_height()
+
+    def _tell_team_repo(self) -> None:
+        """Tell the panel why Muse can't have a lane in this folder. The
+        tracked AGENTS.md check is one git read, asked once per folder and
+        only with Muse installed."""
+        panel, why = self.team_panel, ""
+        root = self._repo_root
+        if "muse" in panel.providers and root:
+            if self._nested_in:
+                why = ("Muse reads its lane rules at its workspace's top "
+                       "folder, so a Muse agent gets a lane only in a "
+                       "workspace at the repository's top folder.")
+            else:
+                if self._muse_checked[0] != root:
+                    self._muse_checked = (root, _muse_lane_blocked(root))
+                if self._muse_checked[1]:
+                    why = ("This repository tracks its own AGENTS.md, the "
+                           "file Muse reads its rules from, so a Muse agent "
+                           "can't be given its lane rules here.")
+        panel.set_repo(self._nested_in, why)
+
+    def _fit_height(self) -> None:
+        """As tall as its content, and never narrower than it: a minimum
+        width set by hand replaces the layout's own, which cut the team
+        rows off at the right."""
+        self.layout().activate()
+        self.setMinimumWidth(max(480, self.layout().minimumSize().width()))
+        if not self.isVisible():
             return
-        got = self.ask_reviewers(
-            "Reviewers: new workspace", MainWindow.REVIEWERS_INTRO,
-            MainWindow.reviewer_sections(self.reviewers))
-        if got is not None:
-            self.reviewers = {role: rs for role, rs in got.items()
-                              if rs and not reviewers.is_default(rs)}
-            self.reviewers_btn.setToolTip(
-                "Implementers: " + reviewers.summary(self.reviewers.get("lane"))
-                + "\nIntegrator: "
-                + reviewers.summary(self.reviewers.get("integrator")))
+        self.resize(self.width(), self.sizeHint().height())
+        # a dialog that grew stays on the screen, buttons included
+        screen = self.screen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            over = self.frameGeometry().bottom() - avail.bottom()
+            if over > 0:
+                self.move(self.x(), max(avail.top(), self.y() - over))
 
     def _settle_lanes(self) -> None:
         """Run the check the debounce still holds, so OK never reads a box
@@ -4032,9 +4315,13 @@ class NewWorkspaceDialog(QDialog):
         cb.blockSignals(True)
         # a relative path, "" included, would resolve against AI Hive's own
         # working folder
-        if (self.source_combo.currentIndex() == 0
-                and not (os.path.isabs(folder)
-                         and lanes.find_repo_root(folder))):
+        existing = self.source_combo.currentIndex() == 0
+        self._repo_root = (lanes.find_repo_root(folder)
+                           if existing and os.path.isabs(folder) else "")
+        self._nested_in = (
+            "" if not self._repo_root
+            or lanes.same_path(self._repo_root, folder) else self._repo_root)
+        if existing and not self._repo_root:
             cb.setText("Lanes (needs a git repository)")
             cb.setChecked(False)
             cb.setEnabled(False)
@@ -4051,7 +4338,8 @@ class NewWorkspaceDialog(QDialog):
                 "workspace.")
         else:
             cb.setText(self.LANES_TEXT)
-            cb.setChecked(self._lanes_wanted)
+            cb.setChecked(self._lanes_wanted and (
+                self._lanes_touched or not self._nested_in))
             cb.setEnabled(True)
             cb.setToolTip(
                 "Turns on this workspace's Lanes toggle: the New Agent dialog "
@@ -4061,8 +4349,7 @@ class NewWorkspaceDialog(QDialog):
                 "integrator to ship their finished work.\nThe toggle in the "
                 "workspace header changes it later.")
         cb.blockSignals(False)
-        # forced on counts: those lanes get reviewed too
-        self.reviewers_btn.setEnabled(cb.isChecked())
+        self._refresh_team()
 
     def wants_lanes(self) -> bool:
         """Should the new workspace start with its Lanes toggle on?"""
@@ -4100,18 +4387,30 @@ class NewWorkspaceDialog(QDialog):
                     "name": os.path.basename(os.path.normpath(path)) or "Workspace",
                     "lanes": self.wants_lanes(),
                     "create": self.folder_is_missing(),
-                    "reviewers": self.picked_reviewers()}
+                    "team": self.team()}
         return {"mode": "github", "url": self.repo_edit.text().strip(),
                 "name": self.repo_name_edit.text().strip(),
                 "parent": self.parent_edit.text().strip(),
                 "lanes": self.wants_lanes(),
                 "create": self.folder_is_missing(),
-                "reviewers": self.picked_reviewers()}
+                "team": self.team()}
 
-    def picked_reviewers(self) -> dict:
-        """The reviewers picked here, only for a workspace with lanes."""
+    def team(self) -> dict:
+        """The team to start the workspace with (app/lane_team.py), {} for
+        one without lanes. Under the Options switch the locked box counts:
+        those agents get lanes too."""
         self._settle_lanes()
-        return dict(self.reviewers) if self.lanes_check.isChecked() else {}
+        return (self.team_panel.team() if self.lanes_check.isChecked()
+                and self.team_panel is not None else {})
+
+    def default_setup(self):
+        """What OK makes the default for new workspaces: a team, {} for
+        starting without lanes again, or None when the box is not ticked."""
+        self._settle_lanes()
+        if self.default_check.isHidden() or not self.default_check.isChecked():
+            return None
+        return (self.team_panel.setup() if self.lanes_check.isChecked()
+                and self.team_panel is not None else {})
 
 
 class ConnectRepoDialog(QDialog):
@@ -4218,8 +4517,8 @@ class MainWindow(QMainWindow):
         self.workspaceCloneFinished.connect(self._on_workspace_clone_finished)
         self.workspaceSyncProgress.connect(self._on_workspace_sync_progress)
         self._clone_progress: QProgressDialog | None = None
-        # New Workspace's reviewers for a clone still running, by folder
-        self._pending_reviewers: dict = {}
+        # New Workspace's team for a clone still running, by folder
+        self._pending_team: dict = {}
         self._map_window: AgentFileMapWindow | None = None  # lazy, reused
         self._event_log_window: EventLogWindow | None = None  # lazy, reused
         self._diff_windows: dict = {}   # agent uid -> DiffWindow (View changes)
@@ -4361,6 +4660,10 @@ class MainWindow(QMainWindow):
         # default" box (process_worker.clean_agent_default). {} = the
         # dialog's built-in start pick. Persisted.
         self._agent_default: dict = {}
+        # the team New Workspace opens on, saved by its own "Make this the
+        # default" box (lane_team.clean_team). {} = Lanes starts unticked.
+        # Persisted.
+        self._workspace_default: dict = {}
         # Options > Free up RAM (persisted user preferences)
         self._sleep_idle = False
         self._sleep_hours = SLEEP_HOURS_DEFAULT
@@ -4454,6 +4757,8 @@ class MainWindow(QMainWindow):
             self.manager, self.lane_ops,
             skip=lambda uid: uid in self._lane_pending,
             audit=self._store_audit, parent=self)
+        # messages waiting for other agents' lanes (app/event_wait.py)
+        self.event_waits = EventWaits(self)
         # "Task done" lane commits already logged, as {(lane uid, sha)}.
         # Transient: after a restart an unmerged flag is logged once more.
         self._done_seen: set = set()
@@ -4505,6 +4810,9 @@ class MainWindow(QMainWindow):
         self._review_retry: dict[str, dict] = {}
         # when AI Hive itself last sent an agent Esc (see APP_ESC_WINDOW_S)
         self._app_esc_at: dict[str, float] = {}
+        # agent id -> (last_key_at of the Escapes that cleared a scheduled
+        # text, that text): EventWaits._draft
+        self._draft_cleared: dict[str, tuple] = {}
         # ledger keys already filed this run, so one cut-off is written once
         # however many times its latch is (re)raised
         self._ledger_seen: set[tuple] = set()
@@ -6667,8 +6975,13 @@ class MainWindow(QMainWindow):
         agent = self.manager.resolve_agent(agent_id)
         if agent is None:
             return
-        dialog = ScheduleMessageDialog(agent, parent=self, prefill=prefill)
+        dialog = ScheduleMessageDialog(agent, parent=self, prefill=prefill,
+                                       events=self.event_waits)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        wait = dialog.result_wait() if accepted else None
+        if wait is not None:
+            self._hold_for_lanes(agent, dialog, wait, prefill)
+            return
         result = dialog.result_message() if accepted else None
         if result is None:
             self._sync_schedule_timer()   # cancels made in the manage list
@@ -6691,6 +7004,49 @@ class MainWindow(QMainWindow):
                 f"“{agent.spec.name}” is already holding the maximum number of "
                 f"scheduled messages. Cancel one first.")
             return
+        if dialog.editing_wait and not agent.drop_event_wait(
+                dialog.editing_wait):
+            # it went out while the dialog was open: not a second time
+            agent.cancel_scheduled(msg.id)
+            self._sync_schedule_timer()
+            return
+        if not dialog.editing_wait:
+            self._clear_scheduled_draft(agent, prefill)
+        self._schedule_audit(
+            f"QUEUED agent={agent.spec.name} "
+            f"at={scheduled_send.format_clock(due_ts)} "
+            f"in={scheduled_send.format_countdown(due_ts - time.time())}")
+        self._sync_schedule_timer()
+
+    def _hold_for_lanes(self, agent, dialog, wait, prefill: str) -> None:
+        """The dialog's When…: hold the message until its lanes are ready
+        (EventWaits), or put the edited one in its old place."""
+        if dialog.editing_wait:
+            # as with a timed message, it may have gone out meanwhile
+            held = agent.replace_event_wait(dialog.editing_wait, wait)
+        else:
+            held = agent.add_event_wait(wait)
+            if not held:
+                QMessageBox.information(
+                    self, "Not scheduled",
+                    f"“{agent.spec.name}” is already holding the maximum "
+                    f"number of messages that wait for lanes. Cancel one "
+                    f"first.")
+            elif dialog.editing_id and not agent.cancel_scheduled(
+                    dialog.editing_id):
+                agent.drop_event_wait(wait.id)      # the timed one went out
+                held = False
+            elif not dialog.editing_id:
+                self._clear_scheduled_draft(agent, prefill)
+        if held:
+            self._schedule_audit(
+                f"EVENT ARMED agent={agent.spec.name} on={wait.trigger} "
+                f"mode={wait.mode} update={int(wait.update)} sources="
+                + ",".join(f"{s.branch}@{s.start[:7]}"
+                           for s in wait.sources))
+        self._sync_schedule_timer()
+
+    def _clear_scheduled_draft(self, agent, prefill: str) -> None:
         if prefill.strip():
             # The text now lives in AI Hive, so leaving a copy in the child's
             # input box would submit it twice the moment the user hits Enter.
@@ -6702,14 +7058,11 @@ class MainWindow(QMainWindow):
             # side effect, not the user saying no (see `_leave_to_claude`).
             self._app_esc_at[agent.id] = time.time()
             agent.write("\x1b\x1b")
-        self._schedule_audit(
-            f"QUEUED agent={agent.spec.name} "
-            f"at={scheduled_send.format_clock(due_ts)} "
-            f"in={scheduled_send.format_countdown(due_ts - time.time())}")
-        self._sync_schedule_timer()
+            self._draft_cleared[agent.id] = (agent.last_key_at(), prefill)
 
     def _schedule_pending(self) -> bool:
-        return any(a.pending_scheduled() for a in self.manager.all_agents())
+        return any(a.pending_scheduled() or a.event_waits()
+                   for a in self.manager.all_agents())
 
     def _on_stats_for_timers(self, *_) -> None:
         self._sync_schedule_timer()
@@ -6757,6 +7110,8 @@ class MainWindow(QMainWindow):
                 card.refresh_schedule()
             for msg in agent.due_scheduled(now):
                 self._deliver_scheduled(agent, msg, now)
+        # after the timed ones, which have a moment to keep
+        self.event_waits.tick()
         self._sync_schedule_timer()
 
     def _deliver_scheduled(self, agent, msg, now: float) -> None:
@@ -8791,12 +9146,7 @@ class MainWindow(QMainWindow):
                 continue
             key = auto_ship.lane_key(agent.spec.lane.get("root", ""))
             view = getattr(agent, "lane_view", None)
-            # a read from before its last message can't say it is idle: a
-            # task typed in a moment ago may not have made any output yet
-            working = (agent.is_busy() or agent.is_waiting()
-                       or agent.turn_pending() or agent.submit_in_flight()
-                       or (view is not None
-                           and agent.last_submit_at() > view.read_at))
+            working = self._lane_agent_working(agent)
             ln = out.get(key)
             if ln is None:
                 out[key] = auto_ship.Lane(
@@ -8807,6 +9157,18 @@ class MainWindow(QMainWindow):
                 ln.uids += (agent.spec.uid,)
                 ln.working = ln.working or working
         return list(out.values())
+
+    @staticmethod
+    def _lane_agent_working(agent) -> bool:
+        """A laned agent is in the middle of something, as far as its last
+        lane read goes."""
+        view = getattr(agent, "lane_view", None)
+        # a read from before its last message can't say it is idle: a task
+        # typed in a moment ago may not have made any output yet
+        return (agent.is_busy() or agent.is_waiting()
+                or agent.turn_pending() or agent.submit_in_flight()
+                or (view is not None
+                    and agent.last_submit_at() > view.read_at))
 
     def _sync_auto_ship_timer(self) -> None:
         armed = (not getattr(self, "_closing", False)
@@ -8976,10 +9338,12 @@ class MainWindow(QMainWindow):
                 tip += "\n\nWaiting: " + "; ".join(waiting[:6]) + "."
         return (label, True, tip)
 
-    def _edit_auto_ship(self, ws_id: str, agent) -> None:
+    def _edit_auto_ship(self, ws_id: str, agent, preset=None) -> None:
         """The integrator chip's Auto-ship...: the user's own pick of when
         it ships on its own. Keeps the flagged commits already asked
-        about, so turning it off and on never asks about them again."""
+        about, so turning it off and on never asks about them again.
+        `preset`: agent uids the dialog opens with picked, instead of the
+        setting as it is (EventWaits.pick_auto_ship)."""
         ws = self.manager.workspace(ws_id)
         if ws is None or not self.manager.is_integrator(agent):
             return
@@ -8995,7 +9359,10 @@ class MainWindow(QMainWindow):
             else:
                 status = "not done"
             rows.append((ln.uids, ln.name, status))
-        got = self._ask_auto_ship(agent.spec.name, ws.auto_ship, rows)
+        shown = (ws.auto_ship if preset is None else
+                 {**ws.auto_ship, "on": True, "all": False,
+                  "uids": list(preset)})
+        got = self._ask_auto_ship(agent.spec.name, shown, rows)
         if got is None or not self.manager.is_integrator(agent):
             return
         # a lane's row stands for every agent in it
@@ -10398,6 +10765,8 @@ class MainWindow(QMainWindow):
             dict(saved) if spec_from_template(saved, "Agent", "") is not None
             else {})
         self._agent_default = clean_agent_default(ui.get("agent_default"))
+        self._workspace_default = lane_team.clean_team(
+            ui.get("workspace_default"))
         # Free up RAM (default OFF: it stops processes the user started)
         self._sleep_idle = ui.get("sleep_idle") is True
         hours = ui.get("sleep_hours")
@@ -12038,11 +12407,84 @@ class MainWindow(QMainWindow):
             return None
         return made
 
-    def _apply_new_reviewers(self, ws_id: str, picked) -> None:
-        """The reviewers the New Workspace dialog picked, onto the new
-        workspace."""
-        for role, rs in (picked or {}).items():
-            self.manager.set_workspace_reviewers(ws_id, role, rs)
+    def _start_team(self, ws, team) -> None:
+        """Open the team New Workspace picked (app/lane_team.py) in the new
+        workspace: its reviewers first, then the integrator, then the
+        implementers, each through the path New Agent's Own lane takes. The
+        integrator gets its role before its worktree exists, like a Make
+        integrator that waits for its lane, so its first launch already
+        carries the role; a lane that then fails takes the role back
+        (_on_lane_created)."""
+        team = lane_team.clean_team(team)
+        if not team:
+            return
+        for role, rs in lane_team.workspace_reviewers(team).items():
+            self.manager.set_workspace_reviewers(ws.id, role, rs)
+        if not lane_team.agent_count(team):
+            return
+        repo = lanes.find_repo_root(ws.project_path)
+        if repo and not lanes.start_ref(repo, lanes.default_base(repo)):
+            # `git init` or a clone of an empty repository. Every lane would
+            # fail, and the whole team would start in one shared checkout
+            self._lane_message(
+                "Team not opened",
+                "This repository has no commits yet, and a lane needs one to "
+                "start from. Make the first commit, then open the agents "
+                "with New Agent and tick Own lane.")
+            return
+        muse = any(r["provider"] == "muse" and r["count"]
+                   for r in team["rows"])
+        if muse and (not lanes.same_path(repo, ws.project_path)
+                     or _muse_lane_blocked(repo)):
+            # only a clone gets here (the dialog knows an existing folder).
+            # In the workspace folder they would share one checkout, which
+            # is not what was picked, so they are left out
+            for row in team["rows"]:
+                if row["provider"] == "muse":
+                    row["count"] = 0
+            self._lane_message(
+                "Muse agents not opened",
+                "This repository tracks its own AGENTS.md, the file Muse "
+                "reads its rules from, so a Muse agent can't have a lane "
+                "here. The rest of the team was opened. New Agent can still "
+                "add a Muse agent without a lane.")
+        resolve = functools.cache(providers.resolve_program)
+        registry = accounts.load()
+
+        def open_one(provider, model, effort, own=()):
+            kind = next(k for k, key in AI_KINDS.items() if key == provider)
+            default = self._agent_default
+            mode = (default.get("permission_mode", "")
+                    if default.get("kind") == kind.value else "")
+            spec = build_spec(kind, self.manager.next_agent_name(ws.id),
+                              cwd=ws.project_path, model=model, effort=effort,
+                              permission_mode=mode, resolve=resolve)
+            if (provider in accounts.SWITCHABLE
+                    and len(registry.accounts(provider)) > 1):
+                spec.account = registry.active(provider)
+            # before the add, whose own save and prompt then carry them
+            spec.reviewers = list(own)
+            return self._add_new_agent(ws, spec, repo)
+
+        if team["integrator"]:
+            agent = open_one("claude", team["integrator_model"],
+                             team["integrator_effort"])
+            if agent is None:
+                return
+            if self.manager.can_integrate(agent):
+                agent.notice("[not the integrator: that needs a lane of its "
+                             "own]")
+            else:
+                self._make_integrator(ws.id, agent)
+        shared = self.manager.workspace_reviewers(ws.id, "lane")
+        for row in team["rows"]:
+            own = row["reviewers"] if team["own_reviewers"] else []
+            if own == shared:
+                own = []        # the workspace's list says the same
+            for _ in range(row["count"]):
+                if open_one(row["provider"], row["model"], row["effort"],
+                            own) is None:
+                    return
 
     def _on_add_workspace_clicked(self) -> None:
         start_dir = os.path.expanduser("~")
@@ -12050,10 +12492,17 @@ class MainWindow(QMainWindow):
         if active and os.path.isdir(active.project_path):
             start_dir = active.project_path
         dialog = NewWorkspaceDialog(start_dir, self,
-                                    lanes_forced=self._agent_lanes)
+                                    lanes_forced=self._agent_lanes,
+                                    default=self._workspace_default,
+                                    agent_default=self._agent_default)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         data = dialog.result_data()
+        default = dialog.default_setup()
+        if default is not None:
+            # the user's tick: saved even if the workspace can't be made
+            self._workspace_default = default
+            self._schedule_save()
         if data["mode"] == "folder":
             path, name = data["path"], data["name"]
             if data.get("create"):
@@ -12076,8 +12525,8 @@ class MainWindow(QMainWindow):
                 return
             ws = self.manager.create_workspace(name, path,
                                                lanes=data["lanes"])
-            self._apply_new_reviewers(ws.id, data.get("reviewers"))
             self.manager.set_active(ws.id)
+            self._start_team(ws, data.get("team"))
             self.sidebar.begin_rename(ws.id)
             return
 
@@ -12121,10 +12570,10 @@ class MainWindow(QMainWindow):
             if made is None:
                 return
 
-        # this attempt's picks, set even when empty, so an abandoned
-        # attempt's never reach a retry
-        self._pending_reviewers[os.path.normcase(destination)] = \
-            data.get("reviewers") or {}
+        # this attempt's team, set even when empty, so an abandoned
+        # attempt's never reaches a retry
+        self._pending_team[os.path.normcase(destination)] = \
+            data.get("team") or {}
         progress = QProgressDialog(
             f"Cloning {repo_url}…", "", 0, 0, self)
         progress.setWindowTitle("Creating GitHub workspace")
@@ -12153,8 +12602,8 @@ class MainWindow(QMainWindow):
             self._clone_progress.close()
             self._clone_progress.deleteLater()
             self._clone_progress = None
-        # this clone's picks, whatever happens: a retry starts fresh
-        picked = self._pending_reviewers.pop(os.path.normcase(path), None)
+        # this clone's team, whatever happens: a retry starts fresh
+        team = self._pending_team.pop(os.path.normcase(path), None)
         if error:
             QMessageBox.warning(self, "GitHub clone failed", error)
             return
@@ -12163,8 +12612,8 @@ class MainWindow(QMainWindow):
                                 "Git reported success, but the cloned folder was not found.")
             return
         ws = self.manager.create_workspace(name, path, lanes=want_lanes)
-        self._apply_new_reviewers(ws.id, picked)
         self.manager.set_active(ws.id)
+        self._start_team(ws, team)
 
     # ------------------------------------------------- sync with GitHub ---
     # Fetch and fast-forward every workspace's folder from the branch it
@@ -13325,9 +13774,10 @@ class MainWindow(QMainWindow):
         if not self._closing:
             self._save_timer.start()
 
-    def _save_now(self) -> None:
+    def _save_now(self) -> bool:
         """Immediate (non-debounced) save for structural changes, so a kill
-        can't lose a just-created agent/workspace."""
+        can't lose a just-created agent/workspace. True when it is on
+        disk."""
         if self._closing:
             # closeEvent already wrote the authoritative snapshot; teardown
             # mutations must not overwrite it. But NEVER do this silently: a
@@ -13335,10 +13785,11 @@ class MainWindow(QMainWindow):
             # accept new work forever while logging nothing — the exact
             # invisible-loss incident this whole subsystem exists to prevent.
             self.store.audit("SAVE-SKIP closing")
-            return
+            return False
         if not self._ready:
-            return  # mid-load; the post-load state is saved once _ready flips
-        self._save_session()
+            # mid-load; the post-load state is saved once _ready flips
+            return False
+        return self._save_session()
 
     @perf_section("save_payload")
     def _session_payload(self) -> dict:
@@ -13404,6 +13855,9 @@ class MainWindow(QMainWindow):
             "last_agent_setup": dict(self._last_agent_setup),
             # the New Agent dialog's default. Read with a check too.
             "agent_default": dict(self._agent_default),
+            # ...and New Workspace's
+            "workspace_default": lane_team.clean_team(
+                self._workspace_default),
             "sleep_idle": self._sleep_idle,
             "sleep_hours": self._sleep_hours,
             "sleep_at_startup": self._sleep_at_startup,
@@ -13422,7 +13876,7 @@ class MainWindow(QMainWindow):
         return data
 
     @perf_section("save")
-    def _save_session(self) -> None:
+    def _save_session(self) -> bool:
         # Build the payload inside the try: to_session_dict / geometry reads
         # run BEFORE store.save(), so an exception here would bypass save()'s
         # own SAVE-FAIL logging and vanish without a trace.
@@ -13430,12 +13884,14 @@ class MainWindow(QMainWindow):
             payload = self._session_payload()
         except Exception as e:  # noqa: BLE001 - a lost save must never be silent
             self.store.audit(f"SAVE-FAIL payload {type(e).__name__}: {e}")
-            return
+            return False
         if self.store.save(payload):
             # remember what actually reached disk so the heartbeat can skip
             # redundant writes and only re-save genuine divergence
             import json
             self._last_saved_json = json.dumps(payload, sort_keys=True)
+            return True
+        return False
 
     @perf_section("heartbeat")
     def _heartbeat_save(self) -> None:

@@ -51,7 +51,8 @@ TERMINAL_ROWS = (
     ("Ctrl+F", "Find in the conversation. Enter or F3 goes to the next "
      "match, Shift+Enter or Shift+F3 to the previous, Esc closes"),
     ("Ctrl+Enter", "New line in the prompt"),
-    ("Ctrl+Shift+Enter", "Send what you typed later, on a timer"),
+    ("Ctrl+Shift+Enter", "Send what you typed later, or when other lanes "
+     "are ready"),
     ("Shift+Tab", "Cycle Claude Code's modes"),
     ("Ctrl+Plus, Ctrl+Minus", "This agent's font size"),
     ("Ctrl+Click a path", "Open the file"),

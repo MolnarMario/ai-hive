@@ -4712,6 +4712,22 @@ class TerminalView(QWidget):
         return any(row[c].data not in input_caret.PROMPT_GAP
                    for c in range(first + 1, min(cx, last + 1)))
 
+    def codex_box_empty(self) -> bool:
+        """Codex's input box is on screen and empty: behind its '›' only the
+        hint, which it draws faint ("Ask Codex to do anything"), with the
+        caret in front of it. Captured from codex 0.180.0. Typed text is
+        never faint, so False means text or no box that can be read."""
+        cy = self.screen.cursor.y
+        first, last = self._row_content(cy)
+        return (last > first and self.screen.buffer[cy][first].data == "›"
+                and self.screen.cursor.x == first + 2
+                and self._rows_all_faint([(cy, first + 1, last)]))
+
+    def input_box_shows(self, text: str) -> bool:
+        """`text`, once read from this box, is still painted in it. Spaces
+        don't count: a resize wraps it onto other rows."""
+        return "".join(text.split()) in "".join(self._painted_input().split())
+
     def _note_prompt_submit(self) -> None:
         """Record that the user just submitted a TYPED prompt, for the
         scrollbar's milestone dots.

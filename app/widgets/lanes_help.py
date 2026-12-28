@@ -55,7 +55,8 @@ _ROWS = (
      "review."),
     ("Integrator",
      "The teammate who owns the merge: an agent you pick with Make "
-     "integrator. When you ask it to, it combines the finished lanes into "
+     "integrator, or start with from the New Workspace dialog. When you "
+     "ask it to, it combines the finished lanes into "
      "one pull request, oldest first, resolves conflicts by keeping what "
      "each lane meant to do, bumps the version, runs the full "
      "test suite, gets a code review and fixes what it finds, then "

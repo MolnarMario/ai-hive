@@ -46,8 +46,8 @@ import traceback
 from pathlib import Path
 
 from smoke import harness  # first: sets up the sandbox profile
-from smoke import (accounts, attention, board, e2e, lanes, limits, muse,
-                   processes,
+from smoke import (accounts, attention, board, e2e, event_waits, lanes,
+                   limits, muse, processes,
                    reply_marks, runner, sessions, sidebar, terminal, tooltips,
                    updates, usage, window, word_starts)
 from smoke.harness import check
@@ -55,8 +55,8 @@ from smoke.harness import check
 # Run order with -j 1. e2e last: it launches a real claude.
 MODULES = [sidebar, attention, processes, terminal, word_starts,
            reply_marks, sessions,
-           limits, usage, board, window, updates, lanes, runner, tooltips,
-           muse, accounts, e2e]
+           limits, usage, board, window, updates, lanes, event_waits,
+           runner, tooltips, muse, accounts, e2e]
 
 # Skipped by --quick: real, billed, minutes-long. Run the full suite before a
 # merge; --quick is for the edit-run loop.

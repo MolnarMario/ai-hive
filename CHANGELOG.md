@@ -8,6 +8,20 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.87.0
+
+- Start an agent when another agent's work is ready. In the schedule window
+  (Ctrl+Shift+Enter) pick When... and one or more lanes, all of them or any one:
+  your message goes out once their work is merged, marked done and verified, or
+  just committed. For merged work, the agent's own lane is brought up to date
+  first. The message never types over your draft, survives a restart and is
+  never sent twice: if AI Hive can't tell whether it went out, it asks you.
+- New Workspace can start a whole team. Tick Lanes and pick an integrator, how
+  many agents of each CLI on which model and effort, and who reviews them, one
+  setup for all or one each. OK opens every agent in its own lane. Make this the
+  default for new workspaces opens every later one with the same team.
+- Codex and Grok agents get an effort picker, in New Agent too.
+
 ## 0.86.4
 
 - The update window at startup says "checking for updates" and names the version

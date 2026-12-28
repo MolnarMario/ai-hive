@@ -167,11 +167,12 @@ def _guard_real_ai_launches():
 
     grok_usage._renew_runner = renew
 
-    # the model pickers' `codex debug models` ask (providers.
-    # fetch_codex_models) runs codex outside any worker too. Every New
-    # Agent and Reviewers dialog on a machine with codex asks it, so it is
-    # refused without failing the run: it is the dialog's own traffic, not
-    # a stray agent. A test of the ask stubs _run_codex_models itself.
+    # the model pickers' `codex debug models` and `agy models` asks
+    # (providers.fetch_codex_models, fetch_gemini_models) run a CLI outside
+    # any worker too. Every New Agent, New Workspace (with Lanes ticked) and
+    # Reviewers dialog on a machine with that CLI asks, so they are refused
+    # without failing the run: it is the dialog's own traffic, not a stray
+    # agent. A test of the ask stubs _run_*_models itself.
     from app import providers
     real_models = providers._run_codex_models
 
@@ -181,6 +182,12 @@ def _guard_real_ai_launches():
         return ""
 
     providers._run_codex_models = codex_models
+    real_gemini = providers._run_gemini_models
+
+    def gemini_models(program):
+        return real_gemini(program) if _REAL_AI_ALLOWED else ""
+
+    providers._run_gemini_models = gemini_models
 
 
 MUTED_SOUNDS = []       # (test-visible) every sound a test tried to play
