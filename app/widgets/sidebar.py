@@ -899,12 +899,14 @@ class AgentRow(QFrame):
         # deferred messages, polled on the same tick as everything else here.
         # The countdown itself stays on the card: this row only says one exists.
         held = list(getattr(agent, "scheduled_messages", lambda: [])())
-        self.sched_mark.setVisible(bool(held))
-        if held:
+        waits = list(getattr(agent, "event_waits", lambda: [])())
+        self.sched_mark.setVisible(bool(held or waits))
+        if held or waits:
             missed = sum(1 for m in held if m.state == scheduled_send.MISSED)
             self.sched_mark.setToolTip(
-                f"{len(held)} scheduled message(s)"
+                f"{len(held) + len(waits)} scheduled message(s)"
                 + (f", {missed} missed" if missed else "")
+                + "".join(f"\n{w.status}" for w in waits if w.status)
                 + " -- click to view or edit")
         # summary = the CLI's live conversation title, else the assigned task
         get = getattr(agent, "summary", None)

@@ -21,6 +21,7 @@ from . import (accounts, prompt_cache, providers, scheduled_send,
                transcripts)
 from .ansi_parser import _PARTIAL_RE as _ESC_PARTIAL_RE
 from .coordination import sanitize_text
+from .event_wait import SENDING, EventWait
 from .scheduled_send import MISSED, PENDING, SENT, ScheduledMessage
 from .process_worker import (AgentSpec, ProcessWorker, WorkerState,
                              describe_pid, is_job_tooling, is_shell_pid,
@@ -734,6 +735,9 @@ class TerminalAgent(QObject):
     # Transient, so it never reaches the manager's save: only an open list
     # listens.
     scheduled_flight_changed = Signal()
+    # what a message waiting for lanes shows (EventWait.status/level). VIEW
+    # only: a changed wait itself goes through scheduled_changed.
+    event_status_changed = Signal()
     # a prompt milestone was added or the set was cleared. TRANSIENT like
     # activity_changed: milestones are never persisted (the transcript is the
     # durable record of a conversation, and a stored marker list would go stale
@@ -909,6 +913,8 @@ class TerminalAgent(QObject):
         # unattended operation, and an app restart must not silently drop a
         # queued hand-off.
         self._scheduled: list[ScheduledMessage] = []
+        # ...and those that wait for other agents' lanes (app/event_wait.py)
+        self._event_waits: list[EventWait] = []
         self._busy = False            # actively streaming output right now
         self._last_output_ts = 0.0    # walltime of the last output burst
         # walltime of the last burst that counted as WORK (not typing echo);
@@ -1605,7 +1611,10 @@ class TerminalAgent(QObject):
             return f"check failed: {exc!r}"
 
     def _hold_in_child(self, now: float) -> str:
-        if self.pending_scheduled():
+        # one waiting for lanes doesn't count: it may take days, and it
+        # wakes the agent when it is ready
+        if self.pending_scheduled() or any(
+                w.state == SENDING for w in self._event_waits):
             return "scheduled message"
         ids = self.worker.job_process_ids()
         if not ids:
@@ -3177,6 +3186,75 @@ class TerminalAgent(QObject):
                 msg.state = MISSED
             self._scheduled.append(msg)
         if self._scheduled:
+            self.scheduled_changed.emit()
+
+    # ---------------------------------------- messages waiting for lanes ---
+    # The same bookkeeping for app/event_wait.py. MainWindow's EventWaits
+    # looks at the lanes and delivers.
+
+    def event_waits(self) -> list[EventWait]:
+        return list(self._event_waits)
+
+    def find_event_wait(self, wid: str) -> EventWait | None:
+        return next((w for w in self._event_waits if w.id == wid), None)
+
+    def add_event_wait(self, wait: EventWait) -> bool:
+        """Hold `wait`. False when it is empty or this agent is at its cap."""
+        wait.text = sanitize_text(wait.text or "").strip()
+        if (not wait.text or not wait.sources or len(self._event_waits)
+                >= scheduled_send.MAX_PER_AGENT):
+            return False
+        self._event_waits.append(wait)
+        self.scheduled_changed.emit()
+        return True
+
+    def replace_event_wait(self, wid: str, wait: EventWait) -> bool:
+        """The user edited a wait: `wait` takes its place and its id. False
+        when it was delivered or is being typed in meanwhile."""
+        old = self.find_event_wait(wid)
+        wait.text = sanitize_text(wait.text or "").strip()
+        if (old is None or old.state == SENDING or not wait.text
+                or not wait.sources):
+            return False
+        wait.id = old.id
+        self._event_waits[self._event_waits.index(old)] = wait
+        self.scheduled_changed.emit()
+        return True
+
+    def drop_event_wait(self, wid: str, sent: bool = False) -> bool:
+        """Cancelled, or `sent`. One being typed in can't be cancelled: its
+        text is in the box and its Enter follows."""
+        wait = self.find_event_wait(wid)
+        if wait is None or (wait.state == SENDING and not sent):
+            return False
+        self._event_waits.remove(wait)
+        self.scheduled_changed.emit()
+        return True
+
+    def event_waits_edited(self) -> None:
+        """Something saved in a wait changed in place."""
+        self.scheduled_changed.emit()
+
+    def set_event_status(self, wait: EventWait, status: str,
+                         level: str) -> None:
+        if (wait.status, wait.level) != (status, level):
+            wait.status, wait.level = status, level
+            self.event_status_changed.emit()
+
+    def event_wait_dicts(self) -> list[dict]:
+        return [w.to_dict() for w in self._event_waits]
+
+    def restore_event_waits(self, rows) -> None:
+        """Rebuild the waits from a session record. They have no expiry, so
+        each goes on waiting, except one that was being sent
+        (EventWait.from_dict)."""
+        for row in rows if isinstance(rows, list) else []:
+            if len(self._event_waits) >= scheduled_send.MAX_PER_AGENT:
+                break
+            wait = EventWait.from_dict(row)
+            if wait is not None:
+                self._event_waits.append(wait)
+        if self._event_waits:
             self.scheduled_changed.emit()
 
     def _write_task_to_pty(self, text: str,

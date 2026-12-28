@@ -238,7 +238,11 @@ def describe(rec: dict) -> str:
     if kind == LIMIT_DISMISSED:
         return "limit cut-off dismissed, no work was lost"
     if kind == SCHED_SENT:
-        return f'scheduled message sent: "{first_line(text)}"'
+        after = ", ".join(f"{r.get('name', '')} {str(r.get('sha', ''))[:7]}"
+                          for r in data.get("after") or []
+                          if isinstance(r, dict))
+        return (f"scheduled message sent{f' after {after}' if after else ''}"
+                f': "{first_line(text)}"')
     if kind == SCHED_MISSED:
         why = f" ({data['why']})" if data.get("why") else ""
         return f'scheduled message NOT sent{why}: "{first_line(text)}"'

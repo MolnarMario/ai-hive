@@ -336,7 +336,8 @@ class WorkspaceManager(QObject):
         # "scheduled" = holding at least one deferred message (pending, or one
         # that was missed and is still waiting to be dealt with); drives the
         # row's countdown badge, mirroring the two indicators above
-        scheduled = sum(1 for a in agents if a.scheduled_messages())
+        scheduled = sum(1 for a in agents
+                        if a.scheduled_messages() or a.event_waits())
         # "bg_shell" = quiet (not busy) but a background command it started
         # (a Bash run_in_background call, a shell's `cmd &`) is still running;
         # drives the row's gear badge, mirroring the three indicators above
@@ -1841,6 +1842,9 @@ class WorkspaceManager(QObject):
                 # PENDING ones; a restore turns any that came due while we were
                 # closed into MISSED rather than firing them late.
                 "scheduled": a.scheduled_dicts(),
+                # ...and those waiting for other lanes (app/event_wait).
+                # Additive like "lanes": an older build drops them.
+                "event_waits": a.event_wait_dicts(),
                 "auto_created": a.auto_created}
 
     @perf_section("save_agents")
@@ -1906,6 +1910,7 @@ class WorkspaceManager(QObject):
                         "switch_back": self._switch_back_safe(spec),
                         "task": getattr(a, "current_task", ""),
                         "scheduled": self._scheduled_safe(a),
+                        "event_waits": self._event_waits_safe(a),
                         # running at the next launch, unless it was asleep
                         "asleep": a.sleep_kept(),
                         "running": True}
@@ -1939,6 +1944,14 @@ class WorkspaceManager(QObject):
         point of that path), and this one calls a method, so it is guarded."""
         try:
             return a.scheduled_dicts()
+        except Exception:
+            return []
+
+    @staticmethod
+    def _event_waits_safe(a) -> list:
+        """The messages waiting for lanes, guarded like `_scheduled_safe`."""
+        try:
+            return a.event_wait_dicts()
         except Exception:
             return []
 
@@ -2117,6 +2130,7 @@ class WorkspaceManager(QObject):
                                 f"cwd={spec.cwd}")
                 agent.current_task = td.get("task", "")
                 agent.restore_scheduled(td.get("scheduled") or [])
+                agent.restore_event_waits(td.get("event_waits"))
                 agent.auto_created = bool(td.get("auto_created", False))
                 # nothing moves an assignment off WORKING or COMPLETED any
                 # more (the hand-off that did is gone), so a saved one would

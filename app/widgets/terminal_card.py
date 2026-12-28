@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel,
                                QLineEdit, QMenu, QPlainTextEdit, QSizePolicy,
                                QToolButton, QToolTip, QVBoxLayout, QWidget)
 
-from .. import providers, scheduled_send, transcripts, ui_theme
+from .. import (event_wait, providers, scheduled_send, transcripts,
+                ui_theme)
 from ..ansi_parser import AnsiSgrParser, CharStyle
 from ..process_worker import AI_KINDS, describe_pid
 from ..terminal_agent import (ANSWER_TEXT, BUSY_IDLE_MS, FOCUS_REPORTS,
@@ -1252,7 +1253,7 @@ class TerminalCard(QFrame):
         # focused and something typed); this opens the same dialog empty
         self.btn_sched = tool(_tray_icon("CardScheduleSend"),
                               "CardScheduleSend",
-                              "Send a message on a countdown",
+                              "Send a message later, or when other lanes are ready",
                               self.header_tools)
         # hands this session to the provider's own app or website
         # (providers.REMOTE_CONTROL_COMMANDS); offered only where the CLI
@@ -1375,6 +1376,7 @@ class TerminalCard(QFrame):
         self._on_job_degraded(self.agent.is_job_degraded())
         self.bg_mark.clicked.connect(self._show_bg_shell_menu)
         self.agent.scheduled_changed.connect(self.refresh_schedule)
+        self.agent.event_status_changed.connect(self.refresh_schedule)
         self.sched_mark.clicked.connect(
             lambda: self.scheduleRequested.emit(self.agent.id, ""))
         self.refresh_schedule()
@@ -1563,7 +1565,8 @@ class TerminalCard(QFrame):
                  (self.agent.limit_blocked_changed, self._on_limit_blocked),
                  (self.agent.bg_shell_changed, self._on_bg_shell),
                  (self.agent.job_degraded_changed, self._on_job_degraded),
-                 (self.agent.scheduled_changed, self.refresh_schedule)]
+                 (self.agent.scheduled_changed, self.refresh_schedule),
+                 (self.agent.event_status_changed, self.refresh_schedule)]
         if self.is_pty:
             pairs.append((self.agent.pty_output, self._on_pty_output))
             pairs.append((self.agent.prompt_ready_changed,
@@ -1711,6 +1714,10 @@ class TerminalCard(QFrame):
         """Claude's input box is drawn and empty (TerminalView.prompt_box_free)."""
         return self.is_pty and self.terminal.prompt_box_free()
 
+    def codex_box_empty(self) -> bool:
+        """Codex's input box is drawn and empty."""
+        return self.is_pty and self.terminal.codex_box_empty()
+
     def _resume_from_sleep(self) -> None:
         """A click on the sleep screen, or a key on a sleeping card. The
         child the sleep stopped may still be exiting (PtyWorker.stop's
@@ -1817,7 +1824,22 @@ class TerminalCard(QFrame):
         """
         msg = self.agent.next_scheduled()
         missed = self.agent.missed_scheduled()
-        if msg is not None:
+        waits = self.agent.event_waits()
+        stuck = [w for w in waits if w.level == event_wait.ATTENTION]
+        if waits and (stuck or (msg is None and not missed)):
+            # messages waiting for lanes: one that needs the user comes
+            # before any countdown
+            wait = (stuck or waits)[0]
+            line = wait.status or wait.waiting_line()
+            others = len(waits) + len(self.agent.scheduled_messages()) - 1
+            self.sched_mark.setText(
+                f"⏱ {line if len(line) <= 44 else line[:43] + '…'}")
+            self.sched_mark.setToolTip(
+                f"{line}\n{_snippet(wait.text)}"
+                + (f"\n(+{others} more)" if others else "")
+                + "\n\nClick to edit, cancel or send now")
+            self._set_sched_missed(bool(stuck))
+        elif msg is not None:
             count = len(self.agent.pending_scheduled())
             self.sched_mark.setText(
                 f"⏱ {scheduled_send.format_countdown(msg.seconds_left())}")
@@ -1833,7 +1855,7 @@ class TerminalCard(QFrame):
                 f"was unreachable and were NOT sent.\n"
                 f"Click to send one now or dismiss it.")
             self._set_sched_missed(True)
-        self.sched_mark.setVisible(msg is not None or bool(missed))
+        self.sched_mark.setVisible(msg is not None or bool(missed or waits))
 
     # ------------------------------------------------------------ lane chip ---
 
