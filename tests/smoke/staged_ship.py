@@ -980,5 +980,29 @@ def test_staged_ship_owner_and_dialog():
         pump(1)
 
 
+@outside_git()
+def test_staged_ship_and_roles():
+    """A role holder's lane is never shipped, so an agent whose lane a stage
+    still waits for gets no role until the user takes it out."""
+    with _ships("ai-hive-stages-roles-", ("Lead", "A4", "A5")) as h:
+        ws, by, hold = h.ws, h.by, h.win.planning.lane_hold
+        h.finish("A4")
+        h.r.step(1)
+        check("stages roles: before any order an idle lane is free",
+              hold(ws, by["A5"], unread=True) == "", hold(ws, by["A5"]))
+        check("stages roles: approved", h.approve(["A4"], ["A5"]) == "")
+        check("stages roles: a lane in a later stage gets no role",
+              "still has to ship" in hold(ws, by["A5"], unread=True),
+              hold(ws, by["A5"]))
+        h.win.planning.confirm = lambda *_a: True
+        h.win.planning.act(ws.id, by["A5"], "planner")
+        check("stages roles: ...and the click says why",
+              h.win.manager.planner(ws.id) is None
+              and "still has to ship" in h.told[-1], h.told)
+        h.win.staged_ships.end(ws.id)
+        check("stages roles: out of the stages it is free again",
+              hold(ws, by["A5"], unread=True) == "")
+
+
 def _lane_key(desk, ws, name):
     return next(o.key for o in desk.options(ws.id) if o.name == name)

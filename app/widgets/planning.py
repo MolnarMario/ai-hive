@@ -184,6 +184,15 @@ class Planning(QObject):
                and lanes.same_lane(a.spec.lane, lane) for a in ws.agents):
             return ""
         key = auto_ship.lane_key(lane["root"])
+        seq = self.win.staged_ships.sequence(ws)
+        # without an integrator there is no chip to edit the stages on, and
+        # they are paused
+        if (seq is not None and self.win.manager.integrator(ws.id) is not None
+                and any(m.key == key and not m.merged
+                        for m in seq.members())):
+            return (f"{name}'s lane is in a stage that Auto-ship still has to "
+                    "ship. Take it out of the stages first, on the "
+                    "integrator's lane chip.")
         waiting = next((a for a in ws.agents if a is not agent and any(
             s.key == key for w in a.event_waits() for s in w.sources)), None)
         if waiting is not None:
