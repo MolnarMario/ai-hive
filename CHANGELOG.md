@@ -8,6 +8,12 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.87.1
+
+- Groundwork for Hive Plans, a way to write down a job in stages and have a team
+  of agents work through it. This version only adds the parts underneath:
+  nothing in the app looks or works differently yet.
+
 ## 0.87.0
 
 - Start an agent when another agent's work is ready. In the schedule window
