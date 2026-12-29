@@ -622,6 +622,23 @@ def test_plan_g_changes():
               said and "plan" in said[0] and path == app.win.manager
               .workspace(app.ws_id).project_path, said)
 
+        said.clear()
+        asked = []
+        app.win._ask_auto_ship = lambda *a: asked.append(a)
+        lead = app.agent("lead")
+        app.win._edit_auto_ship(app.ws_id, lead)
+        check("plan change: Auto-ship can't be turned on beside a plan",
+              said and "ships its own" in said[0] and not asked, said)
+        from app.widgets import main_window as mw
+        ws, picks = app.win.manager.workspace(app.ws_id), []
+        ws.project_path = str(app.r.tmp / "moved-away")
+        with _swap((mw.QFileDialog, "getExistingDirectory", staticmethod(
+                lambda *a, **_k: (picks.append(a), "")[1]))):
+            app.win._change_workspace_folder(app.ws_id)
+        ws.project_path = path
+        check("plan change: a folder that was moved can be found again",
+              len(picks) == 1, picks)
+
         # the chime
         app.audits.clear()
 
@@ -644,7 +661,14 @@ def test_plan_g_changes():
         check("plan chime: so does an agent that is not the plan's",
               rang(other))
 
+        _import(app, desk.run.plan.source)
         board.intent.emit(pc.UserIntent(pc.CANCEL))
+        check("plan change: once over, the plan it took over is not offered "
+              "as a new one", board.run is app.run
+              and not board.start_btn.isVisible())
+        app.win._edit_auto_ship(app.ws_id, lead)
+        check("plan change: ...and Auto-ship is there again",
+              len(asked) == 1)
         check("plan change: cancelled, its agents stay",
               app.run.status == pc.CANCELLED and len(app.agents) == 3
               and not app.win.plans.going(app.ws_id)

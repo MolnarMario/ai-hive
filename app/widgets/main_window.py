@@ -9356,6 +9356,14 @@ class MainWindow(QMainWindow):
         ws = self.manager.workspace(ws_id)
         if ws is None or not self.manager.is_integrator(agent):
             return
+        if self.plans.going(ws_id) and not auto_ship.is_on(ws.auto_ship):
+            # it would ship the plan's lanes before their stage is done
+            self._lane_message(
+                "Auto-ship not available",
+                f"A plan is at work in {ws.name}, and it ships its own "
+                f"stages. Let it finish or cancel it before you turn on "
+                f"Auto-ship.")
+            return
         rows = []
         for ln in self._auto_ship_lanes(ws, agent):
             v = ln.view
@@ -12389,8 +12397,10 @@ class MainWindow(QMainWindow):
         ws = self.manager.workspace(ws_id)
         if ws is None:
             return
-        if self.plans.going(ws_id):
-            # its lanes and its merges belong to this folder's repository
+        if self.plans.going(ws_id) and lanes.find_repo_root(ws.project_path):
+            # its lanes and its merges belong to this folder's repository.
+            # One that was moved or renamed can be pointed at again: until
+            # then the header has no Plans button to cancel it with
             self._lane_message(
                 "Folder not changed",
                 f"A plan is at work in {ws.name}. Let it finish or cancel "

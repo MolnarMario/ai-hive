@@ -224,8 +224,8 @@ class Desk(QObject):
         self.message = ""
         self.goal = ""              # typed in New plan, kept for the next look
         self.folder = ""            # where the next Import opens
-        # a file taken in since the last run: it is shown even when it is
-        # the very plan that run had
+        # a file taken in after the last run ended: it is shown even when it
+        # is the very plan that run had
         self.fresh = False
         self._logged = None
         got = self.runtime.load(ws_id)
@@ -326,7 +326,9 @@ class Desk(QObject):
         """Show `plan` as the workspace's latest file and keep it. It starts
         and approves nothing."""
         kept = self.runtime.load(self.ws_id)
-        self.plan, self.fresh, self.readiness = plan, True, None
+        self.plan, self.readiness = plan, None
+        # taken over by the run it came in beside, it is that run's plan
+        self.fresh = not self.going()
         if not self.store.save_plan(self.ws_id, plan.source,
                                     kept.approved if kept else ""):
             message = ("AI Hive could not save this plan, so it is gone once "
