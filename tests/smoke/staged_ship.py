@@ -608,13 +608,56 @@ def test_staged_ship_not_asked():
         h.restart()
         cfg = json.loads(json.dumps(ws.auto_ship))
         cfg["stages"]["stages"][0]["request"]["state"] = "asking"
-        cfg["sent"] = []
+        check("stages not asked: the text was noted as sent before its Enter",
+              len(cfg["sent"]) == 1, cfg["sent"])
         win.manager.set_auto_ship(ws.id, cfg)
         h.rest(h.lead)
         with _swap((plan_dispatch, "_was_said", lambda _a, _t: False)):
             h.tick()
         check("stages not asked: proof that nothing went in starts the wait "
               "over", h.asks() == 2 and h.asked() == ["A7"], h.asks())
+
+
+@outside_git()
+def test_staged_ship_next_task():
+    """A4 is done and waits for A5. Its agent's own fix is still the task
+    that was approved. Once A4 was sent something new, only the finished
+    commit is, and the next task's work never ships on it."""
+    with _ships("ai-hive-stages-next-", ("Lead", "A4", "A5")) as h:
+        desk, a4 = h.win.staged_ships, h.by["A4"]
+        a4._busy = h.by["A5"]._busy = True
+        h.r.step(1)
+        check("stages next: approved", h.approve(["A4", "A5"]) == "")
+        h.finish("A4")
+        h.tick()
+        fix = h.finish("A4")
+        h.tick()
+        m = h.seq().stages[0].members[0]
+        check("stages next: a fix within the task moves the approval",
+              m.source.pinned == fix and m.kind == h.ss.NOW, m)
+        a4._last_submit_ts = time.time() + 2    # the user's next task
+        h.look()
+        check("stages next: anything new sent to the lane seals it",
+              h.seq().stages[0].members[0].kind == h.ss.THIS)
+        h.win._save_now()       # the app's own save, off in this rig
+        h.restart()
+        a4._last_submit_ts = 0.0
+        h.tick(False)
+        m = h.seq().stages[0].members[0]
+        check("stages next: a question alone holds nothing, also after a "
+              "restart", m.kind == h.ss.THIS and m.source.pinned == fix
+              and not desk.state(h.ws.id).problems, m)
+        h.finish("A4")
+        h.finish("A5")
+        h.tick()
+        desk = h.win.staged_ships
+        check("stages next: the next task's work holds the stage",
+              h.asks() == 0 and h.seq().stages[0].members[0].source.pinned
+              == fix and "newer work" in desk.status_text(h.ws),
+              desk.status_text(h.ws))
+        check("stages next: ...until the user approves it",
+              h.approve(["A4", "A5"]) == "" and (h.tick(), h.asks())[1] == 1
+              and h.asked() == ["A4", "A5"], desk.status_text(h.ws))
 
 
 @outside_git()
@@ -824,6 +867,15 @@ def test_staged_ship_owner_and_dialog():
         app.setStyleSheet(old)
         check("stages dialog: the table's header follows the theme",
               shade == ui_theme.Palette.BG_PANEL.lower(), shade)
+        room = dlg.screen().availableGeometry()
+        check("stages dialog: it stays on the screen, and fits a laptop's",
+              room.contains(dlg.geometry())
+              and dlg.minimumSizeHint().height() <= 600
+              and dlg.scroll.minimumSizeHint().width() <= 700
+              and panel.minimumSizeHint().width()
+              <= dlg.scroll.viewport().width(),
+              (dlg.geometry(), dlg.minimumSizeHint(),
+               panel.minimumSizeHint(), dlg.scroll.viewport().width()))
         panel.table.selectRow(1)
         panel.up_btn.click()
         check("stages dialog: an order that can't work can't be approved",

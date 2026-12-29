@@ -1450,6 +1450,7 @@ QTableWidget#UsageBreakdown QHeaderView::section {{
 }}
 
 /* ---------------------- Auto-ship's stages (ship_stages_panel.py) --- */
+QScrollArea#ShipStagesScroll, QWidget#ShipStagesBody {{ background: transparent; }}
 QTableWidget#ShipStages {{
     background: {p.BG_PANEL}; color: {p.TEXT}; border: 1px solid {p.BORDER_SOFT};
     border-radius: 4px; outline: 0;

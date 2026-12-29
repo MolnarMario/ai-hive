@@ -55,7 +55,7 @@ class ShipStagesPanel(QWidget):
         self._options: list = []
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 0, 0, 0)
+        lay.setContentsMargins(20, 0, 12, 0)    # right: the scroll bar
         lay.setSpacing(6)
         self.banner = QLabel("", self)
         self.banner.setObjectName("EventProgress")

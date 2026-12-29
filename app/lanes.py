@@ -2280,6 +2280,7 @@ class WorkFacts:
     own: list = field(default_factory=list)
     plain: list = field(default_factory=list)
     flags: list = field(default_factory=list)
+    flag_times: dict = field(default_factory=dict)  # flag -> when, whole s
     pin_kept: bool = False      # the head still holds the pinned revision
     pin_landed: bool = False    # the base has it
     # with pin_landed: what could not be verified about its flag
@@ -2335,7 +2336,7 @@ def work_facts(lane: dict, start: str = "", since: float = 0.0,
     if f.head and start:
         r = git(["log", "-g", f"--max-count={REFLOG_SCAN}", "--date=unix",
                  "--format=%H%x09%gd%x09%gs", f"refs/heads/{branch}"], root)
-        made, joins = set(), set()
+        made, joins, times = set(), set(), {}
         for line in r.out.splitlines() if r.ok else ():
             sha, _tab, rest = line.partition("\t")
             when, _tab, action = rest.partition("\t")
@@ -2346,6 +2347,7 @@ def work_facts(lane: dict, start: str = "", since: float = 0.0,
             if since and stamp.isdigit() and int(stamp) < int(since):
                 continue
             made.add(sha)
+            times.setdefault(sha, int(stamp) if stamp.isdigit() else 0)
             if action.startswith("commit (merge)"):
                 joins.add(sha)
         if made:
@@ -2356,6 +2358,7 @@ def work_facts(lane: dict, start: str = "", since: float = 0.0,
             r = git(["log", "--topo-order", "--format=%H", "-i", "-E",
                      f"--grep={DONE_GREP}", f.head, f"^{start}"], root)
             f.flags = [c for c in r.out.split() if c in made] if r.ok else []
+            f.flag_times = {c: times[c] for c in f.flags}
     if pinned:
         f.pin_kept = bool(f.head) and git(
             ["merge-base", "--is-ancestor", pinned, f.head], cwd).rc == 0

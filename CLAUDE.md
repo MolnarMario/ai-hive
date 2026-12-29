@@ -139,7 +139,8 @@ This file holds only the rules that protect user data or fail silently.
   and is never made smaller; a lane that is gone keeps its place and pauses
   it. An approval is for one task (a commit, the work under way, the next
   task or one scheduled message by its `mark`): newer work, an edited or a
-  cancelled message holds it. Only the target having every requested commit
+  cancelled message holds it. A flag may still move while its agent is on
+  that task, never once the lane was sent something new (`_seal`). Only the target having every requested commit
   moves it on, never a reply, a closed PR or an idle integrator. A request
   is ASKING on disk BEFORE it is typed (`_save_now`); one that comes back
   ASKING is settled by evidence or is UNSURE for the user, never typed again

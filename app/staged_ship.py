@@ -23,8 +23,11 @@ of it was approved.
   (`Member.deliver`). One that was edited, cancelled or replaced holds the
   lane, since nobody approved the new one.
 
-Until a stage is asked for, the lane's flag may move (a fix on top): that
-starts the wait over, as in auto_ship.py. The request then names exact
+Until a stage is asked for, the lane's flag may move while its agent is still
+on that task (a fix on top): that starts the wait over, as in auto_ship.py.
+Once the flag is verified and anybody sent the lane something new, the
+approval is for that very commit (`_seal`), and work on top of it holds the
+lane: nobody can tell a fix from the next task. The request then names exact
 commits, and only the target having every one of them moves the sequence on.
 A pull request that closed, a reply or another lane's merge never does.
 
@@ -331,6 +334,7 @@ class Seen:
     look: ew.Look
     lane: object = None         # auto_ship.Lane, None once no agent has it
     wait: object = None         # its scheduled message while it is held
+    submitted: float = 0.0      # when its agents were last sent anything
 
 
 def observe(m: Member, seen: Seen, asked: str = "", sent=()) -> None:
@@ -376,6 +380,8 @@ def observe(m: Member, seen: Seen, asked: str = "", sent=()) -> None:
         if (not src.met and not held and src.pinned and v is not None
                 and v.done in f.flags):
             src.pinned = v.done     # a fix on top is part of the same task
+            if v.verified:
+                _seal(m, f, seen.submitted)
         # git was not asked about this very commit yet
         m.looked = src.pinned == was
     if not src.met and look.gone:
@@ -383,6 +389,14 @@ def observe(m: Member, seen: Seen, asked: str = "", sent=()) -> None:
         m.blocked = f"{m.name}'s lane is gone and its work is not merged"
     elif not src.met and look.integrator:
         m.blocked = f"{m.name} became the integrator"
+
+
+def _seal(m: Member, facts, submitted: float) -> None:
+    """The approved task is finished and its lane was sent something since:
+    from here on only this very commit has the approval."""
+    at = facts.flag_times.get(m.source.pinned, 0)
+    if at and submitted >= at + 1:      # reflog times are whole seconds
+        m.kind, m.wait, m.mark = THIS, "", ""
 
 
 def _land(src: ew.Source, look: ew.Look) -> None:

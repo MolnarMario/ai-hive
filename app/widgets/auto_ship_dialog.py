@@ -9,16 +9,18 @@ it to the manager. Stages are approved, paused and ended here, through
 staged_ships.StagedShips.
 """
 
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog,
                                QDialogButtonBox, QFrame, QLabel, QRadioButton,
-                               QVBoxLayout)
+                               QScrollArea, QVBoxLayout)
 
 from .. import auto_ship
 from ..perf_sections import perf_section
 from .ship_stages_panel import END_NOTE, ShipStagesPanel
 
 STAGES_SIZE = (780, 760)
+# left around it on a small screen, for the window's frame and title bar
+FRAME_PX, TITLE_PX = 10, 40
 
 
 class AutoShipDialog(QDialog):
@@ -102,7 +104,16 @@ class AutoShipDialog(QDialog):
         if desk is not None:
             self.panel = ShipStagesPanel(desk, ws_id, scope)
             self.panel.changed.connect(self._sync)
-            scope_lay.addWidget(self.panel, 1)
+            # it scrolls, so the buttons stay on a laptop's screen
+            self.scroll = QScrollArea(scope)
+            self.scroll.setObjectName("ShipStagesScroll")
+            self.panel.setObjectName("ShipStagesBody")
+            self.scroll.setWidgetResizable(True)
+            self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+            self.scroll.setHorizontalScrollBarPolicy(
+                Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.scroll.setWidget(self.panel)
+            scope_lay.addWidget(self.scroll, 1)
         self.ends = QLabel(f"This ends the stages. {END_NOTE}", self)
         self.ends.setObjectName("EventProblem")
         self.ends.setWordWrap(True)
@@ -121,7 +132,21 @@ class AutoShipDialog(QDialog):
         self._ways.buttonToggled.connect(self._sync)
         self._sync()
         if self.staged.isChecked():
-            self.resize(*STAGES_SIZE)
+            self._grow()
+
+    def _grow(self) -> None:
+        """Room for the stages, inside the screen."""
+        room = self.screen().availableGeometry().adjusted(
+            FRAME_PX, TITLE_PX, -FRAME_PX, -FRAME_PX)
+        self.resize(self.size().expandedTo(QSize(*STAGES_SIZE))
+                    .boundedTo(room.size()))
+        if self.isVisible():
+            at = self.geometry()
+            at.moveRight(min(at.right(), room.right()))
+            at.moveBottom(min(at.bottom(), room.bottom()))
+            at.moveLeft(max(at.left(), room.left()))
+            at.moveTop(max(at.top(), room.top()))
+            self.move(at.topLeft() - self.geometry().topLeft() + self.pos())
 
     def _in_stages(self) -> bool:
         return (self.panel is not None and self.on.isChecked()
@@ -137,10 +162,12 @@ class AutoShipDialog(QDialog):
             cb.setEnabled(listed)
         if self.panel is not None:
             shown = self.staged.isChecked()
-            if shown and self.panel.isHidden():
-                self.resize(self.size().expandedTo(QSize(*STAGES_SIZE)))
+            grow = shown and self.scroll.isHidden()
             self.panel.setVisible(shown)
+            self.scroll.setVisible(shown)
             self.panel.setEnabled(on)
+            if grow:
+                self._grow()
             self._live = self.panel.state is not None
         self.ends.setVisible(self._live and not stages)
         ok = self.buttons.button(QDialogButtonBox.StandardButton.Ok)

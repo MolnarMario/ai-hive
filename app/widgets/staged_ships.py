@@ -191,7 +191,8 @@ class StagedShips(QObject):
                     lane = replace(lane, name=m.name)
                 seen[m.key] = ss.Seen(look, lane, next(
                     (x for a in users for x in a.event_waits()
-                     if x.id == m.wait), None) if m.wait else None)
+                     if x.id == m.wait), None) if m.wait else None,
+                    max((a.last_submit_at() for a in users), default=0.0))
                 ss.observe(m, seen[m.key], asked, shas)
                 if m.source.want_read and m.source.pinned not in self._poked:
                     self._poked.add(m.source.pinned)
@@ -406,11 +407,9 @@ class StagedShips(QObject):
         req, left = stage.request, stage.unmerged()
         if any(not m.looked for m in left):
             return
-        sent = ws.auto_ship["sent"]
         rows = [r for r in req.work if any(m.key == r[0] for m in left)]
-        if all([key, sha] in sent for key, _b, sha in rows):
-            outcome = pc.DONE
-        elif lead is None or (lead.spec.session_id or "") != req.session:
+        # `sent` is no evidence: it is noted before the Enter goes in
+        if lead is None or (lead.spec.session_id or "") != req.session:
             outcome = pc.UNSURE
         else:
             said = {plan_dispatch._was_said(lead, f"{branch} at {sha[:12]}")
@@ -422,8 +421,15 @@ class StagedShips(QObject):
             return
         # its conversation shows that nothing went in: the wait starts over
         self._audit(f"NOT-ASKED ws={ws.id} stage={seq.number(stage)}")
+        self._take_back(ws, seq, stage)
+
+    def _take_back(self, ws, seq, stage) -> None:
+        """The stage counts as not asked for, so it can be."""
+        work = [[key, sha] for key, _b, sha in stage.request.work]
         stage.request = None
-        self._store(ws, seq)
+        self.win.manager.set_auto_ship(ws.id, {
+            **ws.auto_ship, "stages": seq.to_dict(),
+            "sent": [p for p in ws.auto_ship["sent"] if p not in work]})
         self.win._save_now()
 
     def delivered(self, agent, wait) -> None:
@@ -781,12 +787,7 @@ class StagedShips(QObject):
             return
         seq = self.sequence(ws)
         stage = seq.current()
-        work = [[k, sha] for k, _b, sha in stage.request.work]
-        stage.request = None
-        self.win.manager.set_auto_ship(ws_id, {
-            **ws.auto_ship, "stages": seq.to_dict(),
-            "sent": [p for p in ws.auto_ship["sent"] if p not in work]})
-        self.win._save_now()
+        self._take_back(ws, seq, stage)
         self._log(ws, f"you had stage {seq.number(stage)} asked for again")
         self.check(ws_id)
         self._refresh(ws)
