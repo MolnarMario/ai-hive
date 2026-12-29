@@ -8,6 +8,23 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.88.0
+
+- Hive Plans: write a job down as stages and tasks, and let a team of agents
+  work through it while you are away. Click Plans in the workspace header,
+  beside Reviewers. An agent asks you about the open choices and writes the
+  plan, or you import a file. You read it and approve it, and nothing starts
+  before you click Start.
+- A started plan opens one agent per task in its own lane, has each one
+  reviewed, and asks the integrator to merge a stage before the next one starts.
+  The Plans window shows it as a board, and the button turns red when something
+  needs you. Pause it, stop it after a stage, cancel it, or change it on the way.
+- A plan goes on with its window closed and picks up where it was after a
+  restart. A report lists the results, pull requests, reviews and what is left.
+- Start stays off until everything it needs is there, and says what is missing:
+  an integrator, a CLI that would stop to ask for permission, a PC that may go
+  to sleep.
+
 ## 0.87.3
 
 - The last parts underneath Hive Plans: running a plan's tasks, keeping its
