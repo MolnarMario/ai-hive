@@ -3,6 +3,7 @@ was observed on this PC (plan_contracts.Capabilities).
 
     required_assets(plan) -> the repo files its text links to
     check(plan, capabilities) -> Readiness, for this very revision
+    offline(plan) -> what the text alone shows, with no workspace at hand
 
 PURE. Nothing here looks at the disk, runs a CLI, sends text or changes a
 setting. The dispatcher observes, this judges, and only the user acts.
@@ -183,6 +184,23 @@ def check(plan: Plan, capabilities: Capabilities) -> Readiness:
         dict.fromkeys(found), key=lambda f: (f.level != BLOCKER, f.line))))
 
 
+def offline(plan: Plan) -> tuple:
+    """(the choices a draft still has open, what in the text would keep it
+    from starting), each a tuple of Finding by line. For Validate
+    (app/plan_check.py): nothing about this PC is known or asked."""
+    outside = Capabilities()
+    setup = [*_text(plan), *_ownership(plan), *_sizes(plan),
+             *(f for f in _asset_findings(plan, outside)
+               if f.kind == INVALID)]
+    for task, owner, field, role, name in _uses(plan):
+        if role == _REVIEWER:
+            setup += [_blocker(INVALID, message, task, field,
+                               owner.line_of(field))
+                      for message in _review_shape(plan.profile(name))]
+    return tuple(_open_items(plan)), tuple(sorted(
+        dict.fromkeys(setup), key=lambda f: f.line))
+
+
 def _blocker(kind: str, message: str, task: str = "", field: str = "",
              line: int = 0) -> Finding:
     return Finding(BLOCKER, kind, message, task, field, line)
@@ -203,6 +221,16 @@ def _approval(plan: Plan, caps: Capabilities):
         yield _blocker(APPROVAL, "The plan is still a draft. Settle what is "
                        "open, then set state to final.", "", "state",
                        plan.line_of("state"))
+    yield from _open_items(plan)
+    # a draft has nothing to approve yet
+    if plan.state == plans.FINAL and caps.approved_revision != plan.revision:
+        yield _blocker(APPROVAL, "You approved another version of this plan. "
+                       "Read the changes and approve this one."
+                       if caps.approved_revision else
+                       "Read the plan and approve it.")
+
+
+def _open_items(plan: Plan):
     for item in plan.unresolved():
         if isinstance(item, plans.Need):
             yield _blocker(APPROVAL, f"Get ready: {item.text}", "",
@@ -210,12 +238,6 @@ def _approval(plan: Plan, caps: Capabilities):
         else:
             yield _blocker(APPROVAL, f"Answer: {item.text}", "",
                            "open questions", item.line)
-    # a draft has nothing to approve yet
-    if plan.state == plans.FINAL and caps.approved_revision != plan.revision:
-        yield _blocker(APPROVAL, "You approved another version of this plan. "
-                       "Read the changes and approve this one."
-                       if caps.approved_revision else
-                       "Read the plan and approve it.")
 
 
 # Only wording that can't be meant as a feature: "Add a TODO list" is a fine
@@ -317,6 +339,10 @@ def _workspace(plan: Plan, caps: Capabilities):
         text = _problem(got, no, whether)
         if text:
             yield _blocker(SETUP, text)
+    yield from _sizes(plan)
+
+
+def _sizes(plan: Plan):
     for stage in plan.stages:
         # the integrator has a card there too
         if len(stage.tasks) >= WORKSPACE_AGENTS:
@@ -368,19 +394,26 @@ def _profiles(plan: Plan, caps: Capabilities):
             yield _blocker(kind, message, task, field, owner.line_of(field))
 
 
+def _review_shape(p: Profile):
+    """Why `p` could be a reviewer on no PC: one message, or nothing."""
+    who = _name(p.provider)
+    if p.provider not in reviewers.REVIEWER_PROVIDERS:
+        can = " and ".join(_name(k) for k in reviewers.REVIEWER_PROVIDERS)
+        yield (f"{who} can't review, so {p.name} can't be a reviewer. "
+               f"{can} can.")
+    elif reviewers.clean([p.reviewer()]) != [p.reviewer()]:
+        takes = ", ".join(reviewers.EFFORTS[p.provider])
+        yield (f"{p.name} can't review as {p.model} / {p.effort}. {who} "
+               f"reviews at {takes}.")
+
+
 def _profile(p: Profile, role: str, caps: Capabilities):
     """(kind, message) for each reason `p` can't do this job here."""
     who = _name(p.provider)
     if role == _REVIEWER:
-        if p.provider not in reviewers.REVIEWER_PROVIDERS:
-            can = " and ".join(_name(k) for k in reviewers.REVIEWER_PROVIDERS)
-            yield INVALID, (f"{who} can't review, so {p.name} can't be a "
-                            f"reviewer. {can} can.")
-            return
-        if reviewers.clean([p.reviewer()]) != [p.reviewer()]:
-            takes = ", ".join(reviewers.EFFORTS[p.provider])
-            yield INVALID, (f"{p.name} can't review as {p.model} / "
-                            f"{p.effort}. {who} reviews at {takes}.")
+        wrong = list(_review_shape(p))
+        if wrong:
+            yield INVALID, wrong[0]
             return
     cap = caps.provider(p.provider) or ProviderCapability(p.provider)
     for got, no, whether in (
@@ -451,6 +484,20 @@ def _same_model(provider: str, a: str, b: str) -> bool:
     return bool(key) and key == providers._claude_model_key(b)
 
 
+def integrator_matches(plan: Plan, got) -> tuple:
+    """(is `got`, an IntegratorCapability, the agent the plan wants, are its
+    reviewers the ones it wants)."""
+    p = plan.profile(plan.integrator.agent)
+    # they all run at once, so their order says nothing
+    wanted = plan.reviewer_list(plan.integrator.reviewers)
+    return (got.provider == p.provider
+            and (not p.model
+                 or _same_model(p.provider, p.model, got.model))
+            and (not p.effort or p.effort == got.effort),
+            {reviewers.reviewer_key(r) for r in got.reviewers}
+            == {reviewers.reviewer_key(r) for r in wanted})
+
+
 def _integrator(plan: Plan, caps: Capabilities):
     """The user picks the integrator and its reviewers, so where the plan
     asks for others it is theirs to settle: nothing here or later swaps one."""
@@ -466,19 +513,16 @@ def _integrator(plan: Plan, caps: Capabilities):
     if text:
         yield _blocker(SETUP, text, "", "integrator", want.line)
     p = plan.profile(want.agent)
-    if (got.provider != p.provider
-            or (p.model and not _same_model(p.provider, p.model, got.model))
-            or (p.effort and p.effort != got.effort)):
+    same_agent, same_reviewers = integrator_matches(plan, got)
+    if not same_agent:
         yield _blocker(
             SETUP, f"The integrator {got.name} is "
             f"{_as_text(got.provider, got.model, got.effort)}, but the plan "
             f"wants {_as_text(p.provider, p.model, p.effort)}. Pick another "
             "integrator or change the plan.", "", "agent",
             want.line_of("agent"))
-    # they all run at once, so their order says nothing
-    theirs = {reviewers.reviewer_key(r) for r in got.reviewers}
     wanted = plan.reviewer_list(want.reviewers)
-    if theirs != {reviewers.reviewer_key(r) for r in wanted}:
+    if not same_reviewers:
         now = ", ".join(reviewers.label(r) for r in got.reviewers) or "nobody"
         yield _blocker(
             SETUP, f"The integrator's reviewers are {now}, but the plan wants "

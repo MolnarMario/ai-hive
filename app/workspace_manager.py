@@ -19,6 +19,8 @@ from PySide6.QtCore import QObject, Signal, Slot
 
 from . import accounts
 from . import auto_ship
+from . import collaborators
+from . import consult
 from . import coordination
 from . import lanes
 from . import providers
@@ -44,6 +46,13 @@ LANES_SESSION_VERSION = 5
 # the first version whose workspaces may carry an integrator
 INTEGRATOR_SESSION_VERSION = 6
 DEFAULT_LAYOUT = "auto"
+# why an agent of this CLI can't be the integrator yet. What each would need
+# is in docs/agents/planner.md
+_NO_BOX = ("{0} can't be the integrator yet. AI Hive asks the integrator to "
+           "ship by typing into it, and it can't tell yet when {0}'s input "
+           "box is empty and ready for that. Use a Claude agent.")
+INTEGRATOR_GAPS = {key: _NO_BOX.format(collaborators.cli(key))
+                   for key in providers.AI_PROVIDER_KEYS if key != "claude"}
 # how long a tool prompt's hook may wait for its call to reach the transcript
 # before the manager treats it as a hook with no call behind it
 # (_confirm_tool_prompts)
@@ -156,6 +165,18 @@ class Workspace:
     # its Hive Plan as the JSON the session keeps. Only
     # plan_store.SessionPlanStore reads or changes it.
     plan: object = field(default_factory=dict)
+    # the planner agent's spec.uid (one per workspace, "" for none), never
+    # the integrator's. It writes plans and builds nothing; only the user
+    # picks it. Any AI CLI can be it, in any folder.
+    planner_uid: str = ""
+    # who advises the Planner (app/collaborators.py), as the user picked them
+    collaborators: list = field(default_factory=list)
+    # the plans being written, as consult.Draft, newest last
+    drafts: list = field(default_factory=list)
+    # {agent uid: {"text", "session"}}: what an agent still has to be told
+    # about its role, because its CLI keeps the instructions it started with.
+    # widgets/planning.py types it once and drops it.
+    role_notes: dict = field(default_factory=dict)
 
 
 def _read_ai_titles(targets):
@@ -613,6 +634,8 @@ class WorkspaceManager(QObject):
         env = agent.spec.env
         env.pop(reviewers.REVIEWERS_ENV, None)
         env.pop(reviewers.PROGRAMS_ENV, None)
+        # a laned Planner has them too: most CLIs keep running when the role
+        # goes, and one without the env var would review with the default
         if not agent.spec.lane or ws.board is None:
             return []
         rl = self.effective_reviewers(ws, agent)
@@ -776,6 +799,12 @@ class WorkspaceManager(QObject):
         """"" when `agent` may be a workspace's integrator, else why not. It
         needs its own lane (it branches and commits) and to be Claude (the
         nudge is typed into a Claude prompt)."""
+        if self.is_planner(agent):
+            return ("This agent is the Planner, and no agent holds both "
+                    "roles. Remove that role first.")
+        why = INTEGRATOR_GAPS.get(agent.spec.provider)
+        if why:
+            return why
         if agent.spec.provider != "claude" or not agent.is_pty:
             return "The integrator must be an interactive Claude agent."
         if not agent.spec.lane:
@@ -813,6 +842,7 @@ class WorkspaceManager(QObject):
             uid = agent.spec.uid
         if uid == ws.integrator_uid:
             return True
+        changed = {uid, ws.integrator_uid}
         ws.integrator_uid = uid
         if uid:
             agent.spec.reviewers = []
@@ -820,9 +850,89 @@ class WorkspaceManager(QObject):
         # already asked for stays asked for
         ws.auto_ship = auto_ship.disarmed(ws.auto_ship)
         for agent in ws.agents:
+            if agent.spec.uid in changed:
+                agent.spec.fresh_prompt = agent.spec.session_id
             self._apply_coordination(ws, agent)
         self._touch(ws_id)
         return True
+
+    # --------------------------------------------------------- planner ---
+    # One AI agent per workspace that writes plans with the user, picked only
+    # by the USER (the card's Make planner). No bridge op can set it. It is
+    # never the integrator, builds nothing, and gets no plan's task.
+
+    def planner(self, ws_id: str) -> TerminalAgent | None:
+        ws = self.workspace(ws_id)
+        if ws is None or not ws.planner_uid:
+            return None
+        return next((a for a in ws.agents if a.spec.uid == ws.planner_uid),
+                    None)
+
+    def is_planner(self, agent: TerminalAgent) -> bool:
+        ws = self.workspace_of(agent.id)
+        return bool(ws is not None and ws.planner_uid
+                    and ws.planner_uid == agent.spec.uid)
+
+    def can_plan(self, agent: TerminalAgent) -> str:
+        """"" when `agent` may be a workspace's Planner, else why not."""
+        if (agent.spec.provider not in providers.AI_PROVIDER_KEYS
+                or not agent.is_pty):
+            return "Only an AI agent can be the Planner."
+        if self.is_integrator(agent):
+            return ("This agent is the integrator, and no agent holds both "
+                    "roles. Remove that role first.")
+        return ""
+
+    def set_planner(self, ws_id: str, agent_id: str) -> bool:
+        """Make `agent_id` the workspace's one Planner, or clear the role
+        with "". The old and new holder change together. Their launch
+        instructions change at their next start."""
+        ws = self.workspace(ws_id)
+        if ws is None:
+            return False
+        uid = ""
+        if agent_id:
+            agent = self.agent(ws_id, agent_id)
+            if agent is None or self.can_plan(agent):
+                return False
+            uid = agent.spec.uid
+        if uid == ws.planner_uid:
+            return True
+        changed = {uid, ws.planner_uid}
+        ws.planner_uid = uid
+        for agent in ws.agents:
+            if agent.spec.uid in changed:
+                agent.spec.fresh_prompt = agent.spec.session_id
+                self._apply_coordination(ws, agent)
+        self._touch(ws_id)
+        return True
+
+    def set_collaborators(self, ws_id: str, rows) -> bool:
+        """The user's pick for this workspace, kept through a change of
+        Planner."""
+        ws = self.workspace(ws_id)
+        if ws is None:
+            return False
+        ws.collaborators = collaborators.clean(rows)
+        self._touch(ws_id)
+        return True
+
+    def set_role_note(self, ws_id: str, uid: str, text: str,
+                      session: str | None = None) -> None:
+        """Have `text` typed into that agent's current conversation once it
+        is free (`session` "": whichever it has by then), or drop what waits
+        there with ""."""
+        ws = self.workspace(ws_id)
+        if ws is None:
+            return
+        agent = next((a for a in ws.agents if a.spec.uid == uid), None)
+        if text and agent is not None:
+            ws.role_notes[uid] = {
+                "text": text, "session": agent.spec.session_id
+                if session is None else session}
+        elif ws.role_notes.pop(uid, None) is None:
+            return
+        self._touch(ws_id)
 
     def set_auto_ship(self, ws_id: str, cfg) -> bool:
         """The workspace's auto-ship setting (app/auto_ship.py), from the
@@ -949,7 +1059,10 @@ class WorkspaceManager(QObject):
         if ws.integrator_uid and ws.integrator_uid == agent.spec.uid:
             ws.integrator_uid = ""      # the role goes with the card
             ws.auto_ship = auto_ship.disarmed(ws.auto_ship)
-        elif agent.spec.uid in ws.auto_ship["uids"]:
+        elif ws.planner_uid and ws.planner_uid == agent.spec.uid:
+            ws.planner_uid = ""
+        ws.role_notes.pop(agent.spec.uid, None)
+        if agent.spec.uid in ws.auto_ship["uids"]:
             # a closed agent leaves the pick; an empty pick turns it off
             cfg = dict(ws.auto_ship)
             cfg["uids"] = [u for u in cfg["uids"] if u != agent.spec.uid]
@@ -1621,23 +1734,29 @@ class WorkspaceManager(QObject):
         agents rely on the project's context files to mention the board; a
         laned one gets its lane rules as an added folder's AGENTS.md). A
         laned Grok agent gets its lane rules through grok's --rules. A
-        laned agent of any kind gets its reviewers file (_apply_reviewers)."""
+        laned agent of any kind gets its reviewers file (_apply_reviewers).
+        The Planner gets coordination.planner_text in place of all of that,
+        laned or not (_instructions)."""
         rl = self._apply_reviewers(ws, agent, folder_ok)
+        plans_here = ws.planner_uid == agent.spec.uid
         if agent.spec.provider == "openai":
             # a laned Codex agent gets its lane instructions with the Opus
             # review step (coordination.codex_lane_text); one without a lane
             # gets nothing, as before
             agent.spec.system_prompt = ""
-            if agent.spec.lane and ws.board is not None:
+            agent.spec.extra_dirs = []
+            if (agent.spec.lane or plans_here) and ws.board is not None:
                 # the text only names the roster's path, so a board folder
                 # that can't be created now must not cost the lane its rules
                 # (and one the restore found away is not probed again)
                 if folder_ok:
                     ws.board.ensure()
-                agent.spec.system_prompt = coordination.system_prompt_text(
-                    ws.name, agent.spec.name, ws.board.path,
-                    lane=agent.spec.lane, aware=True, provider="openai",
-                    reviewer_list=rl)
+                agent.spec.system_prompt = self._instructions(
+                    ws, agent, lane=agent.spec.lane, aware=True,
+                    provider="openai", reviewer_list=rl)
+                if plans_here:
+                    # its sandbox writes only in its own folder otherwise
+                    agent.spec.extra_dirs = [ws.board.dir]
             return
         if agent.spec.provider == "muse":
             self._apply_muse_rules(ws, agent, rl, folder_ok)
@@ -1654,17 +1773,16 @@ class WorkspaceManager(QObject):
             if agent.spec.provider == "grok":
                 # like a Claude lane's below: the rules only name the
                 # roster's path, so the lane keeps them while the board waits
-                agent.spec.system_prompt = coordination.system_prompt_text(
-                    ws.name, agent.spec.name, ws.board.path,
-                    lane=agent.spec.lane, aware=True, provider="grok",
-                    reviewer_list=rl)
-            if agent.spec.provider == "claude" and agent.spec.lane:
+                agent.spec.system_prompt = self._instructions(
+                    ws, agent, lane=agent.spec.lane, aware=True,
+                    provider="grok", reviewer_list=rl)
+            if (agent.spec.provider == "claude"
+                    and (agent.spec.lane or plans_here)):
                 # the lane's rules (review, "Task done") only name the
                 # roster's path: a lane whose workspace folder is away must
                 # not start without them. The board itself waits.
-                agent.spec.system_prompt = coordination.system_prompt_text(
-                    ws.name, agent.spec.name, ws.board.path,
-                    lane=agent.spec.lane, aware=True,
+                agent.spec.system_prompt = self._instructions(
+                    ws, agent, lane=agent.spec.lane, aware=True,
                     integrator=bool(ws.integrator_uid
                                     and ws.integrator_uid == agent.spec.uid),
                     reviewer_list=rl)
@@ -1675,10 +1793,9 @@ class WorkspaceManager(QObject):
             # a laned Gemini agent's lane rules (coordination.gemini_lane_text)
             # reach agy as the AGENTS.md of a folder of its own, added with
             # --add-dir; one without a lane has its stale file removed
-            text = coordination.system_prompt_text(
-                ws.name, agent.spec.name, ws.board.path,
-                lane=agent.spec.lane, aware=True, provider="gemini",
-                reviewer_list=rl)
+            text = self._instructions(
+                ws, agent, lane=agent.spec.lane, aware=True,
+                provider="gemini", reviewer_list=rl)
             rules = coordination.write_gemini_rules(
                 ws.board.dir, agent.spec.uid, text)
             if rules:
@@ -1694,22 +1811,31 @@ class WorkspaceManager(QObject):
             # No board folder: grok takes no --add-dir (effective_args), and
             # the rules name the roster by its path
             agent.spec.extra_dirs = []
-            agent.spec.system_prompt = coordination.system_prompt_text(
-                ws.name, agent.spec.name, ws.board.path,
-                lane=agent.spec.lane, aware=True, provider="grok",
-                    reviewer_list=rl)
+            agent.spec.system_prompt = self._instructions(
+                ws, agent, lane=agent.spec.lane, aware=True,
+                provider="grok", reviewer_list=rl)
         if agent.spec.provider == "claude":
             # every Claude agent gets the peer-etiquette prompt: read the board
             # before starting work, and log_activity as it goes. A laned
             # agent skims the roster instead: the lane machinery runs for
             # every lane (MainWindow._sync_lane_service), so its hooks tell
             # it about real overlaps
-            agent.spec.system_prompt = coordination.system_prompt_text(
-                ws.name, agent.spec.name, ws.board.path,
-                lane=agent.spec.lane, aware=bool(agent.spec.lane),
+            agent.spec.system_prompt = self._instructions(
+                ws, agent, lane=agent.spec.lane, aware=bool(agent.spec.lane),
                 integrator=bool(ws.integrator_uid
                                 and ws.integrator_uid == agent.spec.uid),
                 reviewer_list=rl)
+
+    @staticmethod
+    def _instructions(ws: Workspace, agent: TerminalAgent, **about) -> str:
+        """The launch instructions of `agent`: the Planner's, or those of an
+        ordinary agent, lane or integrator."""
+        if ws.planner_uid and ws.planner_uid == agent.spec.uid:
+            return coordination.planner_text(
+                ws.name, agent.spec.name, ws.board.path,
+                about.get("lane"), about.get("provider", "claude"))
+        return coordination.system_prompt_text(
+            ws.name, agent.spec.name, ws.board.path, **about)
 
     def _apply_muse_rules(self, ws: Workspace, agent: TerminalAgent, rl,
                           folder_ok: bool) -> None:
@@ -1726,9 +1852,9 @@ class WorkspaceManager(QObject):
             return
         if folder_ok:
             ws.board.ensure()   # the text only names the roster's path
-        text = coordination.system_prompt_text(
-            ws.name, agent.spec.name, ws.board.path, lane=agent.spec.lane,
-            aware=True, provider="muse", reviewer_list=rl)
+        text = self._instructions(
+            ws, agent, lane=agent.spec.lane, aware=True, provider="muse",
+            reviewer_list=rl)
         root = agent.spec.lane.get("root", "")
         if not os.path.isdir(root):
             # a new lane is still being created (the card is added first,
@@ -1977,10 +2103,30 @@ class WorkspaceManager(QObject):
                         agent.spec.reviewers = []
                     self._apply_coordination(ws, agent)
 
+    def _restore_planner(self, ws: Workspace, wd: dict) -> None:
+        """The Planner, unless its card did not come back or can't be it."""
+        uid = wd.get("planner")
+        agent = next((a for a in ws.agents if a.spec.uid == uid), None)
+        if (isinstance(uid, str) and uid and agent is not None
+                and not self.can_plan(agent)):
+            ws.planner_uid = uid
+            self._apply_coordination(ws, agent)
+        notes = wd.get("role_notes")
+        present = {a.spec.uid for a in ws.agents}
+        ws.role_notes = {
+            u: {"text": n["text"], "session": n["session"]}
+            for u, n in (notes.items() if isinstance(notes, dict) else ())
+            if u in present and isinstance(n, dict)
+            and isinstance(n.get("text"), str)
+            and isinstance(n.get("session"), str)}
+
     def _restore_auto_ship(self, ws: Workspace, wd: dict) -> None:
         """Auto-ship as saved, kept only with its integrator, its pick only
         with the agents that came back."""
         cfg = auto_ship.clean(wd.get("auto_ship"))
+        if (cfg.get("stages") or {}).get("status") == "broken":
+            self._audit(f"STAGES-UNREADABLE ws={ws.id}: Auto-ship is off, "
+                        f"the record stays")
         if not ws.integrator_uid:
             cfg = auto_ship.disarmed(cfg)
         present = {a.spec.uid for a in ws.agents}
@@ -2043,6 +2189,15 @@ class WorkspaceManager(QObject):
                     # additive like "lanes": an older build drops it, which
                     # forgets the plan and its run, never an agent or a lane
                     "plan": w.plan,
+                    # additive like "lanes": an older build drops them. The
+                    # Planner is an ordinary agent there, the collaborators
+                    # and the drafts' records are forgotten, and every plan
+                    # file stays where it is
+                    "planner": w.planner_uid,
+                    "role_notes": {u: dict(n)
+                                   for u, n in w.role_notes.items()},
+                    "collaborators": [dict(r) for r in w.collaborators],
+                    "drafts": [d.to_dict() for d in w.drafts],
                 }
                 for w in self._workspaces
             ],
@@ -2089,7 +2244,11 @@ class WorkspaceManager(QObject):
                            lanes=wd.get("lanes") is True,
                            # as it is, readable or not: plan_store says
                            # what is wrong and never drops it
-                           plan=wd.get("plan") or {})
+                           plan=wd.get("plan") or {},
+                           collaborators=collaborators.clean(
+                               wd.get("collaborators")),
+                           drafts=consult.load(wd.get("drafts"),
+                                               self._audit))
             saved = wd.get("reviewers")
             if isinstance(saved, dict):
                 for role in reviewers.ROLES:
@@ -2185,6 +2344,7 @@ class WorkspaceManager(QObject):
                 self.terminalAdded.emit(ws.id, agent)
             if with_integrator:
                 self._restore_integrator(ws, wd)
+            self._restore_planner(ws, wd)
             self._restore_auto_ship(ws, wd)
             self.terminalCountChanged.emit(ws.id, len(ws.agents))
             self._recompute(ws.id, folder_ok=here)

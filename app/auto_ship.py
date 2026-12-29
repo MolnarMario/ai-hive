@@ -4,7 +4,7 @@ are done, so the user can hand out tasks and walk away.
 Off by default, per workspace, and only the user turns it on (the
 integrator chip's Auto-ship...). It is the user's own Ship finished lanes,
 given ahead of time: AI Hive types the same request into the integrator
-(MainWindow._fire_auto_ship), never a merge of its own. Two ways:
+(MainWindow._fire_auto_ship), never a merge of its own. Three ways:
 
 * every lane: ships once every lane in the workspace that holds work is
   flagged "Task done". A lane with nothing of its own (no commit, nothing
@@ -14,6 +14,10 @@ given ahead of time: AI Hive types the same request into the integrator
   other lane for the user to check first. A picked lane leaves the pick
   once it is shipped, and auto-ship turns itself off when the pick is
   empty.
+* stages: groups of lanes in an order the user approved once, one request
+  per group, each after the one before it landed (staged_ship.py). That
+  record is kept under "stages". While it is on or paused the two ways above
+  are off, and one that can't be read turns everything off.
 
 Before it asks, the integrator waits SETTLE_S with the same flags and then
 needs a lane read that began after the wait (LaneView.read_at): an agent
@@ -67,13 +71,39 @@ def clean(raw=None) -> dict:
            "sent": sent}
     if cfg["on"] and not cfg["all"] and not cfg["uids"]:
         cfg["on"] = False       # nothing picked ships nothing
+    if raw.get("stages") is not None:
+        from . import staged_ship       # it builds on this module
+        cfg["stages"] = staged_ship.clean(raw["stages"])
+        if cfg["stages"]["status"] != staged_ship.DONE:
+            # stages that are on, paused or unreadable never leave another
+            # way armed beside them
+            cfg["on"] = False
     return cfg
+
+
+def stages(cfg) -> dict | None:
+    """The staged record that still has something to ship, else None."""
+    got = cfg.get("stages") if isinstance(cfg, dict) else None
+    return got if got and got.get("status") in ("on", "paused") else None
+
+
+def owns(cfg) -> bool:
+    """Auto-ship is what asks this workspace's integrator to ship, in any of
+    its ways. Paused stages count: they go on from where they are."""
+    return is_on(cfg) or stages(cfg) is not None
 
 
 def disarmed(cfg) -> dict:
     """`cfg` turned off, keeping `sent`: a ship still in flight when the
-    integrator role moves must not be asked for again once it is back on."""
-    return clean({**clean(cfg), "on": False, "uids": []})
+    integrator role moves must not be asked for again once it is back on.
+    Stages are paused: the user goes on with the integrator there is then."""
+    cfg = clean({**clean(cfg), "on": False, "uids": []})
+    if stages(cfg):
+        from . import staged_ship
+        cfg["stages"] = staged_ship.paused(
+            cfg["stages"], "The integrator changed. Resume to go on with "
+            "the one there is now.")
+    return cfg
 
 
 def scope_of(cfg) -> tuple:

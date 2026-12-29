@@ -2689,6 +2689,9 @@ def test_lane_poll_scope():
         def is_integrator(self, _agent):
             return False
 
+        def is_planner(self, _agent):
+            return False
+
     top = os.path.join(tempfile.gettempdir(), "scope")
     repos = [os.path.join(top, n) for n in ("one", "two", "three")]
     laned = [Agent(r) for r in repos]
@@ -4600,16 +4603,17 @@ def test_lane_scopes_window():
               "integrator through its own lane", bool(info_p.get("role"))
               and info_p["role"][1]
               and "own lane" in info_p["role"][2], info_p)
-        # once the workspace has an integrator, no other agent is offered
-        # the role (the user stops the current one first)
+        # once the workspace has an integrator, another agent is offered to
+        # take over from it, by name
         win.manager.set_integrator(ws_b.id, solo.id)
         app.processEvents()
-        check("scopes window: the integrator is offered Stop being it",
+        check("scopes window: the integrator is offered Remove role",
               win._integration_info(solo).get("role", ("",))[0]
-              == "Stop being the integrator")
-        check("scopes window: ...and no other agent is offered Make "
-              "integrator", "role" not in win._integration_info(plain_b),
-              win._integration_info(plain_b))
+              == "Remove role (integrator)")
+        info_p = win._integration_info(plain_b)
+        check("scopes window: ...and another agent only to replace it",
+              info_p["role"][0] == "Replace integrator…"
+              and solo.spec.name in info_p["role"][2], info_p)
         win.manager.set_integrator(ws_b.id, "")
         app.processEvents()
 
@@ -5051,9 +5055,9 @@ def test_make_integrator_without_lane():
         check("integrator adopt: the lane exists and the integrator starts "
               "once, in it", os.path.isdir(root)
               and starts.cwds(plain.spec.name) == [root], starts.calls)
-        check("integrator adopt: the tray now offers Stop being it",
+        check("integrator adopt: the tray now offers Remove role",
               win._integration_info(plain).get("role", ("",))[0]
-              == "Stop being the integrator")
+              == "Remove role (integrator)")
 
         # someone else became integrator while this one stopped
         third = run_dialog(lambda d: d.lane_check.setChecked(False))[0]
@@ -5879,13 +5883,14 @@ def test_close_merged_agents_from_integrator_chip():
         check("close-merged: no integrator, no item",
               close_action(a) is None and close_action(i) is None)
         win._toggle_integrator(ws.id, i)
-        before = len(told)
+        swaps = []
+        win._confirm_replace_integrator = lambda new, old: swaps.append(
+            (new, old))
         win._toggle_integrator(ws.id, a)
         check("integrator: Make integrator from a stale tray while another "
-              "agent has the role changes nothing and says why",
-              win.manager.integrator(ws.id) is i and len(told) == before + 1
-              and "already this workspace's integrator" in told[-1],
-              told[before:])
+              "agent has the role changes nothing without a yes to both "
+              "names", win.manager.integrator(ws.id) is i
+              and swaps in ([], [(a, i)]), (swaps, told[-1:]))
         check("close-merged: a lane agent's chip has no item",
               close_action(a) is None)
         act = close_action(i)
@@ -6790,7 +6795,7 @@ def test_auto_ship_from_integrator_chip():
         a.is_busy = lambda: a_busy[0]
         answer = [None]
         asked = []
-        win._ask_auto_ship = lambda name, cfg, rows: (
+        win._ask_auto_ship = lambda name, cfg, rows, _ws="": (
             asked.append([(n, st) for _u, n, st in rows]), answer[0])[1]
 
         def views(da="", db="", read=None):
@@ -8827,8 +8832,10 @@ def test_gemini_lanes_get_the_review():
                   and "New Agent can resume it" not in adopt[1], adopt)
             check("gemini lane: Restart in own lane is not offered on a "
                   "Codex card", win._adopt_state(ws, cx) is None)
-            check("gemini lane: a Gemini card is not offered the integrator "
-                  "role", "role" not in win._integration_info(plain))
+            check("gemini lane: a Gemini card shows why it can't integrate",
+                  win._integration_info(plain)["role"][1:]
+                  == (False, win.manager.can_integrate(plain))
+                  and "Gemini" in win.manager.can_integrate(plain))
             boxes = len(win._lane_boxes)
             asked = []
             win._confirm_integrator_adopt = (
@@ -9264,8 +9271,10 @@ def test_grok_lanes_get_the_review():
                   "and its tip doesn't promise New Agent resumes it",
                   adopt is not None and adopt[0] is True
                   and "New Agent can resume it" not in adopt[1], adopt)
-            check("grok lane: a Grok card is not offered the integrator role",
-                  "role" not in win._integration_info(plain))
+            check("grok lane: a Grok card shows why it can't integrate",
+                  win._integration_info(plain)["role"][1:]
+                  == (False, win.manager.can_integrate(plain))
+                  and "Grok" in win.manager.can_integrate(plain))
 
             win.manager.clear_agent_lane(ws.id, x.id)
             check("grok lane: an agent that leaves its lane loses its rules",

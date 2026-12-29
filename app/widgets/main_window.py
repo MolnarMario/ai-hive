@@ -42,6 +42,7 @@ from .. import lane_team
 from .. import fsopen
 from .. import lanes
 from .. import limit_ledger
+from .. import plan_check
 from .. import providers
 from .. import repo_activity
 from .. import reviewers
@@ -73,7 +74,9 @@ from .. import lane_service as lane_svc
 from ..lane_service import LaneService
 from .event_wait_panel import WhenPanel
 from .event_waits import EventWaits
+from .staged_ships import StagedShips
 from .plan_window import HEADER_TIP as PLANS_TIP, Plans
+from .planning import Planning, RoleDialog, handoff_text
 from ..orchestrator_bridge import OrchestratorBridge
 from .activity_panel import PANEL_WIDTH as ACTIVITY_PANEL_WIDTH, ActivityPanel
 from .agent_file_map import AgentFileMapWindow
@@ -4742,6 +4745,11 @@ class MainWindow(QMainWindow):
         # Restart in own lane gives them one, and the role follows as soon
         # as the lane is recorded (_continue_adopt). Transient by design.
         self._integrator_after_adopt: set[str] = set()
+        # ...of those, the ones that replace an integrator: uid -> its uid.
+        # It keeps the role until the new one's lane exists
+        self._integrator_replaces: dict[str, str] = {}
+        # uid -> the summary the user approved for the new conversation
+        self._integrator_handoff: dict[str, str] = {}
         # workspaces already told, this run, that two lanes want an
         # integrator (_hint_integrator). Transient by design.
         self._integrator_hinted: set[str] = set()
@@ -4760,8 +4768,12 @@ class MainWindow(QMainWindow):
             audit=self._store_audit, parent=self)
         # messages waiting for other agents' lanes (app/event_wait.py)
         self.event_waits = EventWaits(self)
+        # Auto-ship's third way: groups of lanes in an approved order
+        self.staged_ships = StagedShips(self)
         # Hive Plans: the header's Plans button and every run (plan_window.py)
         self.plans = Plans(self)
+        # the Planner role, its drafts and who advises on them
+        self.planning = Planning(self)
         # "Task done" lane commits already logged, as {(lane uid, sha)}.
         # Transient: after a restart an unmerged flag is logged once more.
         self._done_seen: set = set()
@@ -4982,6 +4994,7 @@ class MainWindow(QMainWindow):
         # need to be running before anything else happens
         self._sync_schedule_timer()
         self.plans.start()
+        self.planning.start()
 
     def _arm_agent_mcp(self, ws, agent) -> None:
         """Arm a Claude agent's per-run launch config before it starts (and
@@ -5032,10 +5045,15 @@ class MainWindow(QMainWindow):
     def _install_review_command(self, bin_dir) -> None:
         """Put `aihive-review` (app/reviewers.py) on the PATH every agent
         inherits: the one review command lane prompts name, which runs the
-        reviewers the user picked for that agent. AI Hive's own PATH, so a
-        child started by any path gets it, before any agent starts."""
+        reviewers the user picked for that agent. Beside it `aihive-plan
+        validate` (app/plan_check.py), which only reads. AI Hive's own PATH,
+        so a child started by any path gets them, before any agent
+        starts."""
         bin_dir = str(bin_dir)
-        if not reviewers.write_shims(bin_dir):
+        if not (reviewers.write_shims(bin_dir)
+                and reviewers.write_shims(bin_dir,
+                                          command=plan_check.COMMAND,
+                                          script=plan_check.__file__)):
             self.store.audit(f"REVIEW-SHIM-FAIL could not write {bin_dir}")
             return
         path = os.environ.get("PATH", "")
@@ -7874,7 +7892,8 @@ class MainWindow(QMainWindow):
                 f"{error}")
             if agent is not None:
                 # a lane problem never blocks the agent itself
-                was_integrator = self.manager.is_integrator(agent)
+                was_integrator = (self.manager.is_integrator(agent)
+                                  or uid in self._integrator_replaces)
                 self.manager.clear_agent_lane(ws_id, agent_id)
                 if was_integrator:
                     # Make integrator gave the role before the worktree
@@ -7889,6 +7908,7 @@ class MainWindow(QMainWindow):
                 if was_integrator:
                     self._refresh_lane_cards(ws_id)
                 agent.release_start(run=True)
+            self._drop_role_move(uid)
             self._sync_lane_service()
             return
         self._store_audit(
@@ -7897,11 +7917,20 @@ class MainWindow(QMainWindow):
             + (" adopt=1" if adopt else ""))
         if agent is None:
             # closed while its lane was being made: the new lane holds nothing
+            self._drop_role_move(uid)
             self._retire_lane(result, (), name)
             self._sync_lane_service()
             return
         self.manager.set_agent_lane(ws_id, agent_id, result, cwd)
         self._lanes_now_on(ws_id)
+        replaces = self._integrator_replaces.pop(uid, "")
+        if replaces:
+            # before its first start, so that start has the right prompt
+            self._finish_replace(ws_id, agent, replaces)
+        summary = self._integrator_handoff.pop(uid, "")
+        if summary and self.manager.is_integrator(agent):
+            self.manager.set_role_note(ws_id, uid, summary, session="")
+            self.planning.start()
         self._sync_lane_service()
         self._hint_integrator(ws_id, agent)
         if self.event_hub is not None:
@@ -8060,15 +8089,17 @@ class MainWindow(QMainWindow):
     # agent holds its id any more, so the New Agent picker lists it.
     # There is no way back: leaving a lane is closing the card.
 
-    def _adopt_state(self, ws, agent):
+    def _adopt_state(self, ws, agent, role: bool = False):
         """(enabled, tooltip) for Restart in own lane, or None when the card
         does not offer it: only an interactive Claude, Gemini or Grok agent
         (ADOPT_KINDS) with no lane, in a git workspace whose lane default is
         on or that already has a lane (a toggle switched off later never
-        strands the integrator role)."""
+        strands the integrator role). `role`: asked for Make integrator,
+        which needs a lane whatever the default says."""
         if (agent.spec.kind not in ADOPT_KINDS or not agent.is_pty
                 or agent.spec.lane
-                or not (self.lane_default(ws)
+                or not (role or agent.spec.uid in self._integrator_after_adopt
+                        or self.lane_default(ws)
                         or any(a.spec.lane for a in ws.agents))
                 or not lanes.find_repo_root(ws.project_path)):
             return None
@@ -8158,16 +8189,52 @@ class MainWindow(QMainWindow):
 
     def _confirm_integrator_adopt(self, agent) -> bool:
         """The user's go-ahead for Make integrator on an agent without a lane
-        (tests replace it): Restart in own lane, then the role."""
-        answer = QMessageBox.question(
-            self, "Make integrator",
-            f"The integrator works in its own lane. {agent.spec.name} "
-            f"starts a new conversation in its own lane and becomes this "
-            f"workspace's integrator. The current conversation stays in this "
-            f"workspace's folder, and New Agent can resume it.",
+        (tests replace it): Restart in own lane, then the role. The summary
+        the user approved for the new conversation is kept in
+        _integrator_handoff."""
+        name = agent.spec.name
+        ws = self.manager.workspace_of(agent.id)
+        current = self.manager.integrator(ws.id) if ws else None
+        dlg = RoleDialog(
+            "Make integrator" if current is None else "Replace integrator",
+            f"The integrator works in its own lane. {name} moves from "
+            f"{agent.spec.cwd} into a new folder and branch of its own, "
+            f"starts a new conversation there and becomes this workspace's "
+            f"integrator. The current conversation stays in this workspace's "
+            f"folder, and New Agent can resume it."
+            + ("" if current is None else "\n\n" + self._replaces_text(
+                current) + f" It stays the integrator until {name}'s lane is "
+                "there, and if that fails."),
+            handoff_text(agent), self)
+        try:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                return False
+            summary = dlg.handoff()
+        finally:
+            dlg.deleteLater()
+        if summary:
+            self._integrator_handoff[agent.spec.uid] = summary
+        return True
+
+    @staticmethod
+    def _replaces_text(current) -> str:
+        return (f"{current.spec.name} is the integrator now. It becomes an "
+                f"ordinary agent and keeps its lane and conversation. What "
+                f"it was already asked to ship is still its to finish. "
+                f"Auto-ship goes off: turn it on again for the new "
+                f"integrator if you want it.")
+
+    def _confirm_replace_integrator(self, agent, current) -> bool:
+        """The user's go-ahead for a laned agent taking the role from
+        `current` (tests replace it)."""
+        return QMessageBox.question(
+            self, "Replace integrator",
+            f"{agent.spec.name} becomes this workspace's integrator, in the "
+            f"lane it has.\n\n{self._replaces_text(current)}\n\nBoth get "
+            f"their new instructions in the conversation they have. One that "
+            f"is running restarts for that and reopens it.",
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        return answer == QMessageBox.StandardButton.Ok
+            QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Ok
 
     @staticmethod
     def _adopt_stopped(agent) -> bool:
@@ -8225,6 +8292,7 @@ class MainWindow(QMainWindow):
         agent = self.manager.agent(ws_id, agent_id)
         if (ws is None or agent is None or agent.spec.lane
                 or getattr(agent, "_disposing", False)):
+            self._drop_role_move(uid)
             return              # its card closed while it stopped
         name = agent.spec.name
         if join is not None and not any(
@@ -8265,6 +8333,7 @@ class MainWindow(QMainWindow):
                          f"conversation in the workspace folder"
                          + (", and is not the integrator" if integrate
                             else "") + ".]")
+            self._drop_role_move(uid)
             agent.release_start(run=True)
             return
         # 4. record the lane, then make it
@@ -8278,12 +8347,31 @@ class MainWindow(QMainWindow):
             # (WorkspaceManager.clear_agent_lane).
             if self.manager.integrator(ws_id) is None:
                 self._make_integrator(ws_id, agent)
-            else:
+            elif uid not in self._integrator_replaces:
                 agent.notice("[not made the integrator: this workspace got "
                              "another one meanwhile]")
         self._create_lane(ws_id, agent, plan, adopt=True)
         self._sync_lane_service()
         self._push_lane_view(ws_id, agent)
+
+    def _drop_role_move(self, uid: str) -> None:
+        self._integrator_replaces.pop(uid, None)
+        self._integrator_handoff.pop(uid, None)
+
+    def _finish_replace(self, ws_id: str, agent, old_uid: str) -> None:
+        """`agent`'s lane exists: it takes the integrator role over from the
+        agent the user confirmed, unless that moved on meanwhile."""
+        ws = self.manager.workspace(ws_id)
+        current = self.manager.integrator(ws_id)
+        why = ""
+        if current is not None:
+            why = ("this workspace got another one meanwhile"
+                   if current.spec.uid != old_uid
+                   else self.planning.leaving_hold(ws, current))
+        if why:
+            agent.notice(f"[not made the integrator: {why}]")
+            return
+        self._make_integrator(ws_id, agent)
 
     def _lane_retire_args(self, agent) -> tuple:
         """(lane, pids, name) for retiring `agent`'s lane, read BEFORE the
@@ -8463,6 +8551,10 @@ class MainWindow(QMainWindow):
             if agent is not None:
                 self._toggle_integrator(ws_id, agent)
             return
+        if action in self.planning.ACTIONS:
+            if agent is not None:
+                self.planning.act(ws_id, agent, action)
+            return
         if action == "reviewers":
             if agent is not None and agent.spec.lane:
                 self._edit_agent_reviewers(ws_id, agent)
@@ -8609,7 +8701,7 @@ class MainWindow(QMainWindow):
         if ws is None:
             return {}
         is_integrator = self.manager.is_integrator(agent)
-        info = {"integrator": is_integrator}
+        info = {"integrator": is_integrator, **self.planning.offers(ws, agent)}
         if agent.spec.lane:
             own = bool(agent.spec.reviewers)
             info["reviewers"] = (
@@ -8630,32 +8722,44 @@ class MainWindow(QMainWindow):
             info["join"] = ("Restart in another agent's lane (new "
                             "conversation)",) + join
         if is_integrator:
-            info["role"] = ("Stop being the integrator", True,
+            info["role"] = ("Remove role (integrator)", True,
                             "This agent stops being the one that ships "
-                            "finished lanes when you ask.")
+                            "finished lanes when you ask. It keeps its lane "
+                            "and its conversation, which it reopens for its "
+                            "new instructions, and Auto-ship goes off.")
             info["ship"] = self._ship_offer(ws, agent)
             info["close_merged"] = self._close_merged_offer(ws, agent)
             info["auto_ship"] = self._auto_ship_offer(ws, agent)
-            info["auto_ship_on"] = auto_ship.is_on(ws.auto_ship)
-        elif (agent.spec.provider == "claude" and agent.is_pty
-              and (agent.spec.lane or any(a.spec.lane for a in ws.agents))
-              and self.manager.integrator(ws.id) is None):
-            # offered where lanes are: in a workspace without any, the tray
-            # is exactly what it was before lanes. Not offered while the
-            # workspace has an integrator: the user stops that one first, so
-            # the role never moves by a stray click.
+            info["auto_ship_on"] = auto_ship.owns(ws.auto_ship)
+            info["auto_ship_stage"] = self.staged_ships.chip(ws)
+        elif (agent.spec.provider in providers.AI_PROVIDER_KEYS
+              and agent.is_pty
+              and (agent.spec.lane or ws.plan or self.lane_default(ws)
+                   or any(a.spec.lane for a in ws.agents))):
+            # offered where lanes are, or a plan that needs one: in a
+            # workspace without either there is nothing to ship. With an
+            # integrator there it replaces that one, after a dialog that
+            # names both.
+            current = self.manager.integrator(ws.id)
             why = self.manager.can_integrate(agent)
             tip = ("When you ask it to, it combines the lanes whose agent "
                    "committed \"Task done\" into one pull request, gets it "
                    "reviewed and tested, and merges it.")
-            if why and not agent.spec.lane and adopt is not None:
+            adopt = (self._adopt_state(ws, agent, role=True)
+                     if why and not agent.spec.lane
+                     and agent.spec.provider == "claude"
+                     and not self.manager.is_planner(agent) else None)
+            if adopt is not None:
                 # the role takes it into its own lane first, one click
                 why = "" if adopt[0] else adopt[1]
                 tip = ("Restarts this agent in its own lane (a new "
                        "conversation; the current one stays resumable from "
                        "the workspace folder) and makes it the integrator. "
                        + tip)
-            info["role"] = ("Make integrator", not why, why or tip)
+            if current is not None:
+                tip = f"Takes the role over from {current.spec.name}. {tip}"
+            info["role"] = ("Make integrator" if current is None
+                            else "Replace integrator…", not why, why or tip)
         return info
 
     @staticmethod
@@ -8667,6 +8771,7 @@ class MainWindow(QMainWindow):
         for agent in ws.agents:
             view = getattr(agent, "lane_view", None)
             if (agent is not integrator and agent.spec.lane
+                    and agent.spec.uid != ws.planner_uid
                     and view is not None and view.done
                     # a lane two agents share ships once
                     and not any(lanes.same_lane(a.spec.lane, agent.spec.lane)
@@ -8699,7 +8804,10 @@ class MainWindow(QMainWindow):
             why = ("The integrator's input box is being cleared for your "
                    "last ship request.")
         elif agent.is_asleep():
-            why = ""
+            # its role message would go in first and end the ship's wake
+            why = ("The integrator is asleep and still has to be told about "
+                   "its new role. Wake it on its card first."
+                   if agent.spec.uid in ws.role_notes else "")
         elif not agent.is_running():
             why = "The integrator is stopped. Restart it first."
         elif agent.submit_in_flight():
@@ -8707,6 +8815,9 @@ class MainWindow(QMainWindow):
             # its Enter, and the Enter would then report it sent
             why = ("A message is going into the integrator right now. Ship "
                    "again in a moment.")
+        elif agent.spec.uid in ws.role_notes:
+            why = ("The integrator still has to be told about its new role. "
+                   "That goes in once it is at an empty prompt.")
         elif agent.typed_text_left():
             # nudge refuses until the user submits a line, and clearing the
             # box first would erase text the user has not seen go anywhere
@@ -9151,7 +9262,8 @@ class MainWindow(QMainWindow):
         one per lane, integrator left out."""
         out: dict = {}
         for agent in ws.agents:
-            if agent is integrator or not agent.spec.lane:
+            if (agent is integrator or not agent.spec.lane
+                    or agent.spec.uid == ws.planner_uid):
                 continue
             key = auto_ship.lane_key(agent.spec.lane.get("root", ""))
             view = getattr(agent, "lane_view", None)
@@ -9181,7 +9293,7 @@ class MainWindow(QMainWindow):
 
     def _sync_auto_ship_timer(self) -> None:
         armed = (not getattr(self, "_closing", False)
-                 and any(auto_ship.is_on(w.auto_ship)
+                 and any(auto_ship.owns(w.auto_ship)
                          for w in self.manager.workspaces))
         if armed and not self._auto_ship_timer.isActive():
             self._auto_ship_timer.start()
@@ -9191,7 +9303,7 @@ class MainWindow(QMainWindow):
     @perf_section("auto_ship")
     def _auto_ship_tick(self) -> None:
         for ws in self.manager.workspaces:
-            if auto_ship.is_on(ws.auto_ship):
+            if auto_ship.owns(ws.auto_ship):
                 self._check_auto_ship(ws.id)
         self._sync_auto_ship_timer()
 
@@ -9200,6 +9312,11 @@ class MainWindow(QMainWindow):
         done, and ask the integrator once the wait and a fresh read agree.
         Called on every lane poll and every auto_ship.TICK_MS."""
         ws = self.manager.workspace(ws_id)
+        if ws is not None and auto_ship.stages(ws.auto_ship):
+            self._auto_ship_pending.pop(ws_id, None)
+            self.staged_ships.check(ws_id)
+            self._sync_auto_ship_timer()
+            return
         integrator = self.manager.integrator(ws_id)
         if (getattr(self, "_closing", False) or ws is None
                 or integrator is None or not auto_ship.is_on(ws.auto_ship)):
@@ -9245,6 +9362,19 @@ class MainWindow(QMainWindow):
                 self.lane_service.poke()
             return
         only = frozenset(u for ln in plan.ship for u in ln.uids)
+        done, why = self._auto_ship_hold(ws, integrator, only, sig)
+        if why:
+            if entry["note"] != why:
+                entry["note"] = why
+                self._store_audit(f"AUTOSHIP-WAIT ws={ws_id} why={why!r}")
+            return
+        self._fire_auto_ship(ws, integrator, plan, done, only)
+
+    def _auto_ship_hold(self, ws, integrator, only, sig) -> tuple:
+        """(the finished lanes of `only`, why the integrator can't be asked
+        for them right now or ""), for a ship nobody clicks: `sig`, the
+        (lane key, commit) pairs it waited for, must still be what is
+        there. An integrator asleep to free memory is no reason."""
         done, why = self._ship_state(ws, integrator, only=only)
         if not why and sorted((auto_ship.lane_key(a.spec.lane["root"]),
                                v.done) for a, v in done) != list(sig):
@@ -9266,12 +9396,7 @@ class MainWindow(QMainWindow):
             # read as empty (the scheduled sends' rule)
             why = ("the integrator's input box has text in it, or is not "
                    "on screen")
-        if why:
-            if entry["note"] != why:
-                entry["note"] = why
-                self._store_audit(f"AUTOSHIP-WAIT ws={ws_id} why={why!r}")
-            return
-        self._fire_auto_ship(ws, integrator, plan, done, only)
+        return done, why
 
     def _fire_auto_ship(self, ws, integrator, plan, done, only) -> None:
         """Ask the integrator, as Ship finished lanes would, and record the
@@ -9326,6 +9451,12 @@ class MainWindow(QMainWindow):
 
     def _auto_ship_offer(self, ws, agent) -> tuple:
         """(label, enabled, tooltip) for the integrator chip's Auto-ship."""
+        at = self.staged_ships.describe(ws)
+        if at:
+            return (f"Auto-ship ({at})…", True,
+                    f"{agent.spec.name} ships the stages you approved, one "
+                    f"after the other.\n\n"
+                    f"{self.staged_ships.status_text(ws)}")
         names = {a.spec.uid: a.spec.name for a in ws.agents}
         label = f"Auto-ship ({auto_ship.describe(ws.auto_ship, names)})…"
         tip = (f"Lets {agent.spec.name} ship on its own once the lanes you "
@@ -9356,7 +9487,7 @@ class MainWindow(QMainWindow):
         ws = self.manager.workspace(ws_id)
         if ws is None or not self.manager.is_integrator(agent):
             return
-        if self.plans.going(ws_id) and not auto_ship.is_on(ws.auto_ship):
+        if self.plans.going(ws_id) and not auto_ship.owns(ws.auto_ship):
             # it would ship the plan's lanes before their stage is done
             self._lane_message(
                 "Auto-ship not available",
@@ -9379,9 +9510,17 @@ class MainWindow(QMainWindow):
         shown = (ws.auto_ship if preset is None else
                  {**ws.auto_ship, "on": True, "all": False,
                   "uids": list(preset)})
-        got = self._ask_auto_ship(agent.spec.name, shown, rows)
-        if got is None or not self.manager.is_integrator(agent):
+        got = self._ask_auto_ship(agent.spec.name, shown, rows, ws_id)
+        if (got is None or got.get("stages")
+                or not self.manager.is_integrator(agent)):
+            return              # approved stages are on already
+        if got.get("on") and self.plans.going(ws_id):
+            self._lane_message(
+                "Auto-ship not available",
+                f"A plan started in {ws.name} meanwhile, and it ships its "
+                f"own stages.")
             return
+        self.staged_ships.end(ws_id)    # the user picked another way, or off
         # a lane's row stands for every agent in it
         picked = set(got.get("uids") or [])
         uids = [u for uids_, _n, _s in rows if picked & set(uids_)
@@ -9391,10 +9530,7 @@ class MainWindow(QMainWindow):
                # turn it off when its lane fails (clear_agent_lane)
                "uids": [] if got.get("all") else uids,
                "sent": list(ws.auto_ship["sent"])}
-        self._auto_ship_pending.pop(ws_id, None)
-        # an auto-ship still waiting for a woken integrator was given under
-        # the old setting: it goes unsent
-        self._auto_ship_gen[ws_id] = self._auto_ship_gen.get(ws_id, 0) + 1
+        self._drop_auto_ship_wait(ws_id)
         self.manager.set_auto_ship(ws_id, cfg)
         cfg = ws.auto_ship
         names = {a.spec.uid: a.spec.name for a in ws.agents}
@@ -9405,16 +9541,25 @@ class MainWindow(QMainWindow):
         self._refresh_integrator_chip(ws_id)
         self._check_auto_ship(ws_id)
 
-    def _ask_auto_ship(self, name: str, cfg: dict, rows: list):
-        """Open the Auto-ship dialog; {"on", "all", "uids"} or None when
-        cancelled (tests replace it). `rows`: (uids, name, status) per
-        lane; the dialog picks by the lane's first uid."""
+    def _drop_auto_ship_wait(self, ws_id: str) -> None:
+        """The user changed the setting: what waits under the old one goes
+        unsent, a request for an integrator that is waking up included."""
+        self._auto_ship_pending.pop(ws_id, None)
+        self._auto_ship_gen[ws_id] = self._auto_ship_gen.get(ws_id, 0) + 1
+
+    def _ask_auto_ship(self, name: str, cfg: dict, rows: list,
+                       ws_id: str = ""):
+        """Open the Auto-ship dialog; {"on", "all", "uids"}, {"stages": True}
+        once the user approved stages there, or None when cancelled (tests
+        replace it). `rows`: (uids, name, status) per lane; the dialog picks
+        by the lane's first uid."""
         from .auto_ship_dialog import AutoShipDialog
         dlg = AutoShipDialog(
             name, {**cfg, "uids": [u for uids, _n, _s in rows
                                    if set(uids) & set(cfg["uids"])
                                    for u in uids[:1]]},
-            [(uids[0], n, st) for uids, n, st in rows], self)
+            [(uids[0], n, st) for uids, n, st in rows], self,
+            self.staged_ships, ws_id)
         try:
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return None
@@ -9423,65 +9568,93 @@ class MainWindow(QMainWindow):
             dlg.deleteLater()
 
     def _toggle_integrator(self, ws_id: str, agent) -> None:
-        """The card header's Make integrator / Stop being the integrator."""
+        """The card's Make integrator, Replace integrator and Remove role.
+        Whoever holds the role finishes what it is doing first, and a role
+        never moves without a dialog that names both agents."""
+        ws = self.manager.workspace(ws_id)
+        if ws is None:
+            return
         if self.manager.is_integrator(agent):
+            why = self.planning.leaving_hold(ws, agent)
+            if why:
+                self._lane_message("Still the integrator", why)
+                return
             self.manager.set_integrator(ws_id, "")
             self._store_audit(f"INTEGRATOR ws={ws_id} none "
                               f"(was {agent.spec.name!r})")
-        else:
-            # the tray stops offering the role once there is an integrator,
-            # but a tray opened before that still shows it: the role never
-            # moves by a stray click
-            current = self.manager.integrator(ws_id)
-            if current is not None:
-                self._lane_message(
-                    "Not the integrator",
-                    f"{current.spec.name} is already this workspace's "
-                    f"integrator. Stop it being the integrator first.")
+            self.planning.tell_integrator(ws, agent)
+            self._refresh_lane_cards(ws_id)
+            return
+        current = self.manager.integrator(ws_id)
+
+        def refused() -> str:
+            now = self.manager.integrator(ws_id)
+            if now is not current:
+                return (f"{now.spec.name} became this workspace's integrator "
+                        f"meanwhile." if now is not None else
+                        f"{current.spec.name} stopped being the integrator "
+                        f"meanwhile. Try again.")
+            if current is not None and agent.spec.uid in self._lane_pending:
+                # it may still fail, and the holder would be gone by then
+                return (f"{agent.spec.name}'s lane is still being made. Try "
+                        f"again in a moment.")
+            return (self.planning.role_hold(ws, agent)
+                    or self.planning.lane_hold(ws, agent)
+                    or (current is not None
+                        and self.planning.leaving_hold(ws, current)) or "")
+        why = self.manager.can_integrate(agent)
+        # only a Claude agent can take the role after its lane: a Gemini
+        # card also offers Restart in own lane, and adopting it here
+        # would stop it for a role set_integrator then refuses
+        adopt = (self._adopt_state(ws, agent, role=True)
+                 if why and not agent.spec.lane
+                 and agent.spec.provider == "claude"
+                 and not self.manager.is_planner(agent) else None)
+        if adopt is not None:
+            # no lane yet: Restart in own lane, and the role follows once
+            # the lane is recorded (_continue_adopt), or, taken over from
+            # another agent, once it exists (_on_lane_created)
+            uid = agent.spec.uid
+            why = ("" if adopt[0] else adopt[1]) or refused()
+            if not why and not self._confirm_integrator_adopt(agent):
                 return
-            why = self.manager.can_integrate(agent)
-            ws = self.manager.workspace(ws_id)
-            # only a Claude agent can take the role after its lane: a Gemini
-            # card also offers Restart in own lane, and adopting it here
-            # would stop it for a role set_integrator then refuses
-            adopt = (self._adopt_state(ws, agent)
-                     if why and not agent.spec.lane and ws is not None
-                     and agent.spec.provider == "claude"
-                     else None)
-            if adopt is not None:
-                # no lane yet: Restart in own lane, and the role follows
-                # once the lane is recorded (_continue_adopt)
-                if not adopt[0]:
-                    self._lane_message("Not the integrator", adopt[1])
-                elif not self._confirm_integrator_adopt(agent):
-                    pass
-                elif self.manager.integrator(ws_id) is not None:
-                    # another agent took the role while the box was open:
-                    # don't stop this one for a role it can't get
-                    self._lane_message(
-                        "Not the integrator",
-                        f"{self.manager.integrator(ws_id).spec.name} became "
-                        f"this workspace's integrator meanwhile.")
-                else:
-                    self._integrator_after_adopt.add(agent.spec.uid)
-                    self._restart_in_lane(ws_id, agent)
-                    if agent.spec.uid not in self._lane_adopting:
-                        self._integrator_after_adopt.discard(agent.spec.uid)
-                return
+            # the dialog ran its own event loop
+            why = why or refused()
             if why:
+                self._drop_role_move(uid)
                 self._lane_message("Not the integrator", why)
                 return
-            self._make_integrator(ws_id, agent)
+            self._integrator_after_adopt.add(uid)
+            if current is not None:
+                self._integrator_replaces[uid] = current.spec.uid
+            self._restart_in_lane(ws_id, agent)
+            if uid not in self._lane_adopting:
+                self._integrator_after_adopt.discard(uid)
+                if uid not in self._lane_pending:
+                    self._drop_role_move(uid)
             return
-        self._refresh_lane_cards(ws_id)
+        why = why or refused()
+        if not why and current is not None:
+            if not self._confirm_replace_integrator(agent, current):
+                return
+            why = self.manager.can_integrate(agent) or refused()
+        if why:
+            self._lane_message("Not the integrator", why)
+            return
+        self._make_integrator(ws_id, agent)
 
     def _make_integrator(self, ws_id: str, agent) -> None:
-        """Give `agent` (laned, and the workspace has no integrator) the
-        role: the user's Make integrator, directly or after its lane."""
+        """Give `agent` (laned) the role, taking it from whoever has it: the
+        user's Make or Replace integrator, directly or after its lane."""
+        ws, before = self.manager.workspace(ws_id), self.manager.integrator(
+            ws_id)
         if not self.manager.set_integrator(ws_id, agent.id):
             return
         self._store_audit(f"INTEGRATOR ws={ws_id} "
                           f"agent={agent.spec.name!r}")
+        for a in (before, agent):
+            if a is not None:
+                self.planning.tell_integrator(ws, a)
         if self.event_hub is not None:
             self.event_hub.lane_event(
                 agent, "is now this workspace's integrator",
@@ -10897,6 +11070,7 @@ class MainWindow(QMainWindow):
             self._map_window.close()   # don't keep mapping a deleted workspace
         self._repo_activity.pop(ws_id, None)
         self.plans.drop(ws_id)
+        self.planning.drop(ws_id)
         page = self._pages.pop(ws_id, None)
         if page is not None:
             self._fullscreen.release_page(page)
@@ -11267,10 +11441,17 @@ class MainWindow(QMainWindow):
             agent.arm_resume()
             agent.notice(f"[account: {acc.label}, from its next start]")
             return ""
-        agent.hold_start(f"[switching to the account {acc.label}...]",
-                         coming=True)
-        agent.notice(f"[switching to the account {acc.label}...]")
-        agent_id = agent.id
+        self._restart_in_place(
+            ws_id, agent, f"[switching to the account {acc.label}...]")
+        return ""
+
+    def _restart_in_place(self, ws_id: str, agent, why: str) -> None:
+        """Stop a running agent and start it again in the same folder on its
+        own conversation: for another login, or another role
+        (planning.Planning). The caller made sure the stop loses nothing."""
+        agent.hold_start(why, coming=True)
+        agent.notice(why)
+        agent_id, uid = agent.id, agent.spec.uid
 
         def on_status(_status, a=agent):
             if self._adopt_stopped(a):
@@ -11278,7 +11459,6 @@ class MainWindow(QMainWindow):
         self._account_switching[uid] = (agent, on_status)
         agent.status_changed.connect(on_status)
         agent.stop()
-        return ""
 
     def _continue_account_switch(self, ws_id: str, agent_id: str,
                                  uid: str) -> None:
@@ -14003,6 +14183,7 @@ class MainWindow(QMainWindow):
         self._taskbar_timer.stop()
         self._auto_ship_timer.stop()
         self.plans.shutdown()
+        self.planning.shutdown()
         self._save_timer.stop()
         self._heartbeat_timer.stop()
         self._session_sync_timer.stop()

@@ -53,19 +53,92 @@ def _never_written(agent, sid: str) -> bool:
     return False        # Codex and Muse get an id with their first message
 
 
+class LaneReader:
+    """What the lanes that event_wait.Sources name hold, for a message that
+    waits for them and for a staged ship (staged_ships.py). `owner` is the id
+    of either: each asks its own question about a lane."""
+
+    def __init__(self, win, audit):
+        self.win, self.audit = win, audit
+        self._facts: dict = {}      # (owner, lane key) -> last read
+        self._reading: set = set()
+        self._fetched: dict = {}    # repo -> monotonic
+
+    def by_lane(self) -> dict:
+        """Lane key -> the agents that work there."""
+        out: dict = {}
+        for a in self.win.manager.all_agents():
+            if a.spec.lane:
+                out.setdefault(auto_ship.lane_key(a.spec.lane["root"]),
+                               []).append(a)
+        return out
+
+    def keep(self, owners: set) -> None:
+        self._facts = {k: v for k, v in self._facts.items()
+                       if k[0] in owners}
+
+    def look(self, owner: str, src, by_lane: dict) -> ew.Look:
+        users = by_lane.get(src.key, [])
+        view = next((a.lane_view for a in users if a.lane_view is not None),
+                    None)
+        now, mono = time.time(), time.monotonic()
+        look = ew.Look(
+            view=view, gone=not users, now=now, mono=mono,
+            working=any(self.win._lane_agent_working(a) for a in users),
+            integrator=any(self.win.manager.is_integrator(a) for a in users))
+        if users and view is None:
+            return look             # not read yet, or being created
+        moved = ((view.head, view.base_head, view.exists,
+                  tuple(view.done_issues)) if view is not None
+                 else ("gone", int(mono // GONE_READ_S)))
+        key, asked = (owner, src.key), (src.question(), moved)
+        rec = self._facts.get(key)
+        if rec is None or rec["asked"] != asked or (
+                rec["facts"] is None and mono >= rec["retry"]):
+            self._read(key, asked, src)
+        elif rec["facts"] is None:
+            src.note = "its lane could not be read"
+        elif view is None or not view.exists \
+                or rec["facts"].head == view.head:
+            look.facts = rec["facts"]
+        return look
+
+    def _read(self, key, asked, src) -> None:
+        if key in self._reading:
+            return
+        self._reading.add(key)
+
+        def done(facts, error):
+            self._reading.discard(key)
+            self._facts[key] = {"asked": asked, "facts": facts,
+                                "retry": time.monotonic() + RETRY_S}
+            if error is not None:
+                self.audit(f"READ-FAIL root={src.root}: {error}")
+        self.win.lane_ops.submit(
+            src.repo, lanes.work_facts, src.lane(), src.start, src.since,
+            src.pinned, src.seen, label="event-read", callback=done)
+
+    def fetch(self, repo: str, base: str, every_s: float, then=None) -> None:
+        """Fetch the base unless that was done less than `every_s` ago."""
+        last, mono = self._fetched.get(repo), time.monotonic()
+        if last is None or mono - last >= every_s:
+            self._fetched[repo] = mono
+            self.win.lane_ops.submit(repo, lanes.fetch_base, repo, base,
+                                     label="fetch", exclusive=False,
+                                     callback=then)
+
+
 class EventWaits(QObject):
 
     def __init__(self, win):
         super().__init__(win)
         self.win = win
-        self._facts: dict = {}      # (wait id, lane key) -> last read
-        self._reading: set = set()
+        self.reader = LaneReader(win, self._audit)
         self._updating: set = set()     # wait ids with a lane update queued
         self._updated: dict = {}        # wait id -> when its lane was ready
         self._retry: dict = {}          # wait id -> (monotonic, status)
         self._told: set = set()         # (wait id, reason) already logged
         self._poked: set = set()
-        self._fetched: dict = {}        # repo -> monotonic
         self._blank: dict = {}          # (old id, new id) -> _never_written
 
     # -------------------------------------------------------------- tick ---
@@ -75,15 +148,11 @@ class EventWaits(QObject):
         held = [(a, w) for a in self.win.manager.all_agents()
                 for w in a.event_waits()]
         if not held:
-            self._facts.clear()
+            self.reader.keep(set())
             return
-        by_lane: dict = {}
-        for a in self.win.manager.all_agents():
-            if a.spec.lane:
-                by_lane.setdefault(auto_ship.lane_key(a.spec.lane["root"]),
-                                   []).append(a)
+        by_lane = self.reader.by_lane()
         ids = {w.id for _a, w in held}
-        self._facts = {k: v for k, v in self._facts.items() if k[0] in ids}
+        self.reader.keep(ids)
         self._retry = {k: v for k, v in self._retry.items() if k in ids}
         for agent, wait in held:
             self._step(agent, wait, by_lane)
@@ -100,8 +169,14 @@ class EventWaits(QObject):
         for src in wait.sources:
             if src.met and wait.trigger != ew.DONE:
                 continue
-            changed |= ew.observe(src, wait.trigger,
-                                  self._look(wait, src, by_lane))
+            look = self.reader.look(wait.id, src, by_lane)
+            if (look.view is None and wait.trigger == ew.MERGED
+                    and not self.win.lane_service.is_running()):
+                # with no lane left anywhere LaneService fetches nothing, so
+                # the base would never be seen to move
+                self.reader.fetch(src.repo, src.base,
+                                  lane_svc.FETCH_MS / 1000)
+            changed |= ew.observe(src, wait.trigger, look)
             if src.want_read and (wait.id, src.pinned) not in self._poked:
                 # once: a poke restarts its own timer
                 self._poked.add((wait.id, src.pinned))
@@ -131,61 +206,6 @@ class EventWaits(QObject):
 
     def _audit(self, message: str) -> None:
         self.win._schedule_audit(f"EVENT {message}")
-
-    # ------------------------------------------------------------- looks ---
-
-    def _look(self, wait, src, by_lane: dict) -> ew.Look:
-        users = by_lane.get(src.key, [])
-        view = next((a.lane_view for a in users if a.lane_view is not None),
-                    None)
-        now, mono = time.time(), time.monotonic()
-        look = ew.Look(
-            view=view, gone=not users, now=now, mono=mono,
-            working=any(self.win._lane_agent_working(a) for a in users),
-            integrator=any(self.win.manager.is_integrator(a) for a in users))
-        if users and view is None:
-            return look             # not read yet, or being created
-        moved = ((view.head, view.base_head, view.exists,
-                  tuple(view.done_issues)) if view is not None
-                 else ("gone", int(mono // GONE_READ_S)))
-        key, asked = (wait.id, src.key), (src.question(), moved)
-        rec = self._facts.get(key)
-        if rec is None or rec["asked"] != asked or (
-                rec["facts"] is None and mono >= rec["retry"]):
-            self._read(key, asked, src)
-        elif rec["facts"] is None:
-            src.note = "its lane could not be read"
-        elif view is None or not view.exists \
-                or rec["facts"].head == view.head:
-            look.facts = rec["facts"]
-        if (view is None and wait.trigger == ew.MERGED
-                and not self.win.lane_service.is_running()):
-            self._fetch(src, mono)
-        return look
-
-    def _read(self, key, asked, src) -> None:
-        if key in self._reading:
-            return
-        self._reading.add(key)
-
-        def done(facts, error):
-            self._reading.discard(key)
-            self._facts[key] = {"asked": asked, "facts": facts,
-                                "retry": time.monotonic() + RETRY_S}
-            if error is not None:
-                self._audit(f"READ-FAIL root={src.root}: {error}")
-        self.win.lane_ops.submit(
-            src.repo, lanes.work_facts, src.lane(), src.start, src.since,
-            src.pinned, src.seen, label="event-read", callback=done)
-
-    def _fetch(self, src, mono: float) -> None:
-        """With no lane left anywhere LaneService fetches nothing, so the
-        base would never be seen to move."""
-        last = self._fetched.get(src.repo)
-        if last is None or mono - last >= lane_svc.FETCH_MS / 1000:
-            self._fetched[src.repo] = mono
-            self.win.lane_ops.submit(src.repo, lanes.fetch_base, src.repo,
-                                     src.base, label="fetch", exclusive=False)
 
     # ---------------------------------------------------------- delivery ---
 
@@ -366,6 +386,7 @@ class EventWaits(QObject):
                          "it was typed in, but its Enter could not go in")
             return
         after = wait.revisions()
+        self.win.staged_ships.delivered(agent, wait)
         agent.drop_event_wait(wait.id, sent=True)
         self.win._save_now()
         agent.notice("[scheduled message sent]")
@@ -424,8 +445,8 @@ class EventWaits(QObject):
         ws = win.manager.workspace_of(agent.id)
         out: dict = {}
         for a in (ws.agents if ws is not None else []):
-            if a is agent:
-                continue
+            if a is agent or win.manager.is_planner(a):
+                continue        # the Planner ships nothing to wait for
             lane = a.spec.lane
             if not lane:
                 if a.is_pty and a.spec.provider:

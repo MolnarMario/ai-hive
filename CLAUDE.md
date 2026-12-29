@@ -122,13 +122,29 @@ This file holds only the rules that protect user data or fail silently.
   only the user's dialog turns it on, it goes off with the integrator
   role, it waits `SETTLE_S` plus a fresh lane read, never clears a draft
   in the integrator's box and asks once per flagged commit (`sent`, kept
-  in the session). Those two are the only paths that type into it. A note
+  in the session). Auto-ship's stages are the next rule. Those two are the only paths that type into it. A note
   on every flag had the integrator shipping work the moment it landed.
   Only the user picks the integrator, and no bridge op may pick one, turn
   on auto-ship, merge or start an integration. The integrator, and no other agent, merges, and
   only its own PR after a clean review from each of its reviewers and a
   passing full suite on the PR head, with `--merge --match-head-commit`
   (never a squash: lanes clear their flag and fast-forward by ancestry).
+- Ship in stages (`app/staged_ship.py`, run by
+  `app/widgets/staged_ships.py`): Auto-ship's third way, one request per
+  group of lanes in an order only the user approves, changes, resumes or
+  ends, in the Auto-ship dialog; no bridge op may. The record is
+  `auto_ship["stages"]`. While it is on or paused the other two ways are off
+  (`auto_ship.owns`), and one that can't be read is kept as BROKEN and ships
+  nothing: never fall back to every lane. A stage waits for every lane in it
+  and is never made smaller; a lane that is gone keeps its place and pauses
+  it. An approval is for one task (a commit, the work under way, the next
+  task or one scheduled message by its `mark`): newer work, an edited or a
+  cancelled message holds it. A flag may still move while its agent is on
+  that task, never once the lane was sent something new (`_seal`). Only the target having every requested commit
+  moves it on, never a reply, a closed PR or an idle integrator. A request
+  is ASKING on disk BEFORE it is typed (`_save_now`); one that comes back
+  ASKING is settled by evidence or is UNSURE for the user, never typed again
+  on a guess. It never runs beside a Hive Plan, in either direction.
 - Hive Plans (`app/widgets/plan_window.py`; the contract and its rules are in
   `app/plan_contracts.py`): only the user's clicks in the Plans window
   approve, start or change a plan. Importing or writing a plan file does
@@ -142,6 +158,27 @@ This file holds only the rules that protect user data or fail silently.
   that comes back STARTED is settled by evidence or the user, never done
   again on a guess. `Workspace.plan` holds the run, and the run belongs to
   the main window (`MainWindow.plans`), never to its window.
+- The Planner (`app/widgets/planning.py`, `docs/agents/planner.md`): one per
+  workspace at most, kept as `Workspace.planner_uid`, never on the
+  integrator's card. Only the user's click on a card gives, moves or removes
+  a role, no bridge op may, and closing a card promotes nobody. A role
+  change keeps the folder and the conversation, so its new instructions
+  arrive by a resume (Claude needs `--system-prompt-snapshot off` for that,
+  `AgentSpec.fresh_prompt`) or as one typed message (`Workspace.role_notes`,
+  only into the conversation it names). An integrator that got a new lane
+  gets such a note only when the user ticked and read it in that dialog.
+  The Planner's lane is never shipped, never an event source and never told
+  to commit. A replaced integrator keeps the role until the other one's
+  lane exists.
+- Collaborators (`app/collaborators.py`, `app/consult.py`) advise on a draft
+  plan and are not reviewers: the two lists share no data, and advice
+  leaves no receipt. A model is asked only by the user's Consult or Retry
+  click, on the revision on screen. The calls are ASKED on disk before the
+  first starts, and one that comes back ASKED is UNSURE and never asked
+  again by code. They run without write or command tools. Advice reaches
+  the Planner as a file it reads as data, never as typed text. A Planner's
+  final file goes through the ordinary import, and a yes in its chat
+  approves nothing.
 - Messages waiting for lanes (`app/event_wait.py`, delivered by
   `app/widgets/event_waits.py`): only the user arms one, in the schedule
   dialog, and no bridge op may. The wait is SENDING on disk BEFORE its text

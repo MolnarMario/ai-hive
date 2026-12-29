@@ -8,6 +8,28 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.89.0
+
+- Ship in stages: when lanes build on each other, approve the order once under
+  Auto-ship on the integrator's lane chip. Each group of lanes ships as one pull
+  request, after the group before it is merged, and the last one switches
+  Auto-ship off. AI Hive can propose the groups from your scheduled messages.
+- A stage never ships without all of its lanes. Newer work, an edited message, a
+  closed lane or another integrator holds it and says why, and the integrator's
+  chip shows how far it is.
+- A Planner: make any agent of a workspace its Planner from the card's menu, in
+  the same folder and conversation. It asks you about the open choices and writes
+  the plans, and builds nothing.
+- Collaborators: let other models read a plan's draft once, side by side, before
+  you approve it. The Planner gets their advice and settles with you what changes
+  the plan. You pick the models, and they can't change files.
+- Replace integrator moves the role to another agent in one step. The old one
+  keeps its lane and conversation.
+- Validate plan in the Plans window checks a plan file without importing it.
+- File links in Codex cards open when they stand at the end of a sentence, when
+  Codex breaks the path over two lines, and when they name a range of lines. A
+  path copied from two lines no longer gets a space in it.
+
 ## 0.88.0
 
 - Hive Plans: write a job down as stages and tasks, and let a team of agents

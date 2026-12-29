@@ -1,0 +1,53 @@
+# The Planner role, Collaborators and each CLI's limits
+
+What the role is and who may change it: `CLAUDE.md` and the docstring of
+`app/widgets/planning.py`. What a collaborator is sent and how it is kept
+from acting: `app/collaborators.py`. This file lists what differs per CLI,
+so a gap is tracked instead of guessed at.
+
+## Planner
+
+Every AI CLI can have the role. What differs is how its instructions arrive.
+
+| CLI | At launch | When the role changes in a conversation |
+| --- | --- | --- |
+| Claude | `--append-system-prompt` | It resumes with `--system-prompt-snapshot off`, since Claude Code otherwise keeps the prompt its conversation began with. A Claude Code without that flag gets a message instead |
+| Codex | `developer_instructions` | It resumes, and gets a message too: whether a resumed thread takes the new text is not verified |
+| Gemini | `AGENTS.md` of its own rules folder, read again every turn | A message |
+| Grok | `--rules`, ignored on a resume | A message |
+| Muse | Only in a lane, as the lane's `AGENTS.md` | A message. Outside a lane a new conversation starts without the role's text, and New plan's brief carries what it needs |
+
+A role message waits for a free prompt and an empty input box, and goes only
+into the conversation it was written for.
+
+## Integrator
+
+Only Claude, for now. The integrator is asked to ship by typing into it, and
+AI Hive must know that its input box is empty and that it takes a prompt.
+For each other CLI, before `workspace_manager.INTEGRATOR_GAPS` drops it:
+
+- Its empty input box is recognised, a draft in it is never sent or
+  cleared, and a typed request is seen to go in.
+- Its turn end, its questions and its permission prompts are recognised, so
+  Auto-ship and a plan don't type into a working or waiting agent.
+- It can run `git fetch`, `git merge`, `git push`, `gh pr` and
+  `aihive-review` in a lane without stopping to ask (Codex's sandbox keeps
+  `.git` read-only and each of them goes through its approval).
+- `aihive-review` finds its reviewers file and leaves its receipt from
+  inside that CLI's sandbox.
+- One full ship on a scratch repository.
+
+## Collaborators
+
+Each runs headless in an empty temporary folder. The flags were read from
+each CLI's own help and docs. No real consultation was run to verify them, so
+the first one per CLI is worth a look.
+
+- Codex: `unified_exec` still reports as on with its shell tool off. The
+  read-only sandbox is what keeps it from writing.
+- Grok: the one tool it has reads files, and it can read outside the
+  temporary folder.
+- Gemini: its effort is part of the model's name, so there is no effort to
+  pick. Commands, writes and MCP are denied for the run. Reading is not.
+- A CLI too old for a flag refuses to start. That shows as that model
+  giving no answer.

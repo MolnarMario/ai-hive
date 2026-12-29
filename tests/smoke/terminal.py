@@ -609,6 +609,87 @@ def test_terminal_link_wrapped_onto_next_row():
     shutil.rmtree(base, ignore_errors=True)
 
 
+def test_terminal_link_codex_paths():
+    """A file Codex links at the end of a sentence, "(dir/spec.md).", opens
+    from every cell, on one row and when Codex wrapped it after a slash.
+    The user saw the path underlined by Codex but dead in a wide card, and
+    in a narrow one only its folder was a link."""
+    import os
+    import shutil
+    import tempfile
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_view import TerminalView
+    QApplication.instance() or QApplication([])
+
+    base = tempfile.mkdtemp(prefix="aihive_cx_")
+    folder = os.path.join(base, ".scratch", "planner-role")
+    os.makedirs(folder)
+    spec = os.path.join(folder, "spec.md")
+    top = os.path.join(base, "RULES.md")
+    for f in (spec, top):
+        open(f, "w").close()
+    want = ("file", os.path.abspath(spec))
+    prose = "into the updated Planner specification ("
+
+    tv = TerminalView(rows=6, cols=120, codex_wraps=True)
+    tv.resize(1200, 200)
+    tv.set_base_dir(base)
+    tv.feed("\u2022 " + prose
+            + "\x1b[4m.scratch/planner-role/spec.md\x1b[24m).\r\n")
+    _settle_links(tv)
+    at = 2 + len(prose)
+    got = [tv._link_at(0, at + i) for i in (0, 12, 28)]
+    check("codex link: a path in parens before a period opens",
+          got == [want] * 3, got)
+    check("codex link: and it underlines", len(tv._link_spans) == 1,
+          tv._link_spans)
+
+    rules = ("file", os.path.abspath(top))
+    for token in ("(RULES.md).", "RULES.md:", "RULES.md:85-92",
+                  "(RULES.md:85\u201392).", "(RULES.md#L85-L92),",
+                  "RULES.md:4:2", "RULES.md."):
+        check(f"codex link: {ascii(token)} opens the file",
+              tv._classify_link(token) == rules, tv._classify_link(token))
+    for token in ("(RULES.md).", "RULES.md:85-92", "(RULES.md#L85-L92)."):
+        check(f"codex link: {ascii(token)} passes the scan's filter",
+              tv._maybe_link(token))
+    up = ("file", os.path.abspath(base))
+    check("codex link: a parent folder keeps its dots",
+          tv._classify_link("(.scratch/planner-role/../..).") == up,
+          tv._classify_link("(.scratch/planner-role/../..)."))
+    tv.deleteLater()
+
+    # the narrow card: Codex breaks the path after a slash
+    tv = TerminalView(rows=6, cols=68, codex_wraps=True)
+    tv.resize(800, 200)
+    tv.set_base_dir(base)
+    tv.feed("\u2022 It identified five meaningful issues, now all worked\r\n  "
+            + prose + "\x1b[4m.scratch/planner-role/\x1b[24m\r\n"
+            "  \x1b[4mspec.md\x1b[24m).\r\n")
+    _settle_links(tv)
+    got = [tv._link_at(1, at + 3), tv._link_at(2, 4)]
+    check("codex link: a path wrapped after a slash opens from both rows",
+          got == [want] * 2, got)
+    rows = sorted(r for (r, _c0, _c1) in tv._link_spans)
+    check("codex link: both rows of it underline", rows == [1, 2],
+          tv._link_spans)
+    tv._sel_anchor, tv._sel_end = (1, at), (2, 8)
+    check("codex link: a copy of it has no space inside",
+          tv.selected_text() == ".scratch/planner-role/spec.md",
+          tv.selected_text())
+
+    # a whole folder name before the wrap is still the folder
+    tv.feed("\x1b[2J\x1b[H\u2022 It identified five meaningful issues, all\r\n  "
+            + prose[:-1] + "\x1b[36m.scratch/planner-role/\x1b[39m\r\n"
+            "  afterwards and so on.\r\n")
+    _settle_links(tv)
+    got = tv._link_at(1, at + 3)
+    check("codex link: a folder at the wrap stays a link of its own",
+          got == ("file", os.path.abspath(folder)), got)
+    tv.deleteLater()
+    shutil.rmtree(base, ignore_errors=True)
+
+
 def test_terminal_link_scan_never_blocks_paint():
     """The link scan runs inside paintEvent, and a stat on a sleeping
     network drive once hung the window for 22 s (_classify_link on the GUI

@@ -48,9 +48,9 @@ from pathlib import Path
 from smoke import harness  # first: sets up the sandbox profile
 from smoke import (accounts, attention, board, e2e, event_waits, lanes,
                    limits, muse, plan_a, plan_b, plan_c, plan_d, plan_e,
-                   plan_f, plan_g, processes, reply_marks, runner, sessions,
-                   sidebar, terminal, tooltips, updates, usage, window,
-                   word_starts)
+                   plan_f, plan_g, planner, processes, reply_marks, runner,
+                   sessions, sidebar, staged_ship, terminal, tooltips, updates,
+                   usage, window, word_starts)
 from smoke.harness import check
 
 # Run order with -j 1. e2e last: it launches a real claude.
@@ -58,7 +58,7 @@ MODULES = [sidebar, attention, processes, terminal, word_starts,
            reply_marks, sessions,
            limits, usage, board, window, updates, lanes, event_waits,
            runner, tooltips, muse, accounts, plan_a, plan_b, plan_c, plan_d,
-           plan_e, plan_f, plan_g, e2e]
+           plan_e, plan_f, plan_g, planner, staged_ship, e2e]
 
 # Skipped by --quick: real, billed, minutes-long. Run the full suite before a
 # merge; --quick is for the edit-run loop.

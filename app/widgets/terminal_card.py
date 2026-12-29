@@ -352,6 +352,7 @@ _TRAY_ICONS = {
     "CardAdopt": ("", "⎇"),           # the Options panel's lanes icon
     "CardJoinLane": ("", "⇉"),        # People: a lane shared
     "CardIntegrator": ("", "⚑"),      # the ship: it ships the lanes
+    "CardPlanner": (chr(0xE70F), chr(0x270E)),  # Edit: it writes plans
     "CardReviewers": ("", "⚖"),       # a clipboard checklist
     "CardScheduleSend": ("", "⏱"),    # Stopwatch: a countdown
     "CardRemoteControl": ("", "⇄"),   # phone and screen: hand it over
@@ -894,7 +895,8 @@ class TerminalCard(QFrame):
         self._lane_view = None
         # MainWindow's view of this agent's lane roles, asked when the action
         # tray or a menu opens or the lane chip repaints: callable(agent) ->
-        # dict with "integrator" and "auto_ship_on" (bool), "role", "adopt",
+        # dict with "integrator" and "auto_ship_on" (bool), "auto_ship_stage"
+        # (where approved stages stand, for the chip), "role", "adopt",
         # "join", "ship", "auto_ship" and "close_merged" ((label, enabled,
         # tooltip) or absent).
         # Set by WorkspacePage; None when nothing provides it.
@@ -1170,6 +1172,15 @@ class TerminalCard(QFrame):
         self.lane_mark.setCursor(Qt.CursorShape.PointingHandCursor)
         self.lane_mark.setProperty("lane", "clean")
         self.lane_mark.hide()
+        # "this agent is the workspace's Planner" (widgets/planning.py).
+        # Clickable for its drafts and Collaborators
+        self.planner_mark = LaneChip(header)
+        self.planner_mark.setObjectName("CardPlannerMark")
+        self.planner_mark.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.planner_mark.setProperty("lane", "clean")
+        self.planner_mark.set_icon_name("plans")
+        self.planner_mark.setText("planner")
+        self.planner_mark.hide()
         # one-line summary of what this agent is working on (its current task),
         # so several agents in a workspace are tellable apart at a glance
         # without reading each terminal. It takes every pixel the fixed chrome
@@ -1195,6 +1206,7 @@ class TerminalCard(QFrame):
         hl.addWidget(self.job_mark)
         hl.addWidget(self.bg_mark)
         hl.addWidget(self.sched_mark)
+        hl.addWidget(self.planner_mark)
         hl.addWidget(self.lane_mark)
         hl.addWidget(self.task_summary, 1)  # takes the middle space, elides
 
@@ -1244,6 +1256,9 @@ class TerminalCard(QFrame):
         self.btn_integrator = tool(_tray_icon("CardIntegrator"),
                                    "CardIntegrator",
                                    "Make integrator", self.header_tools)
+        # ...and one Planner, laned or not
+        self.btn_planner = tool(_tray_icon("CardPlanner"), "CardPlanner",
+                                "Make planner", self.header_tools)
         # a laned card's own reviewers (app/reviewers.py); label and tooltip
         # come from integration_info each time the tray opens
         self.btn_reviewers = tool(_tray_icon("CardReviewers"),
@@ -1273,13 +1288,15 @@ class TerminalCard(QFrame):
         self.btn_max.setAccessibleName("Maximize")
         self.btn_max.setCursor(Qt.CursorShape.PointingHandCursor)
         for _b in (self.btn_stop, self.btn_restart, self.btn_adopt,
-                   self.btn_join, self.btn_integrator, self.btn_reviewers, self.btn_sched, self.btn_remote,
+                   self.btn_join, self.btn_planner, self.btn_integrator,
+                   self.btn_reviewers, self.btn_sched, self.btn_remote,
                    self.btn_font_dec, self.btn_font_inc,
                    self.btn_max):
             if _b is not None:
                 self.header_tools.add(_b)
         self.header_tools.withhold(self.btn_adopt, True)
         self.header_tools.withhold(self.btn_join, True)
+        self.header_tools.withhold(self.btn_planner, True)
         self.header_tools.withhold(self.btn_integrator, True)
         self.header_tools.withhold(self.btn_reviewers, True)
         self.header_tools.withhold(self.btn_sched, not self.is_pty)
@@ -1381,6 +1398,7 @@ class TerminalCard(QFrame):
             lambda: self.scheduleRequested.emit(self.agent.id, ""))
         self.refresh_schedule()
         self.lane_mark.clicked.connect(self._show_lane_menu)
+        self.planner_mark.clicked.connect(self._show_planner_menu)
         self.refresh_lane()
         self.title.installEventFilter(self)        # double-click to rename
         self.title_edit.installEventFilter(self)   # Esc cancels, focus-out commits
@@ -1394,6 +1412,8 @@ class TerminalCard(QFrame):
             lambda: self.laneActionRequested.emit(self.agent.id, "join"))
         self.btn_integrator.clicked.connect(
             lambda: self.laneActionRequested.emit(self.agent.id, "integrator"))
+        self.btn_planner.clicked.connect(
+            lambda: self.laneActionRequested.emit(self.agent.id, "planner"))
         self.btn_reviewers.clicked.connect(
             lambda: self.laneActionRequested.emit(self.agent.id, "reviewers"))
         self.btn_sched.clicked.connect(
@@ -1480,6 +1500,7 @@ class TerminalCard(QFrame):
                 AgentStatus.STARTING, AgentStatus.RUNNING))
         info = self._integration()
         for btn, key in ((self.btn_adopt, "adopt"), (self.btn_join, "join"),
+                         (self.btn_planner, "planner"),
                          (self.btn_integrator, "role"),
                          (self.btn_reviewers, "reviewers")):
             offer = info.get(key)
@@ -1880,8 +1901,9 @@ class TerminalCard(QFrame):
     def refresh_lane(self) -> None:
         """Repaint the lane chip from the agent's lane record and the last
         view. Called on every poll that changed something, and whenever the
-        lane record itself changed (created, failed, revived) or the
-        integrator role moved."""
+        lane record itself changed (created, failed, revived) or a role
+        moved: the Planner's badge is drawn here too."""
+        self._refresh_planner()
         lane = getattr(self.agent.spec, "lane", None) or {}
         if not lane.get("branch"):
             self.lane_mark.hide()
@@ -1892,8 +1914,9 @@ class TerminalCard(QFrame):
         parts = ["integrator"] if integrator else []
         # auto-ship armed (app/auto_ship.py): it may type into this agent
         # while the user is away, so the chip says so
+        stage = info.get("auto_ship_stage") if integrator else ""
         if integrator and info.get("auto_ship_on"):
-            parts.append("auto")
+            parts.append(stage or "auto")
         if view is not None:
             if view.ahead:
                 parts.append(f"↑{view.ahead}")
@@ -1914,9 +1937,12 @@ class TerminalCard(QFrame):
             tip = f"{offer[0]}\n" + tip
         if integrator and info.get("auto_ship_on"):
             what = (info.get("auto_ship") or ("",))[0].rstrip("…")
-            tip = ("This agent is the workspace's integrator. Auto-ship is "
-                   "on: it ships on its own once the lanes you picked are "
-                   f"marked \"Task done\". {what}.\n\n" + tip)
+            does = ("Auto-ship ships your lanes in the stages you approved"
+                    if stage else
+                    "Auto-ship is on: it ships on its own once the lanes you "
+                    "picked are marked \"Task done\"")
+            tip = (f"This agent is the workspace's integrator. {does}. "
+                   f"{what}.\n\n" + tip)
         elif integrator:
             tip = ("This agent is the workspace's integrator: when you ask "
                    "it to, it ships the lanes whose agent committed \"Task "
@@ -1950,6 +1976,38 @@ class TerminalCard(QFrame):
             self.lane_mark.setProperty("lane", state)
             repolish(self.lane_mark)
         self.lane_mark.show()
+
+    def _refresh_planner(self) -> None:
+        tip = self._integration().get("planner_tip") or ""
+        self.planner_mark.setToolTip(tip)
+        self.planner_mark.setVisible(bool(tip))
+
+    def _show_planner_menu(self) -> None:
+        menu = self._planner_menu()
+        if menu is not None:
+            close_on_anchor_press(menu, self.planner_mark)
+            menu.exec(self.planner_mark.mapToGlobal(
+                self.planner_mark.rect().bottomLeft()))
+
+    def _planner_menu(self):
+        """The Planner badge's menu, built but not shown (tests read it)."""
+        info = self._integration()
+        if not info.get("planner_tip"):
+            return None
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        for key in ("draft", "new_plan", "collaborators", "planner"):
+            if key == "planner":
+                menu.addSeparator()
+            label, enabled, tip = info[key]
+            act = QAction(label, menu)
+            act.setEnabled(bool(enabled))
+            act.setToolTip(tip)
+            act.triggered.connect(
+                lambda _c=False, k=key: self.laneActionRequested.emit(
+                    self.agent.id, k))
+            menu.addAction(act)
+        return menu
 
     @staticmethod
     def _lane_tooltip(lane: dict, view) -> str:
@@ -2109,10 +2167,10 @@ class TerminalCard(QFrame):
         clips: a narrow integrator card read "Opus 5.5 · high ·" and
         "10% of 1". So the header gives the space up in a fixed order before
         the layout is asked for it. The task summary goes first, down to its
-        clipboard, since it is the stretch item. Then the integrator chip's
-        role word (its merge icon says it), the model chip's mode and effort,
-        the " of 1M" of the context badge, and the lane chip's counts down to
-        its icon. Runs from the header's event filter on every layout
+        clipboard, since it is the stretch item. Then the role words of the
+        planner's and the integrator's chips (their icons say it), the model
+        chip's mode and effort, the " of 1M" of the context badge, and the
+        lane chip's counts down to its icon. Runs from the header's event filter on every layout
         request, resize and show, and only touches a chip whose form
         changes, so the layout request it causes finds nothing to do.
 
@@ -2125,10 +2183,12 @@ class TerminalCard(QFrame):
         if header is None or tail is None or not header.isVisible():
             return
         model, lane, tokens = self.model_label, self.lane_mark, self.token_label
-        chips = [w for w in (model, lane, tokens) if not w.isHidden()]
+        planner = self.planner_mark
+        chips = [w for w in (planner, model, lane, tokens)
+                 if not w.isHidden()]
         if not chips:
             return
-        steps = []
+        steps = [] if planner.isHidden() else [(planner, 1)]
         role = 0
         if not lane.isHidden():
             role = 1 if lane.text().split()[:1] == ["integrator"] else 0

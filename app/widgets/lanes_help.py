@@ -43,7 +43,9 @@ _ROWS = (
      "Nothing ships "
      "until you ask the integrator, or pick Ship finished lanes on its "
      "lane chip, or turn on Auto-ship there to have it ship once every "
-     "lane, or the lanes you picked, is done."),
+     "lane, or the lanes you picked, is done. Ship in stages there ships "
+     "groups of lanes in an order you approve once, each after the group "
+     "before it is merged."),
     ("Reviewers",
      "Who reviews: GPT-6.2-Sol at high effort unless you pick others. "
      "Reviewers beside the Lanes toggle sets them for the workspace's "

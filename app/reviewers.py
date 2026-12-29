@@ -784,8 +784,9 @@ def write_receipt(cwd: str, base: str, now: float | None = None,
 
 # -------------------------------------------------------------- shims ---
 
-def write_shims(bin_dir: str, python_exe: str = "") -> bool:
-    """Put `aihive-review` in `bin_dir`: a .cmd for PowerShell and cmd.exe
+def write_shims(bin_dir: str, python_exe: str = "",
+                command: str = "", script: str = "") -> bool:
+    """Put `aihive-review` (or `command`, which runs `script`) in `bin_dir`: a .cmd for PowerShell and cmd.exe
     (Codex, Grok and Claude Code's PowerShell tool) and an extensionless sh
     script for Git Bash (Claude Code's Bash tool), the layout npm uses for
     its own shims. Both run this file with AI Hive's Python. pythonw is
@@ -795,7 +796,8 @@ def write_shims(bin_dir: str, python_exe: str = "") -> bool:
     if name.lower() == "pythonw.exe":
         alt = os.path.join(folder, "python.exe")
         py = alt if os.path.isfile(alt) else py
-    script = os.path.abspath(__file__)
+    command = command or REVIEW_COMMAND
+    script = os.path.abspath(script or __file__)
     # cmd.exe reads a batch file in the console's code page, which mangles
     # a non-ASCII path (a user name with an accent): use its 8.3 name
     cpy, cscript = _short_path(py), _short_path(script)
@@ -807,8 +809,7 @@ def write_shims(bin_dir: str, python_exe: str = "") -> bool:
     sh = f"#!/bin/sh\nexec {sq(py)} {sq(script)} \"$@\"\n"
     try:
         os.makedirs(bin_dir, exist_ok=True)
-        for fname, text in ((REVIEW_COMMAND + ".cmd", cmd),
-                            (REVIEW_COMMAND, sh)):
+        for fname, text in ((command + ".cmd", cmd), (command, sh)):
             path = os.path.join(bin_dir, fname)
             try:
                 with open(path, encoding="utf-8", newline="") as f:

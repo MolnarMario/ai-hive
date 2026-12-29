@@ -770,6 +770,42 @@ def with_reviewers(plan: Plan, task_id: str, names) -> ParseResult:
     return parse("\n".join(lines))
 
 
+def with_integrator(plan: Plan, who: dict, reviewers) -> ParseResult:
+    """`plan` with the integrator and reviewers the workspace has: `who` and
+    each of `reviewers` are {"provider", "model", "effort"}. A profile that
+    says the same is used, else one is added. A new revision, not approved."""
+    lines = plan.source.split("\n")
+    taken = {p.name for p in plan.profiles}
+    known = {(p.provider, p.model, p.effort): p.name for p in plan.profiles}
+    added: list = []
+
+    def named(row: dict, base: str) -> str:
+        key = (row["provider"], row["model"], row["effort"])
+        if key not in known:
+            name, n = base, 1
+            while name in taken:
+                n += 1
+                name = f"{base}-{n}"
+            taken.add(name)
+            known[key] = name
+            added.append(f"- {name}: " + " / ".join(
+                [key[0], key[1] or DEFAULT, key[2] or DEFAULT]))
+        return known[key]
+    agent = named(who, "integrator")
+    names = dict.fromkeys(named(r, "integration-review") for r in reviewers)
+    edits = [(plan.integrator.spans["agent"], [f"- agent: {agent}"]),
+             (plan.integrator.spans["reviewers"],
+              [f"- reviewers: {', '.join(names)}"])]
+    if added:
+        # above the first one: the last may go on in indented lines
+        top = min(p.line for p in plan.profiles)
+        edits.append(((top, top), [*added, lines[top - 1]]))
+    # from the bottom up, so the line numbers above stay right
+    for (first, end), new in sorted(edits, reverse=True):
+        lines[first - 1:end] = new
+    return parse("\n".join(lines))
+
+
 def assignment(plan: Plan, task_id: str) -> str:
     """The message a task's agent gets: all it needs, as the user approved
     it. The board shows this very text and the runtime types it. It never

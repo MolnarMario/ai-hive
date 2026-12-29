@@ -937,7 +937,7 @@ TerminalCard[focused="true"] {{ border: 1px solid {p.ACCENT_ORANGE}; }}
    clickable for lane actions. Quiet by default; an OVERLAP with another lane
    or the base turns it into an amber chip and a CONFLICT into a red one, both
    in primary text for the same readability reason as the missed schedule. */
-#CardLane {{
+#CardLane, #CardPlannerMark {{
     background: transparent; color: {p.CARDHEAD_SUB};
     border: 1px solid transparent; border-radius: 3px;
     font-size: 11px; font-weight: 700; padding: 0;
@@ -981,7 +981,8 @@ TerminalCard[focused="true"] {{ border: 1px solid {p.ACCENT_ORANGE}; }}
 }}
 /* after the state rules: equal specificity, so the later rule wins and a
    coloured chip still shows it is clickable */
-#CardLane:hover {{ border-color: {p.ACCENT_GOLD_DIM}; }}
+#CardPlannerMark {{ border-color: {p.CARDHEAD_SUB}; }}
+#CardLane:hover, #CardPlannerMark:hover {{ border-color: {p.ACCENT_GOLD_DIM}; }}
 /* the "send later" composer: preset delay buttons + the resolved fire time */
 #SchedulePreset {{
     background: {p.BG_INPUT}; color: {p.TEXT};
@@ -1065,12 +1066,12 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
    take the head's subtitle color, not the body text color */
 #CardClose, #WsDelete,
 #CardStart, #CardStop, #CardRestart, #CardAssign, #CardAdopt, #CardJoinLane,
-#CardIntegrator, #CardReviewers, #CardScheduleSend, #CardRemoteControl,
+#CardIntegrator, #CardPlanner, #CardReviewers, #CardScheduleSend, #CardRemoteControl,
 #CardFontDec, #CardFontInc, #CardMaximize {{
     padding: 3px 6px; font-size: 14px; color: {p.CARDHEAD_SUB};
 }}
 #CardStart:hover, #CardStop:hover, #CardRestart:hover, #CardAssign:hover,
-#CardAdopt:hover, #CardJoinLane:hover, #CardIntegrator:hover, #CardReviewers:hover,
+#CardAdopt:hover, #CardJoinLane:hover, #CardIntegrator:hover, #CardPlanner:hover, #CardReviewers:hover,
 #CardScheduleSend:hover, #CardRemoteControl:hover,
 #CardFontDec:hover,
 #CardFontInc:hover, #CardMaximize:hover {{ color: {p.CARDHEAD_FG}; }}
@@ -1078,7 +1079,7 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
    agent can't take right now needs its own faded rule */
 #CardStart:disabled, #CardStop:disabled, #CardAdopt:disabled,
 #CardJoinLane:disabled,
-#CardIntegrator:disabled, #CardReviewers:disabled,
+#CardIntegrator:disabled, #CardPlanner:disabled, #CardReviewers:disabled,
 #CardRemoteControl:disabled {{ color: {p.TEXT_FAINT}; }}
 /* the tray's icons come from the Windows icon font the Options panel's rows
    use (terminal_card._TRAY_ICONS), one stroke and size for the set. Segoe UI
@@ -1087,7 +1088,7 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
    and Segoe UI Symbol draws them as one-color outlines that take `color`.
    #CardMaximize paints its own arrows only without the icon font. */
 #CardStart, #CardStop, #CardRestart, #CardAssign, #CardAdopt, #CardJoinLane,
-#CardIntegrator, #CardReviewers, #CardScheduleSend, #CardRemoteControl,
+#CardIntegrator, #CardPlanner, #CardReviewers, #CardScheduleSend, #CardRemoteControl,
 #CardMaximize {{
     font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol";
 }}
@@ -1100,7 +1101,7 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
 /* the tray icons are meant to look one size: 16px icons, 14px A-/A+.
    (The close button keeps the 14px above.) */
 #CardStop, #CardRestart, #CardAdopt, #CardJoinLane, #CardIntegrator,
-#CardReviewers, #CardScheduleSend, #CardRemoteControl,
+#CardPlanner, #CardReviewers, #CardScheduleSend, #CardRemoteControl,
 #CardMaximize {{ font-size: 16px; }}
 /* the collapsed stand-in for the action tray: faint enough to read as
    chrome, visible enough to say "there is something here to hover" */
@@ -1449,6 +1450,22 @@ QTableWidget#UsageBreakdown QHeaderView::section {{
     font-size: 11px; font-weight: 600;
 }}
 
+/* ---------------------- Auto-ship's stages (ship_stages_panel.py) --- */
+QScrollArea#ShipStagesScroll, QWidget#ShipStagesBody {{ background: transparent; }}
+QTableWidget#ShipStages {{
+    background: {p.BG_PANEL}; color: {p.TEXT}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 4px; outline: 0;
+}}
+QTableWidget#ShipStages::item {{ padding: 0px 8px; border: none; }}
+QTableWidget#ShipStages::item:selected {{
+    background: {p.BG_ACTIVE}; color: {p.TEXT};
+}}
+QTableWidget#ShipStages QHeaderView::section {{
+    background: {p.BG_PANEL}; color: {p.TEXT_DIM}; border: none;
+    border-bottom: 1px solid {p.BORDER_SOFT}; padding: 4px 8px;
+    font-size: 11px; font-weight: 600;
+}}
+
 /* --------------------------------------- View changes (diff_view.py) --- */
 QWidget#DiffWindow {{ background: {p.BG_PANEL}; }}
 QLabel#DiffProgress {{ color: {p.TEXT_DIM}; }}
@@ -1587,6 +1604,9 @@ QScrollArea {{ background: transparent; border: none; }}
 #HeaderPlans[plan="held"] {{ border-color: {p.RED}; color: {p.RED}; }}
 #PlanWindow {{ background: {p.BG_ROOT}; }}
 #PlanNote {{ color: {p.YELLOW}; }}
+#PlanWindow QPushButton:checked {{
+    border-color: {p.ACCENT_GOLD}; color: {p.ACCENT_GOLD};
+}}
 #PlanIntro {{ color: {p.TEXT}; font-size: 14px; }}
 #ActivityToggle:checked {{
     border-color: {p.ACCENT_BLUE}; color: {p.ACCENT_BLUE};
