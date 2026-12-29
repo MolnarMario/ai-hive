@@ -88,11 +88,14 @@ Write the filters.
 """
 
 
-def _reviewed(root):
-    """aihive-review finished on the lane's head, with one reviewer."""
+CODEX, OPUS = "openai/gpt-6.2-sol/high", "claude/claude-opus-5-6/high"
+
+
+def _reviewed(root, *ran):
+    """aihive-review finished on the lane's head, by default with both."""
     from app import reviewers
-    assert reviewers.write_receipt(str(root), "origin/main", ran=[
-        "openai/gpt-6.2-sol/high"])
+    assert reviewers.write_receipt(str(root), "origin/main",
+                                   ran=list(ran or (CODEX, OPUS)))
 
 
 def _plan(old="", new=""):
@@ -272,6 +275,33 @@ def test_plan_e_clicks():
           and r.rt.state.plan == new)
 
 
+def test_plan_e_reassign():
+    """The check after Reassign is about the profile the task moves to, one
+    that only reviews in the plan included, and so is each one after it."""
+    from app import plan_contracts as pc
+    r = _fake(_plan())
+    r.rt.submit(pc.UserIntent(pc.START))
+    r.fake.answer = lambda a: pc.ActionResult(a.id, pc.FAILED, "no")
+    r.rt.tick()
+    good = pc.example_capabilities()
+    codex = replace(good.provider("openai"),
+                    unattended=pc.Check(False, "Codex asks."))
+    r.fake.caps = {"providers": (codex, good.provider("claude"))}
+    check("plan runtime: a reviewer that can't do tasks is no new agent",
+          r.rt.submit(pc.UserIntent(pc.REASSIGN, task="api",
+                                    profile="build")) == "Codex asks."
+          and r.rt.state.task("api").profile == "lead")
+    r.fake.caps = {}
+    check("plan runtime: one that can takes the task over",
+          r.rt.submit(pc.UserIntent(pc.REASSIGN, task="api",
+                                    profile="build")) == ""
+          and r.rt.state.task("api").profile == "build")
+    r.rt.submit(pc.UserIntent(pc.PAUSE))
+    r.fake.caps = {"providers": (codex, good.provider("claude"))}
+    check("plan runtime: ...and is checked again on Resume",
+          r.rt.submit(pc.UserIntent(pc.RESUME)) == "Codex asks.")
+
+
 def test_plan_e_once():
     """Claimed, saved, done, recorded: in that order and once. A save that
     failed does nothing, a hold does nothing, and what was under way when AI
@@ -397,7 +427,8 @@ def _hive(prefix):
             def tick(reads=1, times=3):
                 """`times` seconds, with a lane poll in the first `reads`:
                 a poll is some thirty git calls, so only where a lane moved.
-                Settling takes two, the second one the fresh read."""
+                Finished work takes three: its reviews, settling, the fresh
+                read."""
                 for n in range(times):
                     if n < reads:
                         win.lane_service.poll()
@@ -434,12 +465,12 @@ def _hive(prefix):
                 a._close_awaited_turn()
                 win._card_for_agent(a.id).terminal.feed(BOX)
 
-            def finish(a, name):
+            def finish(a, name, *ran):
                 root = a.spec.lane["root"]
                 rest(a)
                 _commit(root, name, name)
                 _flag(root)
-                _reviewed(root)
+                _reviewed(root, *ran)
 
             def blocked():
                 return [(b.kind, b.task) for b in rt.state.blockers]
@@ -517,7 +548,7 @@ def test_plan_e_whole_run():
         check("plan run: ...and it is typed once",
               h.typed(a).count("## Goal") == 1)
         h.finish(a, "api.txt")
-        h.tick(2, 4)
+        h.tick(3, 4)
         ask = h.typed(h.lead)
         done = rt.state.task("api").commit
         check("plan run: the integrator is asked for exactly that commit",
@@ -525,17 +556,17 @@ def test_plan_e_whole_run():
               and h.other.spec.lane["branch"] not in ask and done, ask)
         check("plan run: a review round is recorded, clean",
               [(x.round, x.clean) for x in rt.state.task("api").reviews]
-              == [(1, True)],
+              == [(1, True)] * 2,
               rt.state.task("api").reviews)
         h.enter(h.lead)
-        h.tick(2, 4)
+        h.tick(3, 4)
         check("plan run: asked once, and asking is not merging",
               h.typed(h.lead).count("Ship the finished lanes") == 1
               and rt.state.stage(1).status == pc.S_SHIPPING
               and len(h.ws.agents) == 3, rt.state.stage(1))
         h.rest(h.lead)
         _land(h, a)
-        h.tick(2, 4)
+        h.tick(3, 4)
         pull = rt.state.stage(1).pull
         check("plan run: the target having it ends the stage",
               rt.state.stage(1).status == pc.S_MERGED
@@ -557,13 +588,13 @@ def test_plan_e_whole_run():
               "the task panel" in h.typed(two[0])
               and "the task filters" in h.typed(two[1]))
         h.finish(two[0], "panel.txt")
-        h.tick(2, 4)
+        h.tick(3, 4)
         check("plan run: one of two done ships nothing",
               h.typed(h.lead).count("Ship the finished lanes") == 1)
         h.finish(two[1], "filters.txt")
         # the new cards made the integrator's narrower, and Claude redraws
         h.rest(h.lead)
-        h.tick(2, 4)
+        h.tick(3, 4)
         ask = h.typed(h.lead).split("Ship the finished lanes")[-1]
         check("plan run: both go in one request",
               all(x.spec.lane["branch"] in ask for x in two)
@@ -572,14 +603,14 @@ def test_plan_e_whole_run():
         h.enter(h.lead)
         h.rest(h.lead)
         _land(h, *two)
-        h.tick(2, 4)
+        h.tick(3, 4)
         kinds = [(x.action.kind, x.state) for x in rt.state.actions]
         check("plan run: finished, every action done once",
               rt.state.status == pc.FINISHED and len(kinds) == 8
               and {s for _k, s in kinds} == {pc.DONE}, kinds)
         check("plan run: ...and every review still reads clean",
               [[x.clean for x in t.reviews] for t in rt.state.tasks]
-              == [[True]] * 3, [t.reviews for t in rt.state.tasks])
+              == [[True, True]] * 3, [t.reviews for t in rt.state.tasks])
         check("plan run: the user's own lane is as it was",
               h.other.lane_view.done and not h.typed(h.other))
 
@@ -665,8 +696,19 @@ def test_plan_e_holds():
         # the ship: a draft in the integrator's box, then its reviewers
         lead = win._card_for_agent(h.lead.id).terminal
         lead.feed("my own words")
-        h.finish(a, "api.txt")
-        h.tick(2, 4)
+        h.finish(a, "api.txt", CODEX)
+        h.tick(1, 4)
+        with _swap((plan_dispatch, "IDLE_S", 0.0)):
+            a._last_submit_ts = a._last_work_ts = 0.0
+            h.tick(0, 1)
+        check("plan hold: done without one of its reviewers is not done",
+              not rt.state.task("api").commit
+              and h.blocked() == [(pc.B_REVIEW, "api")]
+              and "not reviewed by Claude" in rt.state.blockers[0].message,
+              (rt.state.blockers, rt.state.task("api")))
+        _reviewed(a.spec.lane["root"])
+        _flag(a.spec.lane["root"])
+        h.tick(3, 4)
         check("plan hold: a draft holds the ship too, untouched",
               h.typed(h.lead) == "" and h.blocked() == [(pc.B_SHIP, "")],
               rt.state.blockers)
@@ -685,7 +727,7 @@ def test_plan_e_holds():
         check("plan hold: a paused plan ships nothing",
               h.typed(h.lead) == "", h.typed(h.lead))
         rt.submit(pc.UserIntent(pc.RESUME))
-        h.tick(2, 4)
+        h.tick(3, 4)
         check("plan hold: then it ships, once",
               h.typed(h.lead).count("Ship the finished lanes") == 1)
         h.enter(h.lead)
@@ -857,7 +899,9 @@ def test_plan_e_capabilities():
                                   "permission_mode": "auto"}
             win._keep_awake = win._keep_awake_held = True
             h.lead._live_mode = "auto"
-            h.lead.spec.model, h.lead.spec.effort = "opus", "high"
+            # launched on another model, then moved with /model and /effort
+            h.lead.spec.model, h.lead.spec.effort = "sonnet", "low"
+            h.lead.set_live_model("Opus 5.6", "high")
             with _swap((plan_dispatch, "github_access", access),
                        (accounts, "login_known", lambda _a: True),
                        (providers, "codex_listed_models",
@@ -876,6 +920,10 @@ def test_plan_e_capabilities():
                     "on": True, "all": True, "uids": [], "sent": []})
                 check("plan facts: Auto-ship beside a plan is a no",
                       any("Auto-ship" in f.message
+                          for f in rt.readiness(good).blockers))
+                h.lead.set_live_model("Sonnet 5.6", "high")
+                check("plan facts: the integrator is judged as it runs now",
+                      any("claude-sonnet-5-6" in f.message
                           for f in rt.readiness(good).blockers))
                 h.lead._live_mode = "default"
                 check("plan facts: an integrator that asks can't ship",
@@ -900,9 +948,9 @@ def test_plan_e_repo_reads():
         lane = _lane_for(work, "Search", "f" * 32)
         root = lane["root"]
         _commit(root, "s.txt", "one")
-        _reviewed(root)
+        _reviewed(root, CODEX)
         _commit(root, "s.txt", "two")
-        _reviewed(root)
+        _reviewed(root, CODEX)
         _git(root, "commit", "-q", "--allow-empty", "-m",
              "Ready\n\nIgnored: \"trim the query\", since Decisions asks\n"
              "for plain text.\n\nTask done")

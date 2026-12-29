@@ -157,11 +157,29 @@ class PlanRuntime(QObject):
         if intent.kind in pc.GATED:
             plan = intent.plan if intent.kind == pc.ADOPT else self.state.plan
             intent = replace(intent, readiness=(
-                self.readiness(plan) if plan is not None else None))
+                self.readiness(self._as_run(plan, intent))
+                if plan is not None else None))
         refused = self._feed(intent).refused
         if not refused:
             self._held.clear()      # the user may have cleared what held it
         return refused
+
+    def _as_run(self, plan, intent):
+        """`plan` with each task on the profile it really runs on, the one a
+        REASSIGN picks included. The same revision: a reviewer's profile that
+        was never meant to do a task gets checked as one."""
+        picked = {t.id: t.profile for t in self.state.tasks}
+        if intent.kind == pc.REASSIGN:
+            picked[intent.task] = intent.profile
+        old = self.state.plan
+
+        def agent(task):
+            was, now = old.task(task.id), picked.get(task.id, "")
+            return now if (was is not None and was.agent == task.agent
+                           and plan.profile(now)) else task.agent
+        return replace(plan, stages=tuple(
+            replace(g, tasks=tuple(replace(t, agent=agent(t))
+                                   for t in g.tasks)) for g in plan.stages))
 
     def _start(self, intent) -> str:
         if self._going():

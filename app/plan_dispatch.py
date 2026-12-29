@@ -24,7 +24,9 @@ unstarted, and the action FAILED.
 NO REVIEWER IS SWAPPED. app/reviewers.py turns one it doesn't know into its
 default, so the plan's list is held against `reviewers.clean` before an agent
 opens and against `effective_reviewers` before it gets its work and before it
-ships.
+ships. And a "Task done" counts only once each of them finished a review of
+those very files: a list changed for a while and set back leaves no other
+trace (`_unseen_by`).
 
 HOLDS. `hold` has two kinds. One passes by itself (an agent still starting, a
 turn that runs). The other needs the user (their draft in the box, a question,
@@ -527,8 +529,8 @@ class HiveDispatcher:
             out += self._session_fact(state, t, agent)
             if t.commit and t.status != pc.T_MERGED:
                 self._read_landing(state, t, agent)
-            out += self._lane_fact(t, agent)
             out += self._work_fact(state, t, agent)
+            out += self._lane_fact(state, t, agent)
             landing = self._landed.get(t.id)
             if landing and landing["commit"] == t.commit and landing["pull"]:
                 out += self._new("pull", stage.number, PullFact(
@@ -556,7 +558,7 @@ class HiveDispatcher:
         return [ActionResult(record.action.id, pc.DONE,
                              agent=self._ref(agent, session=True))]
 
-    def _lane_fact(self, t, agent) -> list:
+    def _lane_fact(self, state, t, agent) -> list:
         landing = self._landed.get(t.id) or {}
         landed = (landing if t.commit and landing.get("commit") == t.commit
                   and landing.get("landed_in") else None)
@@ -572,14 +574,36 @@ class HiveDispatcher:
                                                     ok=False))
         if t.commit and not view.done and self._landing_due(t, view):
             return []       # the flag may be gone because the target has it
+        issues = self._issues(state, t, view)
+        if issues is None:
+            return []       # its reviews are being read
         mates = self.win.manager.lane_mates(agent)
         working = any(self.win._lane_agent_working(a)
                       for a in (agent, *mates))
         return self._new("lane", t.id, LaneFact(
             t.id, view.read_at, True, view.head, view.done,
-            tuple(lanes.DONE_ISSUES.get(k, k) for k in view.done_issues),
-            bool(view.dirty), working,
+            issues, bool(view.dirty), working,
             working and self._reviewing(t.id, agent, view)))
+
+    def _issues(self, state, t, view) -> tuple | None:
+        """Why the lane's flag does not count, None while that is read."""
+        out = tuple(lanes.DONE_ISSUES.get(k, k) for k in view.done_issues)
+        if out or not view.done or t.status in (pc.T_SHIPPING, pc.T_MERGED):
+            return out
+        got = self._work.get(t.id) or {}
+        if got.get("key") != self._work_key(t, view):
+            return None
+        missing = self._unseen_by(state, t, got["reviews"])
+        return (f"these files were not reviewed by {', '.join(missing)}",) \
+            if missing else ()
+
+    def _unseen_by(self, state, t, reviews) -> list:
+        """The task's reviewers without a finished review of the finished
+        files (Review.clean)."""
+        seen = {r.reviewer for r in reviews if r.clean}
+        want = map(reviewers.label, self._wanted(state,
+                                                 state.plan.task(t.id)))
+        return [name for name in want if name not in seen]
 
     def _reviewing(self, task_id: str, agent, view) -> bool:
         """aihive-review runs below the agent. Looked at once per lane read:
@@ -650,16 +674,17 @@ class HiveDispatcher:
                 or t.status in (pc.T_SHIPPING, pc.T_MERGED)):
             return []           # what it does after that is other work
         got = self._work.get(t.id) or {}
-        # merged by hand, the lane shows no flag any more
-        flag = view.done or t.commit
-        key = (t.attempt, view.head, flag)
-        if got.get("key") != key and ("work", t.id) not in self._reading:
+        key = self._work_key(t, view)
+        flag = key[-1]
+        if (got.get("key") != key and ("work", t.id) not in self._reading
+                and time.monotonic() >= got.get("retry", 0.0)):
             self._reading.add(("work", t.id))
 
             def done(reviews, error):
                 self._reading.discard(("work", t.id))
-                self._work[t.id] = {"key": key,
-                                    "reviews": () if error else reviews}
+                self._work[t.id] = (
+                    {"retry": time.monotonic() + RETRY_S} if error else
+                    {"key": key, "reviews": reviews})
             lane = dict(agent.spec.lane)
             self.win.lane_ops.submit(lane["repo"], read_reviews, lane,
                                      flag, label="plan-reviews",
@@ -667,6 +692,11 @@ class HiveDispatcher:
         if got.get("key") != key or not got["reviews"]:
             return []
         return self._new("work", t.id, WorkFact(t.id, got["reviews"]))
+
+    @staticmethod
+    def _work_key(t, view) -> tuple:
+        # merged by hand, the lane shows no flag any more
+        return t.attempt, view.head, view.done or t.commit
 
     # ---------------------------------------------------------- blockers ---
 
@@ -728,12 +758,13 @@ class HiveDispatcher:
                          "plan's any more. Set them back on its lane chip.")
         view = agent.lane_view
         if (t.status == pc.T_DONE or t.commit or not self._idle(agent, sent.at)
-                or view is None or view.verified):
+                or view is None):
             return []
+        issues = self._issues(state, t, view) if view.done else ()
         if view.done:
             return block(pc.B_REVIEW, f"{name} says {t.id} is done, but that "
-                         f"is not verified: {view.issues_text()}. Ask it to "
-                         "finish.")
+                         f"is not verified: {'; '.join(issues)}. Ask it to "
+                         "finish.") if issues else []
         return block(pc.B_AGENT, f"{name} stopped before {t.id} was done. "
                      "Read its last reply, then tell it how to go on.")
 
@@ -1010,7 +1041,14 @@ class HiveDispatcher:
             return Check(bool(s.get("skipPermissionChecks")
                               or s.get("toolExecutionPolicy")
                               == "always-proceed"))
-        return Check()
+        return self._cant_tell(key, "runs without permission prompts")
+
+    @staticmethod
+    def _cant_tell(key: str, what: str) -> Check:
+        p = providers.get(key)
+        return Check(None, f"AI Hive can't tell whether {p.display} {what}, "
+                     "so a plan can't give it tasks yet. Pick a Claude or "
+                     "Codex profile.")
 
     @staticmethod
     def _claude_mode(mode: str, who: str) -> Check:
@@ -1052,7 +1090,7 @@ class HiveDispatcher:
                 return Check(False, "A Muse agent can't have a lane in this "
                              "repository. Change the profile.")
             return Check(True)
-        return Check()
+        return self._cant_tell(key, "trusts a new lane's folder")
 
     def _reviews(self, key: str) -> Check:
         if key not in reviewers.REVIEWER_PROVIDERS:
@@ -1076,10 +1114,15 @@ class HiveDispatcher:
         if lead is None:
             return None
         spec = lead.spec
-        model = spec.model or providers.user_default_model()
+        # /model and /effort move the running agent and leave its launch
+        # settings alone
+        label, effort = lead.live_model()
+        m = re.match(r"([A-Za-z]+) (\d+(?:\.\d+)?)\b", label)
+        model = (f"claude-{m[1].lower()}-{m[2].replace('.', '-')}" if m
+                 else spec.model or providers.user_default_model())
         return IntegratorCapability(
             spec.uid, spec.name, spec.provider, model,
-            spec.effort or providers.user_default_effort(model),
+            effort or spec.effort or providers.user_default_effort(model),
             tuple(self._reviewers_now(lead)),
             self._can_ship(plan, lead, repo))
 
@@ -1150,7 +1193,7 @@ def read_reviews(lane: dict, done: str) -> tuple:
     root = lane["root"]
     where = lanes.git(["rev-parse", "--absolute-git-dir"], root)
     if not where.ok:
-        return ()
+        raise lanes.LaneError("git", f"could not read the reviews in {root}")
     tree = body = ""
     if done:
         tree = lanes.git(["rev-parse", f"{done}^{{tree}}"], root).out
