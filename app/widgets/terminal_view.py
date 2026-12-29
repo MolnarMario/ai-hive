@@ -500,6 +500,31 @@ def _trim_url_tail(url: str) -> str:
     return url
 
 
+# Wrapping quotes, brackets and commas around a path in prose
+_PATH_WRAP = "'\"()[]{}<>,;"
+# The line a path points at: "f.py:12", "f.py:12:5", and the ranges Codex
+# prints, "f.py:85-92" and "f.py#L85-L92"
+_PATH_REF = re.compile(
+    r"(?::\d+(?:[:\-\u2013]\d+)*"
+    r"|#L\d+(?:C\d+)?(?:[\-\u2013]L?\d+(?:C\d+)?)?)$")
+
+
+def _trim_path(token: str) -> str:
+    """A path token without what the sentence put around it. "(a/b.md)."
+    is how Codex ends a sentence with a link, so punctuation goes too when
+    a wrapping character comes before it. A dot straight after the path
+    stays, since "../.." ends in one, and Windows drops it by itself."""
+    t = token.strip().lstrip(_PATH_WRAP)
+    while True:
+        cut = t.rstrip(_PATH_WRAP + ":?")   # neither can end a file name
+        bare = cut.rstrip(".!")
+        if bare != cut and bare[-1:] and bare[-1] in _PATH_WRAP:
+            cut = bare
+        if cut == t:
+            return t
+        t = cut
+
+
 def _find_row_text(line, cols: int):
     """(text, colmap) of one row for find, trailing blanks dropped. colmap is
     None when string index == column; otherwise it maps each index to its
@@ -3936,15 +3961,16 @@ class TerminalView(QWidget):
         """Cheap pre-filter for the full-screen scan: could this whitespace-run
         possibly be a link? Keeps the scan from stat()ing the filesystem for
         every plain word — only URL-ish or path-ish tokens reach _classify_link."""
-        t = token.strip("'\"()[]{}<>,;")
+        t = _trim_path(token)
         if not t:
             return False
         if t.lower().startswith(("http://", "https://", "ftp://", "file://",
                                  "www.")):
             return True
-        # path-ish: a separator, a home '~', or a name.ext[:line[:col]] tail
+        # path-ish: a separator, a home '~', or a name.ext tail, with or
+        # without the line it points at
         return ("/" in t or "\\" in t or t.startswith("~")
-                or bool(re.search(r"\.\w{1,8}(:\d+){0,2}$", t)))
+                or bool(re.search(r"\.\w{1,8}$", _PATH_REF.sub("", t))))
 
     def _span_at(self, row: int, col: int):
         """(c0, c1) of the clickable span covering (row, col), from the cached
@@ -4055,8 +4081,7 @@ class TerminalView(QWidget):
                             else soft_wrap.RESULT_MARK)
                     yield [" ", " ", mark] + [" "] * max(0, cols - 3)
 
-            seps = soft_wrap.joins(rows, cols, above(),
-                                   codex=self._codex_wraps)
+            seps = self._row_joins(rows, lines, above())
             keep = {}
 
             def kept(r):
@@ -4220,9 +4245,10 @@ class TerminalView(QWidget):
 
     def _classify_link(self, token: str, wait: bool = True):
         """Classify a token as an openable URL or an existing local file.
-        Trims wrapping quotes/brackets and a trailing :line[:col] ref (Claude
-        prints file:line). Absolute paths are checked directly; a RELATIVE path
-        is resolved against `self._base_dir` (the agent's cwd) when one is set --
+        Trims wrapping quotes/brackets, the sentence's punctuation after them
+        (_trim_path) and a trailing line ref (_PATH_REF). Absolute paths
+        are checked directly; a RELATIVE path is resolved against
+        `self._base_dir` (the agent's cwd) when one is set --
         that is the common case, since Claude prints repo-relative paths like
         'app/widgets/sidebar.py'. Returns ('url'|'file', value) or None.
 
@@ -4232,18 +4258,18 @@ class TerminalView(QWidget):
         yet is not a link this time."""
         import os
 
-        t = token.strip().lstrip("'\"()[]{}<>,;")
+        t = token.strip().lstrip(_PATH_WRAP)
         if re.match(r"(?i)^(https?|ftp|file)://\S", t) or t.lower().startswith("www."):
             t = _trim_url_tail(t)
         else:
-            t = t.rstrip("'\"()[]{}<>,;")
+            t = _trim_path(t)
         if not t:
             return None
         if re.match(r"(?i)^(https?|ftp|file)://\S", t):
             return ("url", t)
         if re.match(r"(?i)^www\.\S+\.\S", t):
             return ("url", "http://" + t)
-        path = re.sub(r":\d+(:\d+)?$", "", t)  # drop a file:line[:col] suffix
+        path = _PATH_REF.sub("", t)
         path = os.path.expanduser(path)
         if os.path.isabs(path):
             cand = path
@@ -4338,7 +4364,7 @@ class TerminalView(QWidget):
         off = min(self._scroll_offset, len(hist))
         cols = self.screen.columns
         box = self._box_text_starts(r0, off)
-        rows, texts, keep_breaks = [], [], []
+        rows, styles, texts, keep_breaks = [], [], [], []
         for r in range(r0, r1 + 1):
             row = self._line_at_row(r, hist, off)
             if row is None:     # history wiped under the selection
@@ -4351,13 +4377,14 @@ class TerminalView(QWidget):
             if not unwrap:
                 continue
             rows.append(cells)
+            styles.append(chars)
             keep_breaks.append(self._keeps_break(row, chars))
         if not unwrap:
             return "\n".join(texts)
 
         out = texts[:1]
-        seps = soft_wrap.joins(rows, cols, self._rows_above(r0, hist, off),
-                               codex=self._codex_wraps)
+        seps = self._row_joins(rows, styles,
+                               self._rows_above(r0, hist, off))
         for i, (sep, text) in enumerate(zip(seps, texts[1:])):
             if sep is None or keep_breaks[i] or keep_breaks[i + 1]:
                 out.append(text)
@@ -4373,6 +4400,30 @@ class TerminalView(QWidget):
         card, whose layout the rules read."""
         return bool((self._claude_repaints or self._codex_wraps)
                     and not self.screen.mode & _ALT_SCREEN_MODES)
+
+    def _row_joins(self, rows, chars, above) -> list:
+        """soft_wrap.joins for these rows, `chars` holding the same rows as
+        pyte cells. Codex breaks a path after a slash, but a row can also
+        end with a whole folder name ("in app/widgets/"). Codex styles a
+        link or code span all the way through, so a style that changes at
+        the break means the words were apart."""
+        seps = soft_wrap.joins(rows, self.screen.columns, above,
+                               codex=self._codex_wraps)
+        if not self._codex_wraps:
+            return seps
+
+        def style(r, c):
+            ch = chars[r][c]
+            return ch.fg, ch.bg, ch.bold, ch.italics, ch.underscore
+
+        for r, sep in enumerate(seps):
+            if sep != "":
+                continue
+            end = max(c for c, d in enumerate(rows[r]) if d.strip())
+            start = next(c for c, d in enumerate(rows[r + 1]) if d.strip())
+            if rows[r][end] == "/" and style(r, end) != style(r + 1, start):
+                seps[r] = " "
+        return seps
 
     def _keeps_break(self, row, chars) -> bool:
         """Must the break after (and before) this row stay, whatever
