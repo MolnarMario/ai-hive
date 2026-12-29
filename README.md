@@ -592,6 +592,8 @@ app/
   lane_team.py          the team a new workspace starts with
   plans.py, plan_contracts.py              the Hive Plan file, and what its
                         parts pass to each other (not in the app yet)
+  plan_interview.py, plan_preflight.py, plan_engine.py   writing a Hive Plan,
+                        its readiness, what runs next (not in the app yet)
   mcp_server.py         the log_activity MCP server (stdlib only)
   claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,
   muse_usage.py
