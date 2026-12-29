@@ -153,6 +153,9 @@ class Workspace:
     # lanes the user named are done. Only the user sets it; it goes off
     # with the integrator role.
     auto_ship: dict = field(default_factory=auto_ship.clean)
+    # its Hive Plan as the JSON the session keeps. Only
+    # plan_store.SessionPlanStore reads or changes it.
+    plan: object = field(default_factory=dict)
 
 
 def _read_ai_titles(targets):
@@ -2037,6 +2040,9 @@ class WorkspaceManager(QObject):
                     # additive like "lanes": an older build drops it, which
                     # only turns auto-ship off
                     "auto_ship": auto_ship.clean(w.auto_ship),
+                    # additive like "lanes": an older build drops it, which
+                    # forgets the plan and its run, never an agent or a lane
+                    "plan": w.plan,
                 }
                 for w in self._workspaces
             ],
@@ -2080,7 +2086,10 @@ class WorkspaceManager(QObject):
                            project_path=path,
                            layout=wd.get("layout", DEFAULT_LAYOUT),
                            board=coordination.WorkspaceBoard(path),
-                           lanes=wd.get("lanes") is True)
+                           lanes=wd.get("lanes") is True,
+                           # as it is, readable or not: plan_store says
+                           # what is wrong and never drops it
+                           plan=wd.get("plan") or {})
             saved = wd.get("reviewers")
             if isinstance(saved, dict):
                 for role in reviewers.ROLES:
