@@ -153,4 +153,10 @@ def join_text(above, below, cols: int, *, codex: bool = False):
     # "branch"). Claude breaks only at spaces.
     if codex and top[-1:] == "-" and top[-2:-1].isalnum() and low[:1].isalnum():
         return ""
+    # It breaks after a slash inside a word too, so a path splits between
+    # its folders (".scratch/planner-role/" / "spec.md"). A folder name that
+    # ends in a slash right before a real space reads the same here;
+    # TerminalView._row_joins tells some of those apart by their style.
+    if codex and top[-1:] == "/" and top[-2:-1].strip():
+        return ""
     return " "
