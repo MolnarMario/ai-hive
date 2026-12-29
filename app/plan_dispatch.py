@@ -56,6 +56,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from dataclasses import replace
 from typing import NamedTuple
 
 from . import (account_fallback, accounts, auto_ship, lanes, plan_preflight,
@@ -1116,6 +1117,13 @@ class HiveDispatcher:
         return Check(True)
 
     def _integrator(self, plan, repo: str) -> IntegratorCapability | None:
+        got = self.integrator_now()
+        return got and replace(got, can_ship=self._can_ship(
+            plan, self.win.manager.integrator(self.ws_id), repo))
+
+    def integrator_now(self) -> IntegratorCapability | None:
+        """The integrator and its settings, without asking whether it can
+        ship (which asks GitHub)."""
         lead = self.win.manager.integrator(self.ws_id)
         if lead is None:
             return None
@@ -1129,8 +1137,7 @@ class HiveDispatcher:
         return IntegratorCapability(
             spec.uid, spec.name, spec.provider, model,
             effort or spec.effort or providers.user_default_effort(model),
-            tuple(self._reviewers_now(lead)),
-            self._can_ship(plan, lead, repo))
+            tuple(self._reviewers_now(lead)))
 
     def _can_ship(self, plan, lead, repo: str) -> Check:
         name, lane = lead.spec.name, lead.spec.lane

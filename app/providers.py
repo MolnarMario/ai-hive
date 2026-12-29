@@ -1319,6 +1319,32 @@ def codex_version(program: str) -> tuple:
     return ()
 
 
+_FRESH_PROMPT_FLAG = b"--system-prompt-snapshot"
+_fresh_prompt_known: dict = {}      # (path, size, mtime) -> bool
+
+
+def claude_takes_fresh_prompt(program: str) -> bool:
+    """Does the Claude Code at `program` know --system-prompt-snapshot (off:
+    build the system prompt anew on a resume)? An older one refuses to start
+    on a flag it doesn't know, so the executable is searched for it (about
+    0.1 s, once per version) and never run. False for anything else, npm's
+    shim too."""
+    import mmap
+    path = shutil.which(program or "") or ""
+    if not path.lower().endswith(".exe"):
+        return False
+    try:
+        st = os.stat(path)
+        key = (path, st.st_size, st.st_mtime_ns)
+        if key not in _fresh_prompt_known:
+            with open(path, "rb") as f, mmap.mmap(
+                    f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                _fresh_prompt_known[key] = data.find(_FRESH_PROMPT_FLAG) >= 0
+        return _fresh_prompt_known[key]
+    except (OSError, ValueError):
+        return False
+
+
 def codex_has_no_daemon(program: str) -> bool:
     """Does the Codex CLI at `program` accept --no-daemon? False when unknown,
     since an older Codex refuses to start on a flag it doesn't know."""

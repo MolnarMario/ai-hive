@@ -142,6 +142,27 @@ This file holds only the rules that protect user data or fail silently.
   that comes back STARTED is settled by evidence or the user, never done
   again on a guess. `Workspace.plan` holds the run, and the run belongs to
   the main window (`MainWindow.plans`), never to its window.
+- The Planner (`app/widgets/planning.py`, `docs/agents/planner.md`): one per
+  workspace at most, kept as `Workspace.planner_uid`, never on the
+  integrator's card. Only the user's click on a card gives, moves or removes
+  a role, no bridge op may, and closing a card promotes nobody. A role
+  change keeps the folder and the conversation, so its new instructions
+  arrive by a resume (Claude needs `--system-prompt-snapshot off` for that,
+  `AgentSpec.fresh_prompt`) or as one typed message (`Workspace.role_notes`,
+  only into the conversation it names). An integrator that got a new lane
+  gets such a note only when the user ticked and read it in that dialog.
+  The Planner's lane is never shipped, never an event source and never told
+  to commit. A replaced integrator keeps the role until the other one's
+  lane exists.
+- Collaborators (`app/collaborators.py`, `app/consult.py`) advise on a draft
+  plan and are not reviewers: the two lists share no data, and advice
+  leaves no receipt. A model is asked only by the user's Consult or Retry
+  click, on the revision on screen. The calls are ASKED on disk before the
+  first starts, and one that comes back ASKED is UNSURE and never asked
+  again by code. They run without write or command tools. Advice reaches
+  the Planner as a file it reads as data, never as typed text. A Planner's
+  final file goes through the ordinary import, and a yes in its chat
+  approves nothing.
 - Messages waiting for lanes (`app/event_wait.py`, delivered by
   `app/widgets/event_waits.py`): only the user arms one, in the schedule
   dialog, and no bridge op may. The wait is SENDING on disk BEFORE its text

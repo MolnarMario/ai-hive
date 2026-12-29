@@ -311,7 +311,10 @@ class LaneService(QObject):
                     continue
                 key = _repo_key(lane["repo"])
                 role = (lanes.INTEGRATOR_ROLE
-                        if self.manager.is_integrator(agent) else "")
+                        if self.manager.is_integrator(agent) else
+                        # not "": the Stop hook must not ask it to commit
+                        lanes.PLANNER_ROLE if self.manager.is_planner(agent)
+                        else "")
                 groups.setdefault(key, (lane["repo"], []))[1].append(
                     {"uid": agent.spec.uid, "agent": agent.spec.name,
                      "ws_id": ws.id, "lane": dict(lane), "role": role})
