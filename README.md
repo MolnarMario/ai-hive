@@ -565,7 +565,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-7518 checks drive the real app headlessly with real child processes, in up
+7694 checks drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
@@ -594,6 +594,10 @@ app/
                         parts pass to each other (not in the app yet)
   plan_interview.py, plan_preflight.py, plan_engine.py   writing a Hive Plan,
                         its readiness, what runs next (not in the app yet)
+  plan_store.py, plan_report.py            saving a run, picking it up after a
+                        restart, and its report (not in the app yet)
+  plan_dispatch.py      opens a plan's agents and asks for its ships
+                        (not in the app yet)
   mcp_server.py         the log_activity MCP server (stdlib only)
   claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,
   muse_usage.py
