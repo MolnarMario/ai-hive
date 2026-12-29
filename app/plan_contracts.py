@@ -108,7 +108,8 @@ class IntegratorCapability:
     model: str
     effort: str
     reviewers: tuple = ()       # app/reviewers.py dicts, as set now
-    can_ship: Check = Check()   # its lane, its login, push and PR access
+    can_ship: Check = Check()   # its lane, its login, the permission mode it
+                                # runs in, push and PR access
 
 
 @dataclass(frozen=True)

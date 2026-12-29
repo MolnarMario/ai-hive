@@ -16,7 +16,8 @@ before it does anything, and does nothing after a False. `save` is therefore
 MainWindow._save_now, never the debounced one. After a False the new record
 stays in memory and `dirty` asks for another try: a STARTED that gets out
 late can only make AI Hive check once too often, while an old record written
-after the effect would do it twice.
+after the effect would do it twice. Only a run's FIRST save is taken back:
+the user is told nothing started, so no later save may start it.
 
 NOTHING IS GUESSED. decode() takes a record only as a whole: every field
 there, none it doesn't know, each of its type, and the run matching its own
@@ -234,9 +235,12 @@ class SessionPlanStore:
         old = parts["run"]
         if "run" in changes and old is not None and decode(old) is None:
             parts["kept"] = [*parts["kept"], old]
-        ws.plan = {**parts, **changes}
+        before, ws.plan = ws.plan, {**parts, **changes}
         if self._save():
             return True
+        if "run" in changes and changes["run"]["run_id"] != (
+                old.get("run_id") if isinstance(old, dict) else None):
+            ws.plan = before
         self._manager.dirty.emit()
         return False
 

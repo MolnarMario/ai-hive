@@ -153,6 +153,14 @@ def test_plan_c_integrator():
     check("plan preflight: an untrusted folder blocks the tasks only",
           [f.task for f in got.blockers]
           == ["search-panel", "index-cache", "help-and-shortcuts"])
+    # nor does the default for new agents say how the integrator runs
+    no = pc.Check(False)
+    got = _judge(plan, providers=_provider(plan, "claude", unattended=no))
+    check("plan preflight: new agents that ask block the tasks only",
+          [f.task for f in got.blockers]
+          == ["search-panel", "index-cache", "help-and-shortcuts"])
+    check("plan preflight: an integrator that asks still blocks",
+          any(f.field == "integrator" for f in judge(can_ship=no).blockers))
     check("plan preflight: a workspace holds as many agents as it says",
           plan_preflight.WORKSPACE_AGENTS
           == workspace_manager.MAX_AGENTS_PER_WORKSPACE)
