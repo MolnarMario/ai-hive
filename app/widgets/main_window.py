@@ -8800,7 +8800,10 @@ class MainWindow(QMainWindow):
             why = ("The integrator's input box is being cleared for your "
                    "last ship request.")
         elif agent.is_asleep():
-            why = ""
+            # its role message would go in first and end the ship's wake
+            why = ("The integrator is asleep and still has to be told about "
+                   "its new role. Wake it on its card first."
+                   if agent.spec.uid in ws.role_notes else "")
         elif not agent.is_running():
             why = "The integrator is stopped. Restart it first."
         elif agent.submit_in_flight():

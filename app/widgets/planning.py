@@ -406,7 +406,8 @@ class Planning(QObject):
         that message (MainWindow._ship_state)."""
         spec = agent.spec
         self.win.manager.set_role_note(ws.id, spec.uid, "")
-        if not agent.is_running() or not spec.session_id:
+        if not spec.session_id or (self._relaunch(agent)
+                                   and not agent.is_running()):
             return              # its next start has them
         if self._relaunch(agent) and not self._restart_hold(agent):
             self.win._restart_in_place(

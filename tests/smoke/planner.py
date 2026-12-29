@@ -587,6 +587,22 @@ def test_planner_replace_integrator():
               in why, (moved, why, note[:80]))
         lead.stop_would_lose = lambda *_a: ""
         win._toggle_integrator(ws.id, other)
+        # asleep, on a Claude Code that keeps its first instructions
+        from app import providers
+        lead.worker.is_running = lambda: False
+        with _swap((providers, "claude_takes_fresh_prompt", lambda _p: False),
+                   (lead, "is_asleep", lambda: True),
+                   (win, "_finished_lanes", lambda *_a: [(other, view)])):
+            win._toggle_integrator(ws.id, lead)
+            win.planning.tick()
+            check("replace integrator: a sleeping one that can't take them on "
+                  "a resume is told once it is awake, before any ship",
+                  "INTEGRATOR" in ws.role_notes[lead.spec.uid]["text"]
+                  and not r.typed_in(lead)
+                  and "Wake it" in win._ship_state(ws, lead)[1])
+        lead.worker.is_running = lambda: True
+        r.enter(other)     # its own role message went in
+        win._toggle_integrator(ws.id, other)
 
         # an agent without a lane
         sid = c.spec.session_id
