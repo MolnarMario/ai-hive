@@ -616,6 +616,18 @@ def test_staged_ship_not_asked():
             h.tick()
         check("stages not asked: proof that nothing went in starts the wait "
               "over", h.asks() == 2 and h.asked() == ["A7"], h.asks())
+        h.enter()
+        h.rest(h.lead)
+        # the lane's next task is finished before the user has it asked again
+        by["A7"]._last_submit_ts = time.time()
+        h.finish("A7")
+        h.tick()
+        win.staged_ships.ask_again(ws.id)
+        h.tick()
+        check("stages not asked: Ask again never takes the next task along",
+              h.asks() == 2 and "newer work"
+              in win.staged_ships.status_text(ws),
+              win.staged_ships.status_text(ws))
 
 
 @outside_git()

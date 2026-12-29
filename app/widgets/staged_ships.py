@@ -424,8 +424,12 @@ class StagedShips(QObject):
         self._take_back(ws, seq, stage)
 
     def _take_back(self, ws, seq, stage) -> None:
-        """The stage counts as not asked for, so it can be."""
+        """The stage counts as not asked for, so it can be: with the commits
+        it was asked for, since what its lanes were sent meanwhile was not
+        looked at."""
         work = [[key, sha] for key, _b, sha in stage.request.work]
+        for m in stage.unmerged():
+            m.seal(stage.asked(m))
         stage.request = None
         self.win.manager.set_auto_ship(ws.id, {
             **ws.auto_ship, "stages": seq.to_dict(),

@@ -27,7 +27,8 @@ Until a stage is asked for, the lane's flag may move while its agent is still
 on that task (a fix on top): that starts the wait over, as in auto_ship.py.
 Once the flag is verified and anybody sent the lane something new, the
 approval is for that very commit (`_seal`), and work on top of it holds the
-lane: nobody can tell a fix from the next task. The request then names exact
+lane: nobody can tell a fix from the next task. The same goes for the commits
+of a request that is taken back to be asked again. The request then names exact
 commits, and only the target having every one of them moves the sequence on.
 A pull request that closed, a reply or another lane's merge never does.
 
@@ -140,6 +141,11 @@ class Member:
         self.started = True
         src.start, src.since = head or src.start, now
         src.pinned = src.seen = ""
+
+    def seal(self, sha: str) -> None:
+        """From here on only this very commit has the approval."""
+        self.source.pinned = sha
+        self.kind, self.wait, self.mark = THIS, "", ""
 
     def to_dict(self) -> dict:
         return {"source": self.source.to_dict(), "kind": self.kind,
@@ -396,7 +402,7 @@ def _seal(m: Member, facts, submitted: float) -> None:
     from here on only this very commit has the approval."""
     at = facts.flag_times.get(m.source.pinned, 0)
     if at and submitted >= at + 1:      # reflog times are whole seconds
-        m.kind, m.wait, m.mark = THIS, "", ""
+        m.seal(m.source.pinned)
 
 
 def _land(src: ew.Source, look: ew.Look) -> None:
