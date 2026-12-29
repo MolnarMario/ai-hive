@@ -2042,6 +2042,49 @@ def test_chime_sound_menu_second_click_closes():
     bar.deleteLater()
 
 
+def test_reveal_agent_behind_a_maximized_card():
+    """A click on an agent (sidebar, map, a plan's Open terminal) shows its
+    card also while another one is maximized."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window, setup_application
+
+    app = QApplication.instance() or QApplication([])
+    setup_application(app)
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-reveal-solo-"))
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win.show()
+    pump(100)
+    ws = win.manager.workspaces[0]
+    a, b = (win.manager.add_terminal(
+        ws.id, build_spec(AgentKind.CMD, name, cwd=SCRATCH_CWD),
+        autostart=False) for name in ("A", "B"))
+    pump(50)
+    page = win._pages[ws.id]
+    card_a, card_b = page.card_for(a.id), page.card_for(b.id)
+    win._reveal_agent(ws.id, b.id)
+    pump(10)
+    check("reveal: with nothing maximized every card stays",
+          page._solo_card is None and card_a.isVisible()
+          and card_b.isVisible())
+    page.maximize_card(card_a)
+    pump(10)
+    check("reveal: a maximized card hides the others",
+          card_a.isVisible() and not card_b.isVisible())
+    win._reveal_agent(ws.id, b.id)
+    pump(10)
+    check("reveal: the agent asked for takes the maximized card's place",
+          page._solo_card is card_b and card_b.isVisible()
+          and not card_a.isVisible())
+    win._reveal_agent(ws.id, b.id)
+    pump(10)
+    check("reveal: asking again leaves it maximized",
+          page._solo_card is card_b and card_b.isVisible())
+    win.close()
+    pump(10)
+
+
 def test_jump_to_waiting_agent():
     """Ctrl+Shift+J focuses the next waiting agent across workspaces,
     then the one after, wrapping to the first. Nobody waiting: no move."""

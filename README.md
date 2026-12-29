@@ -145,6 +145,12 @@ switching projects never pauses anything.
   you turn on **Auto-ship** on the integrator's chip: hand out tasks, walk
   away, and the integrator ships once every lane is done, or once just
   the lanes you picked are, after a minute's wait and a second look.
+- **Hive Plans.** Write a job down as stages and tasks, and let a team of
+  agents work through it while you are away. An agent interviews you and
+  writes the plan, you read and approve it, and AI Hive opens a lane agent
+  per task, has each one reviewed and asks the integrator to merge a stage
+  before the next one starts. **Plans** in the workspace header shows where
+  it stands and what needs you.
 - **Agent/File Map.** A diagram of which agent read or edited which file.
 
 ### Keep working while you're away
@@ -438,6 +444,42 @@ A project can describe its own release steps in
 them. AI Hive's own is in this repository. The **?** beside the Lanes
 toggle explains lanes in terms of how a team worked before AI.
 
+## Running a Hive Plan
+
+A Hive Plan is one Markdown file: the goal, the decisions already made, and
+stages of tasks, each with an agent profile, reviewers and how to check it.
+It needs a git project with an integrator (above) and a logged-in `gh`.
+
+1. Click **Plans** beside Reviewers in the workspace header. The button is
+   there wherever the Lanes toggle is.
+2. **New plan**: say what you want and pick the agent that plans it. It
+   reads the project, asks you about every open choice and writes the file.
+   **Copy planning instructions** gives the same text to an agent anywhere
+   else. **Copy review brief** has a second model look for open choices.
+3. **Import plan** shows the file as a board. Nothing starts. A file with
+   mistakes is refused with the lines to fix.
+4. **Read and approve** shows the whole text and what it allows: the branch
+   it merges into, how many agents, their models, reviewers, permissions
+   and what is left of your usage limits. Approving starts nothing.
+5. **Start** turns on once every check passes. What is missing is listed
+   above the board, a CLI that would stop to ask you for permission, a PC
+   that may go to sleep or Auto-ship left on among it. Fix it, then click
+   **Check again**.
+
+The plan then runs by itself, with the window closed too: up to its number
+of agents at once, one pull request per stage, and other lanes in the
+workspace left alone. When something needs you, the Plans button turns red
+and the board says what, with **Retry** beside it. A reply that merely ends
+on a question makes no sound; a permission prompt does. **Pause** and **Stop
+after stage** hold it, **Cancel plan** ends it, and agents already working go
+on. After a restart AI Hive looks up what had happened and asks you only
+where it can't tell. **Report** lists results, pull requests, reviews and
+what is left.
+
+To change a running plan, import the new version, pause, and click **Review
+changes**: you see the diff, approve it, and resume. What is merged or
+already started stays as it was. A workspace runs one plan at a time.
+
 ## Updating
 
 AI Hive checks GitHub about a minute after it opens and then every hour
@@ -565,7 +607,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-7694 checks drive the real app headlessly with real child processes, in up
+7768 checks drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
@@ -591,13 +633,12 @@ app/
   lanes.py, lane_ops.py, lane_service.py   agent lanes
   lane_team.py          the team a new workspace starts with
   plans.py, plan_contracts.py              the Hive Plan file, and what its
-                        parts pass to each other (not in the app yet)
+                        parts pass to each other
   plan_interview.py, plan_preflight.py, plan_engine.py   writing a Hive Plan,
-                        its readiness, what runs next (not in the app yet)
+                        its readiness, what runs next
   plan_store.py, plan_report.py            saving a run, picking it up after a
-                        restart, and its report (not in the app yet)
+                        restart, and its report
   plan_dispatch.py      opens a plan's agents and asks for its ships
-                        (not in the app yet)
   mcp_server.py         the log_activity MCP server (stdlib only)
   claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,
   muse_usage.py

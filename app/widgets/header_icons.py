@@ -64,6 +64,10 @@ _BODIES = {
     "merge": ("<circle cx='6' cy='5' r='2.5'/><circle cx='18' cy='5' r='2.5'/>"
               "<circle cx='12' cy='19' r='2.5'/>"
               "<path d='M6 7.5c0 5 6 4 6 9'/><path d='M18 7.5c0 5-6 4-6 9'/>"),
+    # Hive Plans: the board's stage columns, each with its task cards
+    "plans": ("<rect x='3' y='4' width='5' height='16' rx='1.5'/>"
+              "<rect x='10' y='4' width='5' height='11' rx='1.5'/>"
+              "<rect x='17' y='4' width='4' height='7' rx='1.5'/>"),
     # the sidebar toggle: a window with its left panel divided off, and a
     # chevron inside that panel pointing where the click sends it (left to
     # fold it away, right to bring it back)

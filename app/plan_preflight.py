@@ -396,15 +396,18 @@ def _profile(p: Profile, role: str, caps: Capabilities):
     if role == _REVIEWER:
         checks = [(cap.reviews, f"{who} can't run a read-only review here.",
                    f"{who} can run a read-only review")]
-    else:
+    elif role == _TASK:
         checks = [(cap.unattended, f"{who} would stop for permission prompts "
                    "while you are away. Allow it to run unattended, or change "
                    f"the profile {p.name}.", f"{who} runs without permission "
-                   "prompts")]
-    if role == _TASK:           # the integrator's lane is there already
-        checks.append((cap.trusted, f"{who} would ask whether to trust each "
-                       "new lane. Trust the project's folder in it first.",
-                       f"{who} trusts a new lane's folder"))
+                   "prompts"),
+                  (cap.trusted, f"{who} would ask whether to trust each "
+                   "new lane. Trust the project's folder in it first.",
+                   f"{who} trusts a new lane's folder")]
+    else:
+        # both say what a NEW agent would do. The integrator runs already, in
+        # its own lane, and can_ship judges the mode it is really in
+        checks = []
     for got, no, whether in checks:
         text = _problem(got, no, whether)
         if text:

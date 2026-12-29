@@ -861,10 +861,10 @@ def test_workspace_header():
             for b in page._tight_buttons]))
     page.resize(tight_need - 10, 200)
     app.processEvents()
-    check("workspace header: a narrow header drops the Map, Activity and "
-          "New Agent labels",
+    check("workspace header: a narrow header drops the Map, Activity, "
+          "New Agent and Plans labels",
           [b.text() for b, _, _ in page._compact_labels]
-          == ["", "", "＋"]
+          == ["", "", "＋", ""]
           and page.header.minimumWidth() == page._header_need(2)
           < tight_need,
           ([b.text() for b, _, _ in page._compact_labels],

@@ -73,6 +73,7 @@ from .. import lane_service as lane_svc
 from ..lane_service import LaneService
 from .event_wait_panel import WhenPanel
 from .event_waits import EventWaits
+from .plan_window import HEADER_TIP as PLANS_TIP, Plans
 from ..orchestrator_bridge import OrchestratorBridge
 from .activity_panel import PANEL_WIDTH as ACTIVITY_PANEL_WIDTH, ActivityPanel
 from .agent_file_map import AgentFileMapWindow
@@ -4759,6 +4760,8 @@ class MainWindow(QMainWindow):
             audit=self._store_audit, parent=self)
         # messages waiting for other agents' lanes (app/event_wait.py)
         self.event_waits = EventWaits(self)
+        # Hive Plans: the header's Plans button and every run (plan_window.py)
+        self.plans = Plans(self)
         # "Task done" lane commits already logged, as {(lane uid, sha)}.
         # Transient: after a restart an unmerged flag is logged once more.
         self._done_seen: set = set()
@@ -4978,6 +4981,7 @@ class MainWindow(QMainWindow):
         # a restored session can bring back queued messages, so the tick may
         # need to be running before anything else happens
         self._sync_schedule_timer()
+        self.plans.start()
 
     def _arm_agent_mcp(self, ws, agent) -> None:
         """Arm a Claude agent's per-run launch config before it starts (and
@@ -5413,7 +5417,10 @@ class MainWindow(QMainWindow):
         the scrape looks for), but it is not a question the user can answer —
         the only cure is time. Ringing for it would wake someone at 4am for
         nothing, and auto-continue is about to handle it unattended anyway, so
-        the badge still lights but the bell stays quiet.
+        the badge still lights but the bell stays quiet. Nor does an agent
+        at work on a plan whose reply merely ended on a question ring: nobody
+        is there to chat, and the Plans button shows that the run is held. Its
+        menus and permission prompts ring like any other.
         """
         timer = self._question_timers.get(agent_id)
         if timer is None:
@@ -5433,7 +5440,9 @@ class MainWindow(QMainWindow):
         agent = self.manager.agent(ws_id, agent_id)
         if (not self._sound_enabled or agent is None
                 or not agent.is_running() or not agent.is_waiting()
-                or agent.is_limit_blocked()):
+                or agent.is_limit_blocked()
+                or (agent.only_asks_in_words()
+                    and self.plans.at_work(agent))):
             return
         self._store_audit(f"CHIME question agent={agent.spec.name} ws={ws_id}")
         self._play_chime(chime.QUESTION)
@@ -9347,6 +9356,14 @@ class MainWindow(QMainWindow):
         ws = self.manager.workspace(ws_id)
         if ws is None or not self.manager.is_integrator(agent):
             return
+        if self.plans.going(ws_id) and not auto_ship.is_on(ws.auto_ship):
+            # it would ship the plan's lanes before their stage is done
+            self._lane_message(
+                "Auto-ship not available",
+                f"A plan is at work in {ws.name}, and it ships its own "
+                f"stages. Let it finish or cancel it before you turn on "
+                f"Auto-ship.")
+            return
         rows = []
         for ln in self._auto_ship_lanes(ws, agent):
             v = ln.view
@@ -10859,6 +10876,8 @@ class MainWindow(QMainWindow):
         page.laneActionRequested.connect(self._on_lane_action)
         page.lanesToggled.connect(self._on_workspace_lanes_toggled)
         page.reviewersRequested.connect(self._edit_workspace_reviewers)
+        page.plansRequested.connect(self.plans.toggle)
+        page.set_plans_state("", PLANS_TIP)
         page.integration_info = self._integration_info
         self._pages[ws.id] = page
         self._refresh_workspace_lane_toggles(ws.id)
@@ -10877,6 +10896,7 @@ class MainWindow(QMainWindow):
                 and getattr(self._map_window._workspace, "id", None) == ws_id):
             self._map_window.close()   # don't keep mapping a deleted workspace
         self._repo_activity.pop(ws_id, None)
+        self.plans.drop(ws_id)
         page = self._pages.pop(ws_id, None)
         if page is not None:
             self._fullscreen.release_page(page)
@@ -11952,8 +11972,10 @@ class MainWindow(QMainWindow):
 
     def _reveal_agent(self, ws_id: str, agent_id: str) -> None:
         """The single 'click an agent -> reveal its card' primitive (used by the
-        Agent/File Map and the sidebar agent dropdown): switch to the agent's
-        workspace, scroll its terminal card into view, and focus it."""
+        Agent/File Map, the sidebar agent dropdown and a plan's Open
+        terminal): switch to the agent's workspace, scroll its terminal card
+        into view, and focus it. Behind a maximized card it takes that one's
+        place, or the click would show nothing."""
         if not agent_id:
             return
         self.manager.set_active(ws_id)
@@ -11963,6 +11985,8 @@ class MainWindow(QMainWindow):
         card = page.card_for(agent_id)
         if card is None:
             return
+        if page._solo_card is not None:
+            page.maximize_card(card)
         self._focus_card(page, card)
         self.raise_()
         self.activateWindow()
@@ -12376,6 +12400,15 @@ class MainWindow(QMainWindow):
     def _change_workspace_folder(self, ws_id: str) -> None:
         ws = self.manager.workspace(ws_id)
         if ws is None:
+            return
+        if self.plans.going(ws_id) and lanes.find_repo_root(ws.project_path):
+            # its lanes and its merges belong to this folder's repository.
+            # One that was moved or renamed can be pointed at again: until
+            # then the header has no Plans button to cancel it with
+            self._lane_message(
+                "Folder not changed",
+                f"A plan is at work in {ws.name}. Let it finish or cancel "
+                f"it before you change the folder.")
             return
         start = ws.project_path if os.path.isdir(ws.project_path) \
             else os.path.expanduser("~")
@@ -13181,6 +13214,8 @@ class MainWindow(QMainWindow):
                 agents += (" (running)" if count == 1
                            else f" ({running} running)")
             agents += " will be closed."
+        if self.plans.going(ws_id):
+            agents += " Its plan ends too. What is merged stays merged."
         answer = QMessageBox.question(
             self, "Delete workspace",
             f"Delete the workspace “{ws.name}”?\n"
@@ -13967,6 +14002,7 @@ class MainWindow(QMainWindow):
             pass
         self._taskbar_timer.stop()
         self._auto_ship_timer.stop()
+        self.plans.shutdown()
         self._save_timer.stop()
         self._heartbeat_timer.stop()
         self._session_sync_timer.stop()

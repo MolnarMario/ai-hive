@@ -168,6 +168,24 @@ def test_plan_f_session():
         check("plan store: ...and the app's next save has it",
               d.save() and d.restart().run == later)
 
+        # a run's first save: the user was told that nothing started
+        new = replace(run, run_id="another", actions=())
+        d.fail = True
+        check("plan store: a start that missed the disk says so",
+              not d.store.save_run(d.ws_id, new))
+        d.fail = False
+        check("plan store: ...and no later save starts it",
+              d.save() and d.restart().run == later)
+        d.manager.workspace(d.ws_id).plan["run"] = None
+        d.fail = True
+        d.store.save_run(d.ws_id, new)
+        d.fail = False
+        check("plan store: ...nor where there was no run before",
+              d.save() and d.restart().run is None)
+        check("plan store: a start that reached the disk is there",
+              d.store.save_run(d.ws_id, new) and d.restart().run == new
+              and d.store.save_run(d.ws_id, later))
+
         d.log.clear()
         bad = replace(run, tasks=run.tasks[1:])
         check("plan store: a run that can't be read back is not saved",
