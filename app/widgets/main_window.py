@@ -11972,8 +11972,10 @@ class MainWindow(QMainWindow):
 
     def _reveal_agent(self, ws_id: str, agent_id: str) -> None:
         """The single 'click an agent -> reveal its card' primitive (used by the
-        Agent/File Map and the sidebar agent dropdown): switch to the agent's
-        workspace, scroll its terminal card into view, and focus it."""
+        Agent/File Map, the sidebar agent dropdown and a plan's Open
+        terminal): switch to the agent's workspace, scroll its terminal card
+        into view, and focus it. Behind a maximized card it takes that one's
+        place, or the click would show nothing."""
         if not agent_id:
             return
         self.manager.set_active(ws_id)
@@ -11983,6 +11985,8 @@ class MainWindow(QMainWindow):
         card = page.card_for(agent_id)
         if card is None:
             return
+        if page._solo_card is not None:
+            page.maximize_card(card)
         self._focus_card(page, card)
         self.raise_()
         self.activateWindow()

@@ -24,6 +24,8 @@ em dashes: this text is shown in the app.
 - Start stays off until everything it needs is there, and says what is missing:
   an integrator, a CLI that would stop to ask for permission, a PC that may go
   to sleep.
+- Clicking an agent in the sidebar or the Agent/File Map shows it even when
+  another agent's card is maximized. Before, it stayed hidden behind that card.
 
 ## 0.87.3
 
