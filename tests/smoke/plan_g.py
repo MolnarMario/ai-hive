@@ -127,9 +127,25 @@ class _App:
         """Seat the tasks' new agents and let each get its assignment."""
         for t in tasks:
             self.seat(self.agent(t))
-        self.tick(0, 1)
-        for t in tasks:
-            self.enter(self.agent(t))
+        self.deliver(*tasks)
+
+    def deliver(self, *tasks):
+        """Each agent gets its assignment, then its Enter. A box that can't be
+        read yet holds the text for another second (under load a restored
+        card is laid out late), and an echo drawn before the text went in
+        would release no Enter."""
+        agents = [self.agent(t) for t in tasks]
+        was = [len(self.typed(a)) for a in agents]
+        for _n in range(6):
+            held = [a for a, n in zip(agents, was)
+                    if len(self.typed(a)) == n]
+            if not held:
+                break
+            for a in held:
+                self.rest(a)
+            self.tick(0, 1)
+        for a in agents:
+            self.enter(a)
 
     def finish(self, task, *ran):
         a = self.agent(task)
@@ -548,11 +564,7 @@ def test_plan_g_crash():
         next(b for b in app.window.board.notice_buttons
              if b.text() == "It did happen").click()
         pump(50)
-        for t in ("api", "panel"):
-            app.rest(app.agent(t))      # the restored card was laid out
-        app.tick(0, 1)
-        for t in ("api", "panel"):
-            app.enter(app.agent(t))
+        app.deliver("api", "panel")
         app.tick(0, 1)
         check("plan crash: the others get their assignment again, once, and "
               "the user's word is enough for the third",
