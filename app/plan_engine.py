@@ -38,7 +38,9 @@ old Action can't be claimed with old work. Once claimed, only the target
 having the commits (LaneFact.landed) moves the stage on.
 
 ADOPT swaps the plan and leaves the run paused: going on is the user's
-RESUME.
+RESUME. An agent gets its assignment once, so nothing in it may change until
+its work is merged, the goal and the decisions included. Between two stages
+they may.
 """
 
 from __future__ import annotations
@@ -696,7 +698,19 @@ def _adopt_problem(s: RunState, new: Plan) -> str:
                 new.profile(n) != old.profile(n)
                 for n in (t.profile, task.agent, *task.reviewers)):
             return f"{t.id} already started, so it can't change."
+        if (t.status != pc.T_MERGED
+                and _shared_text(old, t.id) != _shared_text(new, t.id)):
+            return (f"{t.id} is at work with the goal, decisions and stage "
+                    "text it was given. Change those once its stage is "
+                    "merged: resume, then pick Stop after stage.")
     return ""
+
+
+def _shared_text(plan: Plan, task_id: str) -> tuple:
+    """What a task's assignment says besides the task itself. The agent got
+    it once, so another text would never reach it."""
+    g = plan.stage_of(task_id)
+    return plan.goal, plan.decisions, g.name, g.passes, g.text
 
 
 _INTENTS = {pc.START: _start, pc.PAUSE: _pause, pc.RESUME: _resume,

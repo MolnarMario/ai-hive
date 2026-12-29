@@ -608,6 +608,11 @@ def test_plan_d_adopt():
              plans.with_reviewers(old, PANEL, ["lead"]).plan),
             ("a started task's model",
              text("claude-opus-5-6 / high", "claude-opus-5-6 / low")),
+            ("the decisions an agent works by",
+             text("Show newest first.", "Show oldest first.")),
+            ("the goal an agent works by", text("Find text", "Find words")),
+            ("the pass line an agent works by",
+             text("Open a result and filter", "Open one and filter")),
             ("a started task's place", plans.parse(old.source.replace(
                 "### Task search-panel", "### Task other").replace(
                 "### Task integration-tests", "### Task search-panel"
@@ -635,6 +640,14 @@ def test_plan_d_adopt():
     s.finish(TESTS, "help")
     check("plan engine: ...to its end", s.state.status == pc.FINISHED
           and s.ships() == [1, 2, 3])
+
+    s = Sim()
+    s.run()
+    s.click(pc.STOP_AFTER_STAGE)
+    s.finish(API)
+    check("plan engine: between two stages the decisions may change",
+          s.state.status == pc.PAUSED and s.click(pc.ADOPT, plan=text(
+              "Show newest first.", "Show oldest first.")) == "")
 
 
 def test_plan_d_evidence():
