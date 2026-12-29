@@ -48,6 +48,7 @@ from pathlib import Path
 from smoke import harness  # first: sets up the sandbox profile
 from smoke import (accounts, attention, board, e2e, event_waits, lanes,
                    limits, muse, plan_a, plan_b, plan_c, plan_d, plan_e,
+                   plan_f, plan_g, processes, reply_marks, runner, sessions,
                    sidebar, terminal, tooltips, updates, usage, window,
                    word_starts)
 from smoke.harness import check
