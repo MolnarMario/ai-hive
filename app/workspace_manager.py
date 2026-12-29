@@ -1981,6 +1981,9 @@ class WorkspaceManager(QObject):
         """Auto-ship as saved, kept only with its integrator, its pick only
         with the agents that came back."""
         cfg = auto_ship.clean(wd.get("auto_ship"))
+        if (cfg.get("stages") or {}).get("status") == "broken":
+            self._audit(f"STAGES-UNREADABLE ws={ws.id}: Auto-ship is off, "
+                        f"the record stays")
         if not ws.integrator_uid:
             cfg = auto_ship.disarmed(cfg)
         present = {a.spec.uid for a in ws.agents}

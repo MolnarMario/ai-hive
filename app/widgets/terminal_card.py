@@ -894,7 +894,8 @@ class TerminalCard(QFrame):
         self._lane_view = None
         # MainWindow's view of this agent's lane roles, asked when the action
         # tray or a menu opens or the lane chip repaints: callable(agent) ->
-        # dict with "integrator" and "auto_ship_on" (bool), "role", "adopt",
+        # dict with "integrator" and "auto_ship_on" (bool), "auto_ship_stage"
+        # (where approved stages stand, for the chip), "role", "adopt",
         # "join", "ship", "auto_ship" and "close_merged" ((label, enabled,
         # tooltip) or absent).
         # Set by WorkspacePage; None when nothing provides it.
@@ -1892,8 +1893,9 @@ class TerminalCard(QFrame):
         parts = ["integrator"] if integrator else []
         # auto-ship armed (app/auto_ship.py): it may type into this agent
         # while the user is away, so the chip says so
+        stage = info.get("auto_ship_stage") if integrator else ""
         if integrator and info.get("auto_ship_on"):
-            parts.append("auto")
+            parts.append(stage or "auto")
         if view is not None:
             if view.ahead:
                 parts.append(f"↑{view.ahead}")
@@ -1914,9 +1916,12 @@ class TerminalCard(QFrame):
             tip = f"{offer[0]}\n" + tip
         if integrator and info.get("auto_ship_on"):
             what = (info.get("auto_ship") or ("",))[0].rstrip("…")
-            tip = ("This agent is the workspace's integrator. Auto-ship is "
-                   "on: it ships on its own once the lanes you picked are "
-                   f"marked \"Task done\". {what}.\n\n" + tip)
+            does = ("Auto-ship ships your lanes in the stages you approved"
+                    if stage else
+                    "Auto-ship is on: it ships on its own once the lanes you "
+                    "picked are marked \"Task done\"")
+            tip = (f"This agent is the workspace's integrator. {does}. "
+                   f"{what}.\n\n" + tip)
         elif integrator:
             tip = ("This agent is the workspace's integrator: when you ask "
                    "it to, it ships the lanes whose agent committed \"Task "

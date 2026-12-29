@@ -1449,6 +1449,21 @@ QTableWidget#UsageBreakdown QHeaderView::section {{
     font-size: 11px; font-weight: 600;
 }}
 
+/* ---------------------- Auto-ship's stages (ship_stages_panel.py) --- */
+QTableWidget#ShipStages {{
+    background: {p.BG_PANEL}; color: {p.TEXT}; border: 1px solid {p.BORDER_SOFT};
+    border-radius: 4px; outline: 0;
+}}
+QTableWidget#ShipStages::item {{ padding: 0px 8px; border: none; }}
+QTableWidget#ShipStages::item:selected {{
+    background: {p.BG_ACTIVE}; color: {p.TEXT};
+}}
+QTableWidget#ShipStages QHeaderView::section {{
+    background: {p.BG_PANEL}; color: {p.TEXT_DIM}; border: none;
+    border-bottom: 1px solid {p.BORDER_SOFT}; padding: 4px 8px;
+    font-size: 11px; font-weight: 600;
+}}
+
 /* --------------------------------------- View changes (diff_view.py) --- */
 QWidget#DiffWindow {{ background: {p.BG_PANEL}; }}
 QLabel#DiffProgress {{ color: {p.TEXT_DIM}; }}

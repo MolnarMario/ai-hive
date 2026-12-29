@@ -236,7 +236,7 @@ class HiveDispatcher:
         if lead is None:
             return Hold("The workspace has no integrator any more. Make an "
                         "agent the integrator in its lane chip's menu.", True)
-        if auto_ship.is_on(ws.auto_ship):
+        if auto_ship.owns(ws.auto_ship):
             return Hold("This workspace's Auto-ship was turned on and would "
                         "ship beside the plan. Turn it off.", True)
         plan = state.plan
@@ -488,23 +488,10 @@ class HiveDispatcher:
         s = self._ship
         if s is None:
             return
-        lead, say = s["agent"], s["say"]
-        card = self.win._card_for_agent(lead.id)
-        if self._agent(lead.spec.uid) is not lead:
-            outcome, why = pc.UNSURE, "The integrator was closed."
-        elif lead.typed_tasks() == s["typed"]:
-            if card is not None and card.is_emptying_input():
-                return
-            outcome, why = pc.HELD, "The integrator could not take it yet"
-        elif lead.submit_in_flight():
-            return
-        elif lead.last_submit_at() > s["submitted"]:
-            outcome, why = pc.DONE, ""
-        else:
-            outcome, why = pc.UNSURE, ("It was typed in, but its Enter could "
-                                       "not go in.")
-        self._ship = None
-        say(outcome, why)
+        got = ship_outcome(self.win, s)
+        if got is not None:
+            self._ship = None
+            s["say"](*got)
 
     # ------------------------------------------------------------- facts ---
 
@@ -775,32 +762,11 @@ class HiveDispatcher:
                      "Read its last reply, then tell it how to go on.")
 
     def _stuck(self, agent, stopped: bool = True) -> tuple:
-        """(kind, message) when `agent` can't go on by itself, else ()."""
-        name = agent.spec.name
-        if agent.is_limit_blocked():
-            return pc.B_LIMIT, f"{name}: {agent.limit_summary()}"
-        if (stopped and not agent.is_running() and not agent.is_asleep()
-                and not agent.start_coming()):
-            return pc.B_AGENT, f"{name} is stopped. Start it on its card."
-        if agent.is_waiting():
-            return pc.B_QUESTION, (f"{name} asks you something. Answer it on "
-                                   "its card.")
-        note = review_limits.read_note(reviewers.limit_state_path(
-            reviewers.file_path(self.win.manager.reviewers_dir,
-                                agent.spec.uid)))
-        if note is not None:
-            return pc.B_REVIEW, (f"The review of {name}'s work could not "
-                                 f"finish: {note.labels()} ran out of usage.")
-        return ()
+        return stuck(self.win, agent, stopped)
 
     @staticmethod
     def _idle(agent, since: float) -> bool:
-        return (not agent.is_busy() and not agent.turn_pending()
-                and not agent.is_bg_shell_busy()
-                and not agent.submit_in_flight()
-                and time.time() - max(since, agent.last_work_at(),
-                                      agent.last_submit_at(),
-                                      agent.launched_at()) >= IDLE_S)
+        return idle(agent, since)
 
     def _stage_blocker(self, state, stage) -> list:
         def block(kind, message):
@@ -900,9 +866,17 @@ class HiveDispatcher:
                               "" if win._keep_awake and win._keep_awake_held
                               else "This PC may go to sleep during the run. "
                               "Turn on Keep the PC awake in Options."),
-            no_auto_ship=Check(ws is not None
-                               and not auto_ship.is_on(ws.auto_ship)),
+            no_auto_ship=self._no_auto_ship(ws),
             agents_open=len(win.manager.all_agents()))
+
+    @staticmethod
+    def _no_auto_ship(ws) -> Check:
+        if ws is None or not auto_ship.owns(ws.auto_ship):
+            return Check(ws is not None)
+        return Check(False, "" if auto_ship.is_on(ws.auto_ship) else
+                     "Auto-ship ships this workspace's lanes in stages. Let "
+                     "it finish, or end the stages under Auto-ship on the "
+                     "integrator's lane chip.")
 
     @staticmethod
     def _repository(repo: str) -> Check:
@@ -1149,6 +1123,58 @@ class HiveDispatcher:
             if known.ok:
                 self._access = (time.monotonic(), repo, known)
         return known
+
+
+# ------------------------------------------- shared with staged_ships.py ---
+
+def ship_outcome(win, asked: dict) -> tuple | None:
+    """What became of a ship request given to MainWindow._send_ship: (DONE,
+    HELD or UNSURE, why), None while it is still going in. HELD means that
+    not a character was typed. `asked` holds the integrator ("agent"), and
+    its typed_tasks() and last_submit_at() from before."""
+    lead = asked["agent"]
+    if win.manager.workspace_of(lead.id) is None:
+        return pc.UNSURE, "The integrator was closed."
+    if lead.typed_tasks() == asked["typed"]:
+        card = win._card_for_agent(lead.id)
+        if card is not None and card.is_emptying_input():
+            return None
+        return pc.HELD, "The integrator could not take it yet"
+    if lead.submit_in_flight():
+        return None
+    if lead.last_submit_at() > asked["submitted"]:
+        return pc.DONE, ""
+    return pc.UNSURE, "It was typed in, but its Enter could not go in."
+
+
+def stuck(win, agent, stopped: bool = True) -> tuple:
+    """(kind, message) when `agent` can't go on by itself, else ()."""
+    name = agent.spec.name
+    if agent.is_limit_blocked():
+        return pc.B_LIMIT, f"{name}: {agent.limit_summary()}"
+    if (stopped and not agent.is_running() and not agent.is_asleep()
+            and not agent.start_coming()):
+        return pc.B_AGENT, f"{name} is stopped. Start it on its card."
+    if agent.is_waiting():
+        return pc.B_QUESTION, (f"{name} asks you something. Answer it on "
+                               "its card.")
+    note = review_limits.read_note(reviewers.limit_state_path(
+        reviewers.file_path(win.manager.reviewers_dir,
+                            agent.spec.uid)))
+    if note is not None:
+        return pc.B_REVIEW, (f"The review of {name}'s work could not "
+                             f"finish: {note.labels()} ran out of usage.")
+    return ()
+
+
+def idle(agent, since: float) -> bool:
+    """Quiet for so long that it has stopped, not paused (IDLE_S)."""
+    return (not agent.is_busy() and not agent.turn_pending()
+            and not agent.is_bg_shell_busy()
+            and not agent.submit_in_flight()
+            and time.time() - max(since, agent.last_work_at(),
+                                  agent.last_submit_at(),
+                                  agent.launched_at()) >= IDLE_S)
 
 
 # ------------------------------------------------- reads, off the window ---

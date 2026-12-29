@@ -88,7 +88,7 @@ left uncommitted. A flag that fails shows as "done-unverified", and
 Auto-ship waits for it. The
 lane chip shows it, and the integrator ships it when the user asks, or
 when the user's Auto-ship sees every lane it waits for done
-(app/auto_ship.py).
+(app/auto_ship.py, and app/staged_ship.py for groups in an approved order).
 The integrator merges that commit, not the head, so a flagged lane's chip
 takes its conflicts from the flagged commit (`_ship_overlaps`), while the
 agent's own notices keep following its head, where it works.

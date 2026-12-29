@@ -6790,7 +6790,7 @@ def test_auto_ship_from_integrator_chip():
         a.is_busy = lambda: a_busy[0]
         answer = [None]
         asked = []
-        win._ask_auto_ship = lambda name, cfg, rows: (
+        win._ask_auto_ship = lambda name, cfg, rows, _ws="": (
             asked.append([(n, st) for _u, n, st in rows]), answer[0])[1]
 
         def views(da="", db="", read=None):

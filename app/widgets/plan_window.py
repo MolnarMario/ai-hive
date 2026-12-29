@@ -405,7 +405,7 @@ class Desk(QObject):
         if left:
             rows.append(("Usage", "\n".join(left)))
         rows.append(("Auto-ship", "On in this workspace. Turn it off before "
-                     "you start." if ws and auto_ship.is_on(ws.auto_ship)
+                     "you start." if ws and auto_ship.owns(ws.auto_ship)
                      else "Off in this workspace. The plan ships its own "
                      "lanes only."))
         return rows

@@ -73,6 +73,7 @@ from .. import lane_service as lane_svc
 from ..lane_service import LaneService
 from .event_wait_panel import WhenPanel
 from .event_waits import EventWaits
+from .staged_ships import StagedShips
 from .plan_window import HEADER_TIP as PLANS_TIP, Plans
 from ..orchestrator_bridge import OrchestratorBridge
 from .activity_panel import PANEL_WIDTH as ACTIVITY_PANEL_WIDTH, ActivityPanel
@@ -4760,6 +4761,8 @@ class MainWindow(QMainWindow):
             audit=self._store_audit, parent=self)
         # messages waiting for other agents' lanes (app/event_wait.py)
         self.event_waits = EventWaits(self)
+        # Auto-ship's third way: groups of lanes in an approved order
+        self.staged_ships = StagedShips(self)
         # Hive Plans: the header's Plans button and every run (plan_window.py)
         self.plans = Plans(self)
         # "Task done" lane commits already logged, as {(lane uid, sha)}.
@@ -8636,7 +8639,8 @@ class MainWindow(QMainWindow):
             info["ship"] = self._ship_offer(ws, agent)
             info["close_merged"] = self._close_merged_offer(ws, agent)
             info["auto_ship"] = self._auto_ship_offer(ws, agent)
-            info["auto_ship_on"] = auto_ship.is_on(ws.auto_ship)
+            info["auto_ship_on"] = auto_ship.owns(ws.auto_ship)
+            info["auto_ship_stage"] = self.staged_ships.chip(ws)
         elif (agent.spec.provider == "claude" and agent.is_pty
               and (agent.spec.lane or any(a.spec.lane for a in ws.agents))
               and self.manager.integrator(ws.id) is None):
@@ -9181,7 +9185,7 @@ class MainWindow(QMainWindow):
 
     def _sync_auto_ship_timer(self) -> None:
         armed = (not getattr(self, "_closing", False)
-                 and any(auto_ship.is_on(w.auto_ship)
+                 and any(auto_ship.owns(w.auto_ship)
                          for w in self.manager.workspaces))
         if armed and not self._auto_ship_timer.isActive():
             self._auto_ship_timer.start()
@@ -9191,7 +9195,7 @@ class MainWindow(QMainWindow):
     @perf_section("auto_ship")
     def _auto_ship_tick(self) -> None:
         for ws in self.manager.workspaces:
-            if auto_ship.is_on(ws.auto_ship):
+            if auto_ship.owns(ws.auto_ship):
                 self._check_auto_ship(ws.id)
         self._sync_auto_ship_timer()
 
@@ -9200,6 +9204,11 @@ class MainWindow(QMainWindow):
         done, and ask the integrator once the wait and a fresh read agree.
         Called on every lane poll and every auto_ship.TICK_MS."""
         ws = self.manager.workspace(ws_id)
+        if ws is not None and auto_ship.stages(ws.auto_ship):
+            self._auto_ship_pending.pop(ws_id, None)
+            self.staged_ships.check(ws_id)
+            self._sync_auto_ship_timer()
+            return
         integrator = self.manager.integrator(ws_id)
         if (getattr(self, "_closing", False) or ws is None
                 or integrator is None or not auto_ship.is_on(ws.auto_ship)):
@@ -9245,6 +9254,19 @@ class MainWindow(QMainWindow):
                 self.lane_service.poke()
             return
         only = frozenset(u for ln in plan.ship for u in ln.uids)
+        done, why = self._auto_ship_hold(ws, integrator, only, sig)
+        if why:
+            if entry["note"] != why:
+                entry["note"] = why
+                self._store_audit(f"AUTOSHIP-WAIT ws={ws_id} why={why!r}")
+            return
+        self._fire_auto_ship(ws, integrator, plan, done, only)
+
+    def _auto_ship_hold(self, ws, integrator, only, sig) -> tuple:
+        """(the finished lanes of `only`, why the integrator can't be asked
+        for them right now or ""), for a ship nobody clicks: `sig`, the
+        (lane key, commit) pairs it waited for, must still be what is
+        there. An integrator asleep to free memory is no reason."""
         done, why = self._ship_state(ws, integrator, only=only)
         if not why and sorted((auto_ship.lane_key(a.spec.lane["root"]),
                                v.done) for a, v in done) != list(sig):
@@ -9266,12 +9288,7 @@ class MainWindow(QMainWindow):
             # read as empty (the scheduled sends' rule)
             why = ("the integrator's input box has text in it, or is not "
                    "on screen")
-        if why:
-            if entry["note"] != why:
-                entry["note"] = why
-                self._store_audit(f"AUTOSHIP-WAIT ws={ws_id} why={why!r}")
-            return
-        self._fire_auto_ship(ws, integrator, plan, done, only)
+        return done, why
 
     def _fire_auto_ship(self, ws, integrator, plan, done, only) -> None:
         """Ask the integrator, as Ship finished lanes would, and record the
@@ -9326,6 +9343,12 @@ class MainWindow(QMainWindow):
 
     def _auto_ship_offer(self, ws, agent) -> tuple:
         """(label, enabled, tooltip) for the integrator chip's Auto-ship."""
+        at = self.staged_ships.describe(ws)
+        if at:
+            return (f"Auto-ship ({at})…", True,
+                    f"{agent.spec.name} ships the stages you approved, one "
+                    f"after the other.\n\n"
+                    f"{self.staged_ships.status_text(ws)}")
         names = {a.spec.uid: a.spec.name for a in ws.agents}
         label = f"Auto-ship ({auto_ship.describe(ws.auto_ship, names)})…"
         tip = (f"Lets {agent.spec.name} ship on its own once the lanes you "
@@ -9356,7 +9379,7 @@ class MainWindow(QMainWindow):
         ws = self.manager.workspace(ws_id)
         if ws is None or not self.manager.is_integrator(agent):
             return
-        if self.plans.going(ws_id) and not auto_ship.is_on(ws.auto_ship):
+        if self.plans.going(ws_id) and not auto_ship.owns(ws.auto_ship):
             # it would ship the plan's lanes before their stage is done
             self._lane_message(
                 "Auto-ship not available",
@@ -9379,9 +9402,17 @@ class MainWindow(QMainWindow):
         shown = (ws.auto_ship if preset is None else
                  {**ws.auto_ship, "on": True, "all": False,
                   "uids": list(preset)})
-        got = self._ask_auto_ship(agent.spec.name, shown, rows)
-        if got is None or not self.manager.is_integrator(agent):
+        got = self._ask_auto_ship(agent.spec.name, shown, rows, ws_id)
+        if (got is None or got.get("stages")
+                or not self.manager.is_integrator(agent)):
+            return              # approved stages are on already
+        if got.get("on") and self.plans.going(ws_id):
+            self._lane_message(
+                "Auto-ship not available",
+                f"A plan started in {ws.name} meanwhile, and it ships its "
+                f"own stages.")
             return
+        self.staged_ships.end(ws_id)    # the user picked another way, or off
         # a lane's row stands for every agent in it
         picked = set(got.get("uids") or [])
         uids = [u for uids_, _n, _s in rows if picked & set(uids_)
@@ -9391,10 +9422,7 @@ class MainWindow(QMainWindow):
                # turn it off when its lane fails (clear_agent_lane)
                "uids": [] if got.get("all") else uids,
                "sent": list(ws.auto_ship["sent"])}
-        self._auto_ship_pending.pop(ws_id, None)
-        # an auto-ship still waiting for a woken integrator was given under
-        # the old setting: it goes unsent
-        self._auto_ship_gen[ws_id] = self._auto_ship_gen.get(ws_id, 0) + 1
+        self._drop_auto_ship_wait(ws_id)
         self.manager.set_auto_ship(ws_id, cfg)
         cfg = ws.auto_ship
         names = {a.spec.uid: a.spec.name for a in ws.agents}
@@ -9405,16 +9433,25 @@ class MainWindow(QMainWindow):
         self._refresh_integrator_chip(ws_id)
         self._check_auto_ship(ws_id)
 
-    def _ask_auto_ship(self, name: str, cfg: dict, rows: list):
-        """Open the Auto-ship dialog; {"on", "all", "uids"} or None when
-        cancelled (tests replace it). `rows`: (uids, name, status) per
-        lane; the dialog picks by the lane's first uid."""
+    def _drop_auto_ship_wait(self, ws_id: str) -> None:
+        """The user changed the setting: what waits under the old one goes
+        unsent, a request for an integrator that is waking up included."""
+        self._auto_ship_pending.pop(ws_id, None)
+        self._auto_ship_gen[ws_id] = self._auto_ship_gen.get(ws_id, 0) + 1
+
+    def _ask_auto_ship(self, name: str, cfg: dict, rows: list,
+                       ws_id: str = ""):
+        """Open the Auto-ship dialog; {"on", "all", "uids"}, {"stages": True}
+        once the user approved stages there, or None when cancelled (tests
+        replace it). `rows`: (uids, name, status) per lane; the dialog picks
+        by the lane's first uid."""
         from .auto_ship_dialog import AutoShipDialog
         dlg = AutoShipDialog(
             name, {**cfg, "uids": [u for uids, _n, _s in rows
                                    if set(uids) & set(cfg["uids"])
                                    for u in uids[:1]]},
-            [(uids[0], n, st) for uids, n, st in rows], self)
+            [(uids[0], n, st) for uids, n, st in rows], self,
+            self.staged_ships, ws_id)
         try:
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return None
