@@ -25,9 +25,10 @@ of it was approved.
 
 Until a stage is asked for, the lane's flag may move while its agent is still
 on that task (a fix on top): that starts the wait over, as in auto_ship.py.
-Once the flag is verified and anybody sent the lane something new, the
-approval is for that very commit (`_seal`), and work on top of it holds the
-lane: nobody can tell a fix from the next task. The same goes for the commits
+Once anybody sent the flagged lane something new, the approval is for that
+very commit (`_seal`), verified or not, and work on top of it holds the
+lane: nobody can tell a fix from the next task. A review that verifies the
+same commit later still counts. The same goes for the commits
 of a request that is taken back to be asked again. The request then names exact
 commits, and only the target having every one of them moves the sequence on.
 A pull request that closed, a reply or another lane's merge never does.
@@ -368,6 +369,9 @@ def observe(m: Member, seen: Seen, asked: str = "", sent=()) -> None:
             m.note = f"{m.name}'s lane is gone. Checking whether its work " \
                      "was merged"
         return
+    if m.kind != THIS and src.pinned and src.pinned not in sent:
+        # before a newer flag is taken in: it may be the next task's
+        _seal(m, f, seen.submitted)
     if m.kind == THIS:
         if f.pin_landed:
             _land(src, look)
@@ -386,8 +390,7 @@ def observe(m: Member, seen: Seen, asked: str = "", sent=()) -> None:
         if (not src.met and not held and src.pinned and v is not None
                 and v.done in f.flags):
             src.pinned = v.done     # a fix on top is part of the same task
-            if v.verified:
-                _seal(m, f, seen.submitted)
+            _seal(m, f, seen.submitted)
         # git was not asked about this very commit yet
         m.looked = src.pinned == was
     if not src.met and look.gone:
@@ -398,7 +401,7 @@ def observe(m: Member, seen: Seen, asked: str = "", sent=()) -> None:
 
 
 def _seal(m: Member, facts, submitted: float) -> None:
-    """The approved task is finished and its lane was sent something since:
+    """The approved task is flagged and its lane was sent something since:
     from here on only this very commit has the approval."""
     at = facts.flag_times.get(m.source.pinned, 0)
     if at and submitted >= at + 1:      # reflog times are whole seconds

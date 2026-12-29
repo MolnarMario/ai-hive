@@ -9594,6 +9594,10 @@ class MainWindow(QMainWindow):
                         f"meanwhile." if now is not None else
                         f"{current.spec.name} stopped being the integrator "
                         f"meanwhile. Try again.")
+            if current is not None and agent.spec.uid in self._lane_pending:
+                # it may still fail, and the holder would be gone by then
+                return (f"{agent.spec.name}'s lane is still being made. Try "
+                        f"again in a moment.")
             return (self.planning.role_hold(ws, agent)
                     or self.planning.lane_hold(ws, agent)
                     or (current is not None

@@ -567,6 +567,12 @@ def test_planner_replace_integrator():
         lead._busy = False
         check("replace integrator: a working one is not cut off",
               m.integrator(ws.id) is lead and "Lead" in r.said[-1][1])
+        win._lane_pending.add(other.spec.uid)
+        win._toggle_integrator(ws.id, other)
+        win._lane_pending.discard(other.spec.uid)
+        check("replace integrator: a lane that is still being made takes no "
+              "role over", m.integrator(ws.id) is lead
+              and "still being made" in r.said[-1][1], r.said[-1])
         win._toggle_integrator(ws.id, other)
         check("replace integrator: both change together, Auto-ship off",
               m.integrator(ws.id) is other and not ws.auto_ship["on"]

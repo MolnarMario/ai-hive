@@ -671,6 +671,31 @@ def test_staged_ship_next_task():
               h.approve(["A4", "A5"]) == "" and (h.tick(), h.asks())[1] == 1
               and h.asked() == ["A4", "A5"], desk.status_text(h.ws))
 
+    # the same with a flag that no review saw. `looks`: AI Hive looked at the
+    # lane between the message and the next flag, or not
+    for looks in (True, False):
+        with _ships("ai-hive-stages-unrev-", ("Lead", "A4")) as h:
+            desk, a4 = h.win.staged_ships, h.by["A4"]
+            a4._busy = True
+            h.r.step(1)
+            h.approve(["A4"])
+            first = h.finish("A4", reviewed=False)
+            h.tick()
+            told = time.time() + 2      # the user's next task
+            a4._last_submit_ts = told
+            if looks:
+                h.look()
+            time.sleep(max(0.0, told + 1.1 - time.time()))
+            h.finish("A4")
+            a4._last_submit_ts = told   # finish() clears it
+            h.tick()
+            m = h.seq().stages[0].members[0]
+            check("stages next: an unverified flag is no approval of the "
+                  f"next task either, looked={looks}",
+                  h.asks() == 0 and m.source.pinned == first
+                  and "newer work" in desk.status_text(h.ws),
+                  (m, desk.status_text(h.ws)))
+
 
 @outside_git()
 def test_staged_ship_scope():
