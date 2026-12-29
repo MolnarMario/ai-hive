@@ -13,6 +13,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 from .event_waits import BOX, _flag, _rig, _uid
 from .harness import check, outside_git, pump
@@ -66,6 +67,8 @@ def _app(prefix, names=("Lead", "Other"), **kinds):
             win._card_for_agent(a.id).terminal.feed(BOX)
             return a
         r.by = dict(zip(names, r.agents))
+        for a in r.agents:
+            a.stop_would_lose = lambda *_a: ""  # its child has no job
         for i, (name, kind) in enumerate(kinds.items()):
             r.by[name] = seat(name, kind, 50 + i)
 
@@ -345,6 +348,10 @@ def test_planner_role():
         check("planner role: a resume of the conversation asks for the new "
               "instructions, a new conversation does not need to",
               other.spec.fresh_prompt == other.spec.session_id)
+        from app import reviewers
+        check("planner role: a laned one keeps its reviewers file, which a "
+              "CLI that isn't restarted needs once the role goes",
+              os.path.isfile(other.spec.env.get(reviewers.REVIEWERS_ENV, "")))
         other.spec.resume = True
         args = other.spec.effective_args()
         check("planner role: ...with Claude Code's own switch",
@@ -547,7 +554,8 @@ def test_planner_replace_integrator():
               and "Lead" in info[2], info)
         m.set_auto_ship(ws.id, {"on": True, "all": True, "uids": [],
                                 "sent": []})
-        said, yes = [], [False]
+        said, yes, moved = [], [False], []
+        win._restart_in_place = lambda _w, a, why: moved.append(a.spec.name)
         win._confirm_replace_integrator = lambda a, b: (
             said.append((a.spec.name, b.spec.name)), yes[0])[1]
         win._toggle_integrator(ws.id, other)
@@ -563,6 +571,22 @@ def test_planner_replace_integrator():
         check("replace integrator: both change together, Auto-ship off",
               m.integrator(ws.id) is other and not ws.auto_ship["on"]
               and lead.spec.lane and not m.is_integrator(lead))
+        check("replace integrator: both reopen their conversation with the "
+              "new instructions", moved == ["Lead", "Other"]
+              and not ws.role_notes, (moved, ws.role_notes))
+        lead.stop_would_lose = lambda *_a: "command"
+        win._toggle_integrator(ws.id, other)
+        win._toggle_integrator(ws.id, lead)
+        note = ws.role_notes.get(lead.spec.uid, {}).get("text", "")
+        view = SimpleNamespace(done="d" * 40)
+        with _swap((win, "_finished_lanes", lambda *_a: [(other, view)])):
+            why = win._ship_state(ws, lead)[1]
+        check("replace integrator: one whose restart would lose work is told "
+              "in a message, and ships wait for it", "INTEGRATOR" in note
+              and "Lead" not in moved[2:] and "told about its new role"
+              in why, (moved, why, note[:80]))
+        lead.stop_would_lose = lambda *_a: ""
+        win._toggle_integrator(ws.id, other)
 
         # an agent without a lane
         sid = c.spec.session_id
@@ -596,6 +620,15 @@ def test_planner_replace_integrator():
         check("replace integrator: the approved summary waits for it",
               ws.role_notes.get(c.spec.uid, {}).get("text")
               == "Background: it did X.")
+        c.spec.session_id = "a" * 32
+        c._busy = True
+        win.planning.tick()
+        c.spec.session_id = "b" * 32
+        c._busy = False
+        win.planning.tick()
+        check("replace integrator: ...and never goes into a later one",
+              c.spec.uid not in ws.role_notes and not r.typed_in(c),
+              ws.role_notes)
 
 
 # ------------------------------------------------------- draft to final ---
@@ -725,6 +758,13 @@ def test_planner_consultation():
               and w.send_btn.isHidden() and not w.retry_btn.isHidden()
               and not w.go_on_btn.isHidden(), w.models.text())
         bad.clear()
+        r.answer = False
+        w.look()
+        w.retry_btn.click()
+        check("planner flow: a retry on a changed draft says which revision "
+              "it sends", len(calls) == 3
+              and d.last.revision[:12] in r.asked[-1][1], r.asked[-1])
+        r.answer = True
         w.retry_btn.click()
         _wait(lambda: not d.last.running())
         check("planner flow: Retry missing only asks just that one, with "
@@ -807,6 +847,12 @@ def test_planner_consultation():
         d2 = ws.drafts[-1]
         Path(d2.path).write_text(_draft(), encoding="utf-8")
         w.look(d2)
+        c._busy = True
+        w.skip_btn.click()
+        c._busy = False
+        check("planner flow: a skip the Planner could not take can be "
+              "clicked again", not d2.skipped and w.note.text()
+              and not w.skip_btn.isHidden(), w.note.text())
         w.skip_btn.click()
         r.enter(c)
         check("planner flow: skipping is recorded and asks no model",

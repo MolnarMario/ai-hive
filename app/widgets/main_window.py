@@ -8227,7 +8227,9 @@ class MainWindow(QMainWindow):
         return QMessageBox.question(
             self, "Replace integrator",
             f"{agent.spec.name} becomes this workspace's integrator, in the "
-            f"lane it has.\n\n{self._replaces_text(current)}",
+            f"lane it has.\n\n{self._replaces_text(current)}\n\nBoth get "
+            f"their new instructions in the conversation they have. One that "
+            f"is running restarts for that and reopens it.",
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Ok
 
@@ -8720,7 +8722,8 @@ class MainWindow(QMainWindow):
             info["role"] = ("Remove role (integrator)", True,
                             "This agent stops being the one that ships "
                             "finished lanes when you ask. It keeps its lane "
-                            "and its conversation, and Auto-ship goes off.")
+                            "and its conversation, which it reopens for its "
+                            "new instructions, and Auto-ship goes off.")
             info["ship"] = self._ship_offer(ws, agent)
             info["close_merged"] = self._close_merged_offer(ws, agent)
             info["auto_ship"] = self._auto_ship_offer(ws, agent)
@@ -8805,6 +8808,9 @@ class MainWindow(QMainWindow):
             # its Enter, and the Enter would then report it sent
             why = ("A message is going into the integrator right now. Ship "
                    "again in a moment.")
+        elif agent.spec.uid in ws.role_notes:
+            why = ("The integrator still has to be told about its new role. "
+                   "That goes in once it is at an empty prompt.")
         elif agent.typed_text_left():
             # nudge refuses until the user submits a line, and clearing the
             # box first would erase text the user has not seen go anywhere
@@ -9536,6 +9542,7 @@ class MainWindow(QMainWindow):
             self.manager.set_integrator(ws_id, "")
             self._store_audit(f"INTEGRATOR ws={ws_id} none "
                               f"(was {agent.spec.name!r})")
+            self.planning.tell_integrator(ws, agent)
             self._refresh_lane_cards(ws_id)
             return
         current = self.manager.integrator(ws_id)
@@ -9595,10 +9602,15 @@ class MainWindow(QMainWindow):
     def _make_integrator(self, ws_id: str, agent) -> None:
         """Give `agent` (laned) the role, taking it from whoever has it: the
         user's Make or Replace integrator, directly or after its lane."""
+        ws, before = self.manager.workspace(ws_id), self.manager.integrator(
+            ws_id)
         if not self.manager.set_integrator(ws_id, agent.id):
             return
         self._store_audit(f"INTEGRATOR ws={ws_id} "
                           f"agent={agent.spec.name!r}")
+        for a in (before, agent):
+            if a is not None:
+                self.planning.tell_integrator(ws, a)
         if self.event_hub is not None:
             self.event_hub.lane_event(
                 agent, "is now this workspace's integrator",

@@ -634,9 +634,10 @@ class WorkspaceManager(QObject):
         env = agent.spec.env
         env.pop(reviewers.REVIEWERS_ENV, None)
         env.pop(reviewers.PROGRAMS_ENV, None)
-        if (not agent.spec.lane or ws.board is None
-                or ws.planner_uid == agent.spec.uid):
-            return []           # the Planner has nothing to be reviewed
+        # a laned Planner has them too: most CLIs keep running when the role
+        # goes, and one without the env var would review with the default
+        if not agent.spec.lane or ws.board is None:
+            return []
         rl = self.effective_reviewers(ws, agent)
         path = reviewers.file_path(self.reviewers_dir, agent.spec.uid)
         if not path:

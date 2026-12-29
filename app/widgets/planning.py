@@ -49,6 +49,8 @@ from .collaborators_dialog import CollaboratorsDialog
 TICK_MS = 1000
 RELAUNCHES = ("claude", "openai")   # take new instructions on a resume
 
+NOT_A_TASK = (" This is AI Hive passing on the user's change of your role, "
+              "not a task. Answer with one short line and wait for the user.")
 ROLE_TIP = ("It interviews you, writes plans in stages and gets advice on "
             "them from other models if you want. It builds nothing.")
 
@@ -391,13 +393,31 @@ class Planning(QObject):
                 rules = spec.system_prompt.replace(
                     coordination.MUSE_RULES_MARK, "").strip()
                 text += f" Your instructions from here on: {rules}"
-            note = (f"{text} This is AI Hive passing on the user's change of "
-                    "your role, not a task. Answer with one short line and "
-                    "wait for the user.")
+            note = text + NOT_A_TASK
         self.win.manager.set_role_note(ws.id, spec.uid, note)
         if relaunch and agent.is_running():
             self.win._restart_in_place(
                 ws.id, agent, "[restarting for its new role...]")
+        self.start()
+
+    def tell_integrator(self, ws, agent) -> None:
+        """The same for the integrator role, given or taken away. A restart
+        that would lose something is a message instead, and ships wait for
+        that message (MainWindow._ship_state)."""
+        spec = agent.spec
+        self.win.manager.set_role_note(ws.id, spec.uid, "")
+        if not agent.is_running() or not spec.session_id:
+            return              # its next start has them
+        if self._relaunch(agent) and not self._restart_hold(agent):
+            self.win._restart_in_place(
+                ws.id, agent, "[restarting for its new role...]")
+            return
+        self.win.manager.set_role_note(ws.id, spec.uid, (
+            "The user made you this workspace's integrator in AI Hive."
+            if self.win.manager.is_integrator(agent) else
+            "The user took the integrator role off you in AI Hive.")
+            + f" Your instructions from here on: {spec.system_prompt}"
+            + NOT_A_TASK)
         self.start()
 
     @perf_section("planning")
@@ -411,6 +431,11 @@ class Planning(QObject):
                              None)
                 if uid in self._typing:
                     continue
+                if (agent is not None and not note["session"]
+                        and agent.spec.session_id):
+                    # written before its conversation had an id: this one
+                    self.win.manager.set_role_note(ws.id, uid, note["text"])
+                    note = ws.role_notes[uid]
                 if agent is None or (note["session"] and note["session"]
                                      != agent.spec.session_id):
                     # a new conversation began with the right instructions
@@ -666,6 +691,15 @@ class Planning(QObject):
         if ws is None or last is None or last.running():
             return ""
         calls = last.missing()
+        now = draft.read()
+        if (now is None or draft.stale(now)) and not self.confirm(
+                "The draft changed", "The draft is not the one these models "
+                "were asked about. Retry sends the missing ones the earlier "
+                f"revision, {last.revision[:12]}, so every answer is about "
+                "the same text. To ask about the draft as it is now, use "
+                "Consult again.\n\nModels: " + collaborators.summary(
+                    [c.row() for c in calls])):
+            return ""
         unsure = [c for c in calls if c.state == consult.UNSURE]
         if unsure and not self.confirm(
                 "Ask again", collaborators.summary(
@@ -773,22 +807,27 @@ class Planning(QObject):
         source = draft.read()
         if source is None:
             return "The draft can't be read. Has the Planner written it yet?"
-        draft.skipped = consult.revision(source)
-        self.win._store_audit(f"CONSULT-SKIP ws={ws_id} "
-                              f"revision={draft.skipped[:12]}")
-        self._saved(ws_id)
-        why = self._tell(ws_id, draft, (
+
+        def typed():
+            # only now: the button goes once this is on the record
+            draft.skipped = consult.revision(source)
+            self.win._store_audit(f"CONSULT-SKIP ws={ws_id} "
+                                  f"revision={draft.skipped[:12]}")
+            self._saved(ws_id)
+        return self._tell(ws_id, draft, (
             f"The user goes on without asking other models about the draft at "
             f"{draft.path}. Settle what is still open with them, then finish "
             f"the plan as agreed: show what will be built and ask them to "
-            f"confirm it before you write {draft.file(consult.FINAL_FILE)}."))
-        return f"Skipped by user. {why}" if why else ""
+            f"confirm it before you write {draft.file(consult.FINAL_FILE)}."),
+            typed=typed)
 
     # -------------------------------------------------- back to the Planner ---
 
-    def _tell(self, ws_id: str, draft, text: str, done=None) -> str:
+    def _tell(self, ws_id: str, draft, text: str, done=None,
+              typed=None) -> str:
         """Type one instruction into the Planner that wrote `draft`. "" when
-        it went in or the user called it off, else why not."""
+        it went in or the user called it off, else why not. `typed` runs
+        once it is in the box, `done` once it was sent."""
         manager = self.win.manager
         agent = manager.planner(ws_id)
         if agent is None:
@@ -827,6 +866,8 @@ class Planning(QObject):
                 done()
         if not agent.nudge(text, entered):
             return f"{spec.name} could not take it. Try again in a moment."
+        if typed is not None:
+            typed()
         return ""
 
     def show_changes(self, draft, now: str, parent) -> bool:
