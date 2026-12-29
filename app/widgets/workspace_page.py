@@ -31,6 +31,7 @@ with a short fade (_soften_reflow); nothing resizes during the fades.
 """
 
 import contextlib
+import html
 import time
 
 from PySide6.QtCore import (QAbstractAnimation, QEasingCurve, QEvent,
@@ -314,6 +315,7 @@ class WorkspacePage(QWidget):
     laneActionRequested = Signal(str, str, str)  # ws_id, agent id, action
     lanesToggled = Signal(str, bool)    # ws_id, the header's ⎇ Lanes toggle
     reviewersRequested = Signal(str)    # ws_id, the header's Reviewers
+    plansRequested = Signal(str)        # ws_id, the header's Plans
     terminalRequested = Signal(str)     # ws_id, open a Windows Terminal there
 
     def __init__(self, workspace: Workspace, parent=None):
@@ -498,10 +500,14 @@ class WorkspacePage(QWidget):
         self.reviewers_btn.setObjectName("HeaderReviewers")
         self.reviewers_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reviewers_btn.setToolTip("Who reviews this workspace's lanes")
+        # Hive Plans (plan_window.py), which run on lanes and reviewers.
+        # MainWindow keeps its state (set_plans_state).
+        self.plans_btn = tool("Plans", "Plans", "HeaderPlans", "plans")
         lanes_lay.addWidget(self.lanes_label)
         lanes_lay.addWidget(self.lanes_switch)
         lanes_lay.addWidget(self.lanes_help_btn)
         lanes_lay.addWidget(self.reviewers_btn)
+        lanes_lay.addWidget(self.plans_btn)
         self.lanes_box.hide()
 
         hl.addWidget(folder_icon)
@@ -524,15 +530,16 @@ class WorkspacePage(QWidget):
         # padding (`tight`), and only then drops labels (`_fit_header`)
         self._tight_buttons = (
             self.repo_btn, self.repo_activity_btn, self.reviewers_btn,
-            self.open_btn, self.change_btn, self.grid_button, self.map_btn,
-            self.activity_btn, self.add_agent_btn)
+            self.plans_btn, self.open_btn, self.change_btn, self.grid_button,
+            self.map_btn, self.activity_btn, self.add_agent_btn)
         # (button, label, compact label): on a header too narrow for every
         # label these drop to their icon (`_fit_header`), so New Agent and
         # the terminal button never push the sidebar off a laptop screen
         self._compact_labels = (
             (self.map_btn, "Map", ""),
             (self.activity_btn, "Activity", ""),
-            (self.add_agent_btn, "＋ New Agent", "＋"))
+            (self.add_agent_btn, "＋ New Agent", "＋"),
+            (self.plans_btn, "Plans", ""))
         # screen readers keep the full name while only the icon shows
         for btn, full, _ in self._compact_labels:
             btn.setAccessibleName(full.lstrip("＋ "))
@@ -568,6 +575,8 @@ class WorkspacePage(QWidget):
             lambda: toggle_lanes_explainer(self.window()))
         self.reviewers_btn.clicked.connect(
             lambda: self.reviewersRequested.emit(self.workspace.id))
+        self.plans_btn.clicked.connect(
+            lambda: self.plansRequested.emit(self.workspace.id))
         return header
 
     def _on_lanes_clicked(self) -> None:
@@ -610,6 +619,17 @@ class WorkspacePage(QWidget):
     def set_reviewers_tip(self, text: str) -> None:
         """The header Reviewers button's tooltip: who reviews what now."""
         self.reviewers_btn.setToolTip(text)
+
+    def set_plans_state(self, state: str, tip: str) -> None:
+        """The header Plans button: "running", "paused", "held" (the plan
+        needs the user) or "" for no plan at work."""
+        # a plan's text is somebody's file, and a tooltip would render it
+        self.plans_btn.setToolTip(
+            "<qt>" + html.escape(tip).replace("\n", "<br>") + "</qt>")
+        self.plans_btn.setAccessibleDescription(tip)
+        if (self.plans_btn.property("plan") or "") != state:
+            self.plans_btn.setProperty("plan", state)
+            repolish(self.plans_btn)
 
     def eventFilter(self, obj, event):
         if obj is self.repo_btn and event.type() in (QEvent.Type.Enter,

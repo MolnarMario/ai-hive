@@ -1553,7 +1553,7 @@ QScrollArea {{ background: transparent; border: none; }}
 /* greyed while the folder has no repository (Connect to repo) */
 #RepoActivityMenuButton:disabled {{ color: {p.TEXT_FAINT}; }}
 /* padding-left leaves room for the line icon header_icons paints */
-#GridButton, #MapToggle, #ActivityToggle {{
+#GridButton, #MapToggle, #ActivityToggle, #HeaderPlans {{
     background: {p.BG_HOVER}; border: 1px solid {p.BORDER};
     border-radius: 3px; padding: 3px 8px 3px 28px; color: {p.TEXT};
 }}
@@ -1569,15 +1569,25 @@ QScrollArea {{ background: transparent; border: none; }}
 #HeaderNewAgent[tight="true"] {{ padding: 3px 4px; }}
 #RepoActivityMenuButton[tight="true"] {{ padding-left: 4px; padding-right: 4px; }}
 #GridButton[tight="true"], #MapToggle[tight="true"],
-#ActivityToggle[tight="true"] {{ padding: 3px 4px 3px 24px; }}
-/* narrower still drops Map's and Activity's labels: the icon is then
+#ActivityToggle[tight="true"],
+#HeaderPlans[tight="true"] {{ padding: 3px 4px 3px 24px; }}
+/* narrower still drops Map's, Activity's and Plans' labels: the icon is then
    centred, so no room is reserved for it */
-#MapToggle[compact="true"], #ActivityToggle[compact="true"] {{
+#MapToggle[compact="true"], #ActivityToggle[compact="true"],
+#HeaderPlans[compact="true"] {{
     padding: 3px 6px; min-width: 14px;
 }}
 #GridButton:hover, #MapToggle:hover, #ActivityToggle:hover,
 #HeaderOpenFolder:hover, #HeaderChangeFolder:hover,
-#HeaderReviewers:hover, #HeaderNewAgent:hover {{ border-color: {p.ACCENT_BLUE}; }}
+#HeaderReviewers:hover, #HeaderNewAgent:hover,
+#HeaderPlans:hover {{ border-color: {p.ACCENT_BLUE}; }}
+/* a plan at work here: running, paused, or on hold until the user acts */
+#HeaderPlans[plan="running"] {{ border-color: {p.GREEN}; color: {p.GREEN}; }}
+#HeaderPlans[plan="paused"] {{ border-color: {p.YELLOW}; color: {p.YELLOW}; }}
+#HeaderPlans[plan="held"] {{ border-color: {p.RED}; color: {p.RED}; }}
+#PlanWindow {{ background: {p.BG_ROOT}; }}
+#PlanNote {{ color: {p.YELLOW}; }}
+#PlanIntro {{ color: {p.TEXT}; font-size: 14px; }}
 #ActivityToggle:checked {{
     border-color: {p.ACCENT_BLUE}; color: {p.ACCENT_BLUE};
 }}

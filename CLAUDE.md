@@ -59,8 +59,9 @@ This file holds only the rules that protect user data or fail silently.
   only by the user's tick in the New Agent dialog, Ctrl+Shift+T repeating
   that tick (`_repeat_last_agent`, top-level repo folders only), the team
   the user picked in New Workspace (`app/lane_team.py`,
-  `MainWindow._start_team`) or the card's Restart in own lane (Make integrator on a laneless agent goes
-  through Restart in own lane); `lane_default(ws)` (the Options switch or
+  `MainWindow._start_team`), the card's Restart in own lane (Make integrator on a laneless agent goes
+  through Restart in own lane), or a Hive Plan the user approved and started
+  (below); `lane_default(ws)` (the Options switch or
   the workspace toggle) only sets where the tick starts. Giving an agent a lane turns its
   workspace's toggle on (`_lanes_now_on`). The lane machinery (service, hooks,
   queue) follows the lanes, never a toggle (`_sync_lane_service`), so no
@@ -128,6 +129,19 @@ This file holds only the rules that protect user data or fail silently.
   only its own PR after a clean review from each of its reviewers and a
   passing full suite on the PR head, with `--merge --match-head-commit`
   (never a squash: lanes clear their flag and fast-forward by ancestry).
+- Hive Plans (`app/widgets/plan_window.py`; the contract and its rules are in
+  `app/plan_contracts.py`): only the user's clicks in the Plans window
+  approve, start or change a plan. Importing or writing a plan file does
+  nothing, no bridge op may do any of it, and Start stays off until
+  `plan_preflight` has no blocker (an unknown blocks). A started plan opens
+  one laned agent per task and types each stage's ship request into the
+  integrator, for that run's own lanes only (`plan_dispatch._ship_lanes`):
+  beside the two paths above, the only other one. It never runs beside
+  Auto-ship, and never asks for more permissions than the user's own
+  settings give. Each action is STARTED on disk before it happens, and one
+  that comes back STARTED is settled by evidence or the user, never done
+  again on a guess. `Workspace.plan` holds the run, and the run belongs to
+  the main window (`MainWindow.plans`), never to its window.
 - Messages waiting for lanes (`app/event_wait.py`, delivered by
   `app/widgets/event_waits.py`): only the user arms one, in the schedule
   dialog, and no bridge op may. The wait is SENDING on disk BEFORE its text
