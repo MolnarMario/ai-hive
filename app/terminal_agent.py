@@ -3506,6 +3506,12 @@ class TerminalAgent(QObject):
         "Action Required". The OR of four sources, see _emit_waiting."""
         return self._waiting
 
+    def only_asks_in_words(self) -> bool:
+        """is_waiting() for no other reason than that its last reply ended on
+        a question: no menu, no permission prompt, no approval is open."""
+        return self._turn_waiting and not (
+            self._scrape_waiting or self._tool_waiting or self._title_waiting)
+
     def _emit_waiting(self) -> None:
         """Recompute the effective waiting state from its four sources and emit
         only on a genuine change. No single source is complete: the screen

@@ -61,6 +61,11 @@ _ROWS = (
      "each lane meant to do, bumps the version, runs the full "
      "test suite, gets a code review and fixes what it finds, then "
      "merges."),
+    ("Plans",
+     "The project plan on the wall. Plans beside Reviewers takes a job "
+     "written down in stages. Once you approve and start it, AI Hive opens "
+     "a lane agent per task, and the integrator merges each stage before "
+     "the next one starts."),
 )
 
 
