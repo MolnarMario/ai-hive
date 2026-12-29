@@ -43,6 +43,11 @@ the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
   merges them into one reviewed, tested pull request. In every-lane mode,
   an idle lane with nothing in it doesn't hold it up. Off until you turn
   it on.
+- **Ship in stages.** When lanes build on each other, approve the order
+  once: lane 3 first, then 4, 5 and 6 together, then 7 and 8. Each group
+  ships as one pull request after the group before it is merged, and the
+  last one switches Auto-ship off. AI Hive can read the order from your
+  scheduled messages.
 - **You pick the reviewers.** Codex or Claude, with the model and effort
   you choose from each one's list, one or several, per workspace or per
   agent. Reviews are pragmatic: reviewers report only what affects real
@@ -144,7 +149,14 @@ switching projects never pauses anything.
   merge a single pull request. Nothing ships until you click, or until
   you turn on **Auto-ship** on the integrator's chip: hand out tasks, walk
   away, and the integrator ships once every lane is done, or once just
-  the lanes you picked are, after a minute's wait and a second look.
+  the lanes you picked are, after a minute's wait and a second look. Its
+  third way, **Ship in stages**, ships groups of lanes in an order you
+  approve once. **Build from scheduled messages** proposes the groups from
+  the merges your messages wait for. A stage never ships without all of its
+  lanes, and lanes in no stage neither ship nor hold it up. An edited
+  message, a closed lane, another integrator or another target branch holds
+  it and says why. The integrator's chip shows how far it is, such as
+  `Stage 2/4 · 2/3 ready`. It can't run beside a Hive Plan.
 - **Hive Plans.** Write a job down as stages and tasks, and let a team of
   agents work through it while you are away. An agent interviews you and
   writes the plan, you read and approve it, and AI Hive opens a lane agent

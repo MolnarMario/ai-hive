@@ -23,7 +23,10 @@ the integrator naming the flagged lanes, and only on the user's click. The
 user can also give that ask ahead of time with Auto-ship in the same menu
 (`app/auto_ship.py`): once every lane with work in it, or just the lanes
 they picked, is flagged and stays so for a minute, AI Hive types the same
-request, saying it comes from auto-ship. A Hive Plan the user approved and
+request, saying it comes from auto-ship. With Ship in stages there
+(`app/staged_ship.py`) it does so once per stage of an order the user
+approved, naming that stage's lanes: ship all of those and no others, since
+the next stage waits for every one of them to be on the base branch. A Hive Plan the user approved and
 started (`app/widgets/plan_window.py`) gives the ask the same way once per
 stage, naming that stage's lanes: ship those and no others, since the next
 stage starts from them. The integrator starts only on one

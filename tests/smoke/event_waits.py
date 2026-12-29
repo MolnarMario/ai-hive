@@ -820,7 +820,7 @@ def test_event_wait_dialog():
             real_box = (QMessageBox.exec, QMessageBox.clickedButton)
             QMessageBox.clickedButton = lambda box: clicked[0]
             shown = []
-            win._ask_auto_ship = lambda name, cfg, rows_: (
+            win._ask_auto_ship = lambda name, cfg, rows_, _ws="": (
                 shown.append(cfg), {"on": True, "all": False,
                                     "uids": cfg["uids"]})[1]
             try:
