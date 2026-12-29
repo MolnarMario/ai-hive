@@ -8,6 +8,12 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.87.3
+
+- The last parts underneath Hive Plans: running a plan's tasks, keeping its
+  progress in your session so a restart can pick it up, and a report of the run.
+  None of it is in the app yet, so nothing looks or works differently.
+
 ## 0.87.2
 
 - More groundwork for Hive Plans: the board that will show a plan and its

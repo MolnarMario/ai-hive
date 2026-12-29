@@ -596,6 +596,8 @@ app/
                         its readiness, what runs next (not in the app yet)
   plan_store.py, plan_report.py            saving a run, picking it up after a
                         restart, and its report (not in the app yet)
+  plan_dispatch.py      opens a plan's agents and asks for its ships
+                        (not in the app yet)
   mcp_server.py         the log_activity MCP server (stdlib only)
   claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,
   muse_usage.py
