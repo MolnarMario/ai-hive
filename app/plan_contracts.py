@@ -572,8 +572,10 @@ INTERFACES = (
               "tuple of str"),
     Interface("c", "app.plan_preflight", "check", ("plan", "capabilities"),
               "Readiness"),
-    # copyable prompts; `goal` is what the user typed, "" for none
-    Interface("c", "app.plan_interview", "planning_brief", ("goal",), "str"),
+    # copyable prompts; `goal` is what the user typed, "" for none, and
+    # `handoff` the Planner's files, None for an agent that hands them over
+    Interface("c", "app.plan_interview", "planning_brief",
+              ("goal", "handoff"), "str"),
     Interface("c", "app.plan_interview", "review_brief", ("source",), "str"),
     Interface("d", "app.plan_engine", "initial", ("plan", "run_id", "now"),
               "RunState"),

@@ -6,7 +6,15 @@ run going whether that window is open or not.
     Desk          one per workspace: its latest plan file, its PlanRuntime,
                   and what each click does
     PlanWindow    the board (plan_board.py) under a row of buttons
+    IntegratorStrip
+                  the plan's integrator beside the workspace's, when they
+                  differ. It changes a role or a reviewer only by opening
+                  the user's own dialogs for that
     NewPlanDialog, ApproveDialog, TextDialog, ReportDialog
+
+THE PLANNER (planning.py) is the agent New plan goes to once the workspace
+has one: it gets exact file paths, and its final file comes in here through
+the same import as any other. Without one, any agent can be asked.
 
 THE RUN IS NOT THE WINDOW'S. A Desk belongs to Plans, which belongs to the
 main window, so a run goes on with its window closed and its workspace hidden.
@@ -38,13 +46,15 @@ from contextlib import contextmanager
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QSyntaxHighlighter, QTextDocument
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
-                               QDialogButtonBox, QFileDialog, QGridLayout,
-                               QHBoxLayout, QLabel, QPlainTextEdit,
+                               QDialogButtonBox, QFileDialog, QFrame,
+                               QGridLayout, QHBoxLayout, QLabel, QMenu,
+                               QPlainTextEdit,
                                QPushButton, QScrollArea, QTextBrowser,
                                QVBoxLayout, QWidget)
 
 from .. import auto_ship, plan_contracts as pc
-from .. import plan_interview, plan_report, plans, providers
+from .. import (collaborators, plan_check, plan_interview, plan_preflight,
+                plan_report, plans, providers, reviewers)
 from ..perf_sections import perf_section
 from ..ui_theme import Palette
 from .plan_board import PlanBoard, cli_name, profile_label, task_title
@@ -191,9 +201,27 @@ class Plans(QObject):
 
     def toggle(self, ws_id: str) -> None:
         """The header's Plans button: open the window, or close it."""
-        ws = self.win.manager.workspace(ws_id)
-        if ws is None or close_if_open(self.windows.get(ws_id)):
+        if not close_if_open(self.windows.get(ws_id)):
+            self.show(ws_id)
+
+    def new_plan(self, ws_id: str) -> None:
+        """New plan, from the Planner's card."""
+        if self.show(ws_id) is not None:
+            QTimer.singleShot(0, self.windows[ws_id],
+                              self.windows[ws_id]._new_plan)
+
+    def open_file(self, ws_id: str, path: str, parent) -> None:
+        """The Planner's final file, by the user's Open in Plans: the same
+        import as Import plan. A file with problems stays where it is."""
+        if self.win.manager.workspace(ws_id) is None:
             return
+        if self.desk(ws_id).import_path(path, parent):
+            self.show(ws_id)
+
+    def show(self, ws_id: str):
+        ws = self.win.manager.workspace(ws_id)
+        if ws is None:
+            return None
         window = self.windows.get(ws_id)
         if window is None:
             window = self.windows[ws_id] = PlanWindow(self.desk(ws_id),
@@ -202,6 +230,7 @@ class Plans(QObject):
         bring_up(window)
         # once the window is painted: the checks take a moment
         QTimer.singleShot(50, window, window.desk.check_shown)
+        return window
 
 
 class Desk(QObject):
@@ -299,16 +328,40 @@ class Desk(QObject):
             parent, "Import a plan",
             self.folder or (ws.project_path if ws else ""),
             "Hive Plans (*.md);;All files (*)")
-        if not path:
-            return
-        self.folder = os.path.dirname(path)
+        if path:
+            self.folder = os.path.dirname(path)
+            self.import_path(path, parent)
+
+    def _read(self, path: str) -> bytes | None:
         try:
             with open(path, "rb") as f:
-                data = f.read(plans.MAX_BYTES + 1)
+                return f.read(plans.MAX_BYTES + 1)
         except OSError as exc:
             self._say(f"{os.path.basename(path)} can't be read: "
                       f"{exc.strerror or exc}.")
-            return
+            return None
+
+    def validate_file(self, parent) -> None:
+        """Validate plan: what importing a file would say, and what is still
+        open in it. Shows and changes nothing here."""
+        ws = self.win.manager.workspace(self.ws_id)
+        path, _kind = QFileDialog.getOpenFileName(
+            parent, "Validate a plan",
+            self.folder or (ws.project_path if ws else ""),
+            "Hive Plans (*.md);;All files (*)")
+        data = self._read(path) if path else None
+        if data is not None:
+            TextDialog("Validate plan",
+                       "This reads the file and changes nothing.",
+                       plan_check.report(plan_check.check(data),
+                                         os.path.basename(path)),
+                       parent).exec()
+
+    def import_path(self, path: str, parent) -> bool:
+        """Import the file at `path`. False when it can't be shown."""
+        data = self._read(path)
+        if data is None:
+            return False
         got = plans.parse(data)
         if got.errors:
             n = len(got.errors)
@@ -319,8 +372,65 @@ class Desk(QObject):
                 f"{'it' if n == 1 else 'them'} to the agent that wrote the "
                 "plan, then import the file again.",
                 "\n".join(map(str, got.errors)), parent).exec()
-            return
+            return False
         self.take(got.plan)
+        return True
+
+    # ----------------------------------------------------- the integrator ---
+
+    def integrator_gap(self) -> tuple | None:
+        """(what the plan wants, what the workspace has or None, does the
+        agent match, do the reviewers match) while the plan on screen could
+        still be changed and they differ, else None."""
+        plan, run = self.shown()
+        if plan is None or (run is not None and not self.proposed()):
+            return None
+        plan = self.plan or plan
+        got = self.dispatcher.integrator_now()
+        if got is None:
+            return plan, None, False, False
+        same = plan_preflight.integrator_matches(plan, got)
+        return None if all(same) else (plan, got, *same)
+
+    def match_workspace(self) -> None:
+        """Update plan to match workspace: a new revision, not approved."""
+        gap = self.integrator_gap()
+        if gap is None or gap[1] is None:
+            return
+        plan, got, agent_ok, reviewers_ok = gap
+        changed = plans.with_integrator(
+            plan, plan.profile(plan.integrator.agent).reviewer() if agent_ok
+            else {"provider": got.provider, "model": got.model,
+                  "effort": got.effort},
+            plan.reviewer_list(plan.integrator.reviewers) if reviewers_ok
+            else got.reviewers)
+        if changed.errors:
+            self._say(changed.errors[0].message)
+        else:
+            self.take(changed.plan, "The plan now names this workspace's "
+                      "integrator and its reviewers. Read and approve this "
+                      "version before you start it.")
+
+    def open_settings(self) -> None:
+        """Open workspace settings: the reviewers when those differ, else
+        the integrator's card. Any change there is the user's."""
+        gap = self.integrator_gap()
+        if gap is None or gap[1] is None:
+            return
+        if gap[3]:
+            lead = self.win.manager.integrator(self.ws_id)
+            self.win._reveal_agent(self.ws_id, lead.id)
+            return
+        self.win._edit_workspace_reviewers(self.ws_id)
+        self.check_shown()
+        self.changed.emit()
+
+    def can_lead(self) -> list:
+        """The agents Make Integrator is offered for."""
+        ws = self.win.manager.workspace(self.ws_id)
+        return [a for a in (ws.agents if ws else ())
+                if a.spec.provider == "claude" and a.is_pty
+                and not self.win.manager.is_planner(a)]
 
     def take(self, plan, message: str = "") -> None:
         """Show `plan` as the workspace's latest file and keep it. It starts
@@ -477,10 +587,12 @@ class Desk(QObject):
     # -------------------------------------------------- the planning agent ---
 
     def planners(self) -> list:
-        """The workspace's agents that can write a plan: every AI agent but
-        the integrator and those with a plan's task."""
+        """The workspace's agents that can write a plan, the Planner first:
+        every AI agent but the integrator and those with a plan's task."""
         ws = self.win.manager.workspace(self.ws_id)
-        return [a for a in (ws.agents if ws else ())
+        lead = self.win.manager.planner(self.ws_id)
+        return [a for a in sorted(ws.agents if ws else (),
+                                  key=lambda a: a is not lead)
                 if a.spec.provider in providers.AI_PROVIDER_KEYS
                 and not self.win.manager.is_integrator(a)
                 and not self.win.plans.at_work(a)]
@@ -536,8 +648,11 @@ class PlanWindow(QWidget):
         self.import_btn = button(
             "Import plan…", "Show a plan file here. Nothing starts.",
             lambda: desk.import_file(self))
+        self.validate_btn = button(
+            "Validate plan…", "Check a plan file without importing it",
+            lambda: desk.validate_file(self))
         self.brief_btn = button(
-            "Copy review brief", "Instructions for a second model to look "
+            "Copy collaboration brief", "Instructions for a second model to look "
             "for open choices in this plan", self._copy_brief)
         row.addStretch(1)
         self.report_btn = button(
@@ -554,6 +669,11 @@ class PlanWindow(QWidget):
         self.note.setWordWrap(True)
         self.note.setContentsMargins(18, 0, 18, 0)
         box.addWidget(self.note)
+        self.strip = IntegratorStrip(desk, self)
+        inset = QHBoxLayout()
+        inset.setContentsMargins(18, 0, 18, 0)
+        inset.addWidget(self.strip)
+        box.addLayout(inset)
         self.intro = QLabel(INTRO, self)
         self.intro.setObjectName("PlanIntro")
         self.intro.setTextFormat(Qt.TextFormat.PlainText)
@@ -577,6 +697,7 @@ class PlanWindow(QWidget):
         plan, run = d.shown()
         self.note.setText(d.message)
         self.note.setVisible(bool(d.message))
+        self.strip.refresh()
         self.intro.setVisible(plan is None)
         self.board.setVisible(plan is not None)
         if plan is not None:
@@ -771,8 +892,97 @@ class ApproveDialog(QDialog):
                                else self.plan.source)
 
 
+class IntegratorStrip(QFrame):
+    """The integrator the plan asks for beside the one the workspace has,
+    while they differ."""
+
+    def __init__(self, desk: Desk, parent=None):
+        super().__init__(parent)
+        self.desk = desk
+        self.setObjectName("ReviewerSection")
+        box = QVBoxLayout(self)
+        box.setContentsMargins(14, 10, 14, 10)
+        box.setSpacing(6)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(18)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 1)
+        box.addLayout(grid)
+        self.cells = {}
+        for r, name in enumerate(("", "Integrator", "Its reviewers")):
+            grid.addWidget(_text_label(name, self), r, 0)
+            for c in (1, 2):
+                cell = self.cells[r, c] = _text_label("", self)
+                grid.addWidget(cell, r, c)
+        self.cells[0, 1].setText("This plan")
+        self.cells[0, 2].setText("This workspace")
+        row = QHBoxLayout()
+        box.addLayout(row)
+
+        def button(text, tip, run):
+            b = QPushButton(text, self)
+            b.setToolTip(tip)
+            b.setAutoDefault(False)
+            b.clicked.connect(lambda _on=False: run())
+            row.addWidget(b)
+            return b
+        self.match_btn = button(
+            "Update plan to match workspace", "A new version of the plan, "
+            "which you read and approve again", desk.match_workspace)
+        self.settings_btn = button(
+            "Open workspace settings", "Change the workspace yourself",
+            desk.open_settings)
+        self.make_btn = button(
+            "Make Integrator…", "Pick the agent that ships this workspace's "
+            "work", self._make)
+        row.addStretch(1)
+        self.hide()
+
+    def refresh(self) -> None:
+        gap = self.desk.integrator_gap()
+        self.setVisible(gap is not None)
+        if gap is None:
+            return
+        plan, got, _agent, _reviewers = gap
+        want = plan.integrator
+        self.cells[1, 1].setText(profile_label(plan, want.agent))
+        self.cells[2, 1].setText(", ".join(profile_label(plan, r)
+                                           for r in want.reviewers))
+        self.cells[1, 2].setText("Nobody yet" if got is None else (
+            f"{got.name}: " + collaborators.label(
+                {"provider": got.provider, "model": got.model,
+                 "effort": got.effort})))
+        self.cells[2, 2].setText("" if got is None else ", ".join(
+            reviewers.label(r) for r in got.reviewers))
+        self.match_btn.setVisible(got is not None)
+        self.settings_btn.setVisible(got is not None)
+        self.make_btn.setVisible(got is None)
+
+    def _make(self) -> None:
+        desk = self.desk
+        agents = desk.can_lead()
+        if not agents:
+            desk._say("No agent here can be the integrator. Open a Claude "
+                      "agent, then make it the integrator.")
+            return
+        menu = QMenu(self)
+        for a in agents:
+            menu.addAction(a.spec.name, lambda _c=False, i=a.id: self._made(i))
+        menu.exec(self.make_btn.mapToGlobal(
+            self.make_btn.rect().bottomLeft()))
+
+    def _made(self, agent_id: str) -> None:
+        win, ws_id = self.desk.win, self.desk.ws_id
+        agent = win.manager.agent(ws_id, agent_id)
+        if agent is not None and not win.manager.is_integrator(agent):
+            win._toggle_integrator(ws_id, agent)
+            self.desk.changed.emit()
+
+
 class NewPlanDialog(QDialog):
-    """What the user wants, and who interviews them about it."""
+    """What the user wants, and who interviews them about it: the
+    workspace's Planner when there is one, or any other agent the user
+    picks."""
 
     @perf_section("dialog")
     def __init__(self, desk: Desk, parent=None):
@@ -798,9 +1008,12 @@ class NewPlanDialog(QDialog):
         row.addWidget(_text_label("Planning agent", self))
         self.agents = QComboBox(self)
         self.agents.setAccessibleName("Planning agent")
+        self.planner = desk.win.manager.planner(desk.ws_id)
         for a in desk.planners():
-            self.agents.addItem(f"{a.spec.name} ({cli_name(a.spec.provider)})",
-                                a.id)
+            self.agents.addItem(
+                f"{a.spec.name} ({cli_name(a.spec.provider)})"
+                + (", the Planner" if a is self.planner else ""), a.id)
+        self.agents.currentIndexChanged.connect(lambda _i: self._picked())
         row.addWidget(self.agents, 1)
         self.new_agent = QPushButton("New agent…", self)
         self.new_agent.setAutoDefault(False)
@@ -809,6 +1022,16 @@ class NewPlanDialog(QDialog):
         self.new_agent.clicked.connect(self._new_agent)
         row.addWidget(self.new_agent)
         box.addLayout(row)
+        crew = QHBoxLayout()
+        self.crew = _text_label("", self)
+        crew.addWidget(self.crew, 1)
+        self.crew_btn = QPushButton("Collaborators…", self)
+        self.crew_btn.setAutoDefault(False)
+        self.crew_btn.setToolTip("Which models may advise on the draft. "
+                                 "Nothing is sent until you ask them.")
+        self.crew_btn.clicked.connect(self._collaborators)
+        crew.addWidget(self.crew_btn)
+        box.addLayout(crew)
         self.problem = _text_label("", self)
         self.problem.setObjectName("PlanNote")
         box.addWidget(self.problem)
@@ -827,11 +1050,38 @@ class NewPlanDialog(QDialog):
         none = not self.agents.count()
         self.agents.setEnabled(not none)
         self.send.setEnabled(not none)
-        self._tell("No agent here is free to plan. Open one with New agent, "
-                   "or copy the instructions." if none else "")
+        self._picked()
+        if none:
+            self._tell("No agent here is free to plan. Open one with New "
+                       "agent, or copy the instructions.")
 
     def _keep(self) -> None:
         self.desk.goal = self.goal.toPlainText()
+
+    def _to_planner(self) -> bool:
+        return (self.planner is not None
+                and self.agents.currentData() == self.planner.id)
+
+    def _picked(self) -> None:
+        """The Planner gets the draft's files and its advice in AI Hive. Any
+        other agent writes a file the user imports."""
+        planning = self.desk.win.planning
+        mine = self._to_planner()
+        self.crew.setVisible(mine)
+        self.crew_btn.setVisible(mine)
+        if mine:
+            ws = self.desk.win.manager.workspace(self.desk.ws_id)
+            own = planning.overrides.get(ws.id)
+            self.crew.setText("Collaborators: " + collaborators.summary(
+                ws.collaborators if own is None else own))
+        why = planning.unavailable(self.planner) if mine else ""
+        self._tell(f"{why} Send it once that is over, or pick another agent "
+                   "for this plan." if why else "")
+
+    def _collaborators(self, _on=False) -> None:
+        self.desk.win.planning.edit_collaborators(
+            self.desk.ws_id, self, next_plan=True)
+        self._picked()
 
     def _tell(self, text: str) -> None:
         self.problem.setText(text)
@@ -840,7 +1090,9 @@ class NewPlanDialog(QDialog):
     def _send(self, _on=False) -> None:
         desk = self.desk
         agent = desk.win.manager.agent(desk.ws_id, self.agents.currentData())
-        why = desk.send_brief(agent) if agent else "That agent was closed."
+        why = ("That agent was closed." if agent is None else
+               desk.win.planning.begin(desk.ws_id, agent, desk.goal)
+               if self._to_planner() else desk.send_brief(agent))
         if why:
             self._tell(why)
             return

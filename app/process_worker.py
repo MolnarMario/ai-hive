@@ -168,6 +168,11 @@ class AgentSpec:
     # model, effort, reset_at, at), or {}. Set only when the user opted in
     # to switching back. Additive, read with a check (no version bump).
     switch_back: dict = field(default_factory=dict)
+    # the conversation this agent got another role in (WorkspaceManager.
+    # set_planner, set_integrator), "" for none. Claude Code keeps the system
+    # prompt a conversation began with, so resuming that one asks for the
+    # current one. Additive, read with a default (no version bump).
+    fresh_prompt: str = ""
 
     def set_model(self, model: str, effort: str | None = None) -> bool:
         """Adopt `model` (and `effort`, when given) for the next launch and
@@ -233,6 +238,11 @@ class AgentSpec:
                 args += ["--settings", self.settings_path]
             if self.system_prompt:
                 args += ["--append-system-prompt", self.system_prompt]
+                if (self.resume and self.fresh_prompt
+                        and self.fresh_prompt == self.session_id
+                        and providers.claude_takes_fresh_prompt(
+                            self.program)):
+                    args += ["--system-prompt-snapshot", "off"]
             if self.mcp_config_path:
                 # verified against Claude Code 2.1.197: load only our MCP server
                 # and pre-approve its single tool so the call doesn't block on a
@@ -304,6 +314,9 @@ class AgentSpec:
                                 for a in args)
                     and providers.codex_has_no_daemon(self.program)):
                 args.insert(0, "--no-daemon")
+            for d in self.extra_dirs:
+                if d:           # the Planner's: where its plans go
+                    args += ["--add-dir", d]
             if self.system_prompt:
                 # a laned Codex agent's lane instructions
                 # (coordination.codex_lane_text), custom command or not: a
@@ -379,6 +392,7 @@ class AgentSpec:
             "reviewers": [dict(r) for r in self.reviewers],
             "account": self.account,
             "switch_back": dict(self.switch_back),
+            "fresh_prompt": self.fresh_prompt,
         }
 
     @staticmethod
@@ -406,6 +420,8 @@ class AgentSpec:
         spec.account = account if isinstance(account, str) else ""
         spec.switch_back = account_fallback.clean_record(
             d.get("switch_back"))
+        fresh = d.get("fresh_prompt", "")
+        spec.fresh_prompt = fresh if isinstance(fresh, str) else ""
         # a file from before this key has only the live mode; keeping that
         # (build_spec's default) is what Restart did before it existed
         if "launch_permission_mode" in d:

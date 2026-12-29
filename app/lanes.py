@@ -1796,6 +1796,7 @@ class LaneSnap:
 
 OVERLAP = "overlap"
 CONFLICTS = "conflicts"
+PLANNER_ROLE = "planner"
 INTEGRATOR_ROLE = "integrator"
 
 

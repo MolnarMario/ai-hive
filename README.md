@@ -163,6 +163,10 @@ switching projects never pauses anything.
   per task, has each one reviewed and asks the integrator to merge a stage
   before the next one starts. **Plans** in the workspace header shows where
   it stands and what needs you.
+- **A Planner and its Collaborators.** Make any agent of a workspace its
+  Planner, in place and in the same conversation. It interviews you and
+  writes the plan in stages. If you want, other models read the draft once,
+  side by side, and the Planner brings you only what changes the result.
 - **Agent/File Map.** A diagram of which agent read or edited which file.
 
 ### Keep working while you're away
@@ -420,7 +424,10 @@ Lanes are for git projects where several agents change code at once.
    commit, review and flag `Task done` there as usual; the lane is removed
    when the last of them closes. The integrator's lane is never shared.
 2. Pick one agent as the **integrator**: hover the card's `⋯` and click
-   `⚑` **Make integrator**. It needs `Bash(git:*)` and `PowerShell(git:*)`
+   `⚑` **Make integrator**. While another agent has the role the button is
+   **Replace integrator**: both names are in the question, and both change
+   together. **Remove role** ends it. It has to be a Claude agent for now;
+   on any other CLI the button says why. It needs `Bash(git:*)` and `PowerShell(git:*)`
    allowed in Claude Code, a GitHub remote and a logged-in `gh`.
 3. The other agents work as usual. When one finishes, it merges the newest
    `main`, gets a review from its reviewers (GPT-6.2-Sol at high effort
@@ -464,10 +471,13 @@ It needs a git project with an integrator (above) and a logged-in `gh`.
 
 1. Click **Plans** beside Reviewers in the workspace header. The button is
    there wherever the Lanes toggle is.
-2. **New plan**: say what you want and pick the agent that plans it. It
+2. **New plan**: say what you want and pick the agent that plans it (the
+   Planner, below, when there is one). It
    reads the project, asks you about every open choice and writes the file.
    **Copy planning instructions** gives the same text to an agent anywhere
-   else. **Copy review brief** has a second model look for open choices.
+   else. **Copy collaboration brief** has a second model look for open
+   choices, by hand. **Validate plan** checks a file without importing it,
+   as `aihive-plan validate <file>` does for an agent.
 3. **Import plan** shows the file as a board. Nothing starts. A file with
    mistakes is refused with the lines to fix.
 4. **Read and approve** shows the whole text and what it allows: the branch
@@ -476,7 +486,29 @@ It needs a git project with an integrator (above) and a logged-in `gh`.
 5. **Start** turns on once every check passes. What is missing is listed
    above the board, a CLI that would stop to ask you for permission, a PC
    that may go to sleep or Auto-ship left on among it. Fix it, then click
-   **Check again**.
+   **Check again**. When the plan names another integrator or other
+   reviewers than the workspace has, both are shown side by side: update the
+   plan to match, or change the workspace yourself.
+
+### With a Planner
+
+1. Hover an agent's `⋯` and click **Make planner**. Any AI CLI can have the
+   role, one agent per workspace. It stays in its folder and its
+   conversation. Claude and Codex restart for their new instructions, the
+   others get them as a message.
+2. **New plan** sends the Planner your goal and the exact files to write,
+   in a folder of their own under `.aihive`, which git ignores.
+3. Click the **planner** badge, then **Preview draft**, to read the draft
+   and see what is still open. **Collaborators** picks the models that may
+   advise on it: any CLI you are signed in to, remembered per workspace or
+   kept to one plan. They are not your code reviewers.
+4. **Consult 3 models** sends each of them that draft once, at the same
+   time. They can't change files. If one gives no answer you can retry just
+   that one or go on with the rest. **Continue without consultation** asks
+   nobody.
+5. **Send advice to Planner** hands it the answers. It settles with you what
+   changes the result and writes the final plan. **Open in Plans** imports
+   that. Approving and starting it are still your clicks there.
 
 The plan then runs by itself, with the window closed too: up to its number
 of agents at once, one pull request per stage, and other lanes in the
@@ -651,6 +683,9 @@ app/
   plan_store.py, plan_report.py            saving a run, picking it up after a
                         restart, and its report
   plan_dispatch.py      opens a plan's agents and asks for its ships
+  collaborators.py, consult.py             the models that advise on a draft,
+                        and the one consultation on it
+  plan_check.py         Validate plan, and the aihive-plan command
   mcp_server.py         the log_activity MCP server (stdlib only)
   claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,
   muse_usage.py
@@ -661,7 +696,7 @@ app/
 tests/
   smoke_test.py         test runner
   smoke/<area>.py       tests, one module per area
-docs/agents/            integrator checklist, terminal rendering, issue tracker
+docs/agents/            integrator and planner notes, terminal rendering, issue tracker
 tools/                  render capture and replay for terminal bugs,
                         perf_summary.py for the PERF lines in session.log
 ```

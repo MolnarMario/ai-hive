@@ -445,8 +445,8 @@ class EventWaits(QObject):
         ws = win.manager.workspace_of(agent.id)
         out: dict = {}
         for a in (ws.agents if ws is not None else []):
-            if a is agent:
-                continue
+            if a is agent or win.manager.is_planner(a):
+                continue        # the Planner ships nothing to wait for
             lane = a.spec.lane
             if not lane:
                 if a.is_pty and a.spec.provider:
