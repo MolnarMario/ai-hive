@@ -667,8 +667,9 @@ class HiveDispatcher:
                 callback=lambda _ok, _err: self.win.lane_service.poke())
 
     def _work_fact(self, state, t, agent) -> list:
-        """The finished reviews, read again when the lane's head moves: a
-        "Task done" commit always comes after the last one."""
+        """The finished reviews, read again when the lane's head moves, and
+        with each lane read while a finished task lacks a reviewer: that one
+        may still come, and leaves the head where it is."""
         view = agent.lane_view if agent is not None else None
         if (view is None or not view.exists or not view.head
                 or t.status in (pc.T_SHIPPING, pc.T_MERGED)):
@@ -676,15 +677,20 @@ class HiveDispatcher:
         got = self._work.get(t.id) or {}
         key = self._work_key(t, view)
         flag = key[-1]
-        if (got.get("key") != key and ("work", t.id) not in self._reading
+        late = (got.get("key") == key and view.done
+                and got["at"] != view.read_at
+                and self._unseen_by(state, t, got["reviews"]))
+        if ((got.get("key") != key or late)
+                and ("work", t.id) not in self._reading
                 and time.monotonic() >= got.get("retry", 0.0)):
             self._reading.add(("work", t.id))
+            at = view.read_at
 
             def done(reviews, error):
                 self._reading.discard(("work", t.id))
                 self._work[t.id] = (
                     {"retry": time.monotonic() + RETRY_S} if error else
-                    {"key": key, "reviews": reviews})
+                    {"key": key, "reviews": reviews, "at": at})
             lane = dict(agent.spec.lane)
             self.win.lane_ops.submit(lane["repo"], read_reviews, lane,
                                      flag, label="plan-reviews",

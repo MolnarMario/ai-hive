@@ -706,9 +706,11 @@ def test_plan_e_holds():
               and h.blocked() == [(pc.B_REVIEW, "api")]
               and "not reviewed by Claude" in rt.state.blockers[0].message,
               (rt.state.blockers, rt.state.task("api")))
-        _reviewed(a.spec.lane["root"])
-        _flag(a.spec.lane["root"])
+        done = _git(a.spec.lane["root"], "rev-parse", "HEAD")
+        _reviewed(a.spec.lane["root"])      # run again, nothing to fix
         h.tick(3, 4)
+        check("plan hold: ...until that one saw it, with no new commit",
+              rt.state.task("api").commit == done, rt.state.task("api"))
         check("plan hold: a draft holds the ship too, untouched",
               h.typed(h.lead) == "" and h.blocked() == [(pc.B_SHIP, "")],
               rt.state.blockers)
