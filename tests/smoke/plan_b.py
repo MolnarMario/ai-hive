@@ -179,9 +179,9 @@ def test_plan_b_run():
     board.select("help-and-shortcuts")
     _click(board.terminal_btn)
     _click(board.diff_btn)
-    _click(board.reviewers_btn)
-    check("plan board: no agent, no links, and no new reviewers mid-run",
-          got == [] and board.picker is None, got)
+    _click(board.models_btn)
+    check("plan board: no agent, no links, and no new models mid-run",
+          got == [] and not board.models_btn.isEnabled(), got)
 
 
 def test_plan_b_double_click():
@@ -271,60 +271,25 @@ def test_plan_b_unsure_and_ship():
         pc.UserIntent(pc.RETRY, stage=2)], got)
 
 
-def test_plan_b_reviewers():
-    from PySide6.QtWidgets import QApplication
+def test_plan_b_models():
     from app import plan_contracts as pc
-    from app import plans
     plan = pc.example_plan()
     ready = pc.Readiness(plan.revision)
     board, got = _board(plan, ready, None)
     board.select("search-api")
-    _click(board.reviewers_btn)
-    pick = board.picker
-    check("plan board: the picker starts on the plan's reviewers",
-          pick.names() == ("lead",) and not pick.save.isEnabled())
-    pick.boxes["lead"].setChecked(False)
-    check("plan board: at least one reviewer", not pick.save.isEnabled()
-          and bool(pick.problem.text()))
-    pick.boxes["lead"].setChecked(True)
-    pick.boxes["build"].setChecked(True)
-    _click(pick.save)
-    QApplication.processEvents()
-    check("plan board: saving is one intent, the old one first",
-          got == [pc.UserIntent(pc.SET_REVIEWERS, "search-api",
-                                reviewers=("lead", "build"))]
-          and board.picker is None, got)
-    check("plan board: ...and changes nothing by itself",
-          board.cards["search-api"].reviews.text() == "Reviewed by Claude")
-    got.clear()
+    _click(board.models_btn)
     _click(board.lead_btn)
-    board.picker.boxes["lead"].setChecked(False)
-    _click(board.picker.save)
-    check("plan board: the integrator's go without a task", got == [
-        pc.UserIntent(pc.SET_REVIEWERS, reviewers=("build",))], got)
-    got.clear()
-    _click(board.reviewers_btn)
-    new = plans.with_reviewers(plan, "filters", ["lead"]).plan
-    board.show_plan(new, None, None)
-    check("plan board: a new plan closes the picker, which emits nothing",
-          board.picker is None and got == [], got)
-
-    gemini = plans.parse(pc.EXAMPLE_PLAN.replace(
-        "- lead: claude", "- pro: gemini / Gemini 4 Hydrogen (High) / "
-        "default\n- lead: claude")).plan
-    board.show_plan(gemini, None, None)
-    _click(board.reviewers_btn)
-    check("plan board: a CLI that can't review is not offered",
-          not board.picker.boxes["pro"].isEnabled())
-    board.picker.reject()
-
+    check("plan board: the models of a task, and of the integrator, are the "
+          "window's to change", got == [
+              pc.UserIntent(pc.PICK_MODELS, "search-api"),
+              pc.UserIntent(pc.PICK_MODELS)], got)
     run = replace(pc.example_run(), status=pc.PAUSED)
     board.show_plan(plan, ready, run)
     board.select("filters")
-    started = board.reviewers_btn.isEnabled()
+    started = board.models_btn.isEnabled()
     board.select("help-and-shortcuts")
     check("plan board: while paused only a task that hasn't started",
-          not started and board.reviewers_btn.isEnabled())
+          not started and board.models_btn.isEnabled())
 
 
 def test_plan_b_keyboard():

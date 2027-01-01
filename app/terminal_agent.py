@@ -1728,7 +1728,9 @@ class TerminalAgent(QObject):
                     "which is not installed. "
                     + providers.GEMINI_INSTALL_HINT + "]")
 
-    def restart(self) -> None:
+    def restart(self, keep_mode: bool = False) -> None:
+        """A new conversation. `keep_mode`: in the permission mode it is in
+        now, for a restart the user did not ask for."""
         if self._held():
             return
         self._held_since_restore = False
@@ -1746,7 +1748,7 @@ class TerminalAgent(QObject):
         self._submit_gen += 1  # invalidate any pending task-submit Enter
         self._drop_pending_submits()
         self._cancel_reflow()
-        self._reset_to_launch_defaults()
+        self._reset_to_launch_defaults(keep_mode)
         # a restart is a fresh session, so a restore's pending resume goes:
         # left armed, a Grok card ran `--continue` into a folder-mate's chat
         # and a Claude one `--resume` of the id minted below
@@ -2761,6 +2763,10 @@ class TerminalAgent(QObject):
         return prompt_cache.reason(reading, now, model,
                                    self._cache_login != self.spec.account)
 
+    def context_tokens(self) -> int:
+        """How much its conversation held at the last turn, 0 when unknown."""
+        return max(0, self._token_used)
+
     def cache_state(self) -> str:
         """prompt_cache.CACHED, UNCACHED, or "" when nothing says."""
         return prompt_cache.state(self._cache_reason(time.time()))
@@ -2806,7 +2812,21 @@ class TerminalAgent(QObject):
             if not self._live_mode:
                 self._live_mode = mode
 
-    def _reset_to_launch_defaults(self) -> None:
+    def restart_moves_model(self) -> bool:
+        """A restart would come up on another model or effort than the one
+        picked with /model or /effort since."""
+        chosen = (self.spec.model or "").strip()
+        effort = ((self.spec.effort or "").strip()
+                  or (providers.user_default_effort(chosen)
+                      if self.spec.provider == "claude" else ""))
+        return (not prompt_cache._same_model(self._live_model,
+                                             self._seed_model())
+                # "max" is never saved, so it is a pick of this session even
+                # where nothing says what the CLI starts on
+                or bool(self._live_effort and effort != self._live_effort
+                        and (effort or self._live_effort == "max")))
+
+    def _reset_to_launch_defaults(self, keep_mode: bool = False) -> None:
         """Drop what the old conversation left on this agent, so a restart
         reads like closing the card and opening a new agent of the same kind.
 
@@ -2816,7 +2836,8 @@ class TerminalAgent(QObject):
         into (the manager writes it back to the spec, so without this a
         restart would come up in plan or auto mode), a /model or /effort
         override, the AI title, the context badge and the assigned task."""
-        self.spec.set_permission_mode(self.spec.launch_permission_mode)
+        if not keep_mode:       # the manager writes the live one to the spec
+            self.spec.set_permission_mode(self.spec.launch_permission_mode)
         before = self.model_badge()
         self._seed_live_state()
         if self.model_badge() != before:

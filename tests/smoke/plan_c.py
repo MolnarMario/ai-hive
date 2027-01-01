@@ -99,7 +99,7 @@ def test_plan_c_approval():
     from app import plan_contracts as pc
     plan = pc.example_plan()
     _only("a plan nobody approved", _judge(plan, approved_revision=""),
-          pc.APPROVAL, "", "", 0, "approve it")
+          pc.APPROVAL, "", "", 0, "confirm it")
     _only("an approval of another version",
           _judge(plan, approved_revision="0" * 64),
           pc.APPROVAL, "", "", 0, "another version")
@@ -302,38 +302,33 @@ def test_plan_c_text():
           "filters", "verify", plan.task("filters").line_of("verify"))
 
 
-def test_plan_c_ownership():
+def test_plan_c_same_files():
+    """Side by side in one file is normal. Only a dependency makes a stage,
+    and the integrator is told what each task has to achieve."""
     from app import plan_contracts as pc
-
-    def judge(panel, filters):
-        return _judge(_plan(
-            ("- owns: Workspace menu, search panel and widget tests",
-             f"- owns: {panel}"),
-            ("- owns: Search filter control and filter tests",
-             f"- owns: {filters}")))
-    for panel, filters in (
-            ("`app/find.py` and its tests", "app/find.py, filters"),
-            ("app/search/", "app/search/filters.py"),
-            ("`README.md`", "Filters, `readme.md`")):
-        got = judge(panel, filters)
-        check(f"plan preflight: {panel} and {filters} overlap",
-              [(f.kind, f.task, f.field) for f in got.blockers]
-              == [(pc.INVALID, "filters", "owns")],
-              [f.message for f in got.blockers])
-    for panel, filters in (
-            ("app/panel.py", "app/filters.py"),
-            ("app/search/ except app/search/filters.py",
-             "app/search/filters.py"),
-            ("The panel's HTML/CSS", "The filter's HTML/CSS"),
-            ("Tests of `search()`", "The use of `search()`")):
-        got = judge(panel, filters)
-        check(f"plan preflight: {panel} and {filters} don't overlap",
-              got.ready, [f.message for f in got.blockers])
-    same = "- owns: `app/find.py`"
-    got = _judge(_plan(("- owns: Search module and contract tests", same),
-                       ("- owns: Search filter control and filter tests",
-                        same)))
-    check("plan preflight: tasks of two stages may own one file", got.ready)
+    from app import plan_interview as pi
+    from app import plans
+    plan = _plan(("- owns: Workspace menu, search panel and widget tests",
+                  "- owns: `app/find.py`"),
+                 ("- owns: Search filter control and filter tests",
+                  "- owns: `app/find.py`"))
+    got = _judge(plan)
+    check("plan preflight: two tasks of a stage in one file are no finding",
+          got.ready and not got.findings, [f.message for f in got.findings])
+    stage = next(s for s in plan.stages if len(s.tasks) > 1)
+    note = plans.ship_note(plan, stage.number)
+    check("plan ship: the integrator hears what every task of the stage must "
+          "still do once merged", "\n" not in note and all(
+              f"{t.id}: {' '.join(t.accept.split()).rstrip('.')}." in note
+              for t in stage.tasks) and "never one side alone" in note, note)
+    told = plans.assignment(plan, stage.tasks[0].id)
+    check("plan assignment: an agent may change what a peer changes too",
+          "in the same place" in told and "integrator" in told)
+    for what, text in (("planning", pi.planning_brief("x")),
+                       ("review", pi.review_brief(pc.EXAMPLE_PLAN))):
+        check(f"plan interview: the {what} brief splits stages by what has "
+              "to be there first", "building block" in text
+              and "rewrite the same part" not in text)
 
 
 def test_plan_c_warnings():
@@ -384,13 +379,15 @@ def test_plan_c_planning_brief():
           sample + "\n" == pc.EXAMPLE_PLAN
           and plans.parse(sample).plan is not None)
     for word in ("Plan only", "recommendation", "mockups", "different model",
-                 "after I approve", "state: draft", "state: final",
+                 "fewest stages", "a real person", "stays settled", "state: draft", "state: final",
                  "backticks", str(plans.MAX_PARALLEL), plans.PER_STAGE,
                  *providers.AI_PROVIDER_KEYS,
                  *reviewers.EFFORTS["claude"]):
         check(f"plan interview: the planning brief says {word}", word in text)
-    check("plan interview: the approval comes before the final file",
-          text.index("ask me to approve") < text.index("state: final"))
+    check("plan interview: the draft is confirmed before others check it, "
+          "and both before the final file",
+          text.index("ask me to confirm") < text.index("different model")
+          < text.index("state: final"))
 
 
 def test_plan_c_review_brief():

@@ -178,7 +178,7 @@ class Readiness:
 # ---------------------------------------------------- the user's intents ---
 
 PREVIEW = "preview"             # show `task`'s assignment (plans.assignment)
-SET_REVIEWERS = "set-reviewers"     # `task` ("" = integrator), `reviewers`
+PICK_MODELS = "pick-models"     # who does and reviews `task` ("" = integrator)
 OPEN_TERMINAL = "open-terminal"     # `task`
 OPEN_DIFF = "open-diff"             # `task`
 START = "start"
@@ -191,7 +191,7 @@ REASSIGN = "reassign"           # RETRY with another agent `profile`
 CONFIRM = "confirm"             # `action_id` UNSURE: the user saw it happen
 ADOPT = "adopt"                 # while paused: go on with `plan`
 
-VIEW_INTENTS = (PREVIEW, SET_REVIEWERS, OPEN_TERMINAL, OPEN_DIFF)
+VIEW_INTENTS = (PREVIEW, PICK_MODELS, OPEN_TERMINAL, OPEN_DIFF)
 ENGINE_INTENTS = (START, PAUSE, RESUME, STOP_AFTER_STAGE, CANCEL, RETRY,
                   REASSIGN, CONFIRM, ADOPT)
 GATED = (START, RESUME, RETRY, REASSIGN, ADOPT)
@@ -202,14 +202,14 @@ class UserIntent:
     """One click. The board leaves `readiness` out and the runtime puts a
     fresh one in for the GATED kinds.
 
-    SET_REVIEWERS changes the plan (plans.with_reviewers), so it makes a new
-    revision to approve. During a run that is an ADOPT. ADOPT refuses a plan
-    that changes a merged stage or a task that already started, its order or
-    the target. `readiness` is then for the new plan."""
+    PICK_MODELS opens the window's picker. What the user picks there makes a
+    new revision (plans.with_crew), approved by that very click when the plan
+    was. During a run that is an ADOPT. ADOPT refuses a plan that changes a
+    merged stage or a task that already started, its order or the target.
+    `readiness` is then for the new plan."""
     kind: str
     task: str = ""
     stage: int = 0
-    reviewers: tuple = ()       # profile names
     profile: str = ""
     action_id: str = ""
     plan: Plan | None = None
@@ -558,8 +558,8 @@ class Interface(NamedTuple):
 INTERFACES = (
     Interface("a", "app.plans", "parse", ("data",), "ParseResult"),
     Interface("a", "app.plans", "assignment", ("plan", "task_id"), "str"),
-    Interface("a", "app.plans", "with_reviewers",
-              ("plan", "task_id", "names"), "ParseResult"),
+    Interface("a", "app.plans", "with_crew", ("plan", "picks"),
+              "ParseResult"),
     # a QWidget. `intent` is Signal(object) with a UserIntent. show_plan
     # replaces all it shows; `run` is None before a run. An intent changes
     # nothing on the board by itself: the next show_plan does.

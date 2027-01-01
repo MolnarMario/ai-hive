@@ -1594,10 +1594,13 @@ def test_session_hook_tracking():
     check("hook: matcher fires on in-TUI switches but NOT startup",
           "startup" not in matcher and "resume" in matcher and "clear" in matcher,
           matcher)
-    # only 'hooks' is present, so --settings adds ours without clobbering the
-    # user's other settings (Claude merges hooks across sources -- verified live)
-    check("hook: settings file touches ONLY the hooks key",
-          list(s.keys()) == ["hooks"], list(s.keys()))
+    # only hooks and the one allowed command, both of which Claude merges
+    # across sources, so --settings never clobbers the user's own
+    check("hook: settings file holds only the hooks and the Planner's one "
+          "command", sorted(s) == ["hooks", "permissions"]
+          and s["permissions"] == {"allow": [
+              "Bash(aihive-consult)", "PowerShell(aihive-consult)"]},
+          {k: v for k, v in s.items() if k != "hooks"})
 
     # -- reset + append + read round-trip, keyed by agent id ------------------
     def write_hook_line(agent_id, session_id):

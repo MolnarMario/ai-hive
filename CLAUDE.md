@@ -129,6 +129,10 @@ This file holds only the rules that protect user data or fail silently.
   only its own PR after a clean review from each of its reviewers and a
   passing full suite on the PR head, with `--merge --match-head-commit`
   (never a squash: lanes clear their flag and fast-forward by ancestry).
+  Just before a ship, never after a merge, an integrator whose conversation
+  is over `FRESH_SHIP_TOKENS` and out of the prompt cache starts a new one
+  (`MainWindow._fresh_to_ship`), unless something it was asked to ship has
+  not landed. The request then waits for the new prompt.
 - Ship in stages (`app/staged_ship.py`, run by
   `app/widgets/staged_ships.py`): Auto-ship's third way, one request per
   group of lanes in an order only the user approves, changes, resumes or
@@ -147,9 +151,12 @@ This file holds only the rules that protect user data or fail silently.
   on a guess. It never runs beside a Hive Plan, in either direction.
 - Hive Plans (`app/widgets/plan_window.py`; the contract and its rules are in
   `app/plan_contracts.py`): only the user's clicks in the Plans window
-  approve, start or change a plan. Importing or writing a plan file does
-  nothing, no bridge op may do any of it, and Start stays off until
-  `plan_preflight` has no blocker (an unknown blocks). A started plan opens
+  confirm, start or change a plan. A Planner's final file is shown there by
+  itself (`Planning._take_final`, `Plans.receive`) and, like an import, does
+  nothing else: a yes in a chat confirms nothing. Models the user picks in
+  the Models dialog need no second confirm, any other change does. No bridge
+  op may do any of it, and Start stays off until `plan_preflight` has no
+  blocker (an unknown blocks). A started plan opens
   one laned agent per task and types each stage's ship request into the
   integrator, for that run's own lanes only (`plan_dispatch._ship_lanes`):
   beside the two paths above, the only other one. It never runs beside
@@ -172,13 +179,18 @@ This file holds only the rules that protect user data or fail silently.
   lane exists.
 - Collaborators (`app/collaborators.py`, `app/consult.py`) advise on a draft
   plan and are not reviewers: the two lists share no data, and advice
-  leaves no receipt. A model is asked only by the user's Consult or Retry
-  click, on the revision on screen. The calls are ASKED on disk before the
-  first starts, and one that comes back ASKED is UNSURE and never asked
-  again by code. They run without write or command tools. Advice reaches
-  the Planner as a file it reads as data, never as typed text. A Planner's
-  final file goes through the ordinary import, and a yes in its chat
-  approves nothing.
+  leaves no receipt. A model is asked only for the Planner's own
+  `aihive-consult` (`app/consult_command.py`) or the user's Consult or Retry
+  click. The command only leaves a request: AI Hive picks the draft and the
+  models, and it takes no argument, since Claude may run it unasked. One
+  revision is never sent twice to a model that answered, and a later round
+  gets the changes and what was settled, never a fresh look at it all. The
+  calls are ASKED on disk before the first starts, and one that comes back
+  ASKED is UNSURE and never asked again by code. They run without write or
+  command tools. Advice reaches the Planner as data, never as typed text.
+  Only the user picks who advises. Without a pick it is
+  `collaborators.DEFAULT_ADVISER`, and when this PC lacks that the user is
+  asked: no other model stands in.
 - Messages waiting for lanes (`app/event_wait.py`, delivered by
   `app/widgets/event_waits.py`): only the user arms one, in the schedule
   dialog, and no bridge op may. The wait is SENDING on disk BEFORE its text

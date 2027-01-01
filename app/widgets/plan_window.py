@@ -11,10 +11,18 @@ run going whether that window is open or not.
                   differ. It changes a role or a reviewer only by opening
                   the user's own dialogs for that
     NewPlanDialog, ApproveDialog, TextDialog, ReportDialog
+                  (and CrewDialog, plan_crew.py: who does and reviews what)
+
+THE WAY THROUGH. New plan, then the plan as a page (plan_view.py) with
+Confirm plan under it, then the board with Start implementation. Read plan
+goes back to the page, and Models picks who builds and reviews, for all tasks
+or one. Importing a file by hand, checking one, and the brief for a model
+outside AI Hive are behind More.
 
 THE PLANNER (planning.py) is the agent New plan goes to once the workspace
-has one: it gets exact file paths, and its final file comes in here through
-the same import as any other. Without one, any agent can be asked.
+has one: it gets exact file paths, and its final file shows up here by itself
+(`Plans.receive`), with the header button lit until the user looks. Without
+one, any agent can be asked, and its file is imported.
 
 THE RUN IS NOT THE WINDOW'S. A Desk belongs to Plans, which belongs to the
 main window, so a run goes on with its window closed and its workspace hidden.
@@ -24,41 +32,43 @@ second after launch: loading a run saves the session, and a save before the
 agents are started again would record them as stopped.
 
 ONLY THE USER ACTS. Every way to approve, start or change a plan begins at a
-click in this file. Importing a file, or writing one, changes nothing but the
-text that is shown. No bridge op reaches any of it.
+click in this file. Importing a file, or the Planner's own, changes nothing
+but the text that is shown. Models the user picks here are the user's own
+change, so a confirmed plan stays confirmed with them (`Desk._recast`). No
+bridge op reaches any of it.
 
 THE FILE AND THE RUN. `Desk.plan` is the user's latest plan. A run holds the
 revision that was approved, so a file imported meanwhile is a proposal: with
 the plan paused, Review changes shows the diff, and approving it is the ADOPT.
 
 CHECKS ask Git, the CLIs' settings and GitHub on the GUI thread, a second or
-so. They run when the user opens, imports, approves or presses something,
-never on a timer.
+so. They run when the user opens, imports, confirms or presses something, or
+looks at the window as the Planner's plan comes in, never on a timer.
 """
 
 from __future__ import annotations
 
-import difflib
 import os
 import time
 from contextlib import contextmanager
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QSyntaxHighlighter, QTextDocument
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
                                QDialogButtonBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QLabel, QMenu,
                                QPlainTextEdit,
-                               QPushButton, QScrollArea, QTextBrowser,
+                               QPushButton,
                                QVBoxLayout, QWidget)
 
 from .. import auto_ship, plan_contracts as pc
 from .. import (collaborators, plan_check, plan_interview, plan_preflight,
                 plan_report, plans, providers, reviewers)
 from ..perf_sections import perf_section
-from ..ui_theme import Palette
-from .plan_board import PlanBoard, cli_name, profile_label, task_title
+from .plan_board import (PlanBoard, _count, cli_name, profile_label,
+                         task_title)
+from .plan_crew import CrewDialog
 from .plan_runtime import PlanRuntime
+from .plan_view import MarkdownView, PlanReader
 from .window_toggle import bring_up, close_if_open, close_on_keys
 
 TICK_MS = 1000
@@ -67,14 +77,13 @@ GOING = (pc.RUNNING, pc.PAUSED)
 HEADER_TIP = ("Plans: write a job down in stages and let a team of agents "
               "work through it, one merge per stage.")
 INTRO = (
-    "A plan is one Markdown file: stages, the tasks in each stage, and which "
-    "agent does and reviews each task. AI Hive opens an agent in its own "
-    "lane for every task, and asks your integrator to merge a stage before "
-    "the next one starts.\n\n"
-    "1. New plan gives an agent the instructions to interview you and write "
-    "the file.\n"
-    "2. Import plan shows the file here. Nothing starts.\n"
-    "3. Read and approve it. Start stays off until every check passes.")
+    "Describe what you want, and a team of agents builds it.\n\n"
+    "1. New plan: the Planner asks you what matters and writes a draft. Your "
+    "Collaborators check it, and the finished plan shows up here by itself.\n"
+    "2. Read it and confirm it.\n"
+    "3. Pick who builds and who reviews each task, then click Start "
+    "implementation. Each agent works in its own lane, and your integrator "
+    "merges each stage.")
 
 
 @contextmanager
@@ -183,6 +192,9 @@ class Plans(QObject):
         if desk.going():
             state = ("held" if run.blockers else
                      "paused" if run.status == pc.PAUSED else "running")
+        elif desk.unseen and desk.plan is not None:
+            state = "ready"
+            tip = f"The plan is ready: {desk.plan.title}\nClick to read it"
         page.set_plans_state(state, tip)
 
     # --------------------------------------------- asked by the window ---
@@ -210,9 +222,21 @@ class Plans(QObject):
             QTimer.singleShot(0, self.windows[ws_id],
                               self.windows[ws_id]._new_plan)
 
+    def receive(self, ws_id: str, plan, again: bool = False) -> None:
+        """The Planner finished `plan`: it is what the window shows from now
+        on. `again`: it wrote the plan that is here already once more, so
+        the user's picks of models stay. Approves and starts nothing."""
+        desk, window = self.desk(ws_id), self.windows.get(ws_id)
+        there = window is not None and window.isVisible()
+        desk.unseen = not there
+        if not again:
+            desk.picks = {}
+        desk.take(desk.with_picks(plan), check=there)
+
     def open_file(self, ws_id: str, path: str, parent) -> None:
-        """The Planner's final file, by the user's Open in Plans: the same
-        import as Import plan. A file with problems stays where it is."""
+        """The Planner's final file, by the user's Open in Plans. Mostly it
+        is there already. Else the same import as Import plan, and a file
+        with problems stays where it is."""
         if self.win.manager.workspace(ws_id) is None:
             return
         if self.desk(ws_id).import_path(path, parent):
@@ -227,6 +251,8 @@ class Plans(QObject):
             window = self.windows[ws_id] = PlanWindow(self.desk(ws_id),
                                                       self.win)
         window.setWindowTitle(f"Plans: {ws.name}")
+        window.desk.unseen = False
+        self.refresh_button(ws_id)
         bring_up(window)
         # once the window is painted: the checks take a moment
         QTimer.singleShot(50, window, window.desk.check_shown)
@@ -256,6 +282,10 @@ class Desk(QObject):
         # a file taken in after the last run ended: it is shown even when it
         # is the very plan that run had
         self.fresh = False
+        self.unseen = False         # the Planner's plan, not looked at yet
+        # the models the user picked here, by task: they stay when the
+        # Planner writes its file again
+        self.picks: dict = {}
         self._logged = None
         got = self.runtime.load(ws_id)
         if got is not None:
@@ -373,6 +403,7 @@ class Desk(QObject):
                 "plan, then import the file again.",
                 "\n".join(map(str, got.errors)), parent).exec()
             return False
+        self.picks = {}
         self.take(got.plan)
         return True
 
@@ -393,7 +424,7 @@ class Desk(QObject):
         return None if all(same) else (plan, got, *same)
 
     def match_workspace(self) -> None:
-        """Update plan to match workspace: a new revision, not approved."""
+        """Update plan to match workspace, by the user's click."""
         gap = self.integrator_gap()
         if gap is None or gap[1] is None:
             return
@@ -404,12 +435,26 @@ class Desk(QObject):
                   "effort": got.effort},
             plan.reviewer_list(plan.integrator.reviewers) if reviewers_ok
             else got.reviewers)
-        if changed.errors:
-            self._say(changed.errors[0].message)
-        else:
-            self.take(changed.plan, "The plan now names this workspace's "
-                      "integrator and its reviewers. Read and approve this "
-                      "version before you start it.")
+        self._recast(plan, changed)
+
+    def _pick_lead_reviewers(self) -> None:
+        """Change its reviewers: the workspace's own list, which the plan on
+        the board then follows. Only that: another integrator than the plan
+        names stays a difference for the user to settle."""
+        if not self.win._edit_workspace_reviewers(self.ws_id):
+            return
+        plan, run = self.shown()
+        if plan is None or (run is not None and not self.going()):
+            return
+        plan = run.plan if run is not None else plan
+        picked = self.win.manager.workspace_reviewers(self.ws_id,
+                                                      "integrator")
+
+        def follow(p):
+            return plans.with_integrator(
+                p, p.profile(p.integrator.agent).reviewer(), picked)
+        if picked != plan.reviewer_list(plan.integrator.reviewers):
+            self._recast(plan, follow(plan), follow=follow)
 
     def open_settings(self) -> None:
         """Open workspace settings: the reviewers when those differ, else
@@ -432,7 +477,64 @@ class Desk(QObject):
                 if a.spec.provider == "claude" and a.is_pty
                 and not self.win.manager.is_planner(a)]
 
-    def take(self, plan, message: str = "") -> None:
+    # --------------------------------------------------------- the models ---
+
+    def with_picks(self, plan):
+        """`plan` with the models the user picked for its tasks before."""
+        kept = {k: v for k, v in self.picks.items() if plan.task(k)}
+        got = plans.with_crew(plan, kept).plan if kept else None
+        return got or plan
+
+    def pick_models(self, parent, task: str = "") -> None:
+        """The Models dialog, for every task that may still change."""
+        plan, run = self.shown()
+        if plan is None:
+            return
+        plan = run.plan if run is not None else plan
+        board = self.win.plans.windows[self.ws_id].board
+        free = [t for t in plan.tasks if board.can_pick(t.id)]
+        if not free:
+            self._say("Every task has started, so the models stay.")
+            return
+        dialog = CrewDialog(plan, free, task, parent)
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                picks = dialog.picks()
+                if picks:
+                    self._recast(plan, plans.with_crew(plan, picks), picks)
+        finally:
+            dialog.deleteLater()
+
+    def _recast(self, old, got, picks=None, follow=None) -> None:
+        """The user changed who does what in `old` by a click of their own.
+        A plan they had confirmed needs no second look for that. A newer
+        version that waits beside a paused plan goes on waiting: it gets the
+        picks too, or what `follow` makes of it."""
+        if got.errors:
+            self._say(got.errors[0].message)
+            return
+        before = dict(self.picks)
+        self.picks.update(picks or {})
+        kept = self.runtime.load(self.ws_id)
+        # never a proposal beside a running plan: that one was not read yet
+        if old.revision == (self.run.plan.revision if self.going() else
+                            kept.approved if kept else ""):
+            waiting = self.plan if self.proposed() else None
+            self._confirm(got.plan)
+            refused = ""
+            if self.going() and self.run.plan.revision != got.plan.revision:
+                # the running plan could not take it, so nothing else does
+                refused, self.picks = self.message, before
+            if waiting is not None and self.plan is got.plan:
+                self.take(waiting if refused else
+                          (follow(waiting).plan if follow else None)
+                          or self.with_picks(waiting))
+                if refused:
+                    self._say(refused)
+        else:
+            self.take(got.plan)
+
+    def take(self, plan, message: str = "", check: bool = True) -> None:
         """Show `plan` as the workspace's latest file and keep it. It starts
         and approves nothing."""
         kept = self.runtime.load(self.ws_id)
@@ -453,22 +555,37 @@ class Desk(QObject):
         elif self.going():
             message = "This is the plan that is running."
         self._say(message)
-        self.check_shown()
+        if check:
+            self.check_shown()
+
+    def terms(self) -> list:
+        """What starting the plan on screen allows, once it was checked."""
+        plan, run = self.shown()
+        if (plan is None or run is not None or self.readiness is None
+                or self.readiness.revision != plan.revision):
+            return []
+        return self._terms(plan, self.runtime.seen)
+
+    def confirm(self) -> None:
+        """Confirm plan, under the page that shows all of it."""
+        if self.plan is not None and self.terms():
+            self._confirm(self.plan)
 
     def review(self, parent) -> None:
-        """Read and approve, or Review changes while a plan is paused."""
-        if self.plan is None:
+        """Review changes, while a plan is paused."""
+        if self.plan is None or not self.going():
             return
-        self._approve(self.plan, parent)
-
-    def _approve(self, plan, parent) -> None:
-        adopt = self.going()
-        base = self.run.plan if adopt else self.approved
+        plan = self.plan
         with _busy():
-            rows = self._terms(plan)
-        if ApproveDialog(plan, base, rows, adopt, parent).exec() \
-                != QDialog.DialogCode.Accepted:
-            return
+            rows = self._terms(plan, self.dispatcher.capabilities(plan))
+        if ApproveDialog(plan, self.run.plan, rows, parent).exec() \
+                == QDialog.DialogCode.Accepted:
+            self._confirm(plan)
+
+    def _confirm(self, plan) -> None:
+        """The user approved this very revision. A running plan goes on with
+        it."""
+        adopt = self.going()
         refused = self.runtime.approve(plan)
         if refused:
             self._say(refused)
@@ -483,9 +600,8 @@ class Desk(QObject):
             self.fresh = True
             self.check()
 
-    def _terms(self, plan) -> list:
+    def _terms(self, plan, caps) -> list:
         """(name, text) rows of what approving `plan` allows."""
-        caps = self.dispatcher.capabilities(plan)
         ws = self.win.manager.workspace(self.ws_id)
         lead = self.win.manager.integrator(self.ws_id)
         n = len(plan.tasks)
@@ -496,11 +612,6 @@ class Desk(QObject):
             ("Agents", f"One new agent per task, {n} in all, each in its own "
              f"lane. Up to {plan.parallel} at once. Open in AI Hive now: "
              f"{caps.agents_open}."),
-            ("Tasks", "\n".join(
-                f"{task_title(t.id)}: {profile_label(plan, t.agent)}, "
-                "reviewed by " + ", ".join(profile_label(plan, r)
-                                           for r in t.reviewers)
-                for t in plan.tasks)),
             ("Integrator", (f"{lead.spec.name}, " if lead else "")
              + profile_label(plan, plan.integrator.agent) + ", reviewed by "
              + ", ".join(profile_label(plan, r)
@@ -561,16 +672,12 @@ class Desk(QObject):
         if intent.kind == pc.PREVIEW:
             TextDialog(f"Assignment: {task_title(intent.task)}",
                        "The whole message this task's agent gets.",
-                       plans.assignment(plan, intent.task), parent).exec()
-        elif intent.kind == pc.SET_REVIEWERS:
-            got = plans.with_reviewers(plan, intent.task, intent.reviewers)
-            if got.errors:
-                self._say(got.errors[0].message)
-            elif self.going():
-                self._approve(got.plan, parent)
-            else:
-                self.take(got.plan, "The reviewers changed, so read and "
-                          "approve this version before you start it.")
+                       plans.assignment(plan, intent.task), parent,
+                       formatted=True).exec()
+        elif intent.kind == pc.PICK_MODELS and intent.task:
+            self.pick_models(parent, intent.task)
+        elif intent.kind == pc.PICK_MODELS:
+            self._pick_lead_reviewers()
         else:
             self._show_agent(intent, run)
 
@@ -645,15 +752,26 @@ class PlanWindow(QWidget):
         self.new_btn = button(
             "New plan…", "Have an agent interview you and write the plan",
             self._new_plan)
-        self.import_btn = button(
-            "Import plan…", "Show a plan file here. Nothing starts.",
+        self.more_btn = button("More", "Plan files made by hand", lambda: None)
+        self.more = QMenu(self.more_btn)
+        self.more.setToolTipsVisible(True)
+        self.more_btn.setMenu(self.more)
+
+        def more(text, tip, run):
+            act = self.more.addAction(text)
+            act.setToolTip(tip)
+            act.triggered.connect(lambda _on=False: run())
+            return act
+        self.import_act = more(
+            "Import a plan file…", "Show a plan file here. Nothing starts.",
             lambda: desk.import_file(self))
-        self.validate_btn = button(
-            "Validate plan…", "Check a plan file without importing it",
+        self.validate_act = more(
+            "Check a plan file…", "Find its problems without importing it",
             lambda: desk.validate_file(self))
-        self.brief_btn = button(
-            "Copy collaboration brief", "Instructions for a second model to look "
-            "for open choices in this plan", self._copy_brief)
+        self.brief_act = more(
+            "Copy a brief for another model", "Instructions for a model "
+            "outside AI Hive to look for open choices in this plan",
+            self._copy_brief)
         row.addStretch(1)
         self.report_btn = button(
             "Report…", "Results, pull requests, reviews and what is left",
@@ -661,8 +779,12 @@ class PlanWindow(QWidget):
         self.check_btn = button(
             "Check again", "Look again at everything the plan needs",
             desk.check)
-        self.approve_btn = button("Read and approve…", "",
-                                  lambda: desk.review(self))
+        self.models_btn = button(
+            "Models…", "Who builds and who reviews, for all tasks or for one",
+            lambda: desk.pick_models(self))
+        self.read_btn = button("Read plan", "", self._turn_page)
+        self.review_btn = button("Review changes…", "",
+                                 lambda: desk.review(self))
         self.note = QLabel(self)
         self.note.setObjectName("PlanNote")
         self.note.setTextFormat(Qt.TextFormat.PlainText)
@@ -684,6 +806,27 @@ class PlanWindow(QWidget):
         self.board = PlanBoard(self)
         self.board.intent.connect(desk.act)
         box.addWidget(self.board, 1)
+        # the plan as a page, and the one button that confirms it
+        self.page = QWidget(self)
+        sheet = QVBoxLayout(self.page)
+        sheet.setContentsMargins(18, 0, 18, 14)
+        sheet.setSpacing(10)
+        self.reader = PlanReader(self.page)
+        sheet.addWidget(self.reader, 1)
+        foot = QHBoxLayout()
+        foot.setSpacing(12)
+        self.allows = _text_label("", self.page)
+        self.allows.setObjectName("PlanIntro")
+        foot.addWidget(self.allows, 1)
+        self.confirm_btn = QPushButton("Confirm plan", self.page)
+        self.confirm_btn.setObjectName("PlanConfirm")
+        self.confirm_btn.setAutoDefault(False)
+        self.confirm_btn.clicked.connect(lambda _on=False: self._confirm())
+        foot.addWidget(self.confirm_btn)
+        sheet.addLayout(foot)
+        box.addWidget(self.page, 1)
+        self.reading = True
+        self._read = ""             # the revision the page was opened for
         close_on_keys(self, "Esc")
         desk.changed.connect(self.refresh)
         self.refresh()
@@ -697,31 +840,75 @@ class PlanWindow(QWidget):
         plan, run = d.shown()
         self.note.setText(d.message)
         self.note.setVisible(bool(d.message))
-        self.strip.refresh()
         self.intro.setVisible(plan is None)
-        self.board.setVisible(plan is not None)
+        kept = d.store.load(d.ws_id) if plan is not None else None
+        confirmed = run is not None or (
+            kept is not None and plan is not None
+            and kept.approved == plan.revision)
+        now = (plan.revision if plan is not None else "", confirmed)
+        if now != self._read:
+            # a plan nobody confirmed opens as a page, any other as the board
+            self._read, self.reading = now, not confirmed
+        reading = plan is not None and self.reading
+        self.board.setVisible(plan is not None and not reading)
+        self.page.setVisible(reading)
+        # it is about starting, so it stays off the page
+        self.strip.refresh(not reading)
         if plan is not None:
             self.board.show_plan(plan, d.readiness, run)
+        if reading:
+            self.reader.show_plan(
+                run.plan if run is not None else plan,
+                None if confirmed else d.approved, d.terms())
         going, proposed = d.going(), d.proposed()
-        self.brief_btn.setVisible(plan is not None
+        self.brief_act.setEnabled(plan is not None
                                   and (run is None or proposed))
         self.report_btn.setVisible(d.run is not None)
-        self.check_btn.setVisible(plan is not None and (
+        self.check_btn.setVisible(plan is not None and not reading and (
             run is None or run.status == pc.PAUSED))
-        self.approve_btn.setVisible(plan is not None
-                                    and (run is None or proposed))
-        self.approve_btn.setText("Review changes…" if proposed
-                                 else "Read and approve…")
-        why = ("" if plan is None else
-               "The plan is still a draft. Set state to final in the file, "
-               "then import it again." if d.plan is not None
-               and d.plan.state != plans.FINAL else
-               "Pause the plan first." if going
-               and run.status != pc.PAUSED else "")
-        self.approve_btn.setEnabled(not why)
-        self.approve_btn.setToolTip(why or (
-            "See what changed, and go on with this version" if proposed else
-            "Read the plan and what it is allowed to do"))
+        self.read_btn.setVisible(plan is not None)
+        self.read_btn.setText("Show the board" if reading else "Read plan")
+        self.read_btn.setToolTip(
+            "The stages and tasks side by side" if reading else
+            "The whole plan as a page")
+        self.models_btn.setVisible(plan is not None
+                                   and (run is None or going))
+        held = going and run.status != pc.PAUSED
+        self.models_btn.setEnabled(not held)
+        self.models_btn.setToolTip(
+            "Pause the plan first." if held else
+            "Who builds and who reviews, for all tasks or for one")
+        self.review_btn.setVisible(proposed)
+        self.review_btn.setEnabled(not held)
+        self.review_btn.setToolTip(
+            "Pause the plan first." if held else
+            "See what changed, and go on with this version")
+        self.confirm_btn.setVisible(reading and not confirmed)
+        self.allows.setVisible(reading and not confirmed)
+        if reading and not confirmed:
+            self._show_confirm(plan)
+
+    def _show_confirm(self, plan) -> None:
+        d = self.desk
+        draft = plan.state != plans.FINAL
+        self.confirm_btn.setEnabled(not draft and bool(d.terms()))
+        self.confirm_btn.setToolTip(
+            "The plan is still a draft. The Planner finishes it once nothing "
+            "is open." if draft else "Next comes the board. Nothing starts "
+            "yet.")
+        self.allows.setText(
+            "This plan is still a draft." if draft else
+            f"Once you start it, {_count(len(plan.tasks), 'new agent')} "
+            f"build{'s' if len(plan.tasks) == 1 else ''} this and each stage "
+            f"merges into {plan.target} by itself. Confirming starts "
+            "nothing.")
+
+    def _turn_page(self) -> None:
+        self.reading = not self.reading
+        self.refresh()
+
+    def _confirm(self) -> None:
+        self.desk.confirm()
 
     def _new_plan(self) -> None:
         NewPlanDialog(self.desk, self).exec()
@@ -760,10 +947,11 @@ def _copy_button(buttons, get) -> QPushButton:
 
 
 class TextDialog(QDialog):
-    """Text to read or copy."""
+    """Text to read or copy, `formatted` when it is Markdown."""
 
     @perf_section("dialog")
-    def __init__(self, title: str, intro: str, text: str, parent=None):
+    def __init__(self, title: str, intro: str, text: str, parent=None,
+                 formatted: bool = False):
         super().__init__(parent)
         self.setObjectName("PlanText")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -772,8 +960,12 @@ class TextDialog(QDialog):
         box = QVBoxLayout(self)
         box.setSpacing(8)
         box.addWidget(_text_label(intro, self))
-        self.text = QPlainTextEdit(text, self)
-        self.text.setReadOnly(True)
+        if formatted:
+            self.text = MarkdownView(self)
+            self.text.show_markdown(text)
+        else:
+            self.text = QPlainTextEdit(text, self)
+            self.text.setReadOnly(True)
         self.text.setAccessibleName(title)
         box.addWidget(self.text, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close,
@@ -794,13 +986,9 @@ class ReportDialog(QDialog):
         self.resize(760, 640)
         self.markdown = plan_report.report(run, time.time())
         box = QVBoxLayout(self)
-        self.view = QTextBrowser(self)
-        self.view.setOpenExternalLinks(True)
+        self.view = MarkdownView(self)
         self.view.setAccessibleName("Plan report")
-        self.view.document().setMarkdown(
-            self.markdown,
-            QTextDocument.MarkdownFeature.MarkdownDialectGitHub
-            | QTextDocument.MarkdownFeature.MarkdownNoHTML)
+        self.view.show_markdown(self.markdown)
         box.addWidget(self.view, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close,
                                    parent=self)
@@ -809,87 +997,34 @@ class ReportDialog(QDialog):
         box.addWidget(buttons)
 
 
-class _DiffColors(QSyntaxHighlighter):
-    on = True
-
-    def highlightBlock(self, text: str) -> None:
-        ink = {"+": Palette.GREEN, "-": Palette.RED,
-               "@": Palette.TEXT_DIM}.get(text[:1])
-        if self.on and ink:
-            self.setFormat(0, len(text), QColor(ink))
-
-
-def changes(old, new) -> str:
-    """What `new` changes in `old`, as a unified diff without file names."""
-    return "\n".join(list(difflib.unified_diff(
-        old.source.split("\n"), new.source.split("\n"), lineterm=""))[2:])
-
-
 class ApproveDialog(QDialog):
-    """The whole plan, or what changed in it since `base`, over what
-    approving it allows. The only place a plan gets approved."""
+    """Review changes: another version of a plan that runs, and what going on
+    with it allows."""
 
     @perf_section("dialog")
-    def __init__(self, plan, base, terms: list, adopt: bool, parent=None):
+    def __init__(self, plan, base, terms: list, parent=None):
         super().__init__(parent)
         self.setObjectName("PlanApprove")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setWindowTitle("Review changes" if adopt
-                            else "Read and approve")
-        self.resize(860, 760)
-        self.plan = plan
-        self.diff = changes(base, plan) if base is not None else ""
+        self.setWindowTitle("Review changes")
+        self.resize(960, 780)
         box = QVBoxLayout(self)
         box.setSpacing(8)
         box.addWidget(_text_label(
             "The paused plan goes on with this version once you resume it. "
-            "What is merged or already started can't change." if adopt else
-            "Approving starts nothing. Start is a button of its own.", self))
-        # a plan of many tasks must leave the text below room
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        body = QWidget(scroll)
-        body.setObjectName("SyncBody")      # the theme's see-through one
-        grid = QGridLayout(body)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(5)
-        grid.setColumnStretch(1, 1)
-        for i, (name, text) in enumerate(terms):
-            key = _text_label(name, body)
-            key.setWordWrap(False)
-            grid.addWidget(key, i, 0, Qt.AlignmentFlag.AlignTop)
-            grid.addWidget(_text_label(text, body), i, 1)
-        scroll.setWidget(body)
-        self.terms = body
-        box.addWidget(scroll, 1)
-        self.only = QCheckBox("Show only what changed since the version you "
-                              "approved", self)
-        self.only.setChecked(bool(self.diff))
-        self.only.setVisible(bool(self.diff))
-        self.only.toggled.connect(self._show)
-        box.addWidget(self.only)
-        self.text = QPlainTextEdit(self)
-        self.text.setReadOnly(True)
-        self.text.setAccessibleName("The plan")
-        self._colors = _DiffColors(self.text.document())
-        box.addWidget(self.text, 2)
+            "What is merged or already started can't change.", self))
+        self.reader = PlanReader(self)
+        self.reader.show_plan(plan, base, terms, only=True)
+        box.addWidget(self.reader, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel,
                                    parent=self)
         self.approve = buttons.addButton(
-            "Approve", QDialogButtonBox.ButtonRole.AcceptRole)
+            "Confirm changes", QDialogButtonBox.ButtonRole.AcceptRole)
         self.approve.setAutoDefault(False)
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         box.addWidget(buttons)
-        self._show()
-
-    def _show(self, *_a) -> None:
-        self._colors.on = self.only.isChecked()
-        self.text.setPlainText(self.diff if self.only.isChecked()
-                               else self.plan.source)
 
 
 class IntegratorStrip(QFrame):
@@ -927,8 +1062,9 @@ class IntegratorStrip(QFrame):
             row.addWidget(b)
             return b
         self.match_btn = button(
-            "Update plan to match workspace", "A new version of the plan, "
-            "which you read and approve again", desk.match_workspace)
+            "Update plan to match workspace", "The plan then names the "
+            "integrator and the reviewers you have here",
+            desk.match_workspace)
         self.settings_btn = button(
             "Open workspace settings", "Change the workspace yourself",
             desk.open_settings)
@@ -938,8 +1074,8 @@ class IntegratorStrip(QFrame):
         row.addStretch(1)
         self.hide()
 
-    def refresh(self) -> None:
-        gap = self.desk.integrator_gap()
+    def refresh(self, wanted: bool = True) -> None:
+        gap = self.desk.integrator_gap() if wanted else None
         self.setVisible(gap is not None)
         if gap is None:
             return
@@ -996,8 +1132,8 @@ class NewPlanDialog(QDialog):
         box.setSpacing(8)
         box.addWidget(_text_label(
             "Say what you want in a few words. The agent reads the project, "
-            "asks you about every open choice and writes the plan file. It "
-            "builds nothing.", self))
+            "asks you about what matters and writes the plan. It builds "
+            "nothing.", self))
         self.goal = QPlainTextEdit(desk.goal, self)
         self.goal.setPlaceholderText("What do you want to build?")
         self.goal.setTabChangesFocus(True)
@@ -1027,8 +1163,8 @@ class NewPlanDialog(QDialog):
         crew.addWidget(self.crew, 1)
         self.crew_btn = QPushButton("Collaborators…", self)
         self.crew_btn.setAutoDefault(False)
-        self.crew_btn.setToolTip("Which models may advise on the draft. "
-                                 "Nothing is sent until you ask them.")
+        self.crew_btn.setToolTip("Which models check the draft once you "
+                                 "confirmed it in the chat")
         self.crew_btn.clicked.connect(self._collaborators)
         crew.addWidget(self.crew_btn)
         box.addLayout(crew)
@@ -1073,7 +1209,7 @@ class NewPlanDialog(QDialog):
             ws = self.desk.win.manager.workspace(self.desk.ws_id)
             own = planning.overrides.get(ws.id)
             self.crew.setText("Collaborators: " + collaborators.summary(
-                ws.collaborators if own is None else own))
+                planning.rows(ws) if own is None else own))
         why = planning.unavailable(self.planner) if mine else ""
         self._tell(f"{why} Send it once that is over, or pick another agent "
                    "for this plan." if why else "")

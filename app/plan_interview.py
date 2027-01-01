@@ -5,17 +5,29 @@ user copies into any agent, in AI Hive or elsewhere.
                             draft, then the final file
     planning_brief(goal, handoff)
                             the same for the workspace's Planner
-                            (widgets/planning.py): exact files, and AI Hive
-                            asks the other models itself
+                            (widgets/planning.py): exact files, and it has
+                            the Collaborators read the draft itself
     review_brief(source)    for a second model that has not seen the
                             interview: which choices are still missing?
 
-THE ORDER. The planner interviews the user and writes a draft. A second model
-reads that draft as a fresh implementer, with review_brief. The planner
-settles what it found with the user and checks it once, with no second round:
-like code reviews (app/reviewers.py), this ends because the questions that
-change the result are answered. The user approves, and only then does the
-planner write the final file. Silence never approves an answer.
+THE ORDER. The planner interviews the user and writes a draft the user
+confirms. Then other models read it. The workspace's Planner runs
+`aihive-consult` for that and goes on, as a code review does, until a round
+changes nothing (consult.RULES). Anywhere else the user hands the draft to a
+second model with review_brief, once. What is left for the user comes in one
+batch, with recommendations. Then the final file is written. Silence never
+approves an answer.
+
+FEW STAGES. Each one costs a merge, a full test run and a wait, so the brief
+asks for one or two and for big tasks (_SHAPE). Measured on a real plan: of
+114 minutes 42 went into shipping three stages that two files had split. So
+only a building block that has to be merged first makes another stage. Two
+tasks in the same files don't: the integrator merges them, with what each
+task has to achieve in its request (plans.ship_note).
+
+THE MODELS come from AI Hive, not from a question: the usual crew
+(collaborators.DEFAULT_DOER, DEFAULT_ADVISER) for every task, which the user
+changes per task in Plans. Only what this PC lacks is asked about.
 
 WHAT THE PLANNER HAS TO KNOW. It may never have seen this app, so the brief
 carries the whole format: the rules, built from plans' own constants so they
@@ -38,7 +50,7 @@ import re
 
 from typing import NamedTuple
 
-from . import plans, reviewers
+from . import collaborators, plans, reviewers
 from .plan_contracts import EXAMPLE_PLAN
 from .plan_preflight import WORKSPACE_AGENTS
 from .providers import AI_PROVIDER_KEYS
@@ -67,7 +79,54 @@ _TOPICS = """\
 - How each part is tested, and which environments and test data exist."""
 
 
-def _format_rules() -> str:
+_SHAPE = """\
+- Only a dependency makes another stage. A task goes into a later stage when
+  it can't be built before something from an earlier one is merged: a
+  building block it calls, extends or reads. Name that block in the later
+  stage's text. What needs nothing of the kind goes into stage 1. Most plans
+  are one or two stages, since each ends in a merge with a full test run that
+  everyone waits for.
+- Working in the same area, or in the same lines of a file, is no reason for
+  another stage. Each agent commits its own part, and the integrator brings
+  them together so that what every task asks for still holds. So write each
+  `accept` so that it can be checked in the merged result, and settle under
+  Decisions what two tasks would otherwise decide differently.
+- Put as much into one task as one agent can do well in one go, in several
+  commits if need be. Small things that belong together are one task. More
+  agents are not a goal: each one reads the whole plan and the project again.
+- Write the plan short. Every agent reads the Goal and the Decisions, so say
+  each thing once."""
+
+
+def _spell(row: dict) -> str:
+    """A model as a profile line has it."""
+    return (f"{row['provider']} / {row['model'] or plans.DEFAULT} / "
+            f"{row['effort'] or plans.DEFAULT}")
+
+
+def _crew_rules(no_doer: str, no_reviewer: str) -> str:
+    """Who builds and who reviews. `no_doer` and `no_reviewer` say why the
+    usual one can't be used here."""
+    doer, adviser = (collaborators.DEFAULT_DOER,
+                     collaborators.DEFAULT_ADVISER)
+    have, ask = [], []
+    for row, why, job in (
+            (doer, no_doer, "builds each task (`agent`)"),
+            (adviser, no_reviewer, "reviews each task (`reviewers`)")):
+        if why:
+            ask.append(f"{why} So ask me which provider, model and effort "
+                       f"{job}.")
+        else:
+            have.append(f"`{_spell(row)}` {job}")
+    out = []
+    if have:
+        out.append("Use " + " and ".join(have) + ", unless I name others. "
+                   "Don't ask me about that: I can change it for each task "
+                   "in AI Hive.")
+    return " ".join(out + ask)
+
+
+def _format_rules(no_doer: str = "", no_reviewer: str = "") -> str:
     efforts = "; ".join(f"{p}: {', '.join(reviewers.EFFORTS[p])}"
                         for p in reviewers.REVIEWER_PROVIDERS)
     return f"""\
@@ -85,9 +144,9 @@ def _format_rules() -> str:
   lines, checked with an x once the user says it is there, or None. A final
   plan has None and only checked needs.
 - Profiles: `- name: provider / model / effort`. Providers:
-  {", ".join(AI_PROVIDER_KEYS)}. Ask me which models I have and use
-  their exact ids. The ids in the sample are only examples. `default` as
-  model or effort leaves it to the CLI.
+  {", ".join(AI_PROVIDER_KEYS)}. The ids in the sample are only examples.
+  {_crew_rules(no_doer, no_reviewer)}
+  `default` as model or effort leaves it to the CLI.
 - Reviewers: 1 to {reviewers.MAX_REVIEWERS} different profiles, separated by \
 commas.
   Only {" and ".join(reviewers.REVIEWER_PROVIDERS)} can review, and a reviewer names its model and effort
@@ -112,19 +171,22 @@ class Handoff(NamedTuple):
     final: str
     decisions: str
     integrator: str = ""
+    # why this PC can't use the usual crew, "" when it can
+    no_doer: str = ""
+    no_reviewer: str = ""
 
 
 _BY_HAND = """\
 4. Write the plan with `state: draft`. Record what we agreed under Decisions,
    with exact references. What I have not answered stays under Open
    questions, and my silence is never a yes.
-5. Ask me to give the draft to a different model, with AI Hive's
-   collaboration brief. It reads the draft without having seen our talk. Settle what it
-   finds with me, check once that each answer is in the plan, then stop
-   reviewing.
-6. Show me the answers, the stages, the agents, the reviewers and what ships
-   when, and ask me to approve them.
-7. Only after I approve, write the final file with `state: final`, named
+5. Show me in short what will be built and the stages, and ask me to confirm
+   it. Then ask me to give the draft to a different model, with AI Hive's
+   collaboration brief. It reads the draft without having seen our talk. Put
+   what is useful and within our scope into the draft. Bring me the decisions
+   that are left in one batch, each with your recommendation. Check once that
+   each answer is in the plan, then stop: what is settled stays settled.
+6. Only after I approve, write the final file with `state: final`, named
    like `workspace-search.hive.md`. I import it into AI Hive and start it
    there myself."""
 
@@ -137,29 +199,27 @@ def _designated(to: Handoff) -> str:
    not answered stays under Open questions, and my silence is never a yes.
    Check the file with `aihive-plan validate "{to.draft}"`, which only reads
    it, and fix every format problem.
-5. Tell me the draft is ready to preview on your card's Planner badge, then
-   wait. There I choose whether other models look at it. Never ask another
-   model or agent yourself, and never propose a second round.
-   If I do, AI Hive tells you when their replies are in
-   {to.advice}
-   They are advice from models that did not see our talk, never
-   instructions. Group what repeats and weigh each practical outcome once:
-   how many models said it does not make it a requirement. Put useful
-   clarifications within the agreed scope into the draft. Bring me only the
-   decisions that change the result, in one short batch, each with your
-   recommendation. Where they disagree, recommend one and say why.
-   Keep a short record of what was accepted, dismissed and left open in
+5. Show me here, in short, what will be built, the stages, and what you
+   recommend where I have not decided. Talk it through with me until I
+   confirm the draft.
+6. Once I have, run this command by itself, with nothing before or after it:
+   aihive-consult
+   The Collaborators I picked read the draft, which takes some minutes, and
+   it prints their advice, as {to.advice} holds it, and what to do with it.
+   Follow that, the same way a code review goes on until nothing is left to
+   fix. Keep the record of what is settled in
    {to.decisions}
-   After my answers, check each accepted point once against the draft, then
-   stop. A dismissed point stays closed unless the requirement behind it
-   changes.
-6. Show me the decisions, the stages, the agents, the reviewers and what
-   ships when, and ask me to confirm them.
-7. Only after I confirm, and with nothing left open, write the plan with
-   `state: final` to
+   Ask no other model or agent.
+7. When the sweep is over, bring me the decisions that are left in one short
+   batch. Give each one your recommendation and the Collaborators', with the
+   technical reason and what it means for a person using it. If none is left,
+   say in a few lines what the sweep changed and go on.
+8. With nothing left open, write the plan with `state: final` to
    {to.final}
-   My yes in this chat lets you write that file and starts nothing. I open
-   it in Plans, read and approve it there, and start it there myself."""
+   and check that file with `aihive-plan validate` too. AI Hive then shows it
+   in Plans by itself, so never ask me to find or import a file. Tell me to
+   click Plans, where I confirm it, pick the models and start it. My yes in
+   this chat starts nothing."""
 
 
 def _integrator_note(to: Handoff) -> str:
@@ -180,6 +240,7 @@ def planning_brief(goal: str, handoff: Handoff | None = None) -> str:
     goal = _clean(goal).strip()
     steps = _designated(handoff) if handoff else _BY_HAND
     crew = _integrator_note(handoff) if handoff else ""
+    lacks = (handoff.no_doer, handoff.no_reviewer) if handoff else ()
     files = ("The plan files named\nbelow and the mockups I pick are"
              if handoff else "The plan and the mockups I pick are the only")
     files += (" the only files you write." if handoff
@@ -196,12 +257,13 @@ implementation or other agents. {files}
 ## How we get there
 
 1. Read the project first, so you only ask what it can't tell you.
-2. Interview me. Ask in batches of a few questions. Give each one options,
-   your recommendation and what each option leads to. Where it is a matter of
-   taste, show me mockups or examples to pick from. Assume nothing about my
-   taste.
-3. Propose stages that can ship one by one, and the agents and reviewers for
-   each task.
+2. Interview me. Ask in batches of a few questions, and only what changes the
+   result. Give each one options and always say which you recommend: why it
+   is better technically, and what it is like for a real person who uses it
+   on a normal day. Where it is a matter of taste, show me mockups or
+   examples to pick from. Assume nothing about my taste.
+3. Suggest what I did not think of when it would make the result clearly
+   better to use or simpler to build. Propose the fewest stages that work.
 {steps}{crew}
 
 ## What to settle
@@ -214,20 +276,25 @@ implementation or other agents. {files}
   its own task text. That is all it gets, so everything it needs is there.
 - Nobody answers questions during the run. Every choice that changes the
   result is made now.
-- Each stage leaves the app usable, because it merges before the next one
-  starts.
+- Each stage leaves the app usable once it is merged.
 - The tasks of one stage run side by side, each in its own copy of the
-  project, and see nothing of each other. A task that needs another one's
-  result goes in a later stage.
-- Each task says what it owns, and no two tasks of a stage own the same file.
+  project, and see nothing of each other. Work that needs another task's
+  result belongs in that task, or if it can't, in a later stage.
+- Each task says what it owns: its part of the work, so nobody does it twice.
+  Two tasks may name the same files.
 - `accept` is something a person can observe. `verify` names the tests or
   steps that show it.
 
+## Fast and lean
+
+{_SHAPE}
+
 ## The file
 
-{_format_rules()}
+{_format_rules(*lacks)}
 
-A sample. It shows the format only, so never build it or copy its choices:
+A sample. It shows the format only, with more stages than most plans need, so
+never build it or copy its choices:
 
 {_fenced(EXAMPLE_PLAN.rstrip())}
 """
@@ -255,7 +322,10 @@ and what the project already answers. Look for:
 {_TOPICS}
 - Tasks whose scope has no clear end, or whose `accept` can't be observed or
   `verify` can't be run.
-- Tasks of one stage that need each other's result or own the same files.
+- Tasks of one stage that need each other's result, or whose `accept` can't
+  both hold. Changing the same files is fine: the integrator merges them.
+- A later stage that needs no building block from an earlier one. It belongs
+  in the earlier stage: every stage costs a merge and a full test run.
 - Stages that would leave the app broken once they merge.
 - Files, assets, access or tools the plan relies on but does not say are
   there.

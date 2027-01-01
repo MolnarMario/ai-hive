@@ -35,6 +35,8 @@ from .. import event_wait
 from .. import chime
 from .. import custom_fonts
 from .. import claude_usage
+from .. import consult
+from .. import consult_command
 from .. import codex_usage
 from .. import grok_usage
 from .. import keep_awake
@@ -43,6 +45,7 @@ from .. import fsopen
 from .. import lanes
 from .. import limit_ledger
 from .. import plan_check
+from .. import prompt_cache
 from .. import providers
 from .. import repo_activity
 from .. import reviewers
@@ -333,6 +336,10 @@ SCHEDULE_GIVE_UP_S = 900
 # Claude's redraw reads as busy for a few seconds, with no turn running.
 SHIP_WAKE_POLL_MS = 500
 SHIP_WAKE_TIMEOUT_S = 120
+# an integrator's conversation this big is left for a new one before a ship,
+# once it fell out of the prompt cache (_stale_for_ship). A new one starts at
+# about 88k, so below this there is nothing to win
+FRESH_SHIP_TOKENS = 120_000
 # Slack past a reset time READ OFF THE SCREEN before acting on it. The account
 # does not free up on the exact second its banner named — the clock is printed
 # to the minute, the server rounds, and a nudge into a still-shut window costs
@@ -4678,6 +4685,8 @@ class MainWindow(QMainWindow):
         # (_wake_to_ship) or to finish a /clear (_wait_to_ship). Transient:
         # a close drops it unsent.
         self._ship_waking: dict[str, dict] = {}
+        # uid -> the conversation _fresh_to_ship gave it (_just_freshened)
+        self._fresh_ships: dict[str, str] = {}
         # auto-ship (app/auto_ship.py): ws_id -> the flags it is waiting out
         # (_check_auto_ship). Transient: a restart waits them out again.
         self._auto_ship_pending: dict[str, dict] = {}
@@ -5046,14 +5055,18 @@ class MainWindow(QMainWindow):
         """Put `aihive-review` (app/reviewers.py) on the PATH every agent
         inherits: the one review command lane prompts name, which runs the
         reviewers the user picked for that agent. Beside it `aihive-plan
-        validate` (app/plan_check.py), which only reads. AI Hive's own PATH,
+        validate` (app/plan_check.py), which only reads, and the Planner's
+        `aihive-consult` (app/consult_command.py). AI Hive's own PATH,
         so a child started by any path gets them, before any agent
         starts."""
         bin_dir = str(bin_dir)
         if not (reviewers.write_shims(bin_dir)
                 and reviewers.write_shims(bin_dir,
                                           command=plan_check.COMMAND,
-                                          script=plan_check.__file__)):
+                                          script=plan_check.__file__)
+                and reviewers.write_shims(bin_dir,
+                                          command=consult.COMMAND,
+                                          script=consult_command.__file__)):
             self.store.audit(f"REVIEW-SHIM-FAIL could not write {bin_dir}")
             return
         path = os.environ.get("PATH", "")
@@ -8702,7 +8715,9 @@ class MainWindow(QMainWindow):
             return {}
         is_integrator = self.manager.is_integrator(agent)
         info = {"integrator": is_integrator, **self.planning.offers(ws, agent)}
-        if agent.spec.lane:
+        # the Planner ships nothing, so nobody reviews it: its card has the
+        # Collaborators there (planning.offers)
+        if agent.spec.lane and not self.manager.is_planner(agent):
             own = bool(agent.spec.reviewers)
             info["reviewers"] = (
                 "Reviewers: " + reviewers.summary(
@@ -8886,6 +8901,10 @@ class MainWindow(QMainWindow):
                                why or f"{agent.spec.name} is no longer the "
                                       f"integrator.")
             return
+        if self._fresh_to_ship(ws, agent):
+            self._hold_ship(ws_id, agent, done, None,
+                            sid=agent.spec.session_id)
+            return
         if agent.is_asleep():
             self._wake_to_ship(ws_id, agent, done)
             return
@@ -8901,7 +8920,8 @@ class MainWindow(QMainWindow):
                                    and lanes.same_lane(m.spec.lane,
                                                        agent.spec.lane)]
 
-    def _send_ship(self, agent, done: list, only=None) -> None:
+    def _send_ship(self, agent, done: list, only=None,
+                   note: str = "") -> None:
         """Send the ship request naming `done`, the lanes the user
         confirmed, once the integrator's input box is empty. Typed beside
         a leftover draft, the two went in as one message, so the card
@@ -8910,7 +8930,7 @@ class MainWindow(QMainWindow):
         empty box sends it at once."""
         card = self._card_for_agent(agent.id)
         if card is None:
-            self._type_ship(agent, done, only)
+            self._type_ship(agent, done, only, note)
             return
         name = agent.spec.name
 
@@ -8930,7 +8950,7 @@ class MainWindow(QMainWindow):
             self._store_audit(f"LANE-SHIP-DROP agent={name!r}: {why}")
             self._lane_message("Nothing shipped", why)
         if not card.empty_input_then(
-                lambda: self._ship_emptied(agent, done, only), failed):
+                lambda: self._ship_emptied(agent, done, only, note), failed):
             # _ship_state turns a second click away before it gets here
             self._lane_message("Nothing shipped",
                                f"{name}'s input box is still being cleared "
@@ -8938,7 +8958,8 @@ class MainWindow(QMainWindow):
         elif card.is_emptying_input():
             self._store_audit(f"LANE-SHIP-CLEAR agent={name!r}")
 
-    def _ship_emptied(self, agent, done: list, only=None) -> None:
+    def _ship_emptied(self, agent, done: list, only=None,
+                      note: str = "") -> None:
         """The integrator's input box reads empty: type the request, unless
         what the user confirmed no longer holds. A box that needed clearing
         took a moment, and anything may have moved meanwhile."""
@@ -8958,10 +8979,12 @@ class MainWindow(QMainWindow):
                               f"{why}")
             self._lane_message("Nothing shipped", why)
             return
-        self._type_ship(agent, done, only)
+        self._type_ship(agent, done, only, note)
 
-    def _type_ship(self, agent, done: list, only=None) -> None:
-        """Type the ship request naming `done` into the integrator. An
+    def _type_ship(self, agent, done: list, only=None,
+                   note: str = "") -> None:
+        """Type the ship request naming `done` into the integrator. `note`
+        is what a plan says about them (plans.ship_note). An
         auto-ship (`only` set) says so: the integrator's prompt has it
         start only when the user asks, and this is the user's ask, given
         ahead of time."""
@@ -8970,6 +8993,8 @@ class MainWindow(QMainWindow):
         text = (f"Ship the finished lanes now: {lanes_at}. Merge each of "
                 f"those \"Task done\" commits into one integrate/ branch and "
                 f"follow your integrator instructions through to the merge.")
+        if note:
+            text += " " + note
         unchecked = [f"{view.branch} ({view.issues_text()})"
                      for _a, view in done if view.done_issues]
         if unchecked:
@@ -8997,6 +9022,7 @@ class MainWindow(QMainWindow):
                                f"{agent.spec.name} could not take the "
                                f"request. Try again once it is at its prompt.")
             return
+        self._fresh_ships.pop(agent.spec.uid, None)
         self._store_audit(f"LANE-SHIP agent={agent.spec.name!r} "
                           f"lanes={lanes_at}"
                           + (" auto=1" if only is not None else ""))
@@ -9029,6 +9055,59 @@ class MainWindow(QMainWindow):
             self.manager.set_auto_ship(ws.id, cfg)
             self._refresh_integrator_chip(ws.id)
 
+    def _stale_for_ship(self, ws, agent, sent=None) -> bool:
+        """A ship would be cheaper in a new conversation: this one is big
+        (FRESH_SHIP_TOKENS) and Anthropic's cache no longer holds it, so the
+        request would pay for all of it again. Measured at list prices: a
+        ship costs about $0.70 in a cached conversation, $1.25 in a new one
+        and $2 in an uncached one of 165k. So never right after a merge,
+        while it is cached and knows the work.
+
+        Not while anything it was asked to ship has not landed (`sent`, else
+        the workspace's own record): then the old conversation is the one
+        that knows how far it got. Nor when it would come back on another
+        model or effort: a confirmed plan names them."""
+        if (agent.spec.provider != "claude"
+                or agent.cache_state() != prompt_cache.UNCACHED
+                or agent.context_tokens() < FRESH_SHIP_TOKENS
+                or agent.restart_moves_model()
+                or self._just_freshened(agent)
+                or agent.is_limit_blocked() or self._maybe_draft(agent)
+                or (agent.is_running() and agent.stop_would_lose())):
+            return False
+        cfg = {**ws.auto_ship, **({} if sent is None else {"sent": sent})}
+        return not auto_ship.prune_sent(cfg, self._auto_ship_lanes(ws, agent))
+
+    def _just_freshened(self, agent) -> bool:
+        """It is in the conversation _fresh_to_ship gave it and nothing was
+        said there yet, so numbers read by now may still be the old one's."""
+        uid = agent.spec.uid
+        if self._fresh_ships.get(uid) != agent.spec.session_id:
+            return False
+        if agent.last_submit_at() > agent.launched_at():
+            del self._fresh_ships[uid]
+            return False
+        return True
+
+    def _fresh_to_ship(self, ws, agent, sent=None) -> bool:
+        """Restart the integrator in a new conversation before a ship when
+        that is cheaper (_stale_for_ship). The old one stays on disk, under
+        Resume. True when it did: the request then waits for its prompt."""
+        if not self._stale_for_ship(ws, agent, sent):
+            return False
+        old, size = agent.spec.session_id, agent.context_tokens()
+        agent.restart(keep_mode=True)
+        if agent.spec.session_id == old:
+            return False            # its start is held
+        self._fresh_ships[agent.spec.uid] = agent.spec.session_id
+        self._store_audit(f"LANE-SHIP-FRESH agent={agent.spec.name!r} "
+                          f"tokens={size} was={old}")
+        if self.event_hub is not None:
+            self.event_hub.lane_event(
+                agent, "started a new conversation to ship: the old one was "
+                f"no longer cached at {size // 1000}k tokens", {"was": old})
+        return True
+
     def _wake_to_ship(self, ws_id: str, agent, done: list,
                       only=None) -> None:
         """Ship finished lanes on an integrator asleep to free memory: wake
@@ -9038,7 +9117,7 @@ class MainWindow(QMainWindow):
         in. A start can fall back to a new conversation (the pinned
         transcript is gone, or the resume failed fast), and that one gets
         nothing, because only the old one knows what it already merged.
-        That is also why this never restarts it."""
+        Leaving it on purpose is _fresh_to_ship's, which looks first."""
         name = agent.spec.name
         sid = agent.spec.session_id
         if not self._wake_agent(agent):
@@ -9218,7 +9297,13 @@ class MainWindow(QMainWindow):
         lines = "\n".join(f"  {a.spec.name}: {view.branch} at "
                           f"{view.done[:7]}" for a, view in done)
         card = self._card_for_agent(agent.id)
-        if agent.is_asleep():
+        ws = self.manager.workspace_of(agent.id)
+        if ws is not None and self._stale_for_ship(ws, agent):
+            note = (f"\n\n{agent.spec.name} starts a new conversation for "
+                    f"this. The old one is large and no longer cached, so "
+                    f"going on in it would cost more. You can still resume "
+                    f"it.")
+        elif agent.is_asleep():
             note = (f"\n\n{agent.spec.name} is asleep to free memory. OK "
                     f"resumes its conversation first.")
         elif card is not None and card.input_box_has_text():
@@ -9427,8 +9512,13 @@ class MainWindow(QMainWindow):
                                 "was sent to ship")
         self._refresh_integrator_chip(ws.id)
         self._sync_auto_ship_timer()
-        if integrator.is_asleep():
-            self._wake_to_ship(ws.id, integrator, done, only)
+        fresh = self._fresh_to_ship(ws, integrator, sent_before)
+        if fresh or integrator.is_asleep():
+            if fresh:
+                self._hold_ship(ws.id, integrator, done, only,
+                                sid=integrator.spec.session_id)
+            else:
+                self._wake_to_ship(ws.id, integrator, done, only)
             entry = self._ship_waking.get(integrator.spec.uid)
             if entry is not None:
                 # a change of the setting meanwhile cancels it (_ship_wake_tick)
@@ -9807,16 +9897,17 @@ class MainWindow(QMainWindow):
              "The integrator runs these on its pull request before it "
              "merges. Its card's Reviewers shows the same list.", overridden.get("integrator", ""))]
 
-    def _edit_workspace_reviewers(self, ws_id: str) -> None:
+    def _edit_workspace_reviewers(self, ws_id: str) -> bool:
+        """The header's Reviewers dialog. True when the user saved it."""
         ws = self.manager.workspace(ws_id)
         if ws is None:
-            return
+            return False
         got = self._ask_reviewers(
             f"Reviewers: {ws.name}", self.REVIEWERS_INTRO,
             self.reviewer_sections(ws.reviewers,
                                    self._reviewer_overrides(ws)))
         if got is None:
-            return
+            return False
         for role in reviewers.ROLES:
             if role in got:
                 self.manager.set_workspace_reviewers(ws_id, role, got[role])
@@ -9824,6 +9915,7 @@ class MainWindow(QMainWindow):
             f"REVIEWERS ws={ws.name!r} lane="
             f"{reviewers.summary(ws.reviewers.get('lane'))!r} integrator="
             f"{reviewers.summary(ws.reviewers.get('integrator'))!r}")
+        return True
 
     def _edit_agent_reviewers(self, ws_id: str, agent) -> None:
         ws = self.manager.workspace(ws_id)

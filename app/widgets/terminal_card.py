@@ -1259,7 +1259,8 @@ class TerminalCard(QFrame):
         # ...and one Planner, laned or not
         self.btn_planner = tool(_tray_icon("CardPlanner"), "CardPlanner",
                                 "Make planner", self.header_tools)
-        # a laned card's own reviewers (app/reviewers.py); label and tooltip
+        # a laned card's own reviewers (app/reviewers.py), or on the Planner
+        # the Collaborators that check its plans (_judges); label and tooltip
         # come from integration_info each time the tray opens
         self.btn_reviewers = tool(_tray_icon("CardReviewers"),
                                   "CardReviewers",
@@ -1415,7 +1416,8 @@ class TerminalCard(QFrame):
         self.btn_planner.clicked.connect(
             lambda: self.laneActionRequested.emit(self.agent.id, "planner"))
         self.btn_reviewers.clicked.connect(
-            lambda: self.laneActionRequested.emit(self.agent.id, "reviewers"))
+            lambda: self.laneActionRequested.emit(self.agent.id,
+                                                  self._judges()))
         self.btn_sched.clicked.connect(
             lambda: self.scheduleRequested.emit(self.agent.id, ""))
         self.btn_remote.clicked.connect(self._on_remote_control_clicked)
@@ -1502,7 +1504,7 @@ class TerminalCard(QFrame):
         for btn, key in ((self.btn_adopt, "adopt"), (self.btn_join, "join"),
                          (self.btn_planner, "planner"),
                          (self.btn_integrator, "role"),
-                         (self.btn_reviewers, "reviewers")):
+                         (self.btn_reviewers, self._judges())):
             offer = info.get(key)
             self.header_tools.withhold(btn, not offer)
             if offer:
@@ -1976,6 +1978,11 @@ class TerminalCard(QFrame):
             self.lane_mark.setProperty("lane", state)
             repolish(self.lane_mark)
         self.lane_mark.show()
+
+    def _judges(self) -> str:
+        """Who checks this agent's work, as its tray button offers it."""
+        return ("collaborators" if "collaborators" in self._integration()
+                else "reviewers")
 
     def _refresh_planner(self) -> None:
         tip = self._integration().get("planner_tip") or ""

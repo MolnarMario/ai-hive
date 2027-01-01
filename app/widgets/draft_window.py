@@ -1,5 +1,8 @@
-"""The draft window of a workspace's Planner: what the draft says, what other
-models said about it, and the clicks that move it on (planning.Planning).
+"""The draft window of a workspace's Planner: what the draft says, and what
+the Collaborators said about it. Nobody needs it to get from New plan to a
+finished plan, since the Planner has the draft checked by itself. It is there
+to look, to retry a model that gave no answer, to go on without one, and to
+start a round by hand (planning.Planning).
 
 It reads the file when it opens and on Refresh. A file that changed since is
 said, never swapped under the user: Consult sends only the revision that is on
@@ -9,21 +12,20 @@ back what went wrong.
 
 from __future__ import annotations
 
-import difflib
 import os
 import time
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog,
                                QDialogButtonBox, QHBoxLayout,
-                               QPlainTextEdit, QPushButton,
+                               QPlainTextEdit, QPushButton, QStackedWidget,
                                QVBoxLayout, QWidget)
 
 from .. import collaborators, consult, fsopen, plan_check, plans
 from ..perf_sections import perf_section
-from .collaborators_dialog import footer_text, receivers
-from .plan_board import profile_label, task_title
-from .plan_window import TextDialog, _DiffColors, _text_label
+from .collaborators_dialog import receivers
+from .plan_view import DiffColors, MarkdownView, diff, plan_markdown
+from .plan_window import TextDialog, _text_label
 from .window_toggle import close_on_keys
 
 WATCH_MS = 2000
@@ -33,34 +35,14 @@ STATE = {consult.WAITING: "waiting", consult.ASKED: "reading the draft",
 OVERVIEW, TEXT, ADVICE, CHANGES = "overview", "text", "advice", "changes"
 
 
-def overview(plan) -> str:
-    """The parsed plan in short, as plain text."""
-    out = [plan.title, "", plan.goal]
-    if plan.open_items:
-        out += ["", "OPEN QUESTIONS",
-                *(f"- {i.text}" for i in plan.open_items)]
-    if plan.needs:
-        out += ["", "NEEDS FROM YOU", *(
-            f"- {'ready' if n.done else 'missing'}: {n.text}"
-            for n in plan.needs)]
-    for s in plan.stages:
-        out += ["", f"STAGE {s.number}: {s.name}", f"Passes when: {s.passes}"]
-        for t in s.tasks:
-            out.append(f"- {task_title(t.id)}: "
-                       f"{profile_label(plan, t.agent)}, reviewed by "
-                       + ", ".join(profile_label(plan, r)
-                                   for r in t.reviewers))
-            out.append(f"  Done when: {t.accept}")
-    out += ["", f"INTEGRATOR: {profile_label(plan, plan.integrator.agent)}, "
-            "reviewed by " + ", ".join(
-                profile_label(plan, r) for r in plan.integrator.reviewers),
-            "", "DECISIONS", plan.decisions]
-    return "\n".join(out)
-
-
-def diff(old: str, new: str) -> str:
-    return "\n".join(list(difflib.unified_diff(
-        old.split("\n"), new.split("\n"), lineterm=""))[2:])
+def advice_page(got) -> str:
+    """A round's replies as Markdown. They are shown, never acted on."""
+    out = [f"# What the Collaborators said\n\nAbout revision "
+           f"{got.revision[:12]}."]
+    for c in got.calls:
+        out.append(f"## {collaborators.label(c.row())}\n\n"
+                   + (c.text or f"{STATE[c.state].capitalize()}. {c.why}"))
+    return "\n\n".join(out)
 
 
 class StaleDialog(QDialog):
@@ -80,7 +62,7 @@ class StaleDialog(QDialog):
             "is now. No model is asked again.", self))
         self.text = QPlainTextEdit(self)
         self.text.setReadOnly(True)
-        self._colors = _DiffColors(self.text.document())
+        self._colors = DiffColors(self.text.document())
         self.text.setPlainText(diff(read, now))
         box.addWidget(self.text, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel,
@@ -144,7 +126,7 @@ class DraftWindow(QWidget):
         group = QButtonGroup(self)
         for key, text, tip in (
                 (OVERVIEW, "Overview", "What the plan says"),
-                (TEXT, "Whole draft", "The file as the models get it"),
+                (TEXT, "As a file", "The file as the models get it"),
                 (ADVICE, "Advice", "What the models said"),
                 (CHANGES, "Changes since the advice",
                  "What changed after the models read it")):
@@ -153,12 +135,17 @@ class DraftWindow(QWidget):
             group.addButton(b)
             self.tabs[key] = b
         tabs.addStretch(1)
+        self.pages = QStackedWidget(self)
+        box.addWidget(self.pages, 1)
+        self.page = MarkdownView(self)
+        self.page.setAccessibleName("Draft plan")
+        self.pages.addWidget(self.page)
         self.text = QPlainTextEdit(self)
         self.text.setReadOnly(True)
-        self.text.setAccessibleName("Draft plan")
-        self._colors = _DiffColors(self.text.document())
+        self.text.setAccessibleName("Draft plan as text")
+        self._colors = DiffColors(self.text.document())
         self._colors.on = False
-        box.addWidget(self.text, 1)
+        self.pages.addWidget(self.text)
         self.models = _text_label("", self)
         self.models.setAccessibleName("Collaborators")
         box.addWidget(self.models)
@@ -192,8 +179,8 @@ class DraftWindow(QWidget):
             "to read it", lambda: self._run(
                 planning.send_advice(ws_id, self.draft, self)), row)
         self.open_btn = button(
-            "Open in Plans", "Show the final plan in Plans. Nothing is "
-            "approved or started.", lambda: self._run(
+            "Open in Plans", "The final plan, where you confirm and start "
+            "it", lambda: self._run(
                 planning.open_final(ws_id, self.draft, self)), row)
         close_on_keys(self, "Esc")
         self._watch = QTimer(self)
@@ -292,7 +279,7 @@ class DraftWindow(QWidget):
         d, last = self.draft, self.draft.last if self.draft else None
         there = self.source is not None
         running = last is not None and last.running()
-        rows = d.models(ws.collaborators) if d else []
+        rows = self.planning.rows(ws, d) if d else []
         missing = bool(last and not running and last.missing()
                        and not last.closed)
         replies = bool(last and last.replies())
@@ -309,7 +296,7 @@ class DraftWindow(QWidget):
         self.consult_btn.setText(
             "Consult again…" if last is not None else
             "Consult…" if not rows else
-            f"Consult {len(rows)} model{'' if len(rows) == 1 else 's'}")
+            f"Consult {len(rows)} model{'' if len(rows) == 1 else 's'} now")
         self.consult_btn.setToolTip(
             "Pick the models first" if not rows else
             f"Sends this draft to {receivers(rows)}, once each")
@@ -330,7 +317,8 @@ class DraftWindow(QWidget):
         if self.draft is None:
             return ""
         if last is not None:
-            out = [f"Consultation on revision {last.revision[:12]}"
+            out = [f"Round {len(self.draft.consultations)}, on revision "
+                   f"{last.revision[:12]}"
                    + (", which is not the draft shown"
                       if self.draft.stale(self.source) else "")
                    + (f". Sent to the Planner at "
@@ -344,11 +332,10 @@ class DraftWindow(QWidget):
         if skipped:
             return "Consultation: skipped by user."
         if not rows:
-            return ("No collaborators picked. Other models can read this "
-                    "draft before you decide, or you go on without them.")
-        return (f"{footer_text(len(rows))}\n"
-                + "\n".join(collaborators.label(r) for r in rows)
-                + f"\nThe draft goes to: {receivers(rows)}")
+            return ("No Collaborators picked, and the usual one is not "
+                    "available here. Pick who checks this draft.")
+        return ("Once you confirm the draft in the Planner's chat, it goes "
+                "to: " + collaborators.summary(rows))
 
     # -------------------------------------------------------------- views ---
 
@@ -358,13 +345,18 @@ class DraftWindow(QWidget):
         self.view = view
         for key, b in self.tabs.items():
             b.setChecked(key == view)
+        plan = self._parsed.plan if self._parsed is not None else None
+        if view == ADVICE or (view == OVERVIEW and plan is not None):
+            self.page.show_markdown(
+                advice_page(self.draft.last) if view == ADVICE
+                else plan_markdown(plan))
+            self.pages.setCurrentWidget(self.page)
+            return
+        self.pages.setCurrentWidget(self.text)
         self._colors.on = view == CHANGES
         text = self.source or ""
         if view == OVERVIEW and self._parsed is not None:
-            text = (overview(self._parsed.plan) if self._parsed.plan else
-                    "\n".join(map(str, self._parsed.errors)))
-        elif view == ADVICE:
-            text = consult.advice(self.draft.last)
+            text = "\n".join(map(str, self._parsed.errors))
         elif view == CHANGES:
             text = diff(self.draft.last.source, self.source)
         if text != self.text.toPlainText():

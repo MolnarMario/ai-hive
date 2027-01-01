@@ -13,7 +13,7 @@ The list is the workspace's. Opened for one plan it can be kept to that plan
 alone (`for_plan`), which leaves the workspace's as it is.
 
 `value()` is the rows, `only_this_plan()` where they go. Nothing is sent by
-saving.
+saving: the Planner asks them once the user confirmed a draft.
 """
 
 from __future__ import annotations
@@ -33,8 +33,9 @@ BUILT_IN = "Built into model"
 
 
 def footer_text(n: int) -> str:
-    return (f"{n} {'model' if n == 1 else 'models'} · One parallel "
-            "consultation per draft") if n else "No model picked yet"
+    return (f"{n} {'model' if n == 1 else 'models'} · They check a draft "
+            "once you confirmed it, and again only what changed"
+            ) if n else "No model picked yet"
 
 
 def receivers(rows) -> str:
@@ -61,7 +62,9 @@ class CollaboratorRow(QWidget):
     changed = Signal()
     removeRequested = Signal(object)
 
-    def __init__(self, value: dict, parent=None):
+    def __init__(self, value: dict, parent=None, as_is: bool = False):
+        """`as_is`: a model or effort that `value` leaves to the CLI stays
+        that, and is offered, where the catalog has no such entry."""
         super().__init__(parent)
         self.provider, self.model, self.effort = (
             QComboBox(self), QComboBox(self), QComboBox(self))
@@ -100,6 +103,11 @@ class CollaboratorRow(QWidget):
         self.provider.setCurrentIndex(
             self.provider.findData(value["provider"]))
         self._fill_models(value["model"])
+        if as_is and not value["model"] and self.model.findData("") < 0:
+            self.model.blockSignals(True)
+            self.model.insertItem(0, "CLI default", "")
+            self.model.setCurrentIndex(0)
+            self.model.blockSignals(False)
         self._fill_efforts(value["effort"])
         self.provider.currentIndexChanged.connect(self._on_provider)
         self.model.currentIndexChanged.connect(self._on_model)
@@ -187,8 +195,8 @@ class CollaboratorsDialog(QDialog):
         box.setContentsMargins(18, 16, 18, 14)
         box.setSpacing(12)
         intro = self._label(
-            "These models read a draft plan and advise on it, each on its "
-            "own. They can't change files or approve anything, and they are "
+            "Once you confirm a draft in the Planner's chat, these models "
+            "check it, each on its own, and again only what changed. They can't change files or approve anything, and they are "
             "not code reviewers. One is enough, even the Planner's own "
             "model: it answers in a fresh conversation.", "ReviewersIntro")
         box.addWidget(intro)

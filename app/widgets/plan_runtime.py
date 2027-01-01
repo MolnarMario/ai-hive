@@ -27,9 +27,9 @@ the one the board shows. Only this adds the two facts no dispatcher can know:
 the revision the user approved, and that no other run is active here.
 
 THE OTHER CLICKS (VIEW_INTENTS) change no run. They leave through `view` for
-the window: showing an assignment, a terminal or a diff, and the reviewer
-picker, whose new plan the user has to read and approve() like any other.
-During a run an ADOPT follows.
+the window: showing an assignment, a terminal or a diff, and the model
+picker, whose new plan goes through approve() like any other. During a run an
+ADOPT follows.
 """
 
 from __future__ import annotations
@@ -92,6 +92,7 @@ class PlanRuntime(QObject):
         self._plan = None           # ...and that plan, when it is known
         self._problem = ""          # a saved run that could not be read
         self.state = None           # RunState
+        self.seen = None            # the Capabilities of the last check
         self._unsaved = False
         self._save_after = 0.0
         self._held: dict = {}       # action id -> not before
@@ -124,7 +125,7 @@ class PlanRuntime(QObject):
             return "The plan is still a draft. Set state to final first."
         if not self._store.save_plan(self._ws_id, plan.source, plan.revision):
             return "AI Hive could not save the plan. Check the disk, then " \
-                   "approve it again."
+                   "confirm it again."
         self._approved, self._plan, self._problem = plan.revision, plan, ""
         self._stored = replace(self._stored or pc.StoredPlan(),
                                source=plan.source, approved=plan.revision,
@@ -133,8 +134,9 @@ class PlanRuntime(QObject):
 
     def readiness(self, plan) -> pc.Readiness:
         mine = (self._going() and plan.revision == self.state.plan.revision)
+        self.seen = self._dispatcher.capabilities(plan)
         caps = replace(
-            self._dispatcher.capabilities(plan),
+            self.seen,
             # a run was approved when it started. A newer plan the user
             # approved since says nothing about it
             approved_revision=plan.revision if mine else self._approved,
@@ -185,7 +187,7 @@ class PlanRuntime(QObject):
         if self._going():
             return "The plan was started already."
         if self._plan is None:
-            return "Read the plan and approve it first."
+            return "Read the plan and confirm it first."
         plan, now = self._plan, self._clock()
         before = self.state
         run = plan_engine.initial(plan, uuid.uuid4().hex, now)

@@ -593,10 +593,11 @@ class WorkspaceManager(QObject):
         self._touch(ws.id)
 
     def reapply_reviewers(self) -> None:
-        """Point every laned agent at its reviewers file again: run once
+        """Point every agent at its reviewers and its draft again: run once
         `reviewers_dir` is set, for the agents a restore built before it."""
         for ws in self._workspaces:
             for agent in ws.agents:
+                self._apply_consult(agent)
                 if agent.spec.lane:
                     self._apply_reviewers(ws, agent)
 
@@ -617,6 +618,18 @@ class WorkspaceManager(QObject):
                     found[key] = prog
             self._review_programs_cache = found
         return self._review_programs_cache
+
+    def _apply_consult(self, agent: TerminalAgent) -> None:
+        """Tell `aihive-consult` in this agent where to look for its draft.
+        Every AI agent, since most CLIs keep running when they become the
+        Planner. The file is there only for the Planner
+        (planning.Planning._point). Per run, never saved."""
+        path = (consult.pointer_path(self.reviewers_dir, agent.spec.uid)
+                if agent.spec.provider in providers.AI_PROVIDER_KEYS else "")
+        if path:
+            agent.spec.env[consult.CONSULT_ENV] = path
+        else:
+            agent.spec.env.pop(consult.CONSULT_ENV, None)
 
     def _apply_reviewers(self, ws: Workspace, agent: TerminalAgent,
                          folder_ok: bool = True) -> list:
@@ -1737,6 +1750,7 @@ class WorkspaceManager(QObject):
         laned agent of any kind gets its reviewers file (_apply_reviewers).
         The Planner gets coordination.planner_text in place of all of that,
         laned or not (_instructions)."""
+        self._apply_consult(agent)
         rl = self._apply_reviewers(ws, agent, folder_ok)
         plans_here = ws.planner_uid == agent.spec.uid
         if agent.spec.provider == "openai":
