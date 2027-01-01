@@ -66,7 +66,7 @@ class CrewBox(QFrame):
                 self.grid.removeWidget(old)
                 old.hide()
                 old.deleteLater()
-        self.who = CollaboratorRow(who, self)
+        self.who = CollaboratorRow(who, self, as_is=True)
         # the place stays, so the dropdowns line up with the reviewers'
         keep = self.who.remove.sizePolicy()
         keep.setRetainSizeWhenHidden(True)

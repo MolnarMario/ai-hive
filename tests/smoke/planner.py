@@ -979,7 +979,7 @@ def test_planner_sweep():
               and consult.RULES in said, said)
         code, said = command()
         check("planner sweep: an unchanged draft is never sent twice",
-              len(calls) == 3 and code == 0 and "has not changed" in said,
+              len(calls) == 3 and code == 0 and "exactly as it is now" in said,
               (len(calls), code, said))
         # a virus scanner holds each of the two files for a moment
         real, held = consult.write, []
@@ -993,7 +993,7 @@ def test_planner_sweep():
             code, said = command()
         check("planner sweep: an answer that can't be written yet still "
               "arrives", len(held) == 3 and code == 0
-              and "has not changed" in said, (len(held), code, said[:200]))
+              and "exactly as it is now" in said, (len(held), code, said[:200]))
         request = Path(d.folder) / consult.REQUEST_FILE
         request.write_text(json.dumps({"id": "ab" * 16}), encoding="utf-8")
 
@@ -1022,6 +1022,26 @@ def test_planner_sweep():
               and "+" in again and "oldest first" in again
               and "already" in again.lower() and len(d.consultations) == 2,
               again[:600])
+        Path(d.path).write_text(_draft(), encoding="utf-8")
+        code, said = command()
+        check("planner sweep: a change taken back asks nobody again, the "
+              "first round answers", len(calls) == 5 and code == 0
+              and len(d.consultations) == 2 and "Advice 1" in said, said[:300])
+        Path(d.path).write_text(_draft(old="newest first", new="oldest "
+                                       "first"), encoding="utf-8")
+
+        # the user sends the Planner back to this draft after a newer one
+        newer = p._new_draft(ws, "Something else")
+        Path(newer.folder).mkdir(parents=True, exist_ok=True)
+        ws.drafts.append(newer)
+        p._point(ws)
+        before = json.loads(Path(pointer).read_text(encoding="utf-8"))
+        said = p.send_advice(ws.id, d, win)
+        r.enter(c)
+        check("planner sweep: the command follows the draft the Planner was "
+              "sent back to", said == "" and before["folder"] == newer.folder
+              and json.loads(Path(pointer).read_text(encoding="utf-8"))
+              ["folder"] == d.folder and ws.drafts[-1] is d, said)
         check("planner sweep: nothing of it is left in the folder",
               not list(Path(d.folder).glob("consult.*")),
               os.listdir(d.folder))
@@ -1206,6 +1226,9 @@ def test_planner_integrator_strip():
         from app import plans
         desk.take(plans.parse(_draft("final")).plan)
         s = w.strip
+        check("integrator strip: it stays off the page that is read",
+              w.page.isVisible() and s.isHidden())
+        w.read_btn.click()
         check("integrator strip: a mismatch shows both sides",
               not s.isHidden() and "(high)" in s.cells[1, 1].text()
               and "(medium)" in s.cells[1, 2].text()
@@ -1219,6 +1242,7 @@ def test_planner_integrator_strip():
               and m.integrator(ws.id) is lead
               and m.workspace_reviewers(ws.id, "integrator") == [SOL])
         m.set_integrator(ws.id, "")
+        w.reading = False
         w.refresh()
         check("integrator strip: nobody yet links to Make Integrator",
               not s.isHidden() and s.match_btn.isHidden()

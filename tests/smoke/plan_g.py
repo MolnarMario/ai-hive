@@ -631,6 +631,20 @@ def test_plan_g_changes():
               len(seen) == 1 and plan == desk.plan
               and plan.reviewer_list(plan.task("filters").reviewers)
               == [ASTRA] and app.run.status == pc.PAUSED, desk.message)
+
+        # the integrator's reviewers, through the workspace's own dialog
+        had, answer = app.run.plan, [None]
+        with _swap((app.win, "_ask_reviewers", lambda *_a: answer[0])):
+            desk.act(pc.UserIntent(pc.PICK_MODELS))
+            check("plan change: a cancelled reviewers dialog changes nothing",
+                  app.run.plan == had and desk.plan == had)
+            answer[0] = {"integrator": [ASTRA]}
+            desk.act(pc.UserIntent(pc.PICK_MODELS))
+        check("plan change: a saved one reaches the paused plan",
+              app.run.plan.reviewer_list(app.run.plan.integrator.reviewers)
+              == [ASTRA] and app.run.plan.integrator.agent
+              == had.integrator.agent and app.run.status == pc.PAUSED,
+              desk.message)
         board.resume_btn.click()
         check("plan change: Resume goes on", app.run.status == pc.RUNNING,
               desk.message)
@@ -708,6 +722,7 @@ def test_plan_g_crew():
     from app import collaborators as co
     from app import plan_contracts as pc
     from app.widgets import plan_window as pw
+    SOL_LOW = {"provider": "openai", "model": "gpt-6.2-sol", "effort": "low"}
     real = co.model_choices
     offered = {"claude": [("Opus 5.6", "claude-opus-5-6", True),
                           ("Gone", "claude-gone", False)],
@@ -762,6 +777,19 @@ def test_plan_g_crew():
                   and desk.store.load(app.ws_id).approved
                   == desk.plan.revision and w.board.start_btn.isEnabled()
                   and desk.run is None, desk.message)
+
+        loose = {"provider": "claude", "model": "", "effort": ""}
+        from app import plans
+        other = plans.with_crew(desk.plan, {"filters": (
+            loose, [co.DEFAULT_ADVISER])}).plan
+        dialog = pw.CrewDialog(other, other.tasks)
+        box = dialog.boxes["filters"]
+        box.set_value(box.value()[0], [SOL_LOW])
+        check("plan models: a builder left to the CLI's default stays that "
+              "when only its reviewer changes",
+              dialog.picks() == {"filters": (loose, [SOL_LOW])},
+              dialog.picks())
+        dialog.deleteLater()
 
         dialog = pw.CrewDialog(desk.plan, desk.plan.tasks)
         box = dialog.boxes["filters"]

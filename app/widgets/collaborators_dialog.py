@@ -62,7 +62,9 @@ class CollaboratorRow(QWidget):
     changed = Signal()
     removeRequested = Signal(object)
 
-    def __init__(self, value: dict, parent=None):
+    def __init__(self, value: dict, parent=None, as_is: bool = False):
+        """`as_is`: a model or effort that `value` leaves to the CLI stays
+        that, and is offered, where the catalog has no such entry."""
         super().__init__(parent)
         self.provider, self.model, self.effort = (
             QComboBox(self), QComboBox(self), QComboBox(self))
@@ -101,6 +103,11 @@ class CollaboratorRow(QWidget):
         self.provider.setCurrentIndex(
             self.provider.findData(value["provider"]))
         self._fill_models(value["model"])
+        if as_is and not value["model"] and self.model.findData("") < 0:
+            self.model.blockSignals(True)
+            self.model.insertItem(0, "CLI default", "")
+            self.model.setCurrentIndex(0)
+            self.model.blockSignals(False)
         self._fill_efforts(value["effort"])
         self.provider.currentIndexChanged.connect(self._on_provider)
         self.model.currentIndexChanged.connect(self._on_model)

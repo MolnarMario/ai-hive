@@ -4685,8 +4685,7 @@ class MainWindow(QMainWindow):
         # (_wake_to_ship) or to finish a /clear (_wait_to_ship). Transient:
         # a close drops it unsent.
         self._ship_waking: dict[str, dict] = {}
-        # uid -> the conversation _fresh_to_ship gave it, which is not left
-        # again before its own first numbers are in
+        # uid -> the conversation _fresh_to_ship gave it (_just_freshened)
         self._fresh_ships: dict[str, str] = {}
         # auto-ship (app/auto_ship.py): ws_id -> the flags it is waiting out
         # (_check_auto_ship). Transient: a restart waits them out again.
@@ -9017,6 +9016,7 @@ class MainWindow(QMainWindow):
                                f"{agent.spec.name} could not take the "
                                f"request. Try again once it is at its prompt.")
             return
+        self._fresh_ships.pop(agent.spec.uid, None)
         self._store_audit(f"LANE-SHIP agent={agent.spec.name!r} "
                           f"lanes={lanes_at}"
                           + (" auto=1" if only is not None else ""))
@@ -9059,17 +9059,29 @@ class MainWindow(QMainWindow):
 
         Not while anything it was asked to ship has not landed (`sent`, else
         the workspace's own record): then the old conversation is the one
-        that knows how far it got."""
+        that knows how far it got. Nor when it would come back on another
+        model or effort: a confirmed plan names them."""
         if (agent.spec.provider != "claude"
                 or agent.cache_state() != prompt_cache.UNCACHED
                 or agent.context_tokens() < FRESH_SHIP_TOKENS
-                or self._fresh_ships.get(agent.spec.uid)
-                == agent.spec.session_id
+                or agent.restart_moves_model()
+                or self._just_freshened(agent)
                 or agent.is_limit_blocked() or self._maybe_draft(agent)
                 or (agent.is_running() and agent.stop_would_lose())):
             return False
         cfg = {**ws.auto_ship, **({} if sent is None else {"sent": sent})}
         return not auto_ship.prune_sent(cfg, self._auto_ship_lanes(ws, agent))
+
+    def _just_freshened(self, agent) -> bool:
+        """It is in the conversation _fresh_to_ship gave it and nothing was
+        said there yet, so numbers read by now may still be the old one's."""
+        uid = agent.spec.uid
+        if self._fresh_ships.get(uid) != agent.spec.session_id:
+            return False
+        if agent.last_submit_at() > agent.launched_at():
+            del self._fresh_ships[uid]
+            return False
+        return True
 
     def _fresh_to_ship(self, ws, agent, sent=None) -> bool:
         """Restart the integrator in a new conversation before a ship when
@@ -9078,7 +9090,7 @@ class MainWindow(QMainWindow):
         if not self._stale_for_ship(ws, agent, sent):
             return False
         old, size = agent.spec.session_id, agent.context_tokens()
-        agent.restart()
+        agent.restart(keep_mode=True)
         if agent.spec.session_id == old:
             return False            # its start is held
         self._fresh_ships[agent.spec.uid] = agent.spec.session_id
@@ -9879,16 +9891,17 @@ class MainWindow(QMainWindow):
              "The integrator runs these on its pull request before it "
              "merges. Its card's Reviewers shows the same list.", overridden.get("integrator", ""))]
 
-    def _edit_workspace_reviewers(self, ws_id: str) -> None:
+    def _edit_workspace_reviewers(self, ws_id: str) -> bool:
+        """The header's Reviewers dialog. True when the user saved it."""
         ws = self.manager.workspace(ws_id)
         if ws is None:
-            return
+            return False
         got = self._ask_reviewers(
             f"Reviewers: {ws.name}", self.REVIEWERS_INTRO,
             self.reviewer_sections(ws.reviewers,
                                    self._reviewer_overrides(ws)))
         if got is None:
-            return
+            return False
         for role in reviewers.ROLES:
             if role in got:
                 self.manager.set_workspace_reviewers(ws_id, role, got[role])
@@ -9896,6 +9909,7 @@ class MainWindow(QMainWindow):
             f"REVIEWERS ws={ws.name!r} lane="
             f"{reviewers.summary(ws.reviewers.get('lane'))!r} integrator="
             f"{reviewers.summary(ws.reviewers.get('integrator'))!r}")
+        return True
 
     def _edit_agent_reviewers(self, ws_id: str, agent) -> None:
         ws = self.manager.workspace(ws_id)

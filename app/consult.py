@@ -182,6 +182,12 @@ class Draft:
         return (self.last is not None and source is not None
                 and self.last.revision != revision(source))
 
+    def round_on(self, found: str) -> Consultation | None:
+        """The newest round about revision `found`. Not always the last one:
+        a change the user took back makes the draft an earlier one again."""
+        return next((c for c in reversed(self.consultations)
+                     if c.revision == found), None)
+
     def models(self, workspace_rows: list) -> list:
         return [dict(r) for r in (workspace_rows if self.override is None
                                   else self.override)]
@@ -315,12 +321,12 @@ def advice(got: Consultation) -> str:
 
 def reply(got: Consultation, again: bool = False) -> str:
     """What aihive-consult prints about a finished round. `again`: the draft
-    did not change, so nobody was asked."""
+    is the one of that round, so nobody was asked."""
     missing = got.missing() if not got.closed else []
     parts = [advice(got).rstrip()]
     if again:
-        parts.insert(0, "The draft has not changed since this round, so no "
-                     "model was asked again.")
+        parts.insert(0, "This round was about the draft exactly as it is now, "
+                     "so no model was asked again.")
     if missing:
         names = ", ".join(collaborators.label(c.row()) for c in missing)
         unsure = any(c.state == UNSURE for c in missing)

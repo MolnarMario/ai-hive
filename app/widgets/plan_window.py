@@ -437,6 +437,22 @@ class Desk(QObject):
             else got.reviewers)
         self._recast(plan, changed)
 
+    def _pick_lead_reviewers(self) -> None:
+        """Change its reviewers: the workspace's own list, which the plan on
+        the board then follows. Only that: another integrator than the plan
+        names stays a difference for the user to settle."""
+        if not self.win._edit_workspace_reviewers(self.ws_id):
+            return
+        plan, run = self.shown()
+        if plan is None or (run is not None and not self.going()):
+            return
+        plan = run.plan if run is not None else plan
+        picked = self.win.manager.workspace_reviewers(self.ws_id,
+                                                      "integrator")
+        if picked != plan.reviewer_list(plan.integrator.reviewers):
+            self._recast(plan, plans.with_integrator(
+                plan, plan.profile(plan.integrator.agent).reviewer(), picked))
+
     def open_settings(self) -> None:
         """Open workspace settings: the reviewers when those differ, else
         the integrator's card. Any change there is the user's."""
@@ -644,9 +660,7 @@ class Desk(QObject):
         elif intent.kind == pc.PICK_MODELS and intent.task:
             self.pick_models(parent, intent.task)
         elif intent.kind == pc.PICK_MODELS:
-            # the workspace's own list, which the plan then follows
-            self.win._edit_workspace_reviewers(self.ws_id)
-            self.match_workspace()
+            self._pick_lead_reviewers()
         else:
             self._show_agent(intent, run)
 

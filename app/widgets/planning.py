@@ -588,8 +588,7 @@ class Planning(QObject):
     def _next_round(self, ws, draft) -> tuple | None:
         """Start what the draft needs now. None while models read it, else
         (did it work, what the command prints)."""
-        last = draft.last
-        if last is not None and last.running():
+        if any(c.running() for c in draft.consultations):
             return None
         source = draft.read()
         if source is None:
@@ -605,7 +604,8 @@ class Planning(QObject):
             return False, ("The user goes on without the Collaborators. "
                            "Settle with them what is still open, then write "
                            "the final plan.")
-        if last is not None and last.revision == found:
+        last = draft.round_on(found)
+        if last is not None:
             failed = [c for c in last.calls if c.state == consult.FAILED]
             if last.closed or not failed:
                 return True, consult.reply(last, again=True)
@@ -1052,6 +1052,7 @@ class Planning(QObject):
         why = self.unavailable(agent)
         if why:
             return why
+        ws = self._ws(ws_id)
         if not same:
             if not self.confirm(
                     "Another conversation", f"{spec.name}'s conversation is "
@@ -1070,6 +1071,12 @@ class Planning(QObject):
                     + text + f" The draft is {to.draft}, your record of "
                     f"settled advice {to.decisions}, and the final plan goes "
                     f"to {to.final} once the user confirmed it here.")
+
+        if draft in ws.drafts and ws.drafts[-1] is not draft:
+            # the one it works on from here, so aihive-consult means it too
+            ws.drafts.remove(draft)
+            ws.drafts.append(draft)
+            self._point(ws)
 
         def entered(ok):
             if not ok:

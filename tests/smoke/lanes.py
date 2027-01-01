@@ -7172,11 +7172,20 @@ def test_ship_fresh_conversation():
               "landed", not stale())
         win.manager.set_auto_ship(ws.id, {**ws.auto_ship, "sent": []})
 
+        i.set_live_model("Opus 4.8", "high")
+        i.spec.model = "claude-opus-5-6"
+        check("ship fresh: nor one on another model than it would come back "
+              "on", i.restart_moves_model() and not stale())
+        i.set_live_model(i._seed_model(), "high")
+        i.spec.effort = "high"
+        # shifted into auto by the user, as the manager keeps it
+        i.spec.set_permission_mode("auto")
+        i.spec.launch_permission_mode = ""
         real = i.restart
 
-        def restart():
+        def restart(**kw):
             now["run"] = False
-            real()
+            real(**kw)
         i.restart = restart
         win._ship_lanes(ws.id, i)
         uid = i.spec.uid
@@ -7184,13 +7193,18 @@ def test_ship_fresh_conversation():
               "for its prompt", i.spec.session_id not in ("", old)
               and not delivered and uid in win._ship_waking and not told
               and any(f"was={old}" in x for x in audit), (audit, told))
+        check("ship fresh: it comes back in the permission mode it was in",
+              i.spec.permission_mode == "auto"
+              and i.permission_mode() == "auto")
+        check("ship fresh: a new one is never left again at once",
+              not stale())
         now["run"] = True
         win._ship_wake_tick(uid)
         check("ship fresh: the request goes into the new one, once",
               len(delivered) == 1 and uid not in win._ship_waking and not told,
               (delivered, told))
-        check("ship fresh: a new one is never left again at once",
-              not win._stale_for_ship(ws, i, []))
+        check("ship fresh: after that ship the rule holds for it too",
+              win._stale_for_ship(ws, i, []))
         check("ship fresh: the lane's own agent was not touched",
               starts.cwds("Agent A") == [])
         for agent in list(ws.agents):
