@@ -1,6 +1,6 @@
 # Run the quick suite on GitHub for every pull request
 
-Status: needs-triage
+Status: done
 
 The repository has no GitHub status checks (fix-and-merge-plan F38). Every
 merge relies on the full suite run locally and pasted into the PR body. The
@@ -20,3 +20,12 @@ Claude), but everything else can.
 - Runtime on a hosted runner (about 3 minutes locally).
 - Whether ConPTY tests behave on the hosted image; skip them with a reason
   there if not, rather than loosening them.
+
+## Comments
+
+2027-01-01: `.github/workflows/tests.yml`. The quick suite takes about 6
+minutes there (5 min 34 s on the first full run, setup included), and the
+ConPTY tests pass on the hosted image. Three things had to stop depending on
+the PC: a short 8.3 %TEMP%, a `claude.exe` to look into, and whether Windows
+keeps or refuses a child that asks to leave its job. The status check is not
+required on `main` yet.

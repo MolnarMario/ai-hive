@@ -1,0 +1,42 @@
+# The smoke suite on a GitHub machine, without the one test that needs a
+# logged-in Claude (--quick). The full suite still runs locally before a merge
+# (docs/agents/integration.md).
+#
+# By hand, or from an agent, for a branch that is on GitHub:
+#   gh workflow run tests.yml --ref <branch> -f areas="lanes window"
+name: tests
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      areas:
+        description: "Test areas (modules in tests/smoke), separated by spaces. Empty runs them all."
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event_name }}-${{ github.ref }}-${{ inputs.areas }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install packages
+        run: python -m pip install -q -r requirements.txt
+      - name: Smoke tests
+        env:
+          AREAS: ${{ inputs.areas }}
+        run: |
+          $picked = @(-split $env:AREAS | Where-Object { $_ } | ForEach-Object { "-m"; $_ })
+          python tests/smoke_test.py --quick @picked

@@ -101,6 +101,14 @@ reviewed the work looks only at what changed since.
 
 Test command: `.venv\Scripts\python.exe tests\smoke_test.py`
 
+GitHub runs `--quick` on a clean Windows machine for every pull request to
+main (`.github/workflows/tests.yml`, about 6 minutes) and shows the result on
+it. It has no logged-in Claude, so it never stands in for the full suite. It
+can also run a branch that is on GitHub, or some areas of it:
+`gh workflow run tests.yml --ref <branch> -f areas="lanes window"`. A test
+that fails only there usually needs something a clean PC lacks, such as an
+installed CLI: give the test a stand-in, don't skip it.
+
 ## Lane agents
 
 Before it writes `Task done`, a lane agent brings in the newest main and
