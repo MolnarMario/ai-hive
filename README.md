@@ -252,6 +252,10 @@ switching projects never pauses anything.
 - **A terminal of your own.** The button beside the workspace path opens a
   new Windows Terminal in that folder, for anything you want to run
   yourself.
+- **Delete a workspace, and its folder if you want.** The project folder
+  stays on disk unless you tick the box that moves it to the Recycle Bin. A
+  folder that another workspace uses, or whose lanes still hold unfinished
+  work, is kept.
 
 ### Make it yours
 
@@ -704,6 +708,7 @@ app/
   coordination.py       the shared board and agent prompts
   lanes.py, lane_ops.py, lane_service.py   agent lanes
   lane_team.py          the team a new workspace starts with
+  folder_delete.py      moving a deleted workspace's folder to the Recycle Bin
   plans.py, plan_contracts.py              the Hive Plan file, and what its
                         parts pass to each other
   plan_interview.py, plan_preflight.py, plan_engine.py   writing a Hive Plan,
