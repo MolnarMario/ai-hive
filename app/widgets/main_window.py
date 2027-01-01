@@ -5056,7 +5056,7 @@ class MainWindow(QMainWindow):
         inherits: the one review command lane prompts name, which runs the
         reviewers the user picked for that agent. Beside it `aihive-plan
         validate` (app/plan_check.py), which only reads, and the Planner's
-        `aihive-consult` (app/consult_command.py). AI Hive's own PATH,
+        `aihive-plan new` and `aihive-consult` (app/consult_command.py). AI Hive's own PATH,
         so a child started by any path gets them, before any agent
         starts."""
         bin_dir = str(bin_dir)

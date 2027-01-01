@@ -15,7 +15,15 @@ Every AI CLI can have the role. What differs is how its instructions arrive.
 | Codex | `developer_instructions` | It resumes, and gets a message too: whether a resumed thread takes the new text is not verified |
 | Gemini | `AGENTS.md` of its own rules folder, read again every turn | A message |
 | Grok | `--rules`, ignored on a resume | A message |
-| Muse | Only in a lane, as the lane's `AGENTS.md` | A message. Outside a lane a new conversation starts without the role's text, and New plan's brief carries what it needs |
+| Muse | Only in a lane, as the lane's `AGENTS.md` | A message. Outside a lane a new conversation starts without the role's text, so there the user begins with New plan, whose brief carries what it needs |
+
+The user begins a plan by asking for it in the Planner's chat. The Planner
+runs `aihive-plan new`, and AI Hive answers with the path of a file that holds
+the brief New plan would type (`Planning._begin_in_chat`). Claude may run
+exactly that without asking, any other CLI may ask the first time. Every
+restored Claude Planner resumes with its current instructions, so an update
+reaches a conversation that began under an older AI Hive. Grok, Gemini and
+Codex conversations may keep older ones until a new conversation.
 
 A role message waits for a free prompt and an empty input box, and goes only
 into the conversation it was written for.
@@ -44,7 +52,7 @@ request in the draft's folder; AI Hive runs the models and writes back what
 the command prints (`app/consult.py`, THE COMMAND ASKS, AI HIVE ACTS).
 
 - Claude may run exactly that command without asking
-  (`session_hook.CONSULT_ALLOW_RULES`). Any other CLI may ask the user for
+  (`session_hook.PLANNER_ALLOW_RULES`). Any other CLI may ask the user for
   permission the first time.
 - The command waits for the models, which can take longer than a CLI lets
   one command run. Run again on the same draft, it joins the round that is

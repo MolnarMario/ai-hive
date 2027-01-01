@@ -1,5 +1,5 @@
 """The draft window of a workspace's Planner: what the draft says, and what
-the Collaborators said about it. Nobody needs it to get from New plan to a
+the Collaborators said about it. Nobody needs it to get to a
 finished plan, since the Planner has the draft checked by itself. It is there
 to look, to retry a model that gave no answer, to go on without one, and to
 start a round by hand (planning.Planning).
@@ -241,7 +241,7 @@ class DraftWindow(QWidget):
             return
         self.pick.clear()
         for item in reversed(ws.drafts):
-            name = " ".join(item.goal.split())[:70] or "Untitled plan"
+            name = " ".join(self._name(item).split())[:70] or "Untitled plan"
             self.pick.addItem(f"{name}  ({os.path.basename(item.folder)})",
                               item.id)
         self.pick.setVisible(bool(ws.drafts))
@@ -254,11 +254,18 @@ class DraftWindow(QWidget):
         self._sync_buttons(ws)
         self._show(self.view)
 
+    @staticmethod
+    def _name(draft) -> str:
+        """The goal typed in New plan, or the title of a plan begun in chat."""
+        if draft.goal:
+            return draft.goal
+        plan = plans.parse(draft.read() or "").plan
+        return plan.title if plan is not None else ""
+
     def _headline(self) -> str:
         if self.draft is None:
-            return ("No draft yet. New plan on the Planner's badge tells it "
-                    "what you want. If you began in chat, choose the file it "
-                    "wrote.")
+            return ("No draft yet. Tell the Planner in its chat what you want "
+                    "built. To look at a file it wrote elsewhere, choose it.")
         if self.source is None:
             return ("The Planner has not written the draft yet. It goes to:\n"
                     f"{self.draft.path}")

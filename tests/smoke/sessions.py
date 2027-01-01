@@ -1594,11 +1594,12 @@ def test_session_hook_tracking():
     check("hook: matcher fires on in-TUI switches but NOT startup",
           "startup" not in matcher and "resume" in matcher and "clear" in matcher,
           matcher)
-    # only hooks and the one allowed command, both of which Claude merges
+    # only hooks and the two allowed commands, all of which Claude merges
     # across sources, so --settings never clobbers the user's own
-    check("hook: settings file holds only the hooks and the Planner's one "
-          "command", sorted(s) == ["hooks", "permissions"]
+    check("hook: settings file holds only the hooks and the Planner's two "
+          "commands", sorted(s) == ["hooks", "permissions"]
           and s["permissions"] == {"allow": [
+              "Bash(aihive-plan new)", "PowerShell(aihive-plan new)",
               "Bash(aihive-consult)", "PowerShell(aihive-consult)"]},
           {k: v for k, v in s.items() if k != "hooks"})
 

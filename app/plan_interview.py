@@ -171,6 +171,8 @@ class Handoff(NamedTuple):
     final: str
     decisions: str
     integrator: str = ""
+    # the user said in the Planner's chat what they want (aihive-plan new)
+    in_chat: bool = False
     # why this PC can't use the usual crew, "" when it can
     no_doer: str = ""
     no_reviewer: str = ""
@@ -218,8 +220,9 @@ def _designated(to: Handoff) -> str:
    {to.final}
    and check that file with `aihive-plan validate` too. AI Hive then shows it
    in Plans by itself, so never ask me to find or import a file. Tell me to
-   click Plans, where I confirm it, pick the models and start it. My yes in
-   this chat starts nothing."""
+   click the Plans button at the top of this workspace, which is lit now.
+   There I read the plan, confirm it and start it. My yes in this chat starts
+   nothing."""
 
 
 def _integrator_note(to: Handoff) -> str:
@@ -246,6 +249,9 @@ def planning_brief(goal: str, handoff: Handoff | None = None) -> str:
     files += (" the only files you write." if handoff
               else "\nfiles you write.")
     about = ("What I want, in my words:\n\n" + _fenced(goal, "text") if goal
+             else "What I want is what I told you in our chat. What I answered "
+             "there is settled,\nso don't ask it again."
+             if handoff and handoff.in_chat
              else "Start by asking me what I want to build.")
     return f"""\
 Plan a piece of work with me and write it down as a Hive Plan: one Markdown
