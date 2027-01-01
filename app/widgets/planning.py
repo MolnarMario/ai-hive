@@ -607,6 +607,13 @@ class Planning(QObject):
         last = draft.round_on(found)
         if last is not None:
             failed = [c for c in last.calls if c.state == consult.FAILED]
+            if last is not draft.last:
+                # the draft is that round's again, so it is the current one:
+                # for the preview, for advice.md and for what changes next
+                draft.consultations.remove(last)
+                draft.consultations.append(last)
+                self._save_advice(draft, last)
+                self._saved(ws.id)
             if last.closed or not failed:
                 return True, consult.reply(last, again=True)
             why = self._run(ws, draft, last, failed)
@@ -641,15 +648,18 @@ class Planning(QObject):
                 self.win._store_audit(f"CONSULT-ANSWER-FAIL {exc!r}")
             del self._outbox[path]
 
-    def _round_over(self, draft, last) -> None:
-        """Every model is done. The command that waits for it gets told."""
-        if draft.id not in self._asking:
-            return
+    def _save_advice(self, draft, last) -> None:
         try:
             consult.write(draft.file(consult.ADVICE_FILE),
                           consult.advice(last))
         except OSError as exc:
             self.win._store_audit(f"CONSULT-ADVICE-FAIL {exc!r}")
+
+    def _round_over(self, draft, last) -> None:
+        """Every model is done. The command that waits for it gets told."""
+        if draft.id not in self._asking:
+            return
+        self._save_advice(draft, last)
         last.sent = time.time()
         self._answer(draft, bool(last.replies()), consult.reply(last))
 

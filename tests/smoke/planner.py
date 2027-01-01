@@ -1027,8 +1027,17 @@ def test_planner_sweep():
         check("planner sweep: a change taken back asks nobody again, the "
               "first round answers", len(calls) == 5 and code == 0
               and len(d.consultations) == 2 and "Advice 1" in said, said[:300])
+        check("planner sweep: ...and is the round the preview and advice.md "
+              "show", d.last.revision == consult.revision(_draft())
+              and "Advice 1" in Path(d.file(consult.ADVICE_FILE)).read_text(
+                  encoding="utf-8"))
         Path(d.path).write_text(_draft(old="newest first", new="oldest "
                                        "first"), encoding="utf-8")
+
+        code, said = command()
+        check("planner sweep: ...and back once more, its own round",
+              len(calls) == 5 and code == 0 and "Advice 4" in said
+              and d.last.revision == consult.revision(d.read()), said[:300])
 
         # the user sends the Planner back to this draft after a newer one
         newer = p._new_draft(ws, "Something else")

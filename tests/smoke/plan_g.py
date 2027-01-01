@@ -587,6 +587,7 @@ def test_plan_g_changes():
     """A running plan stays as approved: a new file is a proposal, taken
     over only paused, after its diff. And what a plan's workspace refuses."""
     from app import plan_contracts as pc
+    from app import plans
     from app.widgets import plan_window as pw
     with _app("ai-hive-plan-g-change-") as app:
         plan = pc.example_plan()
@@ -638,8 +639,21 @@ def test_plan_g_changes():
             desk.act(pc.UserIntent(pc.PICK_MODELS))
             check("plan change: a cancelled reviewers dialog changes nothing",
                   app.run.plan == had and desk.plan == had)
+            # a newer version waits to be looked at
+            desk.take(plans.parse(had.source.replace(
+                "up to", "at most", 1) + "\n").plan
+                or pc.example_plan())
+            newer = desk.plan
+            waits = desk.proposed()
             answer[0] = {"integrator": [ASTRA]}
             desk.act(pc.UserIntent(pc.PICK_MODELS))
+            check("plan change: a newer version goes on waiting, with the "
+                  "same reviewers", waits and desk.proposed()
+                  and desk.plan.goal == newer.goal
+                  and desk.plan.reviewer_list(
+                      desk.plan.integrator.reviewers) == [ASTRA]
+                  and app.window.review_btn.isVisible(), desk.message)
+            desk.take(app.run.plan)
         check("plan change: a saved one reaches the paused plan",
               app.run.plan.reviewer_list(app.run.plan.integrator.reviewers)
               == [ASTRA] and app.run.plan.integrator.agent

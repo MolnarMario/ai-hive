@@ -2821,8 +2821,10 @@ class TerminalAgent(QObject):
                       if self.spec.provider == "claude" else ""))
         return (not prompt_cache._same_model(self._live_model,
                                              self._seed_model())
-                or bool(effort and self._live_effort
-                        and effort != self._live_effort))
+                # "max" is never saved, so it is a pick of this session even
+                # where nothing says what the CLI starts on
+                or bool(self._live_effort and effort != self._live_effort
+                        and (effort or self._live_effort == "max")))
 
     def _reset_to_launch_defaults(self, keep_mode: bool = False) -> None:
         """Drop what the old conversation left on this agent, so a restart

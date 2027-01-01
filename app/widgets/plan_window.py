@@ -449,9 +449,12 @@ class Desk(QObject):
         plan = run.plan if run is not None else plan
         picked = self.win.manager.workspace_reviewers(self.ws_id,
                                                       "integrator")
+
+        def follow(p):
+            return plans.with_integrator(
+                p, p.profile(p.integrator.agent).reviewer(), picked)
         if picked != plan.reviewer_list(plan.integrator.reviewers):
-            self._recast(plan, plans.with_integrator(
-                plan, plan.profile(plan.integrator.agent).reviewer(), picked))
+            self._recast(plan, follow(plan), follow=follow)
 
     def open_settings(self) -> None:
         """Open workspace settings: the reviewers when those differ, else
@@ -502,9 +505,11 @@ class Desk(QObject):
         finally:
             dialog.deleteLater()
 
-    def _recast(self, old, got, picks=None) -> None:
+    def _recast(self, old, got, picks=None, follow=None) -> None:
         """The user changed who does what in `old` by a click of their own.
-        A plan they had confirmed needs no second look for that."""
+        A plan they had confirmed needs no second look for that. A newer
+        version that waits beside a paused plan goes on waiting: it gets the
+        picks too, or what `follow` makes of it."""
         if got.errors:
             self._say(got.errors[0].message)
             return
@@ -513,7 +518,11 @@ class Desk(QObject):
         # never a proposal beside a running plan: that one was not read yet
         if old.revision == (self.run.plan.revision if self.going() else
                             kept.approved if kept else ""):
+            waiting = self.plan if self.proposed() else None
             self._confirm(got.plan)
+            if waiting is not None and self.plan is got.plan:
+                self.take((follow(waiting).plan if follow else None)
+                          or self.with_picks(waiting))
         else:
             self.take(got.plan)
 

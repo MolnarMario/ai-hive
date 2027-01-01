@@ -7176,6 +7176,9 @@ def test_ship_fresh_conversation():
         i.spec.model = "claude-opus-5-6"
         check("ship fresh: nor one on another model than it would come back "
               "on", i.restart_moves_model() and not stale())
+        i.set_live_model(i._seed_model(), "max")
+        check("ship fresh: nor one on /effort max, which no new one starts "
+              "on", i.restart_moves_model() and not stale())
         i.set_live_model(i._seed_model(), "high")
         i.spec.effort = "high"
         # shifted into auto by the user, as the manager keeps it
