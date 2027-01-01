@@ -321,6 +321,7 @@ def test_restore_missing_folders():
     hold names the folder, nothing recreates the folder, and the saved file
     keeps "running" so the autostart is not lost. Once the folder is back a
     start runs in it, and Change folder points a held agent at a new one."""
+    from types import SimpleNamespace
     import json as _json
     import threading
     from PySide6.QtWidgets import QApplication
@@ -473,14 +474,15 @@ def test_restore_missing_folders():
     try:
         # opening the workspace again retries what the launch held
         other = win.manager.create_workspace("Other", str(tmp))
-        # a Claude CLI still installing (the update splash was skipped):
-        # folder recovery keeps the launch restore's install guard
-        win._update_installing = ("claude",)
+        # a Claude CLI still being updated: folder recovery waits for it too
+        win.manager.cli_updates = SimpleNamespace(
+            wait_text=lambda p: "updating it" if p == "claude" else "")
         win.manager.set_active(other.id); pump(50)
         win.manager.set_active(ws.id); pump(50)
         installing = list(started)
         coder_log = "".join(t for _s, t in by["Coder"].log)
-        win._update_installing = ()
+        win.manager.cli_updates = None
+        by["Coder"].end_cli_wait()
         win.manager.set_active(other.id); pump(50)
         win.manager.set_active(ws.id); pump(50)
         switched = list(started)
@@ -498,7 +500,7 @@ def test_restore_missing_folders():
           "is not started", not any(n == "Coder" for n, _c in installing)
           and ("Follows", str(proj)) in installing, installing)
     check("missing folder: ...and its card says why",
-          "a CLI update is still installing" in coder_log, coder_log[-300:])
+          "[updating it]" in coder_log, coder_log[-300:])
     check("missing folder: once it is back the agent starts in it",
           ("Follows", str(proj)) in started and ("Coder", str(proj)) in started,
           started)

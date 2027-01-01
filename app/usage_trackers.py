@@ -82,7 +82,7 @@ def usage_sources() -> tuple:
         usage_poll.UsageSource(
             name="gemini", fetch=lambda: gemini_usage.fetch(),
             agent_providers=("gemini",),
-            tracker_keys=GEMINI_TRACKER_KEYS),
+            tracker_keys=GEMINI_TRACKER_KEYS, runs_cli=True),
         usage_poll.UsageSource(
             name="codex", fetch=lambda: codex_usage.fetch(),
             agent_providers=("openai",),
@@ -91,11 +91,11 @@ def usage_sources() -> tuple:
         usage_poll.UsageSource(
             name="grok", fetch=lambda: grok_usage.fetch(renew=True),
             agent_providers=("grok",),
-            tracker_keys=GROK_TRACKER_KEYS,
+            tracker_keys=GROK_TRACKER_KEYS, runs_cli=True,
             login=picked("grok"), fetch_on=fetch_on("grok")),
         usage_poll.UsageSource(
             name="muse", fetch=lambda: muse_usage.fetch(),
             agent_providers=("muse",),
-            tracker_keys=MUSE_TRACKER_KEYS,
+            tracker_keys=MUSE_TRACKER_KEYS, runs_cli=True,
             login=picked("muse"), fetch_on=fetch_on("muse")),
     )

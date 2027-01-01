@@ -778,15 +778,12 @@ class MainWindow(QMainWindow):
         # base moves, or AUTO_REFRESH_HOLD_S passes (the user may have moved
         # the blocking file aside, which no poll sees)
         self._auto_refresh_held: dict = {}
-        # providers whose CLI was STILL INSTALLING when the user skipped the
-        # update splash. Their agents are held out of the autostart, because
-        # launching one now could execute a half written binary. Transient by
-        # construction: it describes this launch only.
-        self._update_installing: tuple = ()
-        # every outcome from this launch's gate, kept so the Updates panel can
-        # show what happened after the splash has closed. Transient exactly
-        # like `_update_installing`: it describes this launch only and is never
-        # persisted (a stored version goes stale the moment anything installs).
+        # this launch's CLI update check (startup_updates.StartupUpdates),
+        # None without one. It says which agents may not start yet
+        self._cli_updates = None
+        # every outcome of it, for the Updates panel. Transient: it describes
+        # this launch only and is never persisted (a stored version goes
+        # stale the moment anything installs).
         self._update_outcomes: tuple = ()
         self._plan_blocked = False    # edge state for planLimitReached/Cleared
         # agent ids with a resume SCHEDULED but not yet delivered. The attempt
@@ -873,6 +870,9 @@ class MainWindow(QMainWindow):
                 wanted=lambda keys=source.tracker_keys:
                     any(self._usage_trackers.get(k)
                         and self._tracker_has_control(k) for k in keys),
+                held=(lambda provs=source.agent_providers:
+                      any(map(self._cli_update_wait, provs)))
+                if source.runs_cli else None,
                 parent=self)
             # the poller feeds its own pills; the bar only re-decides which
             # of them have something to show
@@ -3587,7 +3587,7 @@ class MainWindow(QMainWindow):
         preference: additive optional key under "ui", saved on the debounced
         timer, no SESSION_VERSION bump (identical to `taskbar_badge` and the
         two recovery toggles). It takes effect on the NEXT launch, since the
-        gate runs before the window exists."""
+        gate runs once, as AI Hive starts."""
         self._auto_update = bool(enabled)
         self._schedule_save()
 
@@ -6886,7 +6886,9 @@ class MainWindow(QMainWindow):
                             runner=self._cli_install_runner(),
                             winget_exe=cli_install.winget_exe_path(),
                             last_check=cli_update.last_check_summary(
-                                self._update_outcomes, self._update_installing),
+                                self._update_outcomes,
+                                self._cli_updates.unfinished()
+                                if self._cli_updates is not None else ()),
                             parent=self)
         panel.autoUpdateToggled.connect(self.top_bar.set_auto_update)
         panel.autoUpdateToggled.connect(self._on_auto_update_toggled)
@@ -6947,20 +6949,62 @@ class MainWindow(QMainWindow):
                                    after=exe))[0])
         return moved
 
-    def note_update_outcomes(self, outcomes, installing=()) -> None:
-        """Report what the startup update gate did (called from `main.py`,
-        which is the only place that runs it).
+    def arm_cli_updates(self, updates) -> None:
+        """Follow the CLI check `main.py` started before this window was
+        built (startup_updates.StartupUpdates). Until a provider's check ends,
+        its agents and the usage polls that run its CLI wait. OPT-IN from
+        main.py like `start_usage_polling`, and before it: the suite must
+        never check or update a real CLI."""
+        self._cli_updates = self.manager.cli_updates = updates
+        updates.released.connect(self._on_cli_released)
+        updates.progress.connect(self._on_cli_progress)
+        updates.finished.connect(
+            lambda: self.note_update_outcomes(updates.outcomes()))
+
+    def _cli_update_wait(self, provider: str) -> str:
+        updates = self._cli_updates
+        return updates.wait_text(provider) if updates is not None else ""
+
+    def _on_cli_progress(self, provider: str) -> None:
+        for agent in self.manager.all_agents():
+            if agent.spec.provider == provider and agent.awaiting_cli():
+                agent.cli_wait_changed.emit()
+
+    def _on_cli_released(self, provider: str) -> None:
+        """This provider's CLI may run: its waiting agents start, in every
+        workspace (one in a hidden workspace waits only when something asked
+        for it, the rest are still in the launch queue), and its usage is
+        read."""
+        if self._closing:
+            return
+        for ws in list(self.manager.workspaces):
+            for agent in list(ws.agents):
+                if agent.spec.provider != provider or not agent.awaiting_cli():
+                    continue
+                # a child must hear its card's real width before it paints
+                # anything (see settle_layout)
+                card = self._card_for_agent(agent.id)
+                if (card is not None and card.is_pty
+                        and card.terminal is not None):
+                    card.terminal.flush_resize()
+                agent.end_cli_wait()
+                self._note_launch_boot(ws, agent)
+        for poller in self._usage_pollers.values():
+            if (poller.source.runs_cli and poller.is_running()
+                    and provider in poller.source.agent_providers):
+                poller.poll()
+
+    def note_update_outcomes(self, outcomes) -> None:
+        """Report what the startup update gate did, once it is over.
 
         Purely transient, like the plan-usage reading and the taskbar count:
         this must never mark the session dirty. Only the four reporting
         statuses say anything at all, so a clean gate leaves the top bar
         exactly as it was."""
         from app import cli_update
-        self._update_installing = tuple(installing or ())
         self._update_outcomes = tuple(outcomes or ())
-        text = cli_update.pill_text(outcomes, self._update_installing)
         self.top_bar.note_update_pending(
-            text, cli_update.pill_tooltip(outcomes, self._update_installing))
+            cli_update.pill_text(outcomes), cli_update.pill_tooltip(outcomes))
 
     def _restore_ui_state(self, session: dict) -> None:
         ui = session.get("ui", {})
@@ -10074,13 +10118,12 @@ class MainWindow(QMainWindow):
         Agents that were stopped, and one-shot scripts, never re-execute as
         a side effect of launch. (Name kept for the smoke-test API.)
 
-        The one exception is a provider whose CLI was still installing when the
-        user skipped the update splash: its binary is being rewritten right
-        now, so starting an agent could execute a half written file. Those wait
-        for the user (the top-bar pill says so) rather than being started.
-        And an agent Options > Free up RAM had put to sleep stays asleep,
-        as does, with its startup switch on, one idle for the chosen hours
-        before the close (`_keeps_asleep_at_launch`).
+        An agent whose CLI is still being checked for updates
+        (startup_updates.py) is started like the others: its start waits and
+        goes ahead by itself once that check ends.
+        One exception: an agent Options > Free up RAM had put to sleep stays
+        asleep, as does, with its startup switch on, one idle for the chosen
+        hours before the close (`_keeps_asleep_at_launch`).
 
         The snapshots go BEFORE `settle_layout`. Its resize flush is what
         projects a restored screen at the settled width, a full replay
@@ -10124,10 +10167,6 @@ class MainWindow(QMainWindow):
                         self._audit_install(
                             f"SLEEP-AT-LAUNCH agent={agent.spec.name!r} "
                             f"idle={int(now - agent.last_active_at())}s")
-                        continue
-                    if agent.spec.provider in self._update_installing:
-                        agent.notice("[not started: a CLI update is still "
-                                     "installing]")
                         continue
                     # this start is the LAUNCH restore, so the card's snapshot
                     # of last night's screen goes: the child paints its own
@@ -10174,7 +10213,9 @@ class MainWindow(QMainWindow):
         LAUNCH_BOOT_LIMIT others are. A wake, a workspace switch or the
         limit recovery may have started a queued agent meanwhile, and a close
         may have removed one: either way it leaves the queue. One started
-        meanwhile is booting all the same, so the queue counts it."""
+        meanwhile is booting all the same, so the queue counts it. One whose
+        CLI is still being checked for updates keeps its place while the
+        others go."""
         if self._closing:
             self._launch_timer.stop()
             return
@@ -10212,8 +10253,12 @@ class MainWindow(QMainWindow):
                 # child spawned now would paint at the width they are losing
                 or self.stack.layout_pending()):
             return
-        ws, agent = self._launch_queue.pop(0)
-        self._start_launch_queued(ws, agent)
+        entry = next((e for e in self._launch_queue
+                      if not self._cli_update_wait(e[1].spec.provider)), None)
+        if entry is None:
+            return
+        self._launch_queue.remove(entry)
+        self._start_launch_queued(*entry)
 
     def _retry_folder_holds(self, ws: Workspace) -> None:
         """Opening a workspace tries again the agents the launch meant to
@@ -10221,9 +10266,7 @@ class MainWindow(QMainWindow):
         starts them now. One the user left stopped stays stopped, one that
         was asleep at close waits for the user's key, and each
         agent's recheck interval keeps quick switching from looking at a
-        dead share again and again. One whose CLI is still installing waits,
-        as at launch (`autostart_active_workspace`): a half-written
-        executable must not be started.
+        dead share again and again.
 
         A folder found still missing in this pass is not looked at again for
         the other agents in it: `isdir` on an offline share can block the GUI
@@ -10234,10 +10277,6 @@ class MainWindow(QMainWindow):
                     and agent.autostart_on_restore
                     and not agent.is_running()
                     and not agent.restored_asleep):
-                if agent.spec.provider in self._update_installing:
-                    agent.notice("[not started: a CLI update is still "
-                                 "installing]")
-                    continue
                 folder = os.path.normcase(os.path.normpath(
                     agent.spec.cwd or "."))
                 if folder in still_missing:
@@ -10587,6 +10626,8 @@ class MainWindow(QMainWindow):
         self._apply_keep_awake()
         # queued agents stay queued, so the final save records them running
         self._launch_timer.stop()
+        if self._cli_updates is not None:
+            self._cli_updates.stop()
         self._usage_tick_timer.stop()
         for poller in self._usage_pollers.values():
             poller.stop()

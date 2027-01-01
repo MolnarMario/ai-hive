@@ -715,7 +715,7 @@ def main() -> int:
                  else _claim_instance(sys.argv))
         if guard is None:
             return 0    # the user opened AI Hive by hand meanwhile: it runs
-        # before the update splash or the main window: the first agent spawn
+        # before the update check or the main window: the first agent spawn
         # would otherwise allocate a console that takes the keyboard from AI Hive
         ensure_windowless_console()
         phases = perf_audit.StartupPhases(_STARTED, imports=_STARTUP_IMPORTS_S)
@@ -727,21 +727,26 @@ def main() -> int:
         with phases.measure("setup"):
             setup_application(app, ui,
                               custom_fonts.fonts_dir(store.path.parent))
-        # ---- CLI auto-update gate (opt-in, before anything else exists) --------
+        # ---- CLI auto-update gate (opt-in, before any agent exists) ------------
         # Windows cannot overwrite a running .exe, and every agent IS a claude.exe
-        # child held alive by the Job Object, so THIS is the only moment those
-        # binaries are unlocked: above create_main_window, and far above
-        # autostart_active_workspace. Opting in here rather than in the factory is
-        # the same rule as start_usage_polling / recover_blocked_at_startup: the
+        # child held alive by the Job Object, so the only moment those binaries
+        # are unlocked is before the agents start. The check runs while the
+        # window opens, and each CLI's agents wait for its own part of it
+        # (startup_updates). Opting in here rather than in the factory is the
+        # same rule as start_usage_polling / recover_blocked_at_startup: the
         # offscreen suite shares the factory and must never shell out.
-        gate = None
+        updates = None
         if ui.get("auto_update", False):
-            from app.widgets.update_splash import run_update_gate
+            from app.widgets.startup_updates import StartupUpdates
             with phases.measure("cli_gate"):
-                gate = run_update_gate(store)
+                updates = StartupUpdates(store, parent=app)
+                updates.start()
         with phases.measure("window"):
             window = create_main_window(store, session)
         window.quit_on_close = True  # closed window == dead process, always
+        # before anything that may start an agent or run a CLI
+        if updates is not None:
+            window.arm_cli_updates(updates)
         # opt in to the plan-usage readout here, not in the factory: the smoke
         # suite shares create_main_window and must never hit the network
         window.start_usage_polling()
@@ -751,13 +756,11 @@ def main() -> int:
         # under the same Options switch, and never in the suite: it updates
         # a real CLI. The gate starts it itself when it sees a newer version,
         # and the hourly stamp then makes this a no-op; it stays for a check
-        # that failed, and because it also updates Muse's launcher.
-        if ui.get("auto_update", False):
-            try:
-                from app import providers as _providers
-                _providers.start_muse_update()
-            except Exception:  # noqa: BLE001 - never worth a crash
-                pass
+        # that failed, and because it also updates Muse's launcher. After that
+        # check, so the two never start the updater side by side.
+        if updates is not None:
+            from app import providers as _providers
+            updates.after("muse", _providers.start_muse_update)
         # ...and to the Updates panel being able to ACT. Same opt-in rule again:
         # this one installs software and rewrites the user's own
         # ~/.claude/settings.json, so the runner is armed here and nowhere else.
@@ -773,8 +776,6 @@ def main() -> int:
         # fast-forwarding the user's workspace folders. Never in the suite.
         window.arm_workspace_sync()
         window.refresh_install_state()
-        if gate is not None:
-            window.note_update_outcomes(gate.outcomes, gate.installing)
         with phases.measure("show"):
             window.show()
         _register_relaunch_properties(int(window.winId()))
