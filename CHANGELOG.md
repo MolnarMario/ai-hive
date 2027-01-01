@@ -8,6 +8,29 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.90.0
+
+- The Planner gets its draft checked by itself. Once you confirm the draft in
+  its chat, your Collaborators read it side by side, and only what is yours to
+  decide comes back to you, in one go and with a recommendation. A second round
+  looks only at what changed.
+- The finished plan shows up in Plans on its own, as a formatted page. Confirm
+  plan, then Start implementation: there is no file to look for. Import and
+  Validate moved into More.
+- Models in the Plans window picks who builds and who reviews, for all tasks at
+  once or one by one. New plans build with Claude Opus 5.6 and review with
+  GPT-6.3-Astra, both at high effort. When your logins lack one, you are asked.
+- Plans have fewer stages. Work waits for a later stage only when it needs
+  something from an earlier one, and tasks in the same files run side by side.
+- The Planner's card has a Collaborators button where other cards have
+  Reviewers.
+- Before a ship, an integrator whose conversation is large and no longer cached
+  starts a new one, which costs less. You can still resume the old one.
+- Ctrl+A in a Claude or Codex card selects the whole prompt, also when it has
+  blank lines. Before, it took only the line you were on. Backspace, typing over
+  the highlight, Schedule and undo cover the whole prompt too.
+- A click in a prompt with several paragraphs puts the cursor where you clicked.
+
 ## 0.89.0
 
 - Ship in stages: when lanes build on each other, approve the order once under
