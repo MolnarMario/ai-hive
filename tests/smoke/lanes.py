@@ -8824,7 +8824,7 @@ def test_codex_lanes_get_the_review():
             delivered = []
 
             class _Integrator:
-                spec = type("S", (), {"name": "Integrator"})()
+                spec = type("S", (), {"name": "Integrator", "uid": "i" * 32})()
 
                 @staticmethod
                 def nudge(text):
@@ -8977,7 +8977,7 @@ def test_gemini_lanes_get_the_review():
             delivered = []
 
             class _Integrator:
-                spec = type("S", (), {"name": "Integrator"})()
+                spec = type("S", (), {"name": "Integrator", "uid": "i" * 32})()
 
                 @staticmethod
                 def nudge(text):
