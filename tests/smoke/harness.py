@@ -50,7 +50,9 @@ _PROFILE_VARS = ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA",
                  "MUSE_AUTH_PATH", "XDG_CONFIG_HOME", "TEMP", "TMP")
 _REAL_PROFILE = {k: os.environ.get(k) for k in _PROFILE_VARS}
 REAL_TMP = Path(tempfile.gettempdir()).resolve()
-SANDBOX_HOME = Path(tempfile.mkdtemp(prefix="ai-hive-home-"))
+# resolved: %TEMP% can be a short 8.3 name (C:\\Users\\RUNNER~1 on a GitHub
+# machine), and git answers with the long one, so no lane matched its folder
+SANDBOX_HOME = Path(tempfile.mkdtemp(prefix="ai-hive-home-")).resolve()
 
 
 def _set_env(values: dict) -> None:

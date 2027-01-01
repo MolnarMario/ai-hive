@@ -6,6 +6,7 @@ real-AI-launch guard: a laned Claude agent is started by the lane callback,
 and that start must record, not launch.
 """
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -7102,6 +7103,19 @@ def test_auto_ship_from_integrator_chip():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+@contextlib.contextmanager
+def _new_claude():
+    """A Claude Code that takes new instructions on a resume. The app looks
+    for that in claude.exe, which a PC without Claude Code doesn't have."""
+    from app import providers
+    real = providers.claude_takes_fresh_prompt
+    providers.claude_takes_fresh_prompt = lambda _program: True
+    try:
+        yield
+    finally:
+        providers.claude_takes_fresh_prompt = real
+
+
 def test_ship_fresh_conversation():
     """Before a ship, an integrator whose big conversation fell out of the
     prompt cache starts a new one. Never while it is cached (right after a
@@ -7130,7 +7144,7 @@ def test_ship_fresh_conversation():
         agent.spec.session_id = sid
         return agent
 
-    with _stub_starts() as starts:
+    with _stub_starts() as starts, _new_claude():
         a = laned("Agent A", "5d1e01" + "0" * 26,
                   "5d1e0a00-0000-4000-8000-000000000001")
         i = laned("Integrator", "5d1eee" + "0" * 26,
@@ -7260,7 +7274,7 @@ def test_ship_wakes_only_the_asleep_integrator():
         agent.spec.session_id = sid
         return agent
 
-    with _stub_starts() as starts:
+    with _stub_starts() as starts, _new_claude():
         a = laned("Agent A", "5c1e01" + "0" * 26,
                   "5c1e0a00-0000-4000-8000-000000000001")
         i = laned("Integrator", "5c1eee" + "0" * 26,

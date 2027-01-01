@@ -1350,8 +1350,12 @@ class Limits(ctypes.Structure):
                 ("memory", ctypes.c_size_t * 4)]
 
 def spawn(flags):
-    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                            creationflags=0x08000000 | flags).pid
+    try:
+        return subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            creationflags=0x08000000 | flags).pid
+    except PermissionError:     # Windows refused the breakaway
+        return 0
 
 BREAKAWAY = 0x01000000
 sys.stdin.readline()
@@ -1371,7 +1375,7 @@ def _breakaway_scenario(job):
     """Run _BREAKAWAY_CHILD inside `job`. Returns its four children (plain,
     asked, plain under a node-style nested job, asked under it), the job's
     members once they started, and the parent to reap; pids is [] when the
-    parent didn't report four."""
+    parent didn't report four, and a child Windows refused to start is 0."""
     from app.process_worker import CREATE_NO_WINDOW
 
     script = Path(tempfile.mkdtemp()) / "breakaway_child.py"
@@ -1446,8 +1450,8 @@ def test_winjob_breakaway_only_on_request():
     try:
         check("winjob breakaway: the parent joins the job", joined)
         check("winjob breakaway: the parent started its four children",
-              len(pids) == 4, pids)
-        if len(pids) != 4:
+              len(pids) == 4 and all(pids), pids)
+        if len(pids) != 4 or not all(pids):
             return
         plain, asked, plain_nested, asked_nested = pids
         check("winjob breakaway: a plain child stays in the job",
@@ -1479,7 +1483,10 @@ def test_winjob_keeps_children_that_ask():
     left the job: a dev server outlived Stop, and a tree kill landing while
     Bash had a program created but not yet resumed left it suspended
     outside any job (two session_hook.py launchers sat frozen for days).
-    Here a child that asks stays, nested or not, and dies with the job."""
+    Here a child that asks stays, nested or not, and dies with the job. Or
+    it never starts: where no job around the suite allows a breakaway (a
+    GitHub machine), Windows refuses the launch instead. Neither leaves one
+    outside the job."""
     if sys.platform != "win32":
         skip('winjob keeps', 'non-Windows: job objects are Windows-only')
         return
@@ -1507,9 +1514,10 @@ def test_winjob_keeps_children_that_ask():
     joined, pids, ids, parent = _breakaway_scenario(job)
     try:
         check("winjob keeps: the parent joins the job", joined)
-        check("winjob keeps: the parent started its four children",
-              len(pids) == 4, pids)
-        if len(pids) != 4:
+        check("winjob keeps: the parent started its children",
+              len(pids) == 4 and pids[0] and pids[2], pids)
+        pids = [p for p in pids if p]
+        if not pids:
             return
         check("winjob keeps: every child stays, the ones that asked too",
               set(pids) <= ids, (pids, sorted(ids)))
@@ -1517,7 +1525,7 @@ def test_winjob_keeps_children_that_ask():
         deadline = time.monotonic() + 5
         while any(alive(p) for p in pids) and time.monotonic() < deadline:
             time.sleep(0.05)
-        check("winjob keeps: the tree kill takes all four",
+        check("winjob keeps: the tree kill takes them all",
               not any(alive(p) for p in pids))
     finally:
         _reap_breakaway(job, pids, parent, kill)
