@@ -750,7 +750,8 @@ tests/
   smoke/<area>.py       tests, one module per area
 docs/agents/            integrator and planner notes, terminal rendering, issue tracker
 tools/                  render capture and replay for terminal bugs,
-                        perf_summary.py for the PERF lines in session.log
+                        perf_summary.py for the PERF lines in session.log,
+                        bench_terminal_load.py for the speed of busy cards
 ```
 
 ## License
