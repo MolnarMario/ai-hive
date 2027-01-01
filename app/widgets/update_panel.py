@@ -24,7 +24,7 @@ have. The full revert is deliberately secondary, because it is a second install
 operation rather than a toggle, and conflating the two undos in one click is how
 a user who wanted to pause ends up reinstalling.
 
-THREADING IS MANDATORY, NOT STYLISTIC, and is copied from `update_splash.py`:
+THREADING IS MANDATORY, NOT STYLISTIC, and is shared with `startup_updates.py`:
 worker thread, `queue.Queue`, drained by a `QTimer`. CLAUDE.md records what
 happened the last time this app shelled out on the GUI thread
 (`gemini_usage.fetch()`, ~3.0s a call, froze the whole app ~6s a minute with an
@@ -153,9 +153,9 @@ class UpdatePanel(QDialog):
     at a temporary directory.
 
     `last_check` is the startup gate's report (`cli_update.last_check_summary`),
-    passed in rather than re-derived: the gate ran before this window existed
-    and cannot be re-run without touching installed software. It is the only
-    place a user can read an outcome again after the splash has gone."""
+    passed in rather than re-derived: the gate runs once per launch and cannot
+    be re-run without touching installed software. It is the only place a user
+    can read every outcome."""
 
     autoUpdateToggled = Signal(bool)
     auditRequested = Signal(str)
@@ -226,18 +226,17 @@ class UpdatePanel(QDialog):
             "Check for CLI updates when AI Hive starts", self)
         self.gate_check.setChecked(bool(auto_update))
         self.gate_check.setToolTip(
-            "Runs before any agent launches, which is the only moment those "
-            "files are not in use. Still worth having on a self-updating "
-            "install: it makes sure a downloaded update has landed before "
-            "agents start.")
+            "Runs while AI Hive opens. The agents of each CLI wait until its "
+            "own check is done, because that is the only moment its files are "
+            "not in use. Still worth having on a self-updating install: it "
+            "makes sure a downloaded update has landed before agents start.")
         self.gate_check.toggled.connect(self.autoUpdateToggled)
         root.addWidget(self.gate_check)
 
-        # What that check actually did this launch. The splash says it once and
-        # closes, and the top-bar pill deliberately speaks only for outcomes the
-        # user can act on, so without this line a status the user glimpsed has
-        # nowhere to be re-read and is indistinguishable from one the app never
-        # produced. Empty (no gate this run, e.g. the toggle is off) hides it
+        # What that check actually did this launch. The top-bar pill
+        # deliberately speaks only for outcomes the user can act on, so without
+        # this line the others would be indistinguishable from ones the app
+        # never produced. Empty (no gate this run, e.g. the toggle is off) hides it
         # rather than claiming a check happened.
         self.last_check_label = QLabel(
             ("Last check: " + last_check) if last_check else "", self)

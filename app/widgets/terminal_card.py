@@ -1431,6 +1431,7 @@ class TerminalCard(QFrame):
             self.agent.prompt_ready_changed.connect(self._on_prompt_ready)
             self.agent.dialog_before_prompt.connect(self._end_boot_veil)
             self.agent.start_coming_changed.connect(self._on_start_coming)
+            self.agent.cli_wait_changed.connect(self._on_cli_wait)
             self.agent.start_hold_changed.connect(self._refresh_overlay)
             self.agent.asleep_changed.connect(self._on_asleep)
             self.agent.summary_changed.connect(self._refresh_sleep_screen)
@@ -1598,6 +1599,7 @@ class TerminalCard(QFrame):
                           self._end_boot_veil))
             pairs.append((self.agent.start_coming_changed,
                           self._on_start_coming))
+            pairs.append((self.agent.cli_wait_changed, self._on_cli_wait))
             pairs.append((self.agent.start_hold_changed,
                           self._refresh_overlay))
             pairs.append((self.agent.asleep_changed, self._on_asleep))
@@ -1670,6 +1672,8 @@ class TerminalCard(QFrame):
             # terminal, not the loader: the veil gets out of the way at once
             self._dismiss_boot_veil()
             self.agent.write(seq)
+        elif self.agent.awaiting_cli():
+            self.agent.skip_cli_wait()
         else:
             self.agent.start()  # the waking keystroke is deliberately eaten
 
@@ -2609,7 +2613,9 @@ class TerminalCard(QFrame):
         # `spec.resume` is cleared by `start()` right after the worker is
         # launched, so at STARTING it still says whether this launch is
         # reopening a conversation or beginning one.
-        if self._restarting:
+        if self.agent.cli_wait_text():
+            caption = self.agent.cli_wait_text()
+        elif self._restarting:
             caption = "restarting…"
         elif self.agent.spec.resume:
             caption = "restoring conversation…"
@@ -2628,9 +2634,9 @@ class TerminalCard(QFrame):
             self._boot_timer.start(BOOT_VEIL_MAX_MS)
 
     def _awaiting_start(self) -> bool:
-        """A start held for the agent's new lane folder, or queued by the
-        launch restore behind the active workspace: a boot that has not
-        reached the child yet."""
+        """A start held for the agent's new lane folder or its CLI's update
+        check, or queued by the launch restore behind the active workspace:
+        a boot that has not reached the child yet."""
         return self.agent.start_coming() and not self.agent.is_running()
 
     def _end_boot_veil(self) -> None:
@@ -2724,7 +2730,8 @@ class TerminalCard(QFrame):
         self.agent.restart()
         if self.agent.status is AgentStatus.STOPPING:
             self._begin_boot_veil()
-        elif not self.boot.is_active() or self.agent.start_hold():
+        elif (not self.boot.is_active() or self.agent.start_hold()
+              or self.agent.awaiting_cli()):
             self._restarting = False   # held, or the start failed at once
 
     def _settle_restart(self) -> None:
@@ -2750,6 +2757,13 @@ class TerminalCard(QFrame):
     def _refresh_if_open(self) -> None:
         if self.header_tools.is_open():
             self._refresh_actions()
+
+    def _on_cli_wait(self) -> None:
+        """The CLI's update check has other words for the loader. A card the
+        launch queue already covered gets them here too."""
+        text = self.agent.cli_wait_text()
+        if text and self.boot.is_active():
+            self.boot.set_caption(text)
 
     def _on_start_coming(self, _coming: bool) -> None:
         """The agent's held start became a wait (loader up) or ended without a

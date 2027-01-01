@@ -8,8 +8,8 @@ ever handed in from `main.py`, exactly like `start_usage_polling()` is opted
 into there: the offscreen smoke suite shares `create_main_window` and must
 never upgrade the user's CLI mid-run.
 
-WHY THE GATE RUNS BEFORE THE WINDOW, AND WHY WINGET IS NEVER BELIEVED
----------------------------------------------------------------------
+WHY NO AGENT OF A CLI STARTS BEFORE ITS CHECK, AND WHY WINGET IS NEVER BELIEVED
+-------------------------------------------------------------------------------
 `claude.exe` is a single self-contained binary, and Windows cannot overwrite a
 running `.exe`. Every AI Hive agent IS a `claude.exe` child held alive by the
 Job Object, so an upgrade run with agents up cannot replace the file -- but
@@ -23,8 +23,9 @@ because by its books the job is done.
 Two consequences shape everything below:
 
 1. The startup window is not merely a convenient moment, it is the ONLY moment
-   the binary is unlocked. Hence the gate runs above `create_main_window()` and
-   far above `autostart_active_workspace()`, so no agent can hold a file.
+   the binary is unlocked. Hence the gate starts before the window is built,
+   and no agent of a CLI starts until that CLI's check is over. The window and
+   every other provider's agents do not wait (`widgets/startup_updates.py`).
 2. Winget's report can never be treated as evidence. The installed version is
    read from the FILE (`<exe> --version`, measured 0.09s) before and after, and
    winget is asked only what the MANIFEST offers (`winget show`). A poisoned
@@ -56,10 +57,10 @@ REPORTED_BUT_UNCHANGED that the same reading means for winget.
 It also means the "install" event says nothing about whether there is anything
 to install. Most updaters name the newer version before they download it, so
 the output is read line by line (`streaming_runner`, `newer_version`) and a
-"found" event carries that version. Until then the splash says it is checking.
+"found" event carries that version. Until then the card says it is checking.
 Not all do: a native Claude Code names it only once the install is over, and
-npm never does, so a quiet updater's row changes after a few seconds
-(`update_splash.QUIET_MS`).
+npm never does, so a quiet updater's words change after a few seconds
+(`startup_updates.QUIET_S`).
 
 THAT DIFFERENCE REACHES THE WORDS, NOT JUST THE COMMANDS
 --------------------------------------------------------
@@ -69,12 +70,11 @@ that timed out or found the file locked is a genuinely missed update: nothing
 else will fetch one, and the user keeps the old binary and its banner. On a
 SELF-UPDATING target the CLI fetches its own new version in the background
 regardless, so the same statuses are non events -- `_SELF_UPDATING_TEXT`
-rewords them ("left to its own updater"), `needs_pill` withholds the top-bar
-nag whose advice would not apply, and `worth_reading` does not hold the splash
-open for them. This was a live report: after the native migration the splash
-flashed "took too long, skipped" for under a second on a launch where nothing
-was wrong and the CLI updated itself a minute later, with no surface left
-afterwards that could say so. Hence `last_check_summary`, which unlike
+rewords them ("left to its own updater") and `needs_pill` withholds the
+top-bar nag whose advice would not apply. This was a live report: after the
+native migration the old startup splash flashed "took too long, skipped" on a
+launch where nothing was wrong and the CLI updated itself a minute later, with
+no surface left afterwards that could say so. Hence `last_check_summary`, which unlike
 `pill_text` lets EVERY outcome speak, for the Updates panel the user can open
 on purpose. The audit lines record the shape for the same reason: which of the
 two a line describes is read off the install, so it can change between runs on
@@ -96,14 +96,13 @@ names the newest version, downloads that binary (400 MB) beside the running
 one and switches over when it is complete, so it needs neither the lock-free
 moment nor the user's wait. The gate reads the same file (`check_background`,
 measured 0.4s) and, when it names another version, starts the launcher's own
-updater and moves on (`Status.BACKGROUND`). It never emits "install", which
-would hold Muse agents back on Skip for a download that cannot hurt them. A
+updater and moves on (`Status.BACKGROUND`), so Muse agents wait for the read
+and never for a download that cannot hurt them. A
 check that fails is quiet (`Status.UNCHECKED`): `main.py` runs Muse's updater
 after the gate anyway (`providers.start_muse_update`).
 
 `run_gate` checks and installs every target in parallel, one thread each, so
-a launch with four CLIs waits for the slowest one rather than for all four in
-turn. Each CLI owns its own folder and only Claude Code can be a winget
+no CLI's agents wait for another CLI's check. Each CLI owns its own folder and only Claude Code can be a winget
 package, so no two installers share a file or winget's database.
 """
 
@@ -128,7 +127,8 @@ RC_TIMEOUT = -1
 # The whole CHECK phase for one target is bounded, and fails OPEN to launch: a
 # hung network must never cost the user the app. The INSTALL phase deliberately
 # has no such bound -- a 285 MB binary killed mid-write is worse than the nag
-# banner, so the splash's Skip button is the escape hatch instead of a timer.
+# banner, so the escape hatch is the waiting card's own offer to start instead
+# (`startup_updates.OFFER_S`).
 CHECK_TIMEOUT_S = 5.0
 INSTALL_TIMEOUT_S = 3600.0
 
@@ -148,9 +148,8 @@ WINGET = "winget"
 CLAUDE_WINGET_ID = "Anthropic.ClaudeCode"
 
 # how each target reads to the user. Kept here rather than only on the Target,
-# because the pill has to name a target whose Outcome never arrived: an install
-# the user skipped mid-flight is exactly the case with no outcome to read a
-# label from.
+# because the Updates panel has to name a target whose Outcome has not arrived:
+# one still updating has no outcome to read a label from.
 LABELS = {"claude": "Claude Code", "gemini": "Gemini (agy)",
           "openai": "Codex CLI", "grok": "Grok CLI", "muse": "Muse Code"}
 
@@ -206,6 +205,10 @@ class Target:
     # `.cmd` shim (an npm install), where the running image is some
     # vendor `.exe` inside the package folder, never the shim itself.
     lock_dirs: tuple = ()
+    # Its updater writes the new version beside the running one and never
+    # touches the file that runs, so an agent started meanwhile hurts nothing:
+    # it only comes up on the old version (`startup_updates.SIDE_BY_SIDE_S`).
+    side_by_side: bool = False
     # A CLI that downloads its update in the background (Muse): starts that
     # updater and returns whether it started. `latest_url` is the JSON file
     # whose "version" names the newest release.
@@ -228,24 +231,11 @@ class Outcome:
     label: str = ""
     # Whether this target updates ITSELF (`Target.self_update`). Carried on the
     # outcome rather than looked up from the Target, because what a status MEANS
-    # to the user depends on it and the reporting surfaces (splash, panel, pill)
+    # to the user depends on it and the reporting surfaces (panel, pill)
     # only ever see outcomes. A skipped check is a missed update on a package
     # managed install and a non event on a self-updating one, and telling the
     # user the same sentence for both is how a harmless launch reads as a fault.
     self_updating: bool = False
-
-
-@dataclass(frozen=True)
-class GateResult:
-    """What the gate did, handed to `MainWindow.note_update_outcomes`.
-
-    `installing` carries the target keys whose INSTALL was still running when
-    the user pressed Skip. An install that is still writing a multi-hundred-MB
-    binary while agents autostart could hand a child a half-written file, so
-    those providers are held out of the autostart and the pill says so."""
-
-    outcomes: tuple = ()
-    installing: tuple = ()
 
 
 # ------------------------------------------------------------- versions ---
@@ -416,7 +406,7 @@ def check_argv(target: Target) -> list:
     `winget upgrade`: the latter mutates, and running it against a locked file
     is what poisons the database in the first place. The source-agreement
     acceptance is not optional -- an unattended prompt on a first run would
-    park the splash forever."""
+    hold that CLI's agents forever."""
     if not target.winget_id:
         return []
     return [WINGET, "show", "--id", target.winget_id, "--exact",
@@ -551,7 +541,7 @@ def apply(target: Target, outcome: Outcome, runner,
     `on_found(version)` is called once, when a newer version is known to be
     installing: at once for winget, whose check already named it, and for a
     self-updating CLI when its own output does (which takes `stream`, see
-    `streaming_runner`). It only feeds the splash's words."""
+    `streaming_runner`). It only feeds the waiting card's words."""
     from . import providers
 
     argv = upgrade_argv(target)
@@ -606,7 +596,7 @@ def run_gate(targets, runner, enabled: bool = True, on_event=None,
 
     Each target gets its own thread, so the gate costs the slowest CLI
     rather than the sum of them: every check is mostly waiting on a network
-    round trip, and the splash keeps one row and one spinner per target.
+    round trip.
     Running them side by side is safe because no two targets share anything
     an installer writes. Each CLI owns its own folder, and only Claude Code
     can be a winget package, so two winget runs (which share winget's own
@@ -615,8 +605,8 @@ def run_gate(targets, runner, enabled: bool = True, on_event=None,
 
     A target whose check or install raises becomes FAILED rather than
     taking the others down with it. `on_event(kind, payload)` reports
-    progress to the splash and the audit trail from the worker threads, so
-    it must be thread safe (the splash hands in a `queue.Queue.put`):
+    progress to the GUI and the audit trail from the worker threads, so
+    it must be thread safe (`StartupUpdates` hands in a `queue.Queue.put`):
     "start"/"install" carry the Target, "found" a (Target, version) pair once
     a newer version is known to be installing, "outcome" an Outcome, "audit"
     one `session.log` line. "install" comes first and does not promise there
@@ -778,10 +768,8 @@ _MANUAL_COMMAND = ("winget install --id {winget_id} --exact --force")
 
 
 # --------------------------------------------------------- outcome words ---
-# One short phrase per finished target, shown on the splash row and reused
-# verbatim by the Updates panel. It lives HERE rather than in the widget for the
-# same reason every other decision does: the panel and the splash must not be
-# able to describe the same outcome differently.
+# One short phrase per finished target, for the Updates panel. It lives HERE
+# rather than in the widget for the same reason every other decision does.
 
 _STATE_TEXT = {
     Status.UP_TO_DATE: "up to date",
@@ -823,39 +811,21 @@ def state_text(outcome) -> str:
     return base
 
 
-def worth_reading(outcomes) -> bool:
-    """Is there an outcome here the user may want a moment to actually READ?
-
-    The splash auto closes in well under a second, which is right for "nothing
-    to do" and wrong for anything that might send someone looking for a
-    problem. This is deliberately NARROWER than "not a clean run": a timed out
-    check on a self-updating CLI is a genuine non event (see
-    `_SELF_UPDATING_TEXT`), so holding the window open for it would manufacture
-    the very concern the reworded phrase removes."""
-    for outcome in outcomes or ():
-        if needs_pill(outcome):
-            return True
-        if outcome.status is Status.TIMEOUT and not outcome.self_updating:
-            return True
-    return False
-
-
-def last_check_summary(outcomes, installing=()) -> str:
+def last_check_summary(outcomes, unfinished=()) -> str:
     """What the startup gate did, for the Updates panel.
 
     Unlike `pill_text`, EVERY outcome speaks here. The pill is an interruption
     and so only reports what needs acting on; this is a place the user chose to
-    open, and the whole point of it is that a message which flashed past on the
-    splash can be read again afterwards. A status with nowhere to be re-read is
-    indistinguishable from one the app never produced."""
+    open. A status with nowhere to be read is indistinguishable from one the
+    app never produced. `unfinished` are the keys still being checked."""
     parts = []
     for outcome in outcomes or ():
         if outcome.status is Status.DISABLED:
             continue
         parts.append(f"{_label(outcome)}: {state_text(outcome)}")
-    if installing:
+    if unfinished:
         parts.append(_joined(_label_for_key(key, outcomes)
-                             for key in installing) + ": still installing")
+                             for key in unfinished) + ": still updating")
     return "; ".join(parts)
 
 
@@ -866,15 +836,13 @@ def needs_pill(outcome) -> bool:
     every line of `_PILL_LONG` tells the user to go and DO something (close
     programs, run an installer by hand), and on a self-updating install none of
     that applies -- the CLI fetches its own new version whatever the gate did.
-    A nag whose instructions are unnecessary is worse than silence, and it
-    would also contradict the splash, which now calls the same outcome a non
-    event. One predicate so the two surfaces cannot disagree."""
+    A nag whose instructions are unnecessary is worse than silence."""
     if outcome.status not in PILL_STATUSES:
         return False
     return not (outcome.self_updating and outcome.status in _SELF_UPDATING_TEXT)
 
 
-def pill_text(outcomes, installing=()) -> str:
+def pill_text(outcomes) -> str:
     """One short line for the top-bar pill, or "" when there is nothing to
     say. Only the reporting statuses speak, and only where the user can act."""
     parts = []
@@ -882,15 +850,12 @@ def pill_text(outcomes, installing=()) -> str:
         if needs_pill(outcome):
             parts.append(_PILL_SHORT[outcome.status].format(
                 label=_label(outcome)))
-    if installing:
-        parts.append(_joined(_label_for_key(key, outcomes)
-                             for key in installing) + " agents held back")
     if not parts:
         return ""
     return "↓ " + "; ".join(parts)
 
 
-def pill_tooltip(outcomes, installing=()) -> str:
+def pill_tooltip(outcomes) -> str:
     """The long form, including the one command to run by hand for a stale
     package record. Kept out of the widget so it can be tested without Qt."""
     blocks = []
@@ -904,13 +869,6 @@ def pill_tooltip(outcomes, installing=()) -> str:
             available=outcome.available or "a newer version",
             command=_MANUAL_COMMAND.format(
                 winget_id=_winget_id_for(outcome))))
-    if installing:
-        blocks.append(
-            "An update was still installing when you skipped, so "
-            + _joined(_label_for_key(key, outcomes) for key in installing)
-            + " agents have not been started. Starting one now could run a "
-            "half written program. Restart AI Hive once the install has "
-            "finished, or start those agents yourself.")
     return "\n\n".join(blocks)
 
 
@@ -963,9 +921,11 @@ def _claude_target(exe: str) -> Target:
 
     common = dict(key="claude", label=LABELS["claude"], exe=exe,
                   process_names=(_image_name(exe, "claude.exe"),))
-    if cli_install.classify_install(exe) is cli_install.InstallKind.WINGET:
+    kind = cli_install.classify_install(exe)
+    if kind is cli_install.InstallKind.WINGET:
         return Target(**common, winget_id=CLAUDE_WINGET_ID)
-    return Target(**common, self_update=("update",))
+    return Target(**common, self_update=("update",),
+                  side_by_side=kind is cli_install.InstallKind.NATIVE)
 
 
 # Codex's standalone installer keeps every version in its own folder under
@@ -1012,7 +972,7 @@ def _codex_target(exe: str) -> Target:
     common = dict(key="openai", label=LABELS["openai"], exe=exe,
                   self_update=("update",))
     if _CODEX_STANDALONE in _canonical(exe):
-        return Target(**common)
+        return Target(**common, side_by_side=True)
     if _is_shim(exe):
         found = [d for d in providers._codex_package_dirs(exe)
                  if os.path.isdir(d)]
@@ -1034,7 +994,7 @@ def _grok_target(exe: str) -> Target:
     if _is_shim(exe):
         return Target(**common, process_names=("grok.exe",),
                       lock_dirs=(os.path.dirname(exe),))
-    return Target(**common)
+    return Target(**common, side_by_side=True)
 
 
 def _muse_target(exe: str) -> Target | None:
@@ -1048,6 +1008,7 @@ def _muse_target(exe: str) -> Target | None:
         return None
     return Target(
         key="muse", label=LABELS["muse"], exe=exe, latest_url=url,
+        side_by_side=True,
         start_update=lambda: providers.start_muse_update(force=True))
 
 
@@ -1122,7 +1083,7 @@ def subprocess_runner(argv, timeout: float = CHECK_TIMEOUT_S) -> tuple:
     """The one place this module touches the machine, and it is never called
     from the smoke suite. Never raises, never opens a console window, and
     gives every child a closed stdin so a prompt we did not anticipate EOFs
-    instead of parking the splash forever."""
+    instead of hanging forever."""
     kwargs = {}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW",

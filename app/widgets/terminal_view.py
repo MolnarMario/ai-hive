@@ -218,11 +218,12 @@ shears the rest of its row: _run_font holds each style's font to the cell
 one cell to its own drawText, and _paint_block / _paint_box draw block
 elements and box-drawing lines as geometry so they meet at cell edges.
 
-Painting: _paint_grid keeps the drawn text grid in a pixmap and redraws only
-the band of rows whose cells changed. The cursor, find boxes, link lines and
-reply stamps go on top fresh each paint, and a selection draws the whole grid
-directly. Anything else that changes how a cell looks belongs in the cache
-key or must clear _paint_cache, or the card shows old pixels.
+Painting: _paint_grid keeps the drawn text grid in a pixmap, moves it when the
+screen scrolled and redraws only the rows whose cells changed. The cursor,
+find boxes, link lines and reply stamps go on top fresh each paint, and a
+selection draws the whole grid directly. Anything else that changes how a cell
+looks belongs in the cache key or must clear _paint_cache, or the card shows
+old pixels.
 """
 
 import collections
@@ -699,11 +700,11 @@ class _FastHistoryScreen(pyte.HistoryScreen):
 
     def _draw_ascii(self, data: str) -> None:
         """pyte's draw for printable ASCII, which is one cell per character:
-        no width lookup per character and no namedtuple _replace per cell
-        (half of pyte's draw time). Every step is pyte's, in pyte's order,
-        so the screen comes out the same (test_fast_feed_matches_pyte). A
-        DEC line-drawing charset turns letters into box glyphs, which goes
-        back to pyte's draw."""
+        no width lookup per character and no new cell per character (half of
+        pyte's draw time, see grapheme_cells.cells_for). Every step is
+        pyte's, in pyte's order, so the screen comes out the same
+        (test_fast_feed_matches_pyte). A DEC line-drawing charset turns
+        letters into box glyphs, which goes back to pyte's draw."""
         text = data.translate(
             self.g1_charset if self.charset else self.g0_charset)
         if not (text.isascii() and text.isprintable()):
@@ -714,10 +715,7 @@ class _FastHistoryScreen(pyte.HistoryScreen):
         buffer = self.buffer
         wrap = _mo.DECAWM in self.mode
         insert = _mo.IRM in self.mode
-        attrs = cursor.attrs
-        kind = type(attrs)
-        rest = tuple(attrs)[1:]
-        make = tuple.__new__
+        cells = grapheme_cells.cells_for(cursor.attrs)
         for char in text:
             if cursor.x == cols:
                 if wrap:
@@ -728,7 +726,7 @@ class _FastHistoryScreen(pyte.HistoryScreen):
                     cursor.x -= 1
             if insert:
                 self.insert_characters(1)
-            buffer[cursor.y][cursor.x] = make(kind, (char,) + rest)
+            buffer[cursor.y][cursor.x] = cells[char]
             cursor.x = min(cursor.x + 1, cols)
         self.dirty.add(cursor.y)
 
@@ -875,6 +873,7 @@ class _FastStream(pyte.Stream):
 LEGIBLE_FLOOR = 3.0    # leave text alone at/above this contrast ratio
 LEGIBLE_TARGET = 4.5   # rescue below-floor text up to this (WCAG AA)
 _LEGIBLE_CACHE: dict = {}
+_RUN_COLORS: dict = {}     # TerminalView._run_colors
 
 
 def _rel_lum(c: QColor) -> float:
@@ -1055,8 +1054,14 @@ _perf_paint_s = 0.0
 _perf_paint_view = None
 
 
+# what one drawText can cover: the fields two cells must share
+_CELL_STYLE = operator.itemgetter(*(Char._fields.index(f) for f in (
+    "fg", "bg", "bold", "italics", "underscore", "reverse")))
+
+
 class _PaintCache(NamedTuple):
     key: tuple
+    top: int                    # the absolute line at row 0
     cells: list[tuple]
     texts: tuple[str, ...]
     starts: list | None
@@ -1202,6 +1207,10 @@ class TerminalView(QWidget):
         # the scan's filesystem answers, from worker threads (link_probe);
         # the timer polls for them while any are outstanding
         self._link_probe = link_probe.LinkProbe()
+        # the links of each line on screen, so a repaint scans only new ones
+        # (_line_links), and the probe answers the scan in progress has used
+        self._link_lines: dict = {}
+        self._link_asked: dict | None = None
         self.destroyed.connect(self._link_probe.close)
         # Bionic reading (_word_start_rows): each visible row's bold mask
         # keyed by its cells, the input rows keyed by what they read, and
@@ -4104,8 +4113,9 @@ class TerminalView(QWidget):
         spans: list[tuple[int, int, int]] = []
         owner: list[int] = []
         groups: list = []
+        known, self._link_lines = self._link_lines, {}
         for flat in self._wrapped_lines(lines, texts, hist, off):
-            for lo, hi, rlo, rhi, _link in self._cells_links(flat):
+            for lo, hi, rlo, rhi, _link in self._line_links(flat, known):
                 pieces, _ = self._flat_pieces(flat, lo, hi)
                 raw, joins = self._flat_pieces(flat, rlo, rhi)
                 text = "".join(d for (_r, _c, d) in flat[rlo:rhi + 1])
@@ -4216,6 +4226,25 @@ class TerminalView(QWidget):
         flat = [(0, c, line[c].data) for c in range(self.screen.columns)]
         return [(flat[lo][1], flat[hi][1], link)
                 for lo, hi, _rlo, _rhi, link in self._cells_links(flat)]
+
+    def _line_links(self, flat, known: dict) -> list:
+        """_cells_links, kept from the last scan (`known`) for a line that
+        reads the same. What a line links to also hangs on which files
+        exist, so the answers its scan used are kept with it and asked for
+        again: that renews them in the probe as a scan would, and a line
+        with one that changed is scanned anew."""
+        key = (self._base_dir, tuple([d for _r, _c, d in flat]))
+        hit = self._link_lines.get(key) or known.get(key)
+        if hit is None or any([
+                (self._fs_kind(path) or link_probe.MISSING) != was
+                for path, was in hit[1].items()]):
+            self._link_asked = asked = {}
+            try:
+                hit = (self._cells_links(flat), asked)
+            finally:
+                self._link_asked = None
+        self._link_lines[key] = hit
+        return hit[0]
 
     def _cells_links(self, flat) -> list:
         """[(lo, hi, raw_lo, raw_hi, link)] for every clickable span in one
@@ -4357,6 +4386,9 @@ class TerminalView(QWidget):
         if wait:
             return self._link_probe.wait(path)
         got = self._link_probe.peek(path)
+        if self._link_asked is not None:
+            # not answered yet underlines nothing, like a missing file
+            self._link_asked[path] = got or link_probe.MISSING
         if not self._link_timer.isActive():
             self._link_timer.start()
         return got
@@ -5566,7 +5598,7 @@ class TerminalView(QWidget):
             for start, t in strokes(x0, w, down):
                 painter.fillRect(start, jy0, t, y1 - jy0, color)
 
-    def _paint_grid(self, painter, cells, texts, starts, rng):
+    def _paint_grid(self, painter, cells, texts, starts, rng, top=0):
         """Cache only the grid. The cursor, find, links and reply stamps
         are drawn fresh on top. A selection sits behind the text, so draw
         directly while selecting and leave the unselected cache intact.
@@ -5584,23 +5616,44 @@ class TerminalView(QWidget):
         key = (self.size(), dpr, fx, fy, Palette.BG_CONSOLE,
                Palette.CONSOLE_FG, TerminalView._word_strength)
         old = self._paint_cache
+        n = len(cells)
         if rng is not None:
             self._draw_rows(painter, cells, starts, rows, rng)
             return
-        if old and old.key == key and len(old.cells) == len(cells):
-            _, previous, _, masks, pixmap = old
-            changed = [r for r in rows if cells[r] != previous[r]
-                       or (starts and starts[r]) != (masks and masks[r])]
+        if old and old.key == key and len(old.cells) == n:
+            pixmap, masks = old.pixmap, old.starts
+
+            def differs(r, o):
+                return (cells[r] != old.cells[o]
+                        or (starts and starts[r]) != (masks and masks[o]))
+            changed = [r for r in rows if differs(r, r)]
             if not changed:
+                self._paint_cache = old._replace(top=top)
                 painter.drawPixmap(at, pixmap)
                 return
-            # Clear past either edge of the changed band for overflowing
-            # ink. Redraw the neighbouring rows into that clip as well.
-            first, last = changed[0], changed[-1]
-            rows = range(max(0, first - 2), min(len(cells), last + 3))
-            top = math.floor(CELL_PAD_Y + (first - 1) * self._cell_h)
-            bottom = math.ceil(CELL_PAD_Y + (last + 2) * self._cell_h)
-            clip = QRect(0, top, self.width(), bottom - top)
+            # the screen scrolled: move the pixels and draw what is left
+            moved = top - old.top
+            if 0 < abs(moved) < n and self._scrolls_whole_pixels(moved, dpr):
+                # a row at either end is drawn again for the ink that
+                # moved past it
+                after = [r for r in rows if r in (0, n - 1)
+                         or not 0 <= r + moved < n or differs(r, r + moved)]
+                if len(after) < len(changed):
+                    changed = after
+                    y0 = round(CELL_PAD_Y * dpr + fy)
+                    pixmap.scroll(
+                        0, -round(moved * self._cell_h * dpr),
+                        QRect(0, y0, pixmap.width(),
+                              math.ceil(n * self._cell_h * dpr)))
+            # Runs of changed rows. Each clears past either edge for
+            # overflowing ink and redraws the neighbouring rows into that
+            # clip as well, so two runs with less between them are one.
+            bands = []
+            for r in changed:
+                if bands and r - bands[-1][1] <= 4:
+                    bands[-1][1] = r
+                else:
+                    bands.append([r, r])
         else:
             pixmap = QPixmap(math.ceil(self.width() * dpr + fx),
                              math.ceil(self.height() * dpr + fy))
@@ -5609,21 +5662,64 @@ class TerminalView(QWidget):
                 return
             pixmap.setDevicePixelRatio(dpr)
             pixmap.fill(QColor(Palette.BG_CONSOLE))  # the part-pixel edges
-            clip = None
+            bands = None
 
         grid = QPainter(pixmap)
         try:
             grid.translate(-at)
-            if clip is not None:
-                grid.setClipRect(clip)
             grid.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-            self._draw_rows(grid, cells, starts, rows, rng)
+            if bands is None:
+                self._draw_rows(grid, cells, starts, rows, rng)
+            for first, last in bands or ():
+                y0 = math.floor(CELL_PAD_Y + (first - 1) * self._cell_h)
+                y1 = math.ceil(CELL_PAD_Y + (last + 2) * self._cell_h)
+                grid.setClipRect(QRect(0, y0, self.width(), y1 - y0))
+                self._draw_rows(grid, cells, starts,
+                                range(max(0, first - 2), min(n, last + 3)),
+                                rng)
         finally:
             grid.end()
-        self._paint_cache = _PaintCache(key, cells, texts, starts, pixmap)
+        self._paint_cache = _PaintCache(key, top, cells, texts, starts,
+                                        pixmap)
         painter.drawPixmap(at, pixmap)
 
+    def _scrolls_whole_pixels(self, rows: int, dpr: float) -> bool:
+        """Whether `rows` rows are a whole number of pixels, logical and
+        device. Only then does a moved row look as if drawn in its place:
+        at 125% scaling a 15 px row is 18.75 device pixels, and its glyphs
+        round differently one row down."""
+        step = rows * self._cell_h
+        return (float(step).is_integer()
+                and abs(step * dpr - round(step * dpr)) < 1e-6)
+
+    def _run_colors(self, char):
+        """(ink, backdrop) of a run in this cell's style. The backdrop is
+        None where it is the console's own. The ink is readable on its
+        real background, whatever color the child emitted (dark-tuned on a
+        light theme, or vice versa)."""
+        key = (char.fg, char.bg, char.bold, char.reverse,
+               Palette.CONSOLE_FG, Palette.BG_CONSOLE)
+        hit = _RUN_COLORS.get(key)
+        if hit is None:
+            fg = self._color(char.fg, Palette.CONSOLE_FG)
+            bg = self._color(char.bg, Palette.BG_CONSOLE)
+            if char.bold and char.fg in _NAMED and \
+                    not char.fg.startswith("bright"):
+                fg = QColor(_NAMED.get("bright" + char.fg, fg.name()))
+            if char.reverse:
+                fg, bg = bg, fg
+            if len(_RUN_COLORS) >= 4096:
+                _RUN_COLORS.clear()
+            hit = _RUN_COLORS[key] = (
+                legible_color(fg, bg),
+                None if bg == QColor(Palette.BG_CONSOLE) else bg)
+        return hit
+
     def _draw_rows(self, painter, lines, starts, rows, rng):
+        """Draw `rows` of the grid. Every painter call lets go of Python's
+        lock, and with another thread busy each one can wait milliseconds
+        to get it back, so the font and the pen are set only when they
+        change (tools/bench_terminal_load.py)."""
         cw, ch = self._cell_w, self._cell_h
         painter.fillRect(self.rect(), QColor(Palette.BG_CONSOLE))
         # selection highlight (drawn under the text)
@@ -5638,35 +5734,26 @@ class TerminalView(QWidget):
                 painter.fillRect(
                     int(CELL_PAD_X + sc * cw), int(CELL_PAD_Y + r * ch),
                     int((ec - sc + 1) * cw), int(ch) + 1, sel)
+        cols = self.screen.columns
+        pen = font = None       # what the painter holds, None for unsure
         for row in rows:
             line = lines[row]
             row_starts = starts[row] if starts else None
             y = CELL_PAD_Y + row * ch
             col = 0
-            while col < self.screen.columns:
+            styles = list(map(_CELL_STYLE, line))
+            while col < cols:
                 char = line[col]
                 # batch a run of visually identical cells
+                style = styles[col]
                 run_end = col + 1
-                while run_end < self.screen.columns:
-                    nxt = line[run_end]
-                    if (nxt.fg, nxt.bg, nxt.bold, nxt.italics, nxt.underscore,
-                            nxt.reverse) != (char.fg, char.bg, char.bold,
-                                             char.italics, char.underscore,
-                                             char.reverse):
-                        break
+                while run_end < cols and styles[run_end] == style:
                     run_end += 1
-                text = "".join([line[i].data or " "
-                                for i in range(col, run_end)])
+                text = "".join([cell.data or " "
+                                for cell in line[col:run_end]])
 
-                fg = self._color(char.fg, Palette.CONSOLE_FG)
-                bg = self._color(char.bg, Palette.BG_CONSOLE)
-                if char.bold and char.fg in _NAMED and \
-                        not char.fg.startswith("bright"):
-                    fg = QColor(_NAMED.get("bright" + char.fg, fg.name()))
-                if char.reverse:
-                    fg, bg = bg, fg
-
-                if bg != QColor(Palette.BG_CONSOLE):
+                ink, bg = self._run_colors(char)
+                if bg is not None:
                     # on the SAME rounded grid the block glyphs use, so a
                     # coloured backdrop meets its neighbours exactly (this is
                     # what sits behind Claude's welcome mascot)
@@ -5675,13 +5762,15 @@ class TerminalView(QWidget):
                     painter.fillRect(bx0, by0, bx1 - bx0, by1 - by0, bg)
                 if text.strip():
                     bold, italic = char.bold, char.italics
-                    painter.setFont(
-                        self._run_font(bold, italic, char.underscore))
-                    # guarantee the glyph is readable on its real background,
-                    # whatever color the child emitted (dark-tuned on a light
-                    # theme, or vice versa)
-                    ink = legible_color(fg, bg)
-                    painter.setPen(ink)
+                    want = self._run_font(bold, italic, char.underscore)
+                    if want is not font:
+                        painter.setFont(want)
+                        font = want
+                    if ink is not pen:
+                        painter.setPen(ink)
+                        pen = ink
+                    if row_starts is not None:
+                        font = None     # _draw_piece may leave another
                     # Split the run into grid-safe pieces. Block Elements, and
                     # box drawing whose glyph would leave a gap, are painted
                     # geometrically; a glyph the font lacks is drawn on its own
@@ -5751,10 +5840,16 @@ class TerminalView(QWidget):
         else:
             cells = [(ln[0],) for ln in lines]
         old = self._paint_cache
-        texts = tuple(
-            old.texts[r] if old and r < len(old.cells) and old.cells[r] == row
-            else "".join(ch.data or "" for ch in row)
-            for r, row in enumerate(cells))
+        # a screen that scrolled shows most of its old rows further up
+        top_line = self.history_pushed() - off
+        moved = top_line - old.top if old else 0
+
+        def text_of(r, row):
+            for o in ((r + moved, r) if moved else (r,)) if old else ():
+                if 0 <= o < len(old.cells) and old.cells[o] == row:
+                    return old.texts[o]
+            return "".join([cell.data or "" for cell in row])
+        texts = tuple([text_of(r, row) for r, row in enumerate(cells)])
         # Reuse the text signature for links even on a style-only edit.
         sig = (off, _cols, texts)
         if sig != self._link_sig:
@@ -5764,7 +5859,7 @@ class TerminalView(QWidget):
         starts = self._word_start_rows(lines, hist, off)
 
         rng = self._selection_range()
-        self._paint_grid(painter, cells, texts, starts, rng)
+        self._paint_grid(painter, cells, texts, starts, rng, top_line)
 
         # find matches (Ctrl+F) on Chrome's yellow, the active one orange.
         # Drawn OVER the text with the glyphs redrawn in dark ink, because

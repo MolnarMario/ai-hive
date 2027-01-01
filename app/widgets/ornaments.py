@@ -580,6 +580,11 @@ class BootVeil(QWidget):
             self._spin.start()
         self.update()
 
+    def set_caption(self, caption: str) -> None:
+        """Other words on a veil that is up."""
+        self._caption = caption
+        self.update()
+
     def finish(self) -> None:
         """The conversation is ready: dissolve."""
         if not self._up or self._fader.state() == \

@@ -1308,9 +1308,9 @@ def test_cli_update_codex_grok_targets():
         finally:
             (providers.detected, providers.resolve_program,
              providers.resolve_claude) = saved
-        check("cli-update targets: the pill names Codex and Grok by label",
-              cli_update.pill_text([], ("openai", "grok"))
-              == "↓ Codex CLI and Grok CLI agents held back")
+        check("cli-update targets: the panel names Codex and Grok by label",
+              cli_update.last_check_summary([], ("openai", "grok"))
+              == "Codex CLI and Grok CLI: still updating")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1323,7 +1323,6 @@ def test_cli_update_muse():
     import json
     from app import cli_update, providers
     from app.cli_update import RC_TIMEOUT, Status
-    from app.widgets.update_splash import subtitle_for
 
     old, new = "1.5.5-R11585.1", "1.6.0-R12001.1"
     exe = rf"C:\fake\muse\muse-bin-{old}.exe"
@@ -1411,8 +1410,6 @@ def test_cli_update_muse():
     check("cli-update muse: an updater that would not start is reported",
           out.status is Status.FAILED
           and "Muse Code" in cli_update.pill_text([out]), out)
-    check("cli-update muse: the splash claims no locked file for it",
-          "not in use" not in subtitle_for([target]))
 
     # force skips the hourly stamp; without it the stamp still holds
     import subprocess
@@ -1478,8 +1475,8 @@ def test_cli_update_pill_and_switch():
 
     # --- no em dash reaches the reader (the global check covers the
     # module; these are the strings it actually composes at runtime) --------
-    composed = cli_update.pill_text([one(Status.DB_STALE)], ("gemini",)) + \
-        cli_update.pill_tooltip([one(Status.DB_STALE)], ("gemini",))
+    composed = cli_update.pill_text([one(Status.DB_STALE)]) + \
+        cli_update.pill_tooltip([one(Status.DB_STALE)])
     bar = TopBar()
     bar.set_auto_update(True)
     on_tip = bar.auto_update_btn.toolTip()
@@ -1542,8 +1539,8 @@ def test_cli_update_pill_and_switch():
 def test_cli_update_window():
     """The window keeps the auto-update preference (OFF by default, saved
     under ui, restored after a real close and reopen), shows the gate's
-    report without dirtying the session, holds back the agents whose CLI is
-    still installing, and building a window never runs the gate."""
+    report without dirtying the session, and building a window never runs the
+    gate."""
     from PySide6.QtWidgets import QApplication
     from app import cli_update
     from app.cli_update import Status
@@ -1598,7 +1595,7 @@ def test_cli_update_window():
           "(outcomes are transient, only the preference persists)",
           not again._save_timer.isActive())
     check("cli-update: the window keeps the outcomes so the Updates panel can "
-          "show them after the splash has closed",
+          "show them",
           again._update_outcomes == (blocked,)
           and "Claude Code" in cli_update.last_check_summary(
               again._update_outcomes))
@@ -1610,41 +1607,6 @@ def test_cli_update_window():
           not again.top_bar.update_pill.isVisibleTo(
               again.top_bar.options_panel))
 
-    # --- skipping while an install runs holds those agents back -------
-    # `start` is stubbed rather than really called: the question is which
-    # agents the autostart DECIDES to launch, and no test should spawn a CLI
-    # whose binary this feature is notionally rewriting.
-    from app.process_worker import AgentKind, build_spec
-    ws = again.manager.create_workspace("CliUpdate", str(tmp))
-    again.manager.add_terminal(
-        ws.id, build_spec(AgentKind.GEMINI, "G1", cwd=str(tmp)),
-        autostart=False)
-    again.manager.add_terminal(
-        ws.id, build_spec(AgentKind.CLAUDE, "C1", cwd=str(tmp)),
-        autostart=False)
-    started = []
-    for a in again.manager.all_agents():
-        a.autostart_on_restore = True
-        a.start = (lambda agent=a: started.append(agent.spec.name))
-    # the launch starts the active workspace's agents on the spot and queues
-    # the rest, so this one is active: the checks read `started` right away
-    again.manager.set_active(ws.id)
-
-    again.note_update_outcomes([blocked], installing=("gemini",))
-    check("cli-update: the pill says which agents are being held back",
-          "Gemini (agy)" in again.top_bar.update_pill.text(),
-          again.top_bar.update_pill.text())
-    again.autostart_active_workspace()
-    check("cli-update: an agent whose CLI is mid-install is NOT started "
-          "(it could execute a half written binary)",
-          "G1" not in started, started)
-    check("cli-update: ...while every other agent starts as usual",
-          "C1" in started, started)
-    started.clear()
-    again.note_update_outcomes([blocked])   # install finished / normal launch
-    again.autostart_active_workspace()
-    check("cli-update: and with nothing installing, the deferral is gone",
-          again._update_installing == () and "G1" in started, started)
     again.close()
     app.processEvents()
 
@@ -1724,24 +1686,16 @@ def test_cli_update_self_updating_words():
               in cli_update._SELF_UPDATING_TEXT.values())
           and cli_update.needs_pill(winget_busy))
 
-    check("cli-update linger: a missed update earns a moment to be read",
-          cli_update.worth_reading([winget_late])
-          and cli_update.worth_reading([winget_busy]))
-    check("cli-update linger: ...and a non event does not, or the pause would "
-          "manufacture the concern the wording removes",
-          not cli_update.worth_reading([self_late, gemini_ok])
-          and not cli_update.worth_reading([]))
-
     # the durable copy. The pill speaks only for what the user can act on, so
-    # without this a status glimpsed on the splash has nowhere to be re-read.
+    # without this the others would show nowhere.
     summary = cli_update.last_check_summary([self_late, gemini_ok])
     check("cli-update panel: the last check reports EVERY outcome, including "
           "the ones the pill deliberately withholds",
           "Claude Code: left to its own updater" in summary
           and "Gemini (agy): up to date (1.1.12)" in summary, summary)
     check("cli-update panel: ...and names anything still installing",
-          "still installing" in
-          cli_update.last_check_summary([self_late], installing=("gemini",)))
+          "Gemini (agy): still updating" in
+          cli_update.last_check_summary([self_late], ("gemini",)))
 
     check("cli-update audit: the timeout line records which shape it describes",
           cli_update.audit_lines(self_late)[-1].endswith(
@@ -1750,15 +1704,56 @@ def test_cli_update_self_updating_words():
           cli_update.audit_lines(self_late))
 
 
-def test_cli_update_splash():
-    """The startup splash runs the gate off the GUI thread and hands back
-    its outcomes and audit lines, shows each target's row, drops the
-    locked-file claim when every target updates itself, and lingers only
-    on a missed update."""
+class _Gate:
+    """A StartupUpdates whose gate thread posts only what a test says, on a
+    clock the test moves."""
+
+    def __init__(self, targets, store=None):
+        import threading
+        from app import cli_update
+        from app.widgets.startup_updates import StartupUpdates
+        self.now, self._over = 100.0, threading.Event()
+        self.updates = StartupUpdates(store, targets=targets,
+                                      runner=_FakeCli(),
+                                      clock=lambda: self.now)
+        self.updates._run = lambda put: self._over.wait(30)
+        self.updates.start()
+        self.updates._timer.stop()      # the test drains
+        self._outcome = cli_update.Outcome
+
+    def post(self, kind, payload):
+        self.updates._events.put((kind, payload))
+        self.updates.drain()
+
+    def ends(self, key, status=None, **kw):
+        from app.cli_update import Status
+        self.post("outcome", self._outcome(key, status or Status.UP_TO_DATE,
+                                           **kw))
+
+    def wait(self, seconds):
+        self.now += seconds
+        self.updates.drain()
+
+    def over(self):
+        import time as _t
+        self._over.set()
+        end = _t.time() + 10
+        while self.updates._events.empty() and _t.time() < end:
+            _t.sleep(0.01)
+        self.updates.drain()
+
+
+def test_cli_update_startup():
+    """The startup check runs off the GUI thread while the window opens
+    (reported by PERF startup: every launch waited 4 to 15 s for its slowest
+    CLI), and lets each provider's agents go as soon as its own check is
+    over, never later than that because of another CLI."""
     from PySide6.QtWidgets import QApplication
+    from app import cli_update
     from app.cli_update import Status
-    from app.widgets.update_splash import (UpdateSplash, run_update_gate,
-                                           subtitle_for)
+    from app.widgets.startup_updates import (OFFER_S, QUIET_S, SIDE_BY_SIDE_S,
+                                             StartupUpdates)
+    from dataclasses import replace
 
     QApplication.instance() or QApplication([])
     claude, agy, native_claude = _gate_targets()
@@ -1768,91 +1763,100 @@ def test_cli_update_splash():
         def audit(self, line):
             audits.append(line)
 
+    # the real gate, end to end through its thread
     runner = _FakeCli(versions=("2.1.224 (Claude Code)", "2.1.231 (Claude Code)"),
                       available="2.1.231")
-    result = run_update_gate(_Audits(), targets=[claude], runner=runner,
-                             auto_close_ms=0)
-    check("cli-update splash: the gate runs off the GUI thread and returns "
-          "its outcomes",
-          [o.status for o in result.outcomes] == [Status.UPDATED], result)
-    check("cli-update splash: nothing was still installing, so no deferral",
-          result.installing == ())
-    check("cli-update splash: the audit trail reached session.log",
-          any(line.startswith("UPDATE claude") for line in audits), audits)
-    splash = UpdateSplash([claude, agy])
-    splash.set_state("claude", "checking", True)
-    check("cli-update splash: a row shows what it is doing",
-          splash.row_state("claude") == "checking")
-    splash.set_state("claude", "up to date (2.1.224)", False)
-    check("cli-update splash: the spinner stops once nothing is busy",
-          splash._spin.state() != splash._spin.State.Running)
-    splash.close()
-    splash.deleteLater()
-    check("cli-update splash: the subtitle drops the locked-file claim when "
-          "every target updates itself (the native install never touches the "
-          "running file)",
-          "not in use" not in subtitle_for([native_claude, agy])
-          and subtitle_for([native_claude, agy]).strip() != "")
-    check("cli-update splash: ...and keeps it while any target is package "
-          "managed, where it is both true and the reason to wait",
-          "not in use" in subtitle_for([claude, agy]),
-          subtitle_for([claude, agy]))
+    updates = StartupUpdates(_Audits(), targets=[claude], runner=runner)
+    events = []
+    updates.released.connect(lambda key: events.append(key))
+    updates.finished.connect(lambda: events.append("finished"))
+    updates.start()
+    check("cli-update startup: a provider waits from the start of its check",
+          updates.wait_text("claude") == "checking Claude Code for updates…"
+          and updates.wait_text("gemini") == ""
+          and updates.unfinished() == ("claude",), updates.wait_text("claude"))
+    deadline = time.time() + 10
+    while "finished" not in events and time.time() < deadline:
+        pump(20)
+    check("cli-update startup: the gate ran off the GUI thread and reported",
+          events == ["claude", "finished"]
+          and [o.status for o in updates.outcomes()] == [Status.UPDATED]
+          and updates.wait_text("claude") == "" and updates.unfinished() == (),
+          (events, updates.outcomes()))
+    check("cli-update startup: session.log has the update and how long each "
+          "check took", any(x.startswith("UPDATE claude") for x in audits)
+          and any(x.startswith("PERF cli_updates claude=") and " total=" in x
+                  for x in audits), audits)
 
-    # a self-updating CLI checks and installs in one command: the row may only
-    # say "installing" once its updater has named a newer version
-    seen = []
-    real_set = UpdateSplash.set_state
-    UpdateSplash.set_state = lambda self, key, text, spinning=False: (
-        seen.append(text), real_set(self, key, text, spinning))[1]
-    current, newer = "2.1.224 (Claude Code)", "2.1.231 (Claude Code)"
-    try:
-        for target, versions, said, expected in (
-                (native_claude, (current,),
-                 ["Current version: 2.1.224", "up to date (2.1.224)"],
-                 ["checking for updates", "up to date (2.1.224)"]),
-                (native_claude, (current, newer),
-                 ["Current version: 2.1.224",
-                  "New version available: 2.1.231 (current: 2.1.224)",
-                  "Successfully updated from 2.1.224 to version 2.1.231"],
-                 ["checking for updates",
-                  "installing 2.1.231, this can take a while",
-                  "updated, now up to date (2.1.231)"]),
-                (claude, (current, newer), [],
-                 ["checking for updates",
-                  "installing 2.1.231, this can take a while",
-                  "updated, now up to date (2.1.231)"])):
-            def stream(argv, timeout, on_line, said=said):
-                for line in said:
-                    on_line(line)
-                return 0, "\n".join(said)
-            seen.clear()
-            run_update_gate(None, targets=[target], stream=stream,
-                            runner=_FakeCli(versions=versions,
-                                            available="2.1.231"),
-                            auto_close_ms=0)
-            check("cli-update splash: a row says installing only for a "
-                  f"version that is newer ({len(versions)} versions, "
-                  f"winget={bool(target.winget_id)})", seen == expected, seen)
+    # one CLI's end frees that CLI alone, and its words follow its progress
+    gate = _Gate([claude, agy])
+    updates, freed, said, ran = gate.updates, [], [], []
+    updates.released.connect(freed.append)
+    updates.progress.connect(
+        lambda key: said.append((key, updates.wait_text(key))))
+    updates.after("gemini", lambda: ran.append("gemini"))
+    updates.after("grok", lambda: ran.append("grok"))
+    check("cli-update startup: `after` runs at once for a CLI not checked",
+          ran == ["grok"])
+    gate.ends("gemini")
+    check("cli-update startup: a finished check frees its own provider only",
+          freed == ["gemini"] and updates.wait_text("claude") != ""
+          and ran == ["grok", "gemini"], (freed, ran))
+    gate.wait(QUIET_S)
+    gate.post("found", (claude, "2.1.231"))
+    check("cli-update startup: the words follow what the updater does",
+          [t for k, t in said if k == "claude"]
+          == ["updating Claude Code, this can take a while…",
+              "installing Claude Code 2.1.231…"], said)
+    check("cli-update startup: a key before the offer starts nothing",
+          updates.skip("claude") is False and freed == ["gemini"])
+    gate.wait(OFFER_S)
+    check("cli-update startup: a CLI replaced in place is never let go by "
+          "itself, but after a minute its card offers it",
+          freed == ["gemini"]
+          and "Press a key" in updates.wait_text("claude"),
+          updates.wait_text("claude"))
+    check("cli-update startup: ...and then a key starts its agents",
+          updates.skip("claude") is True and freed == ["gemini", "claude"]
+          and updates.unfinished() == ("claude",), freed)
+    gate.over()
+    check("cli-update startup: a gate that ends without an outcome leaves "
+          "nothing waiting", updates.unfinished() == ()
+          and freed == ["gemini", "claude"])
 
-        # a native Claude Code names the version only once it is installed
-        def quiet(argv, timeout, on_line):
-            time.sleep(1)
-            on_line("Successfully updated from 2.1.224 to version 2.1.231")
-            return 0, ""
-        seen.clear()
-        run_update_gate(None, targets=[native_claude], stream=quiet,
-                        runner=_FakeCli(versions=(current, newer)),
-                        auto_close_ms=0, quiet_ms=200)
-        check("cli-update splash: an updater that stays busy without naming a "
-              "version stops saying it is checking",
-              seen[:2] == ["checking for updates",
-                           "still working, this can take a while"]
-              and seen[-1] == "updated, now up to date (2.1.231)", seen)
-    finally:
-        UpdateSplash.set_state = real_set
+    # an updater that hangs must not hold agents it cannot hurt
+    beside = replace(native_claude, side_by_side=True)
+    gate = _Gate([beside])
+    freed = []
+    gate.updates.released.connect(freed.append)
+    gate.wait(SIDE_BY_SIDE_S - 1)
+    early = list(freed)
+    gate.wait(1)
+    check("cli-update startup: a CLI updated beside the running one holds its "
+          "agents 15 s at most", early == [] and freed == ["claude"]
+          and gate.updates.unfinished() == ("claude",), (early, freed))
+    gate.ends("claude")
+    check("cli-update startup: ...and is let go once", freed == ["claude"])
+    gate.over()
+
+    # a gate that crashes still lets every agent start
+    updates = StartupUpdates(None, targets=[claude], runner=runner)
+    freed = []
+    updates.released.connect(freed.append)
+
+    def boom(_put):
+        raise SystemExit
+    updates._run = boom
+    updates.start()
+    deadline = time.time() + 10
+    while not freed and time.time() < deadline:
+        pump(20)
+    check("cli-update startup: a crashed gate lets every agent start",
+          freed == ["claude"])
+    check("cli-update startup: no em dash in any waiting line",
+          "\u2014" not in "".join(t for _k, t in said))
 
     # the runner behind it: lines arrive while the child still runs
-    from app import cli_update
     script = ("import sys, time; print('one', flush=True); time.sleep(1); "
               "print('two', file=sys.stderr); sys.exit(3)")
     at = []
@@ -1867,20 +1871,105 @@ def test_cli_update_splash():
               [sys.executable, "-c", "import time; time.sleep(60)"], 1,
               at.append) == (cli_update.RC_TIMEOUT, ""))
 
-    # the linger, end to end through the real event loop. A long linger and a
-    # threshold just under it: a 400ms linger against a 350ms line failed the
-    # fast case whenever a loaded machine took 350ms to show and close a window
-    for target, expect_wait in ((claude, True), (native_claude, False)):
-        started = time.time()
-        run_update_gate(None, targets=[target],
-                        runner=_FakeCli(timeout_on=("--version",)),
-                        auto_close_ms=0, linger_ms=1500, show=True)
-        waited = time.time() - started
-        check("cli-update splash: a missed update holds the window open"
-              if expect_wait else
-              "cli-update splash: ...and a non event closes as fast as a "
-              "clean launch",
-              (waited >= 1.4) is expect_wait, (target.key, waited))
+
+def test_cli_update_agents_wait():
+    """With the window open during the check, no agent may run a CLI that is
+    still being checked, whoever starts it: its start waits under the card's
+    loader, goes ahead by itself, and a save meanwhile keeps it running. Every
+    other agent starts at once, in hidden workspaces too, and a usage poll
+    that runs the CLI waits with it."""
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import WorkerState
+    from app.pty_worker import HAS_CONPTY
+    from app.session_store import SessionStore
+    from main import create_main_window
+    from .sessions import _saved_agent, _saved_session
+
+    if not HAS_CONPTY:
+        return
+    QApplication.instance() or QApplication([])
+    claude, agy, _native = _gate_targets()
+    home = Path(tempfile.mkdtemp(prefix="aihive-cli-wait-"))
+    store = SessionStore(path=home / "session.json")
+    store.save(_saved_session(home, {
+        "w1": [_saved_agent("claude", "Front C", home, running=True),
+               _saved_agent("gemini", "Front G", home, running=True),
+               _saved_agent("gemini", "Stopped G", home, running=False)],
+        "w2": [_saved_agent("gemini", "Back G", home, running=True),
+               _saved_agent("claude", "Back C", home, running=True)]}))
+    gate = _Gate([claude, agy])
+    win = create_main_window(store)
+    win._save_timer.stop()
+    spawned, polls, probes = [], [], []
+    try:
+        from app import cli_install
+        win.claude_install_situation = lambda: probes.append(1) or \
+            cli_install.detect("")
+        by = {a.spec.name: a for a in win.manager.all_agents()}
+        for name, agent in by.items():
+            agent.worker.start = lambda a=agent: (
+                spawned.append(a.spec.name),
+                a.worker._set_state(WorkerState.STARTING),
+                a.worker._set_state(WorkerState.RUNNING))
+            agent.worker.restart = lambda a=agent: spawned.append(
+                "restart " + a.spec.name)
+            agent.worker.is_running = lambda a=agent: (
+                a.spec.name in spawned)
+            agent.prompt_ready = lambda: True
+        win.arm_cli_updates(gate.updates)
+        poller = win._usage_pollers["gemini"]
+        poller.wanted = lambda: True
+        from dataclasses import replace
+        poller.source = replace(poller.source,
+                                fetch=lambda: polls.append(1))
+        poller.start()
+        win.refresh_install_state()
+        early = list(probes)
+        gate.ends("claude")
+        check("cli-update wait: our own claude --version waits for Claude's "
+              "check, which would count it as an agent and skip the update",
+              early == [] and probes == [1], (early, probes))
+        win.show()
+        win.autostart_active_workspace()
+        pump(900)
+        card = win._card_for_agent(by["Front G"].id)
+        check("cli-update wait: agents of a checked CLI start, in a hidden "
+              "workspace too, and none of the one still being checked",
+              sorted(spawned) == ["Back C", "Front C"], spawned)
+        check("cli-update wait: the waiting card shows its loader and why",
+              card.boot.is_active() and not card.overlay.isVisibleTo(card)
+              and card.boot._caption
+              == "checking Gemini (agy) for updates…",
+              card.boot._caption)
+        check("cli-update wait: a save meanwhile keeps them running",
+              all(win.manager._agent_dict(by[n])["running"]
+                  for n in ("Front G", "Back G")))
+        check("cli-update wait: a usage poll that runs that CLI waits",
+              polls == [] and poller.is_running())
+        card._on_key_input("x")
+        by["Stopped G"].restart()
+        gate.post("found", (agy, "1.6.9"))
+        check("cli-update wait: a Restart waits too, and the loader's words "
+              "follow the updater", "restart Stopped G" not in spawned
+              and card.boot._caption == "installing Gemini (agy) 1.6.9…",
+              (spawned, card.boot._caption))
+        gate.ends("gemini")
+        check("cli-update wait: the end of the check makes the starts asked "
+              "for, a Restart as a Restart",
+              "Front G" in spawned and "restart Stopped G" in spawned
+              and not by["Front G"].start_coming(), spawned)
+        pump(900)
+        check("cli-update wait: the hidden workspace's agent follows, each "
+              "agent started once", sorted(spawned)
+              == ["Back C", "Back G", "Front C", "Front G",
+                  "restart Stopped G"], spawned)
+        check("cli-update wait: ...and the usage is read", polls == [1], polls)
+    finally:
+        gate.over()
+        poller.stop()
+        win.close()
+        QApplication.processEvents()
+        shutil.rmtree(home, ignore_errors=True)
 
 
 class _FakeInstall:

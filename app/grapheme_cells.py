@@ -108,6 +108,45 @@ def joins(cluster: str, char: str) -> bool:
     return grapheme_boundary_before(text, len(text)) < len(cluster)
 
 
+class _Cells(dict):
+    """data -> the one cell that shows it in a style (cells_for)."""
+
+    __slots__ = ("_kind", "_rest")
+
+    def __init__(self, attrs):
+        super().__init__()
+        self._kind, self._rest = type(attrs), tuple(attrs)[1:]
+
+    def __missing__(self, data: str):
+        if len(self) >= _CELLS_PER_STYLE:
+            self.clear()
+        # built directly: namedtuple _replace was most of a draw's time
+        cell = self[data] = tuple.__new__(self._kind, (data,) + self._rest)
+        return cell
+
+
+_CELL_STYLES: dict = {}
+_STYLES_MAX = 1024
+_CELLS_PER_STYLE = 4096
+
+
+def cells_for(attrs):
+    """The cells drawn with cursor attrs `attrs`, by what they show.
+
+    Every cell on every screen that looks the same is one object. Cells are
+    never changed in place, so nothing can tell. A cell of its own per
+    character is a tuple the garbage collector walks: twelve cards of full
+    scrollback were 2.4 million of them, and each full collection froze the
+    window (tools/bench_terminal_load.py). Both tables are emptied when
+    full, which only ends the sharing with cells already drawn."""
+    cells = _CELL_STYLES.get(attrs)
+    if cells is None:
+        if len(_CELL_STYLES) >= _STYLES_MAX:
+            _CELL_STYLES.clear()
+        cells = _CELL_STYLES[attrs] = _Cells(attrs)
+    return cells
+
+
 def draw(screen, data: str) -> None:
     """pyte's `Screen.draw`, measuring grapheme clusters as conhost does.
     Each cluster lives in its first cell's `data`; a two-cell cluster's
@@ -120,12 +159,8 @@ def draw(screen, data: str) -> None:
     dirty = screen.dirty
     autowrap = mo.DECAWM in screen.mode
     insert = mo.IRM in screen.mode
-    # a cell is cursor.attrs with its data replaced. Built directly, not
-    # with namedtuple _replace, which was most of this draw's time; nothing
-    # in the loop changes the cursor's attrs
-    kind = type(cursor.attrs)
-    rest = cursor.attrs[1:]
-    make = tuple.__new__
+    # nothing in the loop changes the cursor's attrs
+    cells = cells_for(cursor.attrs)
     for char in data:
         code_width, width, may_join = _props(char)
         if code_width < 0:
@@ -148,7 +183,7 @@ def draw(screen, data: str) -> None:
             else:
                 cursor.x -= width
         elif width == 2 and x == columns - 1 and autowrap:
-            buffer[cursor.y][x] = make(kind, (" ",) + rest)
+            buffer[cursor.y][x] = cells[" "]
             dirty.add(cursor.y)
             screen.carriage_return()
             screen.linefeed()
@@ -156,9 +191,9 @@ def draw(screen, data: str) -> None:
             screen.insert_characters(width)
         line = buffer[cursor.y]
         x = cursor.x
-        line[x] = make(kind, (char,) + rest)
+        line[x] = cells[char]
         if width == 2 and x + 1 < columns:
-            line[x + 1] = make(kind, ("",) + rest)
+            line[x + 1] = cells[""]
         cursor.x = min(x + width, columns)
     dirty.add(cursor.y)
 

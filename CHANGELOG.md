@@ -8,6 +8,16 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.93.0
+
+- **AI Hive opens right away.** It no longer waits for your AI tools to check
+  for updates. Only the agents of a tool still being checked wait, and their
+  cards say so. If a check takes longer than a minute, press a key on the card
+  to start that tool's agents without waiting.
+- **Busy agents slow the window down less.** Cards with a lot of output draw
+  several times faster, and agents with long conversations need much less
+  memory.
+
 ## 0.92.0
 
 - **Search conversations** with Ctrl+Shift+F or the magnifier in the top bar.

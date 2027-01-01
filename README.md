@@ -690,19 +690,20 @@ Each of these has a regression test:
 ## Development
 
 ```powershell
-.venv\Scripts\python.exe tests\smoke_test.py            # everything, before a merge
+.venv\Scripts\python.exe tests\smoke_test.py            # everything
 .venv\Scripts\python.exe tests\smoke_test.py --quick    # skip the real-Claude e2e test
 .venv\Scripts\python.exe tests\smoke_test.py -m lanes   # one area: tests/smoke/lanes.py
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME    # tests whose name matches
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-8358 checks drive the real app headlessly with real child processes, in up
+The tests drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
 checks the same conversation comes back on the same card. Any other test
-that tries to start a real AI CLI fails the run.
+that tries to start a real AI CLI fails the run. GitHub runs everything but
+that one on each pull request, and a merge waits for it.
 
 Contributor rules, mostly the ones that protect user data, are in
 [`CLAUDE.md`](CLAUDE.md). Release steps are in
@@ -743,13 +744,15 @@ app/
   conversation_search.py   search over what was said, from transcripts
   self_update.py        updating AI Hive from GitHub
   github_tests.py       a lane's tests on GitHub, run during its review
-  widgets/              the Qt UI
+  widgets/              the Qt UI: main_window.py wires it to the model,
+                        top_bar.py and the dialogs are modules of their own
 tests/
   smoke_test.py         test runner
   smoke/<area>.py       tests, one module per area
 docs/agents/            integrator and planner notes, terminal rendering, issue tracker
 tools/                  render capture and replay for terminal bugs,
-                        perf_summary.py for the PERF lines in session.log
+                        perf_summary.py for the PERF lines in session.log,
+                        bench_terminal_load.py for the speed of busy cards
 ```
 
 ## License

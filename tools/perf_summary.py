@@ -11,6 +11,9 @@ With no path it reads the live log in %APPDATA%\\AIHive\\AI Hive. It only
 ever reads: the app keeps appending while this runs, and a line it is still
 writing is skipped.
 
+`median` and `worst` are the cause's own ms per stall, the numbers a
+speed-up should move. The counts also follow how busy the day was.
+
 A stall's cause is its biggest named section (`top=`, the first entry). A
 line from a build before sections has no `top=`; its cause is `feed` or
 `paint` when that one took TOP_MS or more, the way the newer line would
@@ -24,6 +27,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import statistics
 import sys
 from collections import Counter, defaultdict
 
@@ -106,7 +110,7 @@ def summarize(stalls: list, hangs: list) -> str:
                   if suppressed else "")
                + f", {len(hangs)} hangs")
 
-    causes: dict = defaultdict(lambda: [0, 0, 0])   # stalls, ms, gap ms
+    causes: dict = defaultdict(lambda: [0, 0, 0, []])  # stalls, ms, gap, each
     every: dict = defaultdict(lambda: [0, 0])       # stalls, ms
     unnamed_at: Counter = Counter()
     named = unnamed = placed = with_top = 0
@@ -123,6 +127,7 @@ def summarize(stalls: list, hangs: list) -> str:
             c[0] += 1
             c[1] += secs[0][1]
             c[2] += gap
+            c[3].append(secs[0][1])
         else:
             unnamed += 1
             at = f.get("at", "-")
@@ -139,10 +144,12 @@ def summarize(stalls: list, hangs: list) -> str:
                        f"before sections: only feed and paint can name "
                        f"those")
     if causes:
-        out += ["", "Cause (the biggest section)    stalls   cause ms    gap ms"]
-        for name, (n, ms, gap) in sorted(causes.items(),
+        out += ["", "Cause (the biggest section)    stalls   cause ms    gap ms"
+                "    median     worst"]
+        for name, (n, ms, gap, each) in sorted(causes.items(),
                                          key=lambda kv: -kv[1][1]):
-            out.append(f"  {name:<28} {n:>6} {ms:>10} {gap:>9}")
+            out.append(f"  {name:<28} {n:>6} {ms:>10} {gap:>9} "
+                       f"{round(statistics.median(each)):>9} {max(each):>9}")
     if every:
         out += ["", "Every section in a top list    stalls   total ms"]
         for name, (n, ms) in sorted(every.items(), key=lambda kv: -kv[1][1]):

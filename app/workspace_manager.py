@@ -290,6 +290,9 @@ class WorkspaceManager(QObject):
         # `arm_agent`, and unset is a no-op so a bare manager (the tests build
         # many) never depends on it.
         self.audit = None
+        # the startup CLI check (widgets/startup_updates.py) while this launch
+        # has one, set by MainWindow. An agent's start asks it first.
+        self.cli_updates = None
         self._audit_backlog: list[str] = []     # lines from before `audit`
         self._title_fails: dict[str, str] = {}  # agent id -> last read error
         # agents whose board setup was skipped because the workspace folder
@@ -1169,6 +1172,7 @@ class WorkspaceManager(QObject):
         # latch (see TerminalAgent._note_limit_skip). Routed through the
         # manager's own hook, so it is a no-op until MainWindow sets one.
         agent.audit = self._audit
+        agent.cli_updates = lambda: self.cli_updates
         # ...and save the stream when its card's scrollback doubles rows
         # (TerminalAgent.note_render_dup), read lazily like `audit`
         agent.render_dump = self._render_dump
@@ -1703,7 +1707,8 @@ class WorkspaceManager(QObject):
                                    started_at=a._session_started)
             for a in running
         ]
-        # An agent the launch queue has not started yet resumes its pin in
+        # An agent the launch queue has not started yet, or one waiting for
+        # its CLI's update check, resumes its pin in
         # that folder within seconds, so it is a folder-mate already. Without
         # it a running agent looks alone and can be mtime-pinned onto the
         # queued agent's conversation. started_at 0 keeps it from ever being
@@ -1712,7 +1717,8 @@ class WorkspaceManager(QObject):
             session_sync.AgentInfo(key=a.id, cwd=a.spec.cwd,
                                    pinned_id=a.spec.session_id, started_at=0.0)
             for a in self.all_agents()
-            if a.spec.provider == "claude" and a.start_queued()
+            if a.spec.provider == "claude"
+            and (a.start_queued() or a.awaiting_cli())
             and not a.is_running() and a.spec.session_id
         ]
         updates = session_sync.resolve_live_ids(infos)
@@ -2013,7 +2019,8 @@ class WorkspaceManager(QObject):
         # open" intent even if the process momentarily died — otherwise a
         # crashed/failed auto-agent silently goes dormant and never comes back.
         # User-created agents persist their live running state as before. One
-        # the launch queue has not started yet was running, and still is. So
+        # the launch queue has not started yet was running, and still is, and
+        # so is one whose start waits for its CLI's update check. So
         # is one asleep: "asleep" below keeps it asleep at the next launch
         # (MainWindow._keeps_asleep_at_launch). So is one the restore
         # held (its folder missing, its lane being repaired) and that has not
@@ -2021,7 +2028,7 @@ class WorkspaceManager(QObject):
         # autostart off for good.
         return {**a.spec.to_dict(),
                 "running": (a.is_running() or a.start_queued()
-                            or a.is_asleep()
+                            or a.awaiting_cli() or a.is_asleep()
                             or (a.autostart_on_restore and a.restore_held())
                             or (a.auto_created and a.autostart_on_restore)),
                 # both additive and read with a default, like "lanes": a

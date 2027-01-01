@@ -91,11 +91,12 @@ def test_muse_provider_and_launch_flags():
     from app import providers
     from app.process_worker import AI_KINDS, PTY_ONLY_KINDS, AgentKind, build_spec
     from app.widgets import main_window as mw
+    from app.widgets.new_agent_dialog import KIND_GROUPS
 
     check("muse: an AI kind that always runs in a pseudo-console",
           AI_KINDS.get(AgentKind.MUSE) == "muse"
           and AgentKind.MUSE in PTY_ONLY_KINDS)
-    listed = [kind for _g, entries in mw.KIND_GROUPS for _l, kind in entries]
+    listed = [kind for _g, entries in KIND_GROUPS for _l, kind in entries]
     check("muse: the New Agent dialog offers it",
           AgentKind.MUSE in listed)
     check("muse: a lane from New Agent, but no Restart in own lane",

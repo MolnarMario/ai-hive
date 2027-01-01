@@ -62,8 +62,8 @@ MODULES = [sidebar, attention, processes, terminal, word_starts,
            plan_e, plan_f, plan_g, planner, staged_ship, github_tests,
            saved_prompts, search, e2e]
 
-# Skipped by --quick: real, billed, minutes-long. Run the full suite before a
-# merge; --quick is for the edit-run loop.
+# Skipped by --quick: real, billed, and GitHub has no logged-in claude. It runs
+# locally before every merge (docs/agents/integration.md).
 SLOW_TESTS = {"test_lifecycle_e2e"}
 
 # Most of a test's time is a wait on a child process or a timer, so 6

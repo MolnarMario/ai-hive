@@ -43,7 +43,7 @@ def test_terminal_paint_cache():
     tv.feed("\r\n".join(f"row {i:02} \x1b[34mreading this line\x1b[0m "
                         "\u2588\u2500\u2510" for i in range(15)))
 
-    def direct(painter, cells, texts, starts, rng):
+    def direct(painter, cells, texts, starts, rng, top=0):
         tv._draw_rows(painter, cells, starts, range(len(cells)), rng)
 
     def compare(name):
@@ -104,7 +104,7 @@ box.resize(560, 400)
 tv = TerminalView(rows=12, cols=36, parent=box)
 tv.resize(480, 320)
 tv.feed("\r\n".join(f"row {i:02} \x1b[41mred\x1b[0m text" for i in range(12)))
-def direct(painter, cells, texts, starts, rng):
+def direct(painter, cells, texts, starts, rng, top=0):
     tv._draw_rows(painter, cells, starts, range(len(cells)), rng)
 bad = []
 for x, y in ((0, 0), (1, 0), (0, 1), (2, 2), (3, 3)):
@@ -127,6 +127,151 @@ print("DPR", tv.devicePixelRatioF(), "BAD", bad)
         check(f"paint cache: matches direct draw at {scale}x scaling",
               f"DPR {scale} BAD []" in got.stdout,
               (got.stdout + got.stderr)[-600:])
+
+
+def test_terminal_paint_scroll():
+    """A screen that scrolled moves the pixels it has and draws only the new
+    rows. Every frame must match a direct, full repaint, at any display
+    scaling: where a row is no whole number of pixels it is drawn again."""
+    code = r"""
+import random, sys
+from unittest.mock import patch
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QApplication, QWidget
+QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+    Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+app = QApplication([])
+from app.widgets.terminal_view import TerminalView
+def direct(painter, cells, texts, starts, rng, top=0):
+    tv._draw_rows(painter, cells, starts, range(len(cells)), rng)
+rnd = random.Random(7)
+def text(i):
+    return (f"\x1b[3{i % 8}mrow {i:03}\x1b[0m \x1b[3;4mslanted fjgy\x1b[0m "
+            f"\x1b[4{i % 7 + 1};1m bold \x1b[0m \u2588\u2500\u2510 W\u0301g")
+bad, drawn = [], []
+box = QWidget()
+box.resize(620, 560)
+for words in (False, True):
+    TerminalView.set_word_starts_enabled(words)
+    tv = TerminalView(rows=14, cols=48, parent=box)
+    tv.resize(560, 500)         # room below the last row
+    tv.move(1, 1)
+    tv.feed("\r\n".join(text(i) for i in range(40)))
+    box.grab()
+    for step in range(70):
+        kind = ("line", "lines", "edit", "wheel", "two", "box")[step % 6]
+        if kind == "line":
+            tv.scroll_by(-10**6)
+            tv.feed("\r\n" + text(step))
+        elif kind == "lines":
+            tv.feed("".join("\r\n" + text(step + k) for k in range(4)))
+        elif kind == "edit":
+            tv.feed(f"\x1b[{rnd.randint(1, 14)};{rnd.randint(1, 30)}H*{step}*")
+        elif kind == "wheel":
+            tv.scroll_by(rnd.choice((3, 5, -2, 16)))
+        elif kind == "two":     # far apart: two bands
+            tv.feed(f"\x1b[2;1Htop {step}\x1b[13;1Hlow {step}\x1b[14;1H")
+        else:                   # a fixed box under output that scrolls
+            tv.feed(f"\x1b[14;1H\r\n\x1b[13;1H\x1b[2K> input\x1b[14;1H")
+        img = box.grab().toImage()
+        with patch.object(tv, "_paint_grid", direct):
+            if img != box.grab().toImage():
+                bad.append((words, step, kind))
+    for step in range(5):
+        tv.feed("\r\n" + text(step))
+        with patch.object(tv, "_draw_rows", wraps=tv._draw_rows) as draw:
+            box.grab()
+        drawn.append(sum(len(c.args[3]) for c in draw.call_args_list))
+    tv.setParent(None)
+print("DPR", box.devicePixelRatioF(), "BAD", bad, "MOST", max(drawn[1:5]))
+"""
+    for scale in ("1", "1.25", "1.5", "2"):
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen",
+                   QT_SCALE_FACTOR=scale, PYTHONPATH=str(ROOT))
+        got = subprocess.run([sys.executable, "-c", code], env=env,
+                             cwd=str(ROOT), capture_output=True, text=True,
+                             timeout=60)
+        check(f"paint scroll: every frame matches a direct draw at {scale}x",
+              f"DPR {float(scale)} BAD [] " in got.stdout,
+              (got.stdout + got.stderr)[-600:])
+        if scale in ("1", "2"):
+            most = got.stdout.rpartition("MOST ")[2].strip()
+            check(f"paint scroll: one new line draws a few rows at {scale}x",
+                  most.isdigit() and int(most) < 14, got.stdout[-200:])
+
+
+def test_terminal_cells_are_shared():
+    """Cells that look the same are one object, on every screen: one each
+    made the garbage collector freeze the window over long scrollback."""
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+    a, b = TerminalView(rows=4, cols=20), TerminalView(rows=4, cols=20)
+    for tv in (a, b):
+        tv.feed("aa \x1b[31ma\x1b[0m \u00e9\u00e9 \x1b[2ma\x1b[0m \u4e16")
+    row, other = a.screen.buffer[0], b.screen.buffer[0]
+    check("shared cells: the same letter in one style is one object",
+          row[0] is row[1] and row[0] is other[0] and row[5] is other[6])
+    check("shared cells: another color or faint is another cell",
+          row[3].fg == "red" and row[3] != row[0]
+          and getattr(row[8], "faint", False)
+          and not getattr(row[0], "faint", False), (row[3], row[8]))
+    check("shared cells: a wide letter keeps its empty second half",
+          (row[10].data, row[11].data) == ("\u4e16", ""), (row[10], row[11]))
+
+
+def test_terminal_link_lines_kept():
+    """A repaint scans only the lines that changed for links, and a kept
+    line still follows a file that comes or goes."""
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QApplication
+    from app.widgets.terminal_view import TerminalView
+
+    QApplication.instance() or QApplication([])
+    with tempfile.TemporaryDirectory(prefix="ai-hive-links-") as tmp:
+        open(os.path.join(tmp, "here.txt"), "w").close()
+        tv = TerminalView(rows=8, cols=60)
+        tv.resize(640, 240)
+        tv.set_base_dir(tmp)
+        tv.feed("see here.txt now\r\nand later.txt too\r\n"
+                "https://example.com/a\r\n")
+        _settle_links(tv)
+        rows = [s[0] for s in tv._link_spans]
+        check("kept links: the first scan finds them", rows == [0, 2], rows)
+        with patch.object(tv, "_cells_links", wraps=tv._cells_links) as scan:
+            tv.feed("plain/and https://example.com/b\r\n")
+            _settle_links(tv)
+            texts = {"".join(d for _r, _c, d in c.args[0]).strip()
+                     for c in scan.call_args_list}
+        check("kept links: only the new line is scanned",
+              texts == {"plain/and https://example.com/b"}, texts)
+        check("kept links: ...and every link still underlines",
+              [s[0] for s in tv._link_spans] == [0, 2, 3], tv._link_spans)
+        tv.feed("\r\n" * 4)        # one line scrolls off, the rest move up
+        _settle_links(tv)
+        check("kept links: they follow a scroll",
+              [s[0] for s in tv._link_spans] == [1, 2], tv._link_spans)
+        tv.scroll_by(1)
+        _settle_links(tv)
+        # the probe's answers run out, and the files have changed places
+        os.remove(os.path.join(tmp, "here.txt"))
+        open(os.path.join(tmp, "later.txt"), "w").close()
+        tv._link_probe._cache.clear()
+        tv._link_sig = None
+        _settle_links(tv)
+        got = [tv._link_groups[tv._link_owner[i]][3]
+               for i in range(len(tv._link_spans))]
+        check("kept links: a line follows a file that came or went",
+              "later.txt" in got and "here.txt" not in got, got)
+        tv.set_base_dir("")
+        tv._link_sig = None
+        _settle_links(tv)
+        got = [tv._link_groups[tv._link_owner[i]][3]
+               for i in range(len(tv._link_spans))]
+        check("kept links: another folder asks again",
+              "later.txt" not in got, got)
 
 
 def test_terminal_link_prefilter():
