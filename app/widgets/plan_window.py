@@ -513,6 +513,7 @@ class Desk(QObject):
         if got.errors:
             self._say(got.errors[0].message)
             return
+        before = dict(self.picks)
         self.picks.update(picks or {})
         kept = self.runtime.load(self.ws_id)
         # never a proposal beside a running plan: that one was not read yet
@@ -520,9 +521,16 @@ class Desk(QObject):
                             kept.approved if kept else ""):
             waiting = self.plan if self.proposed() else None
             self._confirm(got.plan)
+            refused = ""
+            if self.going() and self.run.plan.revision != got.plan.revision:
+                # the running plan could not take it, so nothing else does
+                refused, self.picks = self.message, before
             if waiting is not None and self.plan is got.plan:
-                self.take((follow(waiting).plan if follow else None)
+                self.take(waiting if refused else
+                          (follow(waiting).plan if follow else None)
                           or self.with_picks(waiting))
+                if refused:
+                    self._say(refused)
         else:
             self.take(got.plan)
 

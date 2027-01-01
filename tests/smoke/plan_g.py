@@ -653,6 +653,22 @@ def test_plan_g_changes():
                   and desk.plan.reviewer_list(
                       desk.plan.integrator.reviewers) == [ASTRA]
                   and app.window.review_btn.isVisible(), desk.message)
+            # one the running plan can't take, with that version waiting
+            runs, waiting, kept = app.run.plan, desk.plan, dict(desk.picks)
+            app.caps.more = {"repository": pc.Check(False, "Not today.")}
+
+            def refuse(dialog):
+                dialog.boxes["filters"].set_value(
+                    {"provider": "claude", "model": "claude-opus-5-6",
+                     "effort": "low"}, [ASTRA])
+                return pw.QDialog.DialogCode.Accepted
+            with _swap((pw.CrewDialog, "exec", refuse)):
+                desk.act(pc.UserIntent(pc.PICK_MODELS, task="filters"))
+            app.caps.more = {}
+            check("plan change: a refused pick says why, and changes neither "
+                  "version", "Not today" in desk.message
+                  and app.run.plan == runs and desk.plan == waiting
+                  and desk.picks == kept, desk.message)
             desk.take(app.run.plan)
         check("plan change: a saved one reaches the paused plan",
               app.run.plan.reviewer_list(app.run.plan.integrator.reviewers)
