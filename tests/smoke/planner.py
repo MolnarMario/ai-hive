@@ -855,7 +855,33 @@ def test_planner_consultation():
               and calls[4][1] == calls[0][1] and len(d.consultations) == 1
               and [x.state for x in d.last.calls] == [consult.DONE] * 4,
               (len(calls), d.last.calls))
-        calls.pop()
+        # one that failed, replaced by another: the old pick is out of it
+        OTHER = {**SPARK, "effort": "low"}
+        d.last.calls[3].state = consult.FAILED
+        m.set_collaborators(ws.id, [SOL, SOL_LOW, NEON, OTHER])
+        w._consult()
+        _wait(lambda: not d.last.running())
+        check("planner flow: a failed model the user replaced is not waited "
+              "for or asked again", [x[0] for x in calls[5:]] == [OTHER]
+              and [x.row() for x in d.last.calls] == [SOL, SOL_LOW, NEON, OTHER]
+              and d.last.ready(), d.last.calls)
+        # another round, then the first text once more
+        first = d.last
+        Path(d.path).write_text(now, encoding="utf-8")
+        w.look()
+        w._consult()
+        _wait(lambda: not d.last.running())
+        n = len(calls)
+        Path(d.path).write_text(first.source, encoding="utf-8")
+        w.look()
+        w._consult()
+        check("planner flow: a change taken back shows the advice on that "
+              "text again", d.last is first and len(calls) == n
+              and len(d.consultations) == 2
+              and "nobody was asked again" in w.note.text()
+              and first.revision[:12] in Path(d.file(consult.ADVICE_FILE))
+              .read_text(encoding="utf-8"), w.note.text())
+        del calls[4:]
         m.set_collaborators(ws.id, [SOL, SOL_LOW, NEON])
         Path(d.path).write_text(now, encoding="utf-8")
         w.look()

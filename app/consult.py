@@ -142,6 +142,12 @@ class Consultation:
     def missing(self) -> list:
         return [c for c in self.calls if c.state in (FAILED, UNSURE)]
 
+    def keep(self, picks: list) -> None:
+        """Forget the failed calls of models the user no longer picks: left
+        here, they hold the advice back and get asked again."""
+        self.calls = [c for c in self.calls
+                      if c.state != FAILED or c.row() in picks]
+
     def take_in(self, rows: list) -> list:
         """The calls for `rows`, more readers of this same text: the one
         that failed, or a new one."""

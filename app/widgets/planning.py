@@ -607,13 +607,7 @@ class Planning(QObject):
         last = draft.round_on(found)
         if last is not None:
             failed = [c for c in last.calls if c.state == consult.FAILED]
-            if last is not draft.last:
-                # the draft is that round's again, so it is the current one:
-                # for the preview, for advice.md and for what changes next
-                draft.consultations.remove(last)
-                draft.consultations.append(last)
-                self._save_advice(draft, last)
-                self._saved(ws.id)
+            self._make_current(ws, draft, last)
             if last.closed or not failed:
                 return True, consult.reply(last, again=True)
             why = self._run(ws, draft, last, failed)
@@ -629,6 +623,16 @@ class Planning(QObject):
                 f"{collaborators.summary(rows)!r}")
             why = self._run(ws, draft, last, last.calls)
         return (False, why) if why else None
+
+    def _make_current(self, ws, draft, found) -> None:
+        """The draft is that of the round `found` again, so it is the current
+        one: for the preview, for advice.md and for what changes next."""
+        if found is draft.last:
+            return
+        draft.consultations.remove(found)
+        draft.consultations.append(found)
+        self._save_advice(draft, found)
+        self._saved(ws.id)
 
     def _answer(self, draft, ok: bool, text: str) -> None:
         for request in self._asking.pop(draft.id, ()):
@@ -905,11 +909,15 @@ class Planning(QObject):
         known = draft.round_on(found)
         if known is not None:
             # this very text was sent: only who did not answer it is asked
+            self._make_current(ws, draft, known)
+            picks = rows
             unsure = [c.row() for c in known.calls
                       if c.state == consult.UNSURE]
             had = [c.row() for c in known.replies()] + unsure
             rows = [r for r in rows if r not in had]
             if not rows:
+                known.keep(picks)
+                self._saved(ws_id)
                 return ("The Collaborators read this draft as it is now, so "
                         "nobody was asked again. "
                         + ("To ask the ones without an answer, use Retry "
@@ -925,11 +933,9 @@ class Planning(QObject):
             started = draft.start(source, rows)
             calls = started.calls
         else:
+            known.keep(picks)
             started, calls = known, known.take_in(rows)
             draft.skipped = ""
-            if known is not draft.last:
-                draft.consultations.remove(known)
-                draft.consultations.append(known)
         self.win._store_audit(
             f"CONSULT ws={ws_id} revision={started.revision[:12]} "
             f"{collaborators.summary(rows)!r}")
