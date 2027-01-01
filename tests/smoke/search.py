@@ -362,6 +362,17 @@ def test_conversation_search_window():
               and not opened[-1].kind_combo.isEnabled()
               and opened[-1].count() == 1,
               (label, spec.session_id, spec.model))
+        # a closed Planner's conversation kept its Planner instructions on
+        # the new, ordinary card
+        from app import providers
+        takes, spec.system_prompt = providers.claude_takes_fresh_prompt, "x"
+        providers.claude_takes_fresh_prompt = lambda _program: True
+        try:
+            args = spec.effective_args()
+        finally:
+            providers.claude_takes_fresh_prompt = takes
+        check("search window: a closed one gets its new card's instructions",
+              "--system-prompt-snapshot" in args, args)
         pick(3)
         s.go_btn.click()
         spec = opened[-1].result_spec(cwd=str(repo))
@@ -432,7 +443,6 @@ def test_conversation_search_window():
 
         # the saved default of a new agent never switches a resumed one's
         # model, not even when the login's model list arrives later
-        from app import providers
         model = next(v for _l, v in providers.get("openai").models if v)
         dlg = real("Agent 9", cwd=str(repo), agent_default={
             "kind": "openai", "model": model, "effort": "",

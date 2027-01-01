@@ -3580,6 +3580,9 @@ class AddTerminalDialog(QDialog):
             if resume_id:
                 spec.session_id = resume_id
                 spec.resume = True
+                # the closed card may have been the Planner or the
+                # integrator, and this one starts as whatever it is now
+                spec.fresh_prompt = resume_id
                 conv = self._lane_convs.get(resume_id)
                 if conv is not None:
                     # a lane conversation resumes in its lane, at the path it
