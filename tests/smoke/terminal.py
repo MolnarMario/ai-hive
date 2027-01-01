@@ -2037,14 +2037,14 @@ def test_terminal_altgr_and_paste_replace():
           sent == ["\x7f" * len("old prompt"), "\x1b[200~NEW\x1b[201~"], sent)
     check("paste: ...and drops the highlight", v.selected_text() == "")
 
-    # the caret moved up a row: the highlight stops at the caret's row, but
-    # the replace still takes the whole box, the row below included
+    # the caret moved up a row: the highlight and the replace still take the
+    # whole box, the row below included
     v, sent = fresh("> line one\r\n  line two\x1b[1;11H", select=False)
     key(v, K.Key_A, M.ControlModifier)
-    check("paste: with the caret up, the highlight covers the first row",
-          v.selected_text() == "line one", v.selected_text())
+    check("paste: with the caret up, the highlight covers the row below too",
+          v.selected_text() == "line one\nline two", v.selected_text())
     key(v, K.Key_V, M.ControlModifier)
-    check("paste: ...but the replace Backspaces the whole box",
+    check("paste: ...and the replace Backspaces the whole box",
           sent[-1] == "\x1b[200~NEW\x1b[201~"
           and sent[-2] == "\x7f" * len("line one\nline two"), sent)
     clip.setText("")
@@ -2149,6 +2149,114 @@ def test_copy_of_input_box_leaves_out_the_prompt():
     v._sel_anchor, v._sel_end = (0, 0), (0, 29)
     check("copybox: a shell card copies a Node '> ' prompt as is",
           v.selected_text() == "> 1+1", repr(v.selected_text()))
+
+
+def test_prompt_with_blank_lines():
+    """A prompt with blank lines in it is one input box. The bug: the box
+    ended at the first blank row, so Ctrl+A took only the caret's row and a
+    click on another paragraph did nothing. The screens are the ones Claude
+    2.1.358 and codex 0.180.0 draw: a border above and below, the glyph in
+    column 0, the rows below indented two cells."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QKeyEvent, QMouseEvent
+    from PySide6.QtWidgets import QApplication
+
+    from app.widgets.terminal_view import (CELL_PAD_X, CELL_PAD_Y,
+                                            TerminalView)
+
+    QApplication.instance() or QApplication([])
+    K, M = Qt.Key, Qt.KeyboardModifier
+    RULE = "─" * 40
+    TEXT = "first para\n\nsecond\n> quoted\n---\n\nlast one"
+
+    def box(glyph, caret, rows=TEXT):
+        body = rows.replace("\n", "\r\n  ")
+        v = TerminalView(rows=14, cols=40)
+        v.feed(f"the reply above\r\n{RULE}\r\n{glyph}{body}\r\n{RULE}\r\n"
+               f"  ? for shortcuts\x1b[{caret[0] + 1};{caret[1] + 1}H")
+        sent = []
+        v.keyInput.connect(sent.append)
+        return v, sent
+
+    def key(v, k, mods=M.NoModifier, text=""):
+        v.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, k, mods, text))
+
+    def click(v, row, col):
+        p = QPointF(CELL_PAD_X + (col + 0.5) * v._cell_w,
+                    CELL_PAD_Y + (row + 0.5) * v._cell_h)
+        a = (p, Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+             M.NoModifier)
+        v.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, *a))
+        v.mouseReleaseEvent(QMouseEvent(QEvent.Type.MouseButtonRelease, *a))
+
+    # the box is rows 2 to 8: blank rows 3 and 7, "> quoted" on 5
+    for name, glyph in (("claude", "❯\xa0"), ("codex", "› ")):
+        for caret in ((8, 10), (2, 2), (5, 4), (3, 2)):
+            v, sent = box(glyph, caret)
+            key(v, K.Key_A, M.ControlModifier)
+            check(f"blank lines: Ctrl+A takes the whole prompt "
+                  f"({name}, caret {caret})",
+                  v.selected_text() == TEXT, repr(v.selected_text()))
+            key(v, K.Key_Backspace)
+            check(f"blank lines: ...and Backspace empties all of it "
+                  f"({name}, caret {caret})",
+                  sent[-1:] == ["\x7f" * len(TEXT)], sent)
+            check(f"blank lines: Schedule gets the whole prompt "
+                  f"({name}, caret {caret})",
+                  v._input_text() == TEXT, repr(v._input_text()))
+
+    v, sent = box("❯\xa0", (8, 10))
+    click(v, 2, 5)
+    check("blank lines: a click on another paragraph moves the caret there",
+          sent == ["\x1b[A" * 6, "\x1b[D" * 5], sent)
+    v, sent = box("❯\xa0", (8, 10))
+    click(v, 7, 20)
+    check("blank lines: a click on a blank line moves the caret onto it",
+          sent == ["\x1b[A"], sent)
+    v, sent = box("❯\xa0", (8, 10))
+    click(v, 0, 3)
+    click(v, 10, 3)
+    check("blank lines: a click above or below the box does nothing",
+          sent == [], sent)
+
+    # Claude goes back to the column an Up/Down run began in, so the run is
+    # broken with a Left and a Right before the next vertical move
+    v, sent = box("❯\xa0", (8, 10))
+    click(v, 7, 20)
+    v.feed("\x1b[8;3H")                     # Claude's caret on the blank row
+    sent.clear()
+    click(v, 2, 5)
+    check("blank lines: a second click makes Claude forget the old column",
+          sent == ["\x1b[D", "\x1b[C", "\x1b[A" * 5, "\x1b[C" * 3], sent)
+    v, sent = box("❯\xa0", (8, 10))
+    key(v, K.Key_Up)
+    v.feed("\x1b[3;3H")                     # at the very start of the box
+    sent.clear()
+    click(v, 4, 2)
+    check("blank lines: ...at the box's start it goes right first",
+          sent == ["\x1b[C", "\x1b[D", "\x1b[B" * 2], sent)
+
+    # a prompt that ends in a newline leaves the caret on a blank last row
+    v, sent = box("❯\xa0", (4, 2), "one\n\n")
+    key(v, K.Key_A, M.ControlModifier)
+    check("blank lines: Ctrl+A works from a blank last row",
+          v.selected_text().rstrip("\n") == "one", repr(v.selected_text()))
+    key(v, K.Key_Backspace)
+    check("blank lines: ...and Backspace takes the newlines too",
+          sent == ["\x7f" * len("one\n\n")], sent)
+
+    # a numbered list under the first line is a prompt, not a menu
+    v, sent = box("❯\xa0", (4, 8), "do these\n\n1. tests")
+    got = []
+    v.promptSubmitted.connect(lambda text, line: got.append(text))
+    v._note_prompt_submit()
+    check("blank lines: a prompt with a numbered list still gets its mark",
+          got == ["do these\n\n1. tests"], got)
+
+    # Codex's faint hint is no text of the user's
+    v, sent = box("› ", (2, 2), "\x1b[2mAsk Codex to do anything\x1b[0m")
+    check("blank lines: Codex's empty box reads as empty",
+          v._input_text() == "", repr(v._input_text()))
 
 
 def test_terminal_selection_typing_replaces():
