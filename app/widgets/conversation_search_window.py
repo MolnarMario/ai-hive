@@ -38,9 +38,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QFrame,
                                QVBoxLayout, QWidget)
 
 from .. import conversation_search as cs
-from .. import ui_theme
 from ..perf_sections import perf_section
 from ..ui_theme import Palette
+from .event_log_window import _agent_ink
 from .window_toggle import close_on_keys
 
 FoundRole = Qt.ItemDataRole.UserRole + 1
@@ -83,11 +83,6 @@ def _when(at: float) -> str:
     if then[0] == now[0]:
         return time.strftime("%b %d %H:%M", then)
     return time.strftime("%b %d %Y", then)
-
-
-def _ink(provider: str) -> str:
-    return ui_theme.usage_pill_ink(
-        "codex" if provider == "openai" else provider) or Palette.TEXT
 
 
 def where(conv: cs.Conversation) -> str:
@@ -155,7 +150,7 @@ class ResultDelegate(QStyledItemDelegate):
                 f"match{'es' if n != 1 else ''}")
         used = self._text(painter, font, Palette.GREEN if conv.is_open
                           else Palette.TEXT_DIM, line, side, right=True)
-        self._text(painter, bold, _ink(conv.provider),
+        self._text(painter, bold, _agent_ink(conv.provider),
                    line.adjusted(0, 0, -used - 12, 0), where(conv))
         self._text(painter, font, Palette.TEXT_DIM,
                    line.translated(0, line.height() + 2), found.title)
@@ -278,7 +273,6 @@ class ConversationSearchWindow(QWidget):
         split.addWidget(side)
         split.setSizes([580, 460])
         root.addWidget(split, 1)
-        self._side = side
 
         self.empty = QLabel(self.tree.viewport())
         self.empty.setObjectName("HeaderPath")
@@ -572,7 +566,7 @@ class ConversationSearchWindow(QWidget):
                 cursor.insertText("\n\n", body)
             head.setForeground(QColor(Palette.ACCENT_BLUE if message.role
                                       == cs.YOU else
-                                      _ink(found.conversation.provider)))
+                                      _agent_ink(found.conversation.provider)))
             who = "You" if message.role == cs.YOU else agent
             cursor.insertText("  ·  ".join(
                 part for part in (who, _when(message.at)) if part) + "\n",
