@@ -1653,6 +1653,22 @@ def test_new_agent_role():
         check("new agent role: a role filled meanwhile is never taken over",
               len(new) == 1 and m.integrator(ws.id) is r.by["Other"])
 
+        # Muse without a lane takes no instructions at launch
+        m.set_planner(ws.id, "")
+
+        def muse(dlg, _lead, plan):
+            pick(dlg, AgentKind.MUSE)
+            if dlg.lane_check.isChecked():
+                dlg.lane_check.click()
+            plan.click()
+        new = add(muse)
+        note = ws.role_notes.get(new[0].spec.uid, {})
+        check("new agent role: a Muse Planner without a lane is told in a "
+              "message, in whichever conversation it begins",
+              m.planner(ws.id) is new[0] and not new[0].spec.lane
+              and "Planner" in note.get("text", "")
+              and note["session"] == "", note)
+
         dlg = AddTerminalDialog("A", cwd=str(r.work))
         check("new agent role: outside git there is no integrator, a Planner "
               "there is", not dlg.role_checks["integrator"].isEnabled()

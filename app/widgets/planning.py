@@ -438,8 +438,11 @@ class Planning(QObject):
         spec = agent.spec
         relaunch = self._relaunch(agent)
         note = ""
-        # Codex may keep what its thread began with, so it hears it as well
-        if spec.session_id and not (relaunch and spec.provider == "claude"):
+        # Codex may keep what its thread began with, so it hears it as well.
+        # Muse without a lane takes no instructions at launch, so a Planner
+        # that has no conversation yet is told at its first free prompt
+        if ((spec.session_id and not (relaunch and spec.provider == "claude"))
+                or (planner and spec.provider == "muse" and not spec.lane)):
             text = coordination.planner_text(
                 ws.name, spec.name, ws.board.path, spec.lane, "") \
                 if planner else (
