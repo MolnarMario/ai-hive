@@ -388,9 +388,21 @@ class Planning(QObject):
             self.win._lane_message("Not the planner", why or
                                    f"{name} can't be the Planner.")
             return
-        self.win._store_audit(f"PLANNER ws={ws.id} agent={name!r}" + (
-            f" was={current.spec.name!r}" if current else ""))
-        for a in (current, agent):
+        self._seated(ws, agent, current)
+
+    def seat(self, ws, agent) -> None:
+        """The Planner ticked in the New Agent dialog, for an agent that has
+        not started yet: nothing of its own to finish, nobody to replace."""
+        if self.win.manager.set_planner(ws.id, agent.id):
+            self._seated(ws, agent, None)
+        else:
+            agent.notice(f"[not the planner: "
+                         f"{self.win.manager.can_plan(agent)}]")
+
+    def _seated(self, ws, agent, was) -> None:
+        self.win._store_audit(f"PLANNER ws={ws.id} agent={agent.spec.name!r}"
+                              + (f" was={was.spec.name!r}" if was else ""))
+        for a in (was, agent):
             if a is not None:
                 self._tell_role(ws, a, a is agent)
         self.win._refresh_lane_cards(ws.id)
@@ -426,8 +438,11 @@ class Planning(QObject):
         spec = agent.spec
         relaunch = self._relaunch(agent)
         note = ""
-        # Codex may keep what its thread began with, so it hears it as well
-        if spec.session_id and not (relaunch and spec.provider == "claude"):
+        # Codex may keep what its thread began with, so it hears it as well.
+        # Muse without a lane takes no instructions at launch, so a Planner
+        # that has no conversation yet is told at its first free prompt
+        if ((spec.session_id and not (relaunch and spec.provider == "claude"))
+                or (planner and spec.provider == "muse" and not spec.lane)):
             text = coordination.planner_text(
                 ws.name, spec.name, ws.board.path, spec.lane, "") \
                 if planner else (

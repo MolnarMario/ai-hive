@@ -845,7 +845,8 @@ class WorkspaceManager(QObject):
 
     # ------------------------------------------------------ integrator ---
     # One laned Claude agent per workspace, picked only by the USER (the
-    # card's Make integrator). No bridge op (and so no agent) can set it.
+    # card's Make integrator, or the role's tick in New Agent or New
+    # Workspace). No bridge op (and so no agent) can set it.
 
     def integrator(self, ws_id: str) -> TerminalAgent | None:
         """The workspace's integrator: always a laned agent, or None."""
@@ -923,7 +924,7 @@ class WorkspaceManager(QObject):
 
     # --------------------------------------------------------- planner ---
     # One AI agent per workspace that writes plans with the user, picked only
-    # by the USER (the card's Make planner). No bridge op can set it. It is
+    # by the USER (the card's Make planner, or New Agent's tick). No bridge op can set it. It is
     # never the integrator, builds nothing, and gets no plan's task.
 
     def planner(self, ws_id: str) -> TerminalAgent | None:

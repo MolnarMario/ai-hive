@@ -68,8 +68,8 @@ from ..process_worker import (AI_KINDS, PTY_ONLY_KINDS, TERMINAL_KINDS,
 from ..pty_worker import HAS_CONPTY, agent_environment
 from ..session_store import SessionStore
 from ..terminal_agent import AgentStatus
-from ..workspace_manager import (MAX_AGENTS_PER_WORKSPACE, Workspace,
-                                 WorkspaceManager)
+from ..workspace_manager import (INTEGRATOR_GAPS, MAX_AGENTS_PER_WORKSPACE,
+                                 Workspace, WorkspaceManager)
 from .. import coordination
 from .. import event_log
 from ..event_hub import QUESTION_SETTLE_MS, EventHub
@@ -2360,6 +2360,14 @@ class AddTerminalDialog(QDialog):
     instead of a new one. A fresh conversation only: a picked past one
     resumes where it started, so it turns the choice off.
 
+    Role (`role_holders`, {"integrator" or "planner": the name of the agent
+    that has it}): the new agent starts as the workspace's integrator or
+    Planner, never both. A role somebody holds is greyed out until that card
+    is closed or gives it up; taking it over is the card's Replace button,
+    which asks first. The integrator needs a lane of its own, so its tick
+    ticks Own lane too, and unticking Own lane takes it away again. A role
+    goes to one agent, so it pins Count to 1.
+
     Make this the default (`agent_default`, process_worker.
     clean_agent_default): ticked, OK saves this dialog's Type, Model,
     Effort and Mode, and every later New Agent opens on them instead of the
@@ -2386,9 +2394,10 @@ class AddTerminalDialog(QDialog):
                  max_count: int = MAX_AGENTS_PER_WORKSPACE,
                  lane_default: bool = False, repo_root: str = "",
                  live_lane_roots=(), audit=None, join_lanes=(),
-                 agent_default=None):
+                 agent_default=None, role_holders=None):
         super().__init__(parent)
         self.setWindowTitle("New Agent")
+        self._role_holders = dict(role_holders or {})
         # the setup the user made the default ({} = the built-in start pick)
         self._default = clean_agent_default(agent_default)
         self.setMinimumWidth(480)
@@ -2512,6 +2521,15 @@ class AddTerminalDialog(QDialog):
                     f"{lane['root']}" + chr(10) + f"branch {lane['branch']}",
                     Qt.ItemDataRole.ToolTipRole)
 
+        self.role_checks = {
+            "integrator": QCheckBox("Integrator", self),
+            "planner": QCheckBox("Planner", self)}
+        for role, box in self.role_checks.items():
+            if self._role_holders.get(role):
+                box.setText(f"{box.text()} (taken)")
+            box.toggled.connect(
+                lambda on, r=role: self._on_role_toggled(r, on))
+
         # how many agents to open: [-] n [+]
         self.count_minus = QPushButton("-", self)
         self.count_value = QLabel(self)
@@ -2568,6 +2586,12 @@ class AddTerminalDialog(QDialog):
         if self.join_combo is not None:
             self._join_label = QLabel("Share lane", self)
             form.addRow(self._join_label, self.join_combo)
+        self._role_row = QHBoxLayout()
+        self._role_row.setSpacing(18)
+        for box in self.role_checks.values():
+            self._role_row.addWidget(box)
+        self._role_row.addStretch(1)
+        form.addRow("Role", self._role_row)
         self._cmd_label = QLabel("Command", self)
         form.addRow(self._cmd_label, self.command_edit)
         self._prog_label = QLabel("Program", self)
@@ -2637,7 +2661,10 @@ class AddTerminalDialog(QDialog):
         return self._count
 
     def _count_cap(self) -> int:
-        # a resumed conversation can only be held by one agent
+        # a resumed conversation can only be held by one agent, and so can
+        # a role
+        if self.role():
+            return 1
         if not self.resume_combo.isHidden() and self.resume_combo.currentData():
             return 1
         return self._max_count
@@ -2650,7 +2677,8 @@ class AddTerminalDialog(QDialog):
         self.count_plus.setEnabled(self._count < cap)
         if cap == 1 and self._max_count > 1:
             self.count_plus.setToolTip(
-                "A past conversation can only be resumed by one agent.")
+                f"Only one agent can be the {self.role()}." if self.role()
+                else "A past conversation can only be resumed by one agent.")
         elif self._count >= cap:
             self.count_plus.setToolTip(
                 f"This workspace has room for {cap} more agent"
@@ -2751,6 +2779,7 @@ class AddTerminalDialog(QDialog):
         else:
             self.pty_check.setEnabled(HAS_CONPTY)
         self._form.setRowVisible(self.pty_check, kind not in PTY_ONLY_KINDS)
+        self._form.setRowVisible(self._role_row, is_ai)
         self._validate()
         self._set_count(self._count)  # the resume picker may have come or gone
         self._refresh_lane_check()
@@ -3290,14 +3319,85 @@ class AddTerminalDialog(QDialog):
     def _on_lane_toggled(self, on: bool) -> None:
         if self.lane_check is not None and self.lane_check.isEnabled():
             self._lane_wanted = bool(on)
+            if not on and self.role() == "integrator":
+                self.role_checks["integrator"].setChecked(False)
+
+    def role(self) -> str:
+        """The role OK gives the new agent: "integrator", "planner" or ""."""
+        return next((r for r, box in self.role_checks.items()
+                     if box.isEnabled() and box.isChecked()), "")
+
+    def _on_role_toggled(self, role: str, on: bool) -> None:
+        if on:
+            for other, box in self.role_checks.items():
+                if other != role:
+                    box.blockSignals(True)
+                    box.setChecked(False)
+                    box.blockSignals(False)
+        self._refresh_lane_check()
+
+    def _role_gap(self, role: str, resume_id: str, conv, join) -> str:
+        """Why the agent set up here can't have `role`, "" when it can."""
+        holder = self._role_holders.get(role)
+        if holder:
+            return (f"{holder} is this workspace's {role}. The role is free "
+                    "again once that agent is closed or its role is removed "
+                    "on its card.")
+        if not self._is_ai():
+            return "Only an AI agent can have a role."
+        if conv is not None:
+            # its lane may hold work that a role would keep from shipping,
+            # and nobody has read it yet (Planning.lane_hold)
+            return ("This conversation comes back in its own lane, which may "
+                    "hold work that is not shipped yet. Open it first, then "
+                    "give it the role on its card.")
+        if role == "planner":
+            return ""
+        gap = INTEGRATOR_GAPS.get(AI_KINDS[self._kind()])
+        if gap:
+            return gap
+        if self.lane_check is None:
+            return ("The integrator needs its own lane, and this folder is "
+                    "not a git repository.")
+        if join is not None:
+            return ("The integrator needs a lane of its own, not the one "
+                    "picked under Share lane.")
+        if resume_id:
+            return ("The integrator needs its own lane, and a past "
+                    "conversation from the workspace folder resumes there, "
+                    "without one.")
+        return ""
+
+    def _refresh_roles(self, resume_id: str, conv, join) -> None:
+        """Offer each role where it can apply; one that can't loses its
+        tick."""
+        tips = {
+            "integrator": "Starts this agent as the workspace's integrator, "
+                          "in its own lane. When you ask it to, it merges the "
+                          "finished lanes and ships them in one pull "
+                          "request.",
+            "planner": "Starts this agent as the workspace's Planner. Tell "
+                       "it in its chat what you want built: it asks you what "
+                       "matters, writes the plan and has your Collaborators "
+                       "check it. It builds nothing."}
+        for role, box in self.role_checks.items():
+            gap = self._role_gap(role, resume_id, conv, join)
+            box.blockSignals(True)
+            if gap:
+                box.setChecked(False)
+            box.setEnabled(not gap)
+            box.blockSignals(False)
+            box.setToolTip(gap or tips[role])
+        self._set_count(self._count)
 
     def _refresh_lane_check(self) -> None:
         cb = self.lane_check
-        if cb is None:
-            return
         resume_id = self._resume_id()
         conv = self._lane_convs.get(resume_id) if resume_id else None
         join = self._refresh_join(resume_id)
+        self._refresh_roles(resume_id, conv, join)
+        if cb is None:
+            return
         cb.blockSignals(True)
         if join is not None:
             cb.setText("Own lane (git worktree)")
@@ -3329,7 +3429,8 @@ class AddTerminalDialog(QDialog):
                           "resumes there, without a lane.")
             else:
                 reason = ""
-            cb.setChecked(not reason and self._lane_wanted)
+            cb.setChecked(not reason and (self._lane_wanted
+                                          or self.role() == "integrator"))
             cb.setEnabled(not reason)
             tip = reason or (
                 "Give this agent its own git worktree and branch beside the "
@@ -12855,7 +12956,7 @@ class MainWindow(QMainWindow):
         resolve = functools.cache(providers.resolve_program)
         registry = accounts.load()
 
-        def open_one(provider, model, effort, own=()):
+        def open_one(provider, model, effort, own=(), role=""):
             kind = next(k for k, key in AI_KINDS.items() if key == provider)
             default = self._agent_default
             mode = (default.get("permission_mode", "")
@@ -12868,18 +12969,13 @@ class MainWindow(QMainWindow):
                 spec.account = registry.active(provider)
             # before the add, whose own save and prompt then carry them
             spec.reviewers = list(own)
-            return self._add_new_agent(ws, spec, repo)
+            return self._add_new_agent(ws, spec, repo, role=role)
 
         if team["integrator"]:
-            agent = open_one("claude", team["integrator_model"],
-                             team["integrator_effort"])
-            if agent is None:
+            if open_one("claude", team["integrator_model"],
+                        team["integrator_effort"],
+                        role="integrator") is None:
                 return
-            if self.manager.can_integrate(agent):
-                agent.notice("[not the integrator: that needs a lane of its "
-                             "own]")
-            else:
-                self._make_integrator(ws.id, agent)
         shared = self.manager.workspace_reviewers(ws.id, "lane")
         for row in team["rows"]:
             own = row["reviewers"] if team["own_reviewers"] else []
@@ -13418,7 +13514,8 @@ class MainWindow(QMainWindow):
                                    live_lane_roots=self._live_lane_roots,
                                    audit=self._store_audit,
                                    join_lanes=self._joinable_lanes(ws),
-                                   agent_default=self._agent_default)
+                                   agent_default=self._agent_default,
+                                   role_holders=self._role_holders(ws))
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         default = dialog.default_setup()
@@ -13443,7 +13540,8 @@ class MainWindow(QMainWindow):
         first = None
         for spec in dialog.result_specs(cwd=ws.project_path):
             agent = self._add_new_agent(ws, spec, repo if new_lanes else "",
-                                        revive, join=join)
+                                        revive, join=join,
+                                        role=dialog.role())
             if agent is None:
                 break
             if first is None:
@@ -13465,15 +13563,40 @@ class MainWindow(QMainWindow):
         if first is not None:
             self._reveal_agent(ws.id, first.id)
 
+    @staticmethod
+    def _role_holders(ws) -> dict:
+        """{role: the name of the agent that has it} for `ws`."""
+        names = {a.spec.uid: a.spec.name for a in ws.agents}
+        return {role: names[uid] for role, uid in (
+            ("integrator", ws.integrator_uid), ("planner", ws.planner_uid))
+            if uid in names}
+
+    def _give_first_role(self, ws, agent, role: str) -> None:
+        """The role the user ticked for an agent that was just added and has
+        not started, so its first launch carries it. The integrator's lane is
+        recorded by now but may still fail, which takes the role back
+        (_on_lane_created)."""
+        if self._role_holders(ws).get(role):
+            agent.notice(f"[not made the {role}: this workspace got another "
+                         f"one meanwhile]")
+        elif role == "planner":
+            self.planning.seat(ws, agent)
+        elif self.manager.can_integrate(agent):
+            agent.notice("[not the integrator: that needs a lane of its "
+                         "own]")
+        else:
+            self._make_integrator(ws.id, agent)
+
     def _add_new_agent(self, ws, spec, lane_repo: str = "", revive=None,
-                       join=None):
+                       join=None, role: str = ""):
         """Add one agent the user just asked for and start it, in a new
         lane of `lane_repo` when one is given (a failed plan leaves it in
         the workspace folder, and says so), or in the existing lane `join`
-        (New Agent's Share lane). Returns the agent, or None at the
+        (New Agent's Share lane). `role`: "integrator" or "planner", given
+        before its first launch. Returns the agent, or None at the
         workspace's agent limit."""
         if join is not None:
-            return self._add_lane_mate(ws, spec, join)
+            return self._add_lane_mate(ws, spec, join, role)
         plan = None
         if lane_repo:
             try:
@@ -13487,7 +13610,8 @@ class MainWindow(QMainWindow):
                 spec.lane = plan.lane_dict()
                 spec.cwd = plan.cwd
         agent = self.manager.add_terminal(ws.id, spec,
-                                          autostart=not spec.lane)
+                                          autostart=not spec.lane
+                                          and not role)
         if agent is None:
             QMessageBox.warning(self, "AI Hive",
                                 "This workspace is at its agent limit.")
@@ -13499,19 +13623,26 @@ class MainWindow(QMainWindow):
         elif lane_repo:
             agent.notice("[no lane: this agent works in the workspace "
                          "folder]")
+        if role:
+            self._give_first_role(ws, agent, role)
+            if not spec.lane:
+                agent.start()
         return agent
 
-    def _add_lane_mate(self, ws, spec, lane: dict):
+    def _add_lane_mate(self, ws, spec, lane: dict, role: str = ""):
         """A new agent in an existing lane: recorded before the add, so the
         add's own save and its lane hooks carry it, then started at once
         (the worktree is already there)."""
         spec.lane = lanes.clean_lane(lane)
         spec.cwd = lanes.lane_cwd(spec.lane, ws.project_path)
-        agent = self.manager.add_terminal(ws.id, spec)
+        agent = self.manager.add_terminal(ws.id, spec, autostart=not role)
         if agent is None:
             QMessageBox.warning(self, "AI Hive",
                                 "This workspace is at its agent limit.")
             return None
+        if role:
+            self._give_first_role(ws, agent, role)
+            agent.start()
         self._joined_lane(ws.id, agent, adopt=False)
         return agent
 

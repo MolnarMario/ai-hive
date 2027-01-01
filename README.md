@@ -431,7 +431,8 @@ Lanes are for git projects where several agents change code at once.
    and click `⇉` **Restart in another agent's lane**. Agents sharing a lane
    commit, review and flag `Task done` there as usual; the lane is removed
    when the last of them closes. The integrator's lane is never shared.
-2. Pick one agent as the **integrator**: hover the card's `⋯` and click
+2. Pick one agent as the **integrator**: tick **Integrator** under **Role**
+   in the New Agent dialog, or hover a card's `⋯` and click
    `⚑` **Make integrator**. While another agent has the role the button is
    **Replace integrator**: both names are in the question, and both change
    together. **Remove role** ends it. It has to be a Claude agent for now;
@@ -512,7 +513,8 @@ to paste into a model by hand.
 
 ### With a Planner
 
-1. Hover an agent's `⋯` and click **Make planner**. Any AI CLI can have the
+1. Tick **Planner** under **Role** in the New Agent dialog, or hover an
+   agent's `⋯` and click **Make planner**. Any AI CLI can have the
    role, one agent per workspace. It stays in its folder and its
    conversation. Claude and Codex restart for their new instructions, the
    others get them as a message.

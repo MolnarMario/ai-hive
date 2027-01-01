@@ -15,7 +15,7 @@ Every AI CLI can have the role. What differs is how its instructions arrive.
 | Codex | `developer_instructions` | It resumes, and gets a message too: whether a resumed thread takes the new text is not verified |
 | Gemini | `AGENTS.md` of its own rules folder, read again every turn | A message |
 | Grok | `--rules`, ignored on a resume | A message |
-| Muse | Only in a lane, as the lane's `AGENTS.md` | A message. Outside a lane a new conversation starts without the role's text, so there the user begins with New plan, whose brief carries what it needs |
+| Muse | Only in a lane, as the lane's `AGENTS.md` | A message, also for one made the Planner before its first conversation. Outside a lane a later new conversation starts without the role's text, so there the user begins with New plan, whose brief carries what it needs |
 
 The user begins a plan by asking for it in the Planner's chat. The Planner
 runs `aihive-plan new`, and AI Hive answers with the path of a file that holds

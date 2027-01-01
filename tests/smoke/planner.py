@@ -1532,3 +1532,147 @@ def test_planner_integrator_strip():
               and not s.make_btn.isHidden()
               and [a.spec.name for a in desk.can_lead()]
               == ["Lead", "Other"] and m.integrator(ws.id) is None)
+
+
+def test_new_agent_role():
+    """New Agent's Role: a free role is a tick, given before the first
+    launch, and a taken one is greyed out until its card is closed."""
+    from app.process_worker import AgentKind
+    from app.widgets.main_window import AddTerminalDialog
+    from PySide6.QtWidgets import QDialog
+    from .harness import resume_list_loaded
+    with _app("ai-hive-new-role-") as r:
+        win, m, ws = r.win, r.win.manager, r.ws
+        seen = []
+
+        def pick(dlg, kind):
+            dlg.kind_combo.setCurrentIndex(dlg.kind_combo.findData(kind))
+
+        def add(setup):
+            def fake_exec(dlg):
+                resume_list_loaded(dlg)
+                seen.append(dlg)
+                setup(dlg, dlg.role_checks["integrator"],
+                      dlg.role_checks["planner"])
+                return QDialog.DialogCode.Accepted
+            before = list(ws.agents)
+            with _swap((AddTerminalDialog, "exec", fake_exec)):
+                win._on_add_terminal_clicked(ws.id)
+            win.lane_ops.drain(60)
+            pump(50)
+            return [a for a in ws.agents if a not in before]
+
+        def launches(agent):
+            return [" ".join(c[2]) for c in r.starts.calls
+                    if c[0] == agent.spec.name]
+
+        # Lead is the integrator, nobody is the Planner
+        def planner(dlg, lead, plan):
+            check("new agent role: a taken role is greyed out and says who "
+                  "has it", not lead.isEnabled() and not lead.isChecked()
+                  and "taken" in lead.text() and "Lead" in lead.toolTip())
+            check("new agent role: a free one is offered, unticked",
+                  plan.isEnabled() and not plan.isChecked()
+                  and dlg.role() == "")
+            lead.click()
+            check("new agent role: a click on a taken one does nothing",
+                  dlg.role() == "")
+            dlg._set_count(3)
+            plan.click()
+            check("new agent role: a role is for one agent",
+                  dlg.role() == "planner" and dlg.count() == 1
+                  and not dlg.count_plus.isEnabled())
+            pick(dlg, AgentKind.POWERSHELL)
+            check("new agent role: a terminal has none",
+                  dlg.role() == "" and plan.isHidden())
+            pick(dlg, AgentKind.CLAUDE)
+            plan.click()
+            if dlg.lane_check.isChecked():
+                dlg.lane_check.click()
+        new = add(planner)
+        check("new agent role: the new agent is the Planner",
+              len(new) == 1 and m.planner(ws.id) is new[0]
+              and not new[0].spec.lane)
+        ran = launches(new[0])
+        check("new agent role: it launches once, as the Planner",
+              len(ran) == 1 and new[0].spec.system_prompt in ran[0]
+              and "Planner" in new[0].spec.system_prompt, ran)
+        check("new agent role: the role is saved",
+              _saved_ws(r)["planner"] == new[0].spec.uid)
+
+        def both_taken(_dlg, lead, plan):
+            check("new agent role: with both taken neither can be ticked",
+                  not lead.isEnabled() and not plan.isEnabled())
+        add(both_taken)
+
+        # closing the holder's card frees the role
+        win._close_agent(ws.id, r.by["Lead"].id)
+        win.lane_ops.drain(60)
+
+        def integrator(dlg, lead, plan):
+            check("new agent role: closing its card frees the role",
+                  lead.isEnabled() and lead.text() == "Integrator"
+                  and not plan.isEnabled())
+            if dlg.lane_check.isChecked():
+                dlg.lane_check.click()
+            lead.click()
+            check("new agent role: the integrator gets its own lane",
+                  dlg.role() == "integrator" and dlg.wants_lane())
+            dlg.lane_check.click()
+            check("new agent role: no lane, no integrator",
+                  dlg.role() == "" and not dlg.wants_lane())
+            lead.click()
+            lead.click()
+            check("new agent role: unticking it gives the lane choice back",
+                  not dlg.wants_lane())
+            dlg.join_combo.setCurrentIndex(1)
+            check("new agent role: a shared lane can't be the integrator's",
+                  not lead.isEnabled() and "Share lane" in lead.toolTip())
+            dlg.join_combo.setCurrentIndex(0)
+            pick(dlg, AgentKind.OPENAI)
+            check("new agent role: nor can a CLI that can't integrate yet",
+                  not lead.isEnabled() and "integrator" in lead.toolTip())
+            pick(dlg, AgentKind.CLAUDE)
+            lead.click()
+        new = add(integrator)
+        check("new agent role: the new agent is the integrator, in a lane",
+              len(new) == 1 and m.integrator(ws.id) is new[0]
+              and os.path.isdir(new[0].spec.lane["root"]))
+        ran = launches(new[0])
+        check("new agent role: it launches once, as the integrator",
+              len(ran) == 1 and new[0].spec.system_prompt in ran[0]
+              and "INTEGRATOR" in new[0].spec.system_prompt, ran)
+
+        # the role goes to somebody else while the dialog is open
+        m.set_integrator(ws.id, "")
+
+        def raced(_dlg, lead, _plan):
+            lead.click()
+            m.set_integrator(ws.id, r.by["Other"].id)
+        new = add(raced)
+        check("new agent role: a role filled meanwhile is never taken over",
+              len(new) == 1 and m.integrator(ws.id) is r.by["Other"])
+
+        # Muse without a lane takes no instructions at launch
+        m.set_planner(ws.id, "")
+
+        def muse(dlg, _lead, plan):
+            pick(dlg, AgentKind.MUSE)
+            if dlg.lane_check.isChecked():
+                dlg.lane_check.click()
+            plan.click()
+        new = add(muse)
+        note = ws.role_notes.get(new[0].spec.uid, {})
+        check("new agent role: a Muse Planner without a lane is told in a "
+              "message, in whichever conversation it begins",
+              m.planner(ws.id) is new[0] and not new[0].spec.lane
+              and "Planner" in note.get("text", "")
+              and note["session"] == "", note)
+
+        dlg = AddTerminalDialog("A", cwd=str(r.work))
+        check("new agent role: outside git there is no integrator, a Planner "
+              "there is", not dlg.role_checks["integrator"].isEnabled()
+              and dlg.role_checks["planner"].isEnabled())
+        for d in (*seen, dlg):
+            d.done(0)
+            d.deleteLater()
