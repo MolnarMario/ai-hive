@@ -6883,7 +6883,14 @@ class MainWindow(QMainWindow):
                                   runner=self._cli_install_runner())
 
     def refresh_install_state(self) -> None:
-        """Put the detected state on the down-arrow's tooltip, and audit it."""
+        """Put the detected state on the down-arrow's tooltip, and audit it.
+
+        After Claude's startup check while one runs: reading the version runs
+        claude.exe, and the check would take that for an agent holding the
+        file and skip the update."""
+        if self._cli_update_wait("claude"):
+            self._cli_updates.after("claude", self.refresh_install_state)
+            return
         from app import cli_install
         try:
             situation = self.claude_install_situation()

@@ -1900,8 +1900,11 @@ def test_cli_update_agents_wait():
     gate = _Gate([claude, agy])
     win = create_main_window(store)
     win._save_timer.stop()
-    spawned, polls = [], []
+    spawned, polls, probes = [], [], []
     try:
+        from app import cli_install
+        win.claude_install_situation = lambda: probes.append(1) or \
+            cli_install.detect("")
         by = {a.spec.name: a for a in win.manager.all_agents()}
         for name, agent in by.items():
             agent.worker.start = lambda a=agent: (
@@ -1920,7 +1923,12 @@ def test_cli_update_agents_wait():
         poller.source = replace(poller.source,
                                 fetch=lambda: polls.append(1))
         poller.start()
+        win.refresh_install_state()
+        early = list(probes)
         gate.ends("claude")
+        check("cli-update wait: our own claude --version waits for Claude's "
+              "check, which would count it as an agent and skip the update",
+              early == [] and probes == [1], (early, probes))
         win.show()
         win.autostart_active_workspace()
         pump(900)
