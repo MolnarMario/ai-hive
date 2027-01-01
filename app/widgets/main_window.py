@@ -1,7 +1,9 @@
 """MainWindow: the shell — top bar, sidebar, page stack, and ALL wiring.
 
-This is the only module that imports both the model and the view layers.
-Every dialog lives here so the model API stays headless-testable.
+Every dialog is opened from the view layer, never from the model, so the
+model API stays headless-testable. The dialogs and the top bar are their own
+modules. They hand back what the user picked and the window acts on it, so
+none of them may import this one.
 """
 
 import contextlib
@@ -128,7 +130,9 @@ MODEL_SYNC_MS = 1500
 # (drives the gear badge). The slower per-process reads run on a worker.
 BG_SHELL_POLL_MS = 2000
 
-
+# Options > Free up RAM: how often the window looks for agents to put to
+# sleep. A minute late on a one-hour threshold costs nothing, and the look
+# is a few attribute reads per agent.
 SLEEP_TICK_MS = 60_000
 
 # Every usage pill polls on ONE shared policy, in `app.usage_poll`: 90 s while
@@ -140,13 +144,11 @@ SLEEP_TICK_MS = 60_000
 # the same tick to follow agent activity and to notice the machine waking.
 USAGE_TICK_MS = 20000
 
-
 # The kinds Restart in own lane is offered on. Codex isn't, yet: its move
 # into a lane has not been tried against a live codex.
 # A Grok agent moves like a Claude one: Restart in own lane clears its
 # pinned id, and the start in the lane mints a new one (--session-id).
 ADOPT_KINDS = (AgentKind.CLAUDE, AgentKind.GEMINI, AgentKind.GROK)
-
 
 # --- launch restore: the active workspace first ---
 # The launch starts the active workspace's agents at once and queues every

@@ -2315,12 +2315,11 @@ def test_new_agent_type_list_icons():
     from app.process_worker import AgentKind
     from app.ui_theme import Palette
     from app.widgets import kind_icons
-    from app.widgets import main_window as mw
-    from app.widgets.main_window import AddTerminalDialog
+    from app.widgets.new_agent_dialog import KIND_GROUPS, AddTerminalDialog
     from .harness import resume_list_loaded
 
     QApplication.instance() or QApplication([])
-    listed = [kind for _g, entries in mw.KIND_GROUPS for _l, kind in entries]
+    listed = [kind for _g, entries in KIND_GROUPS for _l, kind in entries]
     for kind in listed:
         svg = kind_icons.kind_svg(kind, "#123456")
         check(f"type icons: {kind.value} has a valid drawing",
@@ -2378,10 +2377,11 @@ def test_terminal_cards():
                                      AgentSpec, build_spec, setup_template,
                                      spec_from_template)
     from app.widgets import main_window as mw
+    from app.widgets.new_agent_dialog import KIND_GROUPS
     from .harness import resume_list_loaded
 
     QApplication.instance() or QApplication([])
-    order = [kind for _g, entries in mw.KIND_GROUPS for _l, kind in entries]
+    order = [kind for _g, entries in KIND_GROUPS for _l, kind in entries]
     last_ai = max(order.index(k) for k in AI_KINDS)
     check("terminal: listed right after the AI providers, plain first",
           order[last_ai + 1:last_ai + 3]

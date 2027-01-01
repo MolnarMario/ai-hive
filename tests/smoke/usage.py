@@ -574,8 +574,7 @@ def test_usage_trackers_preference():
     from PySide6.QtWidgets import QApplication
     from app import claude_usage as cu
     from app.session_store import SessionStore
-    from app.widgets.main_window import (USAGE_TRACKER_KEYS,
-                                         USAGE_TRACKER_LABELS)
+    from app.usage_trackers import USAGE_TRACKER_KEYS, USAGE_TRACKER_LABELS
     from main import create_main_window
 
     QApplication.instance() or QApplication([])

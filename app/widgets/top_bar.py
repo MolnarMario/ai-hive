@@ -25,8 +25,7 @@ from .terminal_view import DEFAULT_WORD_STRENGTH, WORD_STRENGTHS
 LOAD_CUSTOM_FONT = "load-custom-font"
 
 # Options > Free up RAM: how many hours without activity put an agent to
-# sleep, and how often the window looks. A minute late on a one-hour
-# threshold costs nothing, and the look is a few attribute reads per agent.
+# sleep
 SLEEP_HOURS_DEFAULT = 1
 SLEEP_HOURS_MAX = 24
 
