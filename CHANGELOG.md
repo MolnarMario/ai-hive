@@ -8,6 +8,14 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.90.1
+
+- Tell the Planner in its chat what you want and it begins the plan there.
+  Before, it sent you to New plan first. Everything you ask for goes into one
+  plan unless you want a separate one.
+- A Claude Planner from before this update knows it too, in the same
+  conversation, once AI Hive has restarted.
+
 ## 0.90.0
 
 - The Planner gets its draft checked by itself. Once you confirm the draft in

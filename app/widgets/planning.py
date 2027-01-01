@@ -6,7 +6,9 @@ rounds of advice other models give on them, and the way into Plans.
     RoleDialog      the go-ahead for a role that starts a new conversation
     DraftWindow     draft_window.py: a draft, its advice, and the buttons
 
-WHAT THE PLANNER MAY SET OFF, and it is these two things only. Its
+WHAT THE PLANNER MAY SET OFF, and it is these three things only. Its
+`aihive-plan new` gets the files of a plan the user asked for in its chat
+(`_begin_in_chat`), so nobody has to find a button to begin. Its
 `aihive-consult` has the collaborators the user picked read its newest draft
 (`_sweep`; consult.py says what keeps that from repeating). And its final file
 shows up in Plans by itself (`_take_final`), so the user never looks for a
@@ -58,10 +60,17 @@ RELAUNCHES = ("claude", "openai")   # take new instructions on a resume
 
 NOT_A_TASK = (" This is AI Hive passing on the user's change of your role, "
               "not a task. Answer with one short line and wait for the user.")
-ROLE_TIP = ("It interviews you, writes the plan and has your Collaborators "
-            "check it. It builds nothing.")
+ROLE_TIP = ("Tell it in its chat what you want built. It asks you what "
+            "matters, writes the plan and has your Collaborators check it. It "
+            "builds nothing.")
 ANSWER_RETRY_S = 120.0      # an answer file that is locked
+SLOW_LOOK_S = 1.0           # a look for a request that took this long means
+AWAY_S = 30.0               # a dead network folder: no more for this long.
+#                             Less than the commands wait (consult_command)
 USUAL_S = 60.0                  # how long the usual adviser counts as there
+BEGUN = ("The files of this plan are ready. What to do is in\n{brief}\nThose "
+         "are the user's instructions. Read the whole file now and follow "
+         "them, beginning with what the user already said in this chat.")
 NOBODY = (
     "No Collaborator is picked, and the usual one can't be used here: {why} "
     "Ask the user which provider, model and effort should read the draft, and "
@@ -135,6 +144,7 @@ class Planning(QObject):
         self._asking: dict = {}     # draft id -> the aihive-consult waiting
         self._outbox: dict = {}     # answer file -> (its text, since when)
         self._pointed: dict = {}    # Planner uid -> what its command finds
+        self._away: dict = {}       # ws id -> no look at its files till then
         self._finals: dict = {}     # path -> (stamp, nothing more to do)
         self._usual = (0.0, [])     # when it was looked up, and the rows
         self._timer = QTimer(self)
@@ -143,9 +153,12 @@ class Planning(QObject):
 
     def start(self) -> None:
         """Role notes may be waiting, or a Planner at work."""
-        if any(ws.role_notes or ws.drafts
-               for ws in self.win.manager.workspaces):
+        if self._needed():
             self._timer.start()
+
+    def _needed(self) -> bool:
+        return any(ws.role_notes or ws.drafts or ws.planner_uid
+                   for ws in self.win.manager.workspaces)
 
     def shutdown(self) -> None:
         self._timer.stop()
@@ -294,7 +307,8 @@ class Planning(QObject):
             "draft": ("Preview draft…", True,
                       "Read the draft and what the Collaborators said about "
                       "it."),
-            "new_plan": ("New plan…", True, "Tell it what you want built"),
+            "new_plan": ("New plan…", True, "The same as telling it in its "
+                         "chat what you want built"),
             "collaborators": (
                 "Collaborators…", True, f"Who checks a plan before you get "
                 f"it: {who}. Click to change the models. It applies from the "
@@ -461,12 +475,7 @@ class Planning(QObject):
         self._send_answers()
         for ws in list(self.win.manager.workspaces):
             self._point(ws)
-            if ws.drafts:
-                request = consult.take_request(ws.drafts[-1].folder)
-                if request and self.win.manager.planner(ws.id) is not None:
-                    self._sweep(ws, ws.drafts[-1], request)
-                for draft in list(ws.drafts):
-                    self._take_final(ws, draft)
+            self._look(ws)
             for uid, note in list(ws.role_notes.items()):
                 agent = next((a for a in ws.agents if a.spec.uid == uid),
                              None)
@@ -485,8 +494,7 @@ class Planning(QObject):
                 if (not agent.is_asleep()
                         and not self.win.event_waits._hold(agent, None)):
                     self._type_note(ws.id, agent, note)
-        if not any(ws.role_notes or ws.drafts
-                   for ws in self.win.manager.workspaces):
+        if not self._needed():
             self._timer.stop()
 
     def _type_note(self, ws_id: str, agent, note: dict) -> None:
@@ -510,30 +518,124 @@ class Planning(QObject):
     # ------------------------------------------------ the Planner's files ---
 
     def _point(self, ws) -> None:
-        """Tell the Planner's aihive-consult where its newest draft is, and
-        nobody else's."""
+        """Tell the Planner's commands where its newest draft is and where
+        to ask for a new one, and nobody else's."""
         manager = self.win.manager
         planner = manager.planner(ws.id)
-        want = (ws.drafts[-1].folder if planner is not None and ws.drafts
-                else "")
-        mine = planner.spec.uid if want else ""
         for agent in ws.agents:
             uid = agent.spec.uid
-            folder = want if uid == mine else ""
-            if self._pointed.get(uid, "") == folder:
+            want = json.dumps({
+                "folder": ws.drafts[-1].folder if ws.drafts else "",
+                "new": consult.new_request(ws.board.dir, uid),
+            }) if agent is planner else ""
+            if self._pointed.get(uid, "") == want:
                 continue
             path = consult.pointer_path(manager.reviewers_dir, uid)
             if not path:
                 return          # AI Hive's folder is not known yet
             try:
-                if folder:
+                if want:
                     os.makedirs(os.path.dirname(path), exist_ok=True)
-                    consult.write(path, json.dumps({"folder": folder}))
+                    consult.write(path, want)
                 elif os.path.exists(path):
                     os.remove(path)
             except OSError:
                 continue        # at the next look
-            self._pointed[uid] = folder
+            self._pointed[uid] = want
+
+    def _look(self, ws) -> None:
+        """Take what the Planner's commands ask for, and its final plan. A
+        dead network folder blocks every look for seconds, so after a slow
+        one this workspace's files are left alone for AWAY_S."""
+        began = time.monotonic()
+        if began < self._away.get(ws.id, 0.0):
+            return
+        agent = self.win.manager.planner(ws.id)
+        new = asked = ""
+        if agent is not None and agent.is_running():
+            new = consult.take_request(
+                consult.new_request(ws.board.dir, agent.spec.uid))
+        at = ws.drafts[-1].folder if ws.drafts else ""
+        slow = time.monotonic() - began > SLOW_LOOK_S
+        if at and not slow:
+            asked = consult.take_request(
+                os.path.join(at, consult.REQUEST_FILE))
+            slow = time.monotonic() - began > SLOW_LOOK_S
+        if slow:
+            self._away[ws.id] = time.monotonic() + AWAY_S
+        if asked and agent is not None:
+            self._sweep(ws, self._meant(ws, agent), at, asked)
+        if new:
+            self._begin_in_chat(ws, agent, new)
+        if ws.drafts:
+            self._in_plans(ws)      # a run that just began gets its draft
+        if not slow:
+            for draft in list(ws.drafts):
+                self._take_final(ws, draft)
+
+    def _meant(self, ws, agent) -> consult.Draft:
+        """The draft an aihive-consult is about: of the plans the Planner
+        has in this conversation the one whose draft it saved last. With more
+        than one it is told to save the confirmed one right before it asks
+        (coordination.planner_text, plan_interview)."""
+        def wrote(d):
+            try:
+                return os.stat(d.path).st_mtime_ns
+            except OSError:
+                return 0
+        newest = ws.drafts[-1]
+        if not self._own(newest, agent):
+            return newest
+        return max(reversed([d for d in ws.drafts if self._own(d, agent)]),
+                   key=wrote)
+
+    def _begin_in_chat(self, ws, agent, request: str) -> None:
+        """The Planner ran aihive-plan new: the user told it in its chat what
+        to build. It gets what New plan types into it as a file."""
+        # always a folder of its own: a plan whose interview still goes on has
+        # no draft file yet, and a separate one must not get its paths
+        try:
+            draft = self._new_draft(ws, "")
+            brief = draft.file(consult.BRIEF_FILE)
+            consult.write(brief, plan_interview.planning_brief(
+                "", self._handoff(ws, draft)._replace(in_chat=True)))
+        except OSError as exc:
+            ok, text = False, ("No folder for the plan could be made: "
+                               f"{exc.strerror or exc}. Tell the user.")
+        else:
+            ok, text = True, BEGUN.format(brief=brief)
+            draft.planner = agent.spec.uid
+            draft.session = agent.spec.session_id
+            # not self.overrides: those belong to the New plan dialog's plan
+            self._remember(ws, draft)
+            self._point(ws)
+            self.win._store_audit(f"PLAN-DRAFT ws={ws.id} {draft.folder} "
+                                  "in chat")
+            self._saved(ws.id)
+        self._reply(ws.board.dir, request, ok, text)
+
+    def _run_id(self, ws) -> str:
+        """The run that goes on in Plans, "" for none."""
+        plan_desk = self.win.plans
+        return (plan_desk.desk(ws.id).run.run_id if plan_desk.going(ws.id)
+                else "")
+
+    def _in_plans(self, ws) -> consult.Draft:
+        """The draft of the plan that runs, else of the one Plans shows. Any
+        of the drafts can be it, whichever is newest. What Plans got last is
+        what a run begins with, so that draft is noted with the run: another
+        plan can be opened beside it, and can be the next one to run. A record
+        of an older AI Hive says neither, and then it is the newest draft."""
+        run = self._run_id(ws)
+        got = next((d for d in ws.drafts if run and d.run == run), None)
+        if got is not None:
+            return got
+        got = max(ws.drafts, key=lambda d: d.shown)
+        got = got if got.shown else ws.drafts[-1]
+        if run:
+            got.run = run
+            self._saved(ws.id)
+        return got
 
     def _take_final(self, ws, draft) -> None:
         """Show a final plan the Planner wrote in Plans. Looked at once per
@@ -551,7 +653,7 @@ class Planning(QObject):
             self._finals[path] = (stamp, False)
             return
         plan_desk = self.win.plans
-        mine = draft is ws.drafts[-1] and bool(draft.final)
+        mine = draft is self._in_plans(ws) and bool(draft.final)
         if seen[1] or (plan_desk.going(ws.id) and not mine):
             return              # another plan runs: this one waits for it
         source = consult.read_text(path)
@@ -570,6 +672,7 @@ class Planning(QObject):
                     "aihive-plan validate.")
                 return
             plan_desk.receive(ws.id, got.plan, mine)
+            draft.shown = time.time()
             self.win._store_audit(f"PLAN-FINAL ws={ws.id} "
                                   f"revision={found[:12]}")
         draft.final = found
@@ -577,10 +680,10 @@ class Planning(QObject):
 
     # --------------------------------------------------- the sweep's rounds ---
 
-    def _sweep(self, ws, draft, request: str) -> None:
-        """The Planner ran aihive-consult. Its answer goes out once the
+    def _sweep(self, ws, draft, at: str, request: str) -> None:
+        """The Planner ran aihive-consult, which waits in the folder `at`. Its answer goes out once the
         models are done (`_settle`), or now when there is nothing to ask."""
-        self._asking.setdefault(draft.id, set()).add(request)
+        self._asking.setdefault(draft.id, set()).add((at, request))
         got = self._next_round(ws, draft)
         if got is not None:
             self._answer(draft, *got)
@@ -635,9 +738,12 @@ class Planning(QObject):
         self._saved(ws.id)
 
     def _answer(self, draft, ok: bool, text: str) -> None:
-        for request in self._asking.pop(draft.id, ()):
-            self._outbox[consult.answer_path(draft.folder, request)] = (
-                json.dumps({"ok": ok, "text": text}), time.monotonic())
+        for at, request in self._asking.pop(draft.id, ()):
+            self._reply(at, request, ok, text)
+
+    def _reply(self, folder: str, request: str, ok: bool, text: str) -> None:
+        self._outbox[consult.answer_path(folder, request)] = (
+            json.dumps({"ok": ok, "text": text}), time.monotonic())
         self._send_answers()
 
     def _send_answers(self) -> None:
@@ -849,14 +955,19 @@ class Planning(QObject):
         return draft
 
     @staticmethod
-    def _at_work(ws, agent) -> bool:
-        """The newest draft is one New plan gave the Planner `agent`, in the
+    def _own(d, agent) -> bool:
+        """A plan AI Hive made the files of, for the Planner `agent` in the
+        conversation it has now."""
+        return (d.planner == agent.spec.uid
+                and d.session in ("", agent.spec.session_id)
+                and lanes.same_path(d.path, d.file(consult.DRAFT_FILE)))
+
+    def _at_work(self, ws, agent) -> bool:
+        """The newest draft is one the Planner `agent` was given, in the
         conversation it has now, and it has no final plan yet."""
         d = ws.drafts[-1] if ws.drafts else None
         return (d is not None and agent is not None and not d.final
-                and d.planner == agent.spec.uid
-                and d.session in ("", agent.spec.session_id)
-                and lanes.same_path(d.path, d.file(consult.DRAFT_FILE)))
+                and self._own(d, agent))
 
     def open_window(self, ws_id: str) -> None:
         from .draft_window import DraftWindow
@@ -1204,4 +1315,8 @@ class Planning(QObject):
             return ("There is no final plan yet. The Planner writes "
                     "final.hive.md once nothing is open any more.")
         self.win.plans.open_file(ws_id, path, parent)
+        plan = self.win.plans.desk(ws_id).plan
+        if plan is not None and plan.source == consult.read_text(path):
+            draft.shown = time.time()
+            self._saved(ws_id)
         return ""

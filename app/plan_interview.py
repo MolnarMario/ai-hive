@@ -174,6 +174,8 @@ class Handoff(NamedTuple):
     # why this PC can't use the usual crew, "" when it can
     no_doer: str = ""
     no_reviewer: str = ""
+    # the user said in the Planner's chat what they want (aihive-plan new)
+    in_chat: bool = False
 
 
 _BY_HAND = """\
@@ -204,6 +206,8 @@ def _designated(to: Handoff) -> str:
    confirm the draft.
 6. Once I have, run this command by itself, with nothing before or after it:
    aihive-consult
+   It reads the draft that was saved last. So if we have more than one plan
+   in this chat, first write this draft's file once more, unchanged.
    The Collaborators I picked read the draft, which takes some minutes, and
    it prints their advice, as {to.advice} holds it, and what to do with it.
    Follow that, the same way a code review goes on until nothing is left to
@@ -218,8 +222,9 @@ def _designated(to: Handoff) -> str:
    {to.final}
    and check that file with `aihive-plan validate` too. AI Hive then shows it
    in Plans by itself, so never ask me to find or import a file. Tell me to
-   click Plans, where I confirm it, pick the models and start it. My yes in
-   this chat starts nothing."""
+   click the Plans button at the top of this workspace, which is lit now.
+   There I read the plan, confirm it and start it. My yes in this chat starts
+   nothing."""
 
 
 def _integrator_note(to: Handoff) -> str:
@@ -246,6 +251,9 @@ def planning_brief(goal: str, handoff: Handoff | None = None) -> str:
     files += (" the only files you write." if handoff
               else "\nfiles you write.")
     about = ("What I want, in my words:\n\n" + _fenced(goal, "text") if goal
+             else "What I want is what I told you in our chat. What I answered "
+             "there is settled,\nso don't ask it again."
+             if handoff and handoff.in_chat
              else "Start by asking me what I want to build.")
     return f"""\
 Plan a piece of work with me and write it down as a Hive Plan: one Markdown

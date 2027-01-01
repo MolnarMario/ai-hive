@@ -509,8 +509,10 @@ to paste into a model by hand.
    role, one agent per workspace. It stays in its folder and its
    conversation. Claude and Codex restart for their new instructions, the
    others get them as a message.
-2. **New plan** sends the Planner your goal. Talk it through in its chat
-   until the draft is what you want, and say so there.
+2. Tell it in its chat what you want built. Talk it through there until the
+   draft is what you want, and say so. Everything goes into one plan unless
+   you ask for a separate one. **New plan** does the same from the Plans
+   window.
 3. The Planner then runs `aihive-consult`. Every Collaborator reads the draft
    at the same time, and none of them can change files. The Planner works in
    what is clearly right and brings you the decisions that are left in one
@@ -668,7 +670,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-8154 checks drive the real app headlessly with real child processes, in up
+8178 checks drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
@@ -702,7 +704,8 @@ app/
   plan_dispatch.py      opens a plan's agents and asks for its ships
   collaborators.py, consult.py             the models that check a draft,
                         and the rounds of it
-  consult_command.py    the aihive-consult command the Planner runs
+  consult_command.py    the Planner's commands, aihive-consult and
+                        aihive-plan new
   plan_check.py         Validate plan, and the aihive-plan command
   mcp_server.py         the log_activity MCP server (stdlib only)
   claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,
