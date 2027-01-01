@@ -83,8 +83,10 @@ substantially simplify the work while preserving the agreed result. Respect
 decisions already made.
 
 Look at the shape of the work too. Every stage costs a merge, a full test run
-and a wait, so one or two stages are normal. Where nothing strictly needs an
-earlier stage to be merged first, recommend joining stages or tasks.
+and a wait. Only work that needs a building block from an earlier stage
+belongs in a later one: recommend moving anything else forward. Tasks that
+change the same files may share a stage, since the integrator merges them and
+keeps what each one asks for.
 
 For each point, name the affected task, describe a concrete situation and its
 consequence, then say what you would do: the smallest useful change, and why

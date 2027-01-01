@@ -483,7 +483,8 @@ class HiveDispatcher:
                       "submitted": lead.last_submit_at(), "say": say}
         win._store_audit(f"PLAN-SHIP agent={lead.spec.name!r} "
                          f"stage={action.stage}")
-        win._send_ship(lead, done, only)
+        win._send_ship(lead, done, only,
+                       plans.ship_note(state.plan, action.stage))
         self._follow_ship()
 
     def _follow_ship(self) -> None:

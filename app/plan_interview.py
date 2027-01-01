@@ -20,7 +20,10 @@ approves an answer.
 
 FEW STAGES. Each one costs a merge, a full test run and a wait, so the brief
 asks for one or two and for big tasks (_SHAPE). Measured on a real plan: of
-114 minutes 42 went into shipping three stages that two files had split.
+114 minutes 42 went into shipping three stages that two files had split. So
+only a building block that has to be merged first makes another stage. Two
+tasks in the same files don't: the integrator merges them, with what each
+task has to achieve in its request (plans.ship_note).
 
 THE MODELS come from AI Hive, not from a question: the usual crew
 (collaborators.DEFAULT_DOER, DEFAULT_ADVISER) for every task, which the user
@@ -77,15 +80,20 @@ _TOPICS = """\
 
 
 _SHAPE = """\
-- Every stage ends in a merge with a full test run, and everyone waits for
-  it. Plan one stage, or two. Begin another only when its tasks strictly need
-  the merged result of the one before, and say why in that stage's text.
+- Only a dependency makes another stage. A task goes into a later stage when
+  it can't be built before something from an earlier one is merged: a
+  building block it calls, extends or reads. Name that block in the later
+  stage's text. What needs nothing of the kind goes into stage 1. Most plans
+  are one or two stages, since each ends in a merge with a full test run that
+  everyone waits for.
+- Working in the same area, or in the same lines of a file, is no reason for
+  another stage. Each agent commits its own part, and the integrator brings
+  them together so that what every task asks for still holds. So write each
+  `accept` so that it can be checked in the merged result, and settle under
+  Decisions what two tasks would otherwise decide differently.
 - Put as much into one task as one agent can do well in one go, in several
   commits if need be. Small things that belong together are one task. More
   agents are not a goal: each one reads the whole plan and the project again.
-- Two tasks of a stage may touch the same file in different places. The
-  integrator merges that. If they would rewrite the same part, make them one
-  task, not two stages.
 - Write the plan short. Every agent reads the Goal and the Decisions, so say
   each thing once."""
 
@@ -272,7 +280,8 @@ implementation or other agents. {files}
 - The tasks of one stage run side by side, each in its own copy of the
   project, and see nothing of each other. Work that needs another task's
   result belongs in that task, or if it can't, in a later stage.
-- Each task says what it owns, so the others leave it alone.
+- Each task says what it owns: its part of the work, so nobody does it twice.
+  Two tasks may name the same files.
 - `accept` is something a person can observe. `verify` names the tests or
   steps that show it.
 
@@ -313,10 +322,10 @@ and what the project already answers. Look for:
 {_TOPICS}
 - Tasks whose scope has no clear end, or whose `accept` can't be observed or
   `verify` can't be run.
-- Tasks of one stage that need each other's result or rewrite the same part
-  of a file.
-- Stages or tasks that could be one: every stage costs a merge and a full
-  test run.
+- Tasks of one stage that need each other's result, or whose `accept` can't
+  both hold. Changing the same files is fine: the integrator merges them.
+- A later stage that needs no building block from an earlier one. It belongs
+  in the earlier stage: every stage costs a merge and a full test run.
 - Stages that would leave the app broken once they merge.
 - Files, assets, access or tools the plan relies on but does not say are
   there.

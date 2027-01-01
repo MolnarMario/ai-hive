@@ -160,7 +160,9 @@ switching projects never pauses anything.
   it and says why. The integrator's chip shows how far it is, such as
   `Stage 2/4 · 2/3 ready`. It can't run beside a Hive Plan.
 - **Hive Plans.** Write a job down as a few stages of tasks, and let a team
-  of agents work through it while you are away. An agent interviews you and
+  of agents work through it while you are away. A new stage begins only where
+  work needs something from the one before. Tasks in the same files run side
+  by side, and the integrator merges them so that each still does its job. An agent interviews you and
   writes the plan, you read it as a formatted page and confirm it, and AI
   Hive opens a lane agent per task, has each one reviewed and asks the
   integrator to merge a stage before the next one starts. Pick who builds and

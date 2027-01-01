@@ -836,5 +836,26 @@ def assignment(plan: Plan, task_id: str) -> str:
         parts.append(f"About this stage:\n{stage.text}")
     if peers:
         parts.append("Other agents do the rest of this stage at the same "
-                     "time. Leave these to them:\n" + "\n".join(peers))
+                     "time. Leave these to them:\n" + "\n".join(peers)
+                     + "\nWhere your task needs a change in the same place as "
+                     "theirs, make it in your lane. The integrator brings "
+                     "both together.")
     return "\n\n".join(parts)
+
+
+def ship_note(plan: Plan, number: int) -> str:
+    """What the integrator has to know to merge a stage: what each task must
+    still do once the lanes, which may have changed the same code, are one.
+    One line, and "" for a stage of one task that nothing else meets."""
+    stage = next((s for s in plan.stages if s.number == number), None)
+    if stage is None or len(stage.tasks) < 2:
+        return ""
+
+    def line(text):
+        return " ".join(text.split()).rstrip(".")
+    return (f"They are stage {number} of the plan \"{plan.title}\", built side "
+            "by side, so they may have changed the same code. Where they "
+            "meet, write a version that does what every task asks for, never "
+            "one side alone. In the merged result all of this has to hold: "
+            + " ".join(f"{t.id}: {line(t.accept)}." for t in stage.tasks)
+            + f" The stage passes when: {line(stage.passes)}.")

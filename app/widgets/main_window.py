@@ -8920,7 +8920,8 @@ class MainWindow(QMainWindow):
                                    and lanes.same_lane(m.spec.lane,
                                                        agent.spec.lane)]
 
-    def _send_ship(self, agent, done: list, only=None) -> None:
+    def _send_ship(self, agent, done: list, only=None,
+                   note: str = "") -> None:
         """Send the ship request naming `done`, the lanes the user
         confirmed, once the integrator's input box is empty. Typed beside
         a leftover draft, the two went in as one message, so the card
@@ -8929,7 +8930,7 @@ class MainWindow(QMainWindow):
         empty box sends it at once."""
         card = self._card_for_agent(agent.id)
         if card is None:
-            self._type_ship(agent, done, only)
+            self._type_ship(agent, done, only, note)
             return
         name = agent.spec.name
 
@@ -8949,7 +8950,7 @@ class MainWindow(QMainWindow):
             self._store_audit(f"LANE-SHIP-DROP agent={name!r}: {why}")
             self._lane_message("Nothing shipped", why)
         if not card.empty_input_then(
-                lambda: self._ship_emptied(agent, done, only), failed):
+                lambda: self._ship_emptied(agent, done, only, note), failed):
             # _ship_state turns a second click away before it gets here
             self._lane_message("Nothing shipped",
                                f"{name}'s input box is still being cleared "
@@ -8957,7 +8958,8 @@ class MainWindow(QMainWindow):
         elif card.is_emptying_input():
             self._store_audit(f"LANE-SHIP-CLEAR agent={name!r}")
 
-    def _ship_emptied(self, agent, done: list, only=None) -> None:
+    def _ship_emptied(self, agent, done: list, only=None,
+                      note: str = "") -> None:
         """The integrator's input box reads empty: type the request, unless
         what the user confirmed no longer holds. A box that needed clearing
         took a moment, and anything may have moved meanwhile."""
@@ -8977,10 +8979,12 @@ class MainWindow(QMainWindow):
                               f"{why}")
             self._lane_message("Nothing shipped", why)
             return
-        self._type_ship(agent, done, only)
+        self._type_ship(agent, done, only, note)
 
-    def _type_ship(self, agent, done: list, only=None) -> None:
-        """Type the ship request naming `done` into the integrator. An
+    def _type_ship(self, agent, done: list, only=None,
+                   note: str = "") -> None:
+        """Type the ship request naming `done` into the integrator. `note`
+        is what a plan says about them (plans.ship_note). An
         auto-ship (`only` set) says so: the integrator's prompt has it
         start only when the user asks, and this is the user's ask, given
         ahead of time."""
@@ -8989,6 +8993,8 @@ class MainWindow(QMainWindow):
         text = (f"Ship the finished lanes now: {lanes_at}. Merge each of "
                 f"those \"Task done\" commits into one integrate/ branch and "
                 f"follow your integrator instructions through to the merge.")
+        if note:
+            text += " " + note
         unchecked = [f"{view.branch} ({view.issues_text()})"
                      for _a, view in done if view.done_issues]
         if unchecked:
