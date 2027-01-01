@@ -14,6 +14,9 @@ result here is never taken for "ready to start".
 
 READ-ONLY. It approves, starts and changes nothing, and never writes.
 
+`aihive-plan new` is the Planner's and shares only the command's name: it
+asks AI Hive for the files of a new plan (consult_command.new_plan).
+
 The command's shim runs this file as a script (`write_shims`), so it puts
 AI Hive's own folder on the path first. Qt-free.
 """
@@ -94,8 +97,12 @@ def main(argv=None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except (AttributeError, ValueError):
             pass
+    if args == ["new"]:
+        from app import consult_command
+        return consult_command.new_plan()
     if len(args) != 2 or args[0] != "validate":
-        print(f"usage: {COMMAND} validate <file>")
+        print(f"usage: {COMMAND} validate <file>, or {COMMAND} new, which "
+              "takes nothing else")
         return 2
     try:
         with open(args[1], "rb") as f:

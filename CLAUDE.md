@@ -175,6 +175,9 @@ This file holds only the rules that protect user data or fail silently.
   `AgentSpec.fresh_prompt`) or as one typed message (`Workspace.role_notes`,
   only into the conversation it names). An integrator that got a new lane
   gets such a note only when the user ticked and read it in that dialog.
+  The user begins a plan by asking for it in the Planner's chat, never by
+  having to find a button: the Planner's `aihive-plan new` only asks, takes
+  nothing else, and AI Hive makes the files (`Planning._begin_in_chat`).
   The Planner's lane is never shipped, never an event source and never told
   to commit. A replaced integrator keeps the role until the other one's
   lane exists.

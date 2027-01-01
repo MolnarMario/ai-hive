@@ -23,6 +23,11 @@ So the models run on the logins the user picked, outside whatever sandbox the
 Planner has, and end with AI Hive. A request can name nothing: no model, no
 file, no text. What it is about is the Planner's own newest draft.
 
+A PLAN BEGUN IN CHAT. The user tells the Planner what to build, and the
+Planner runs `aihive-plan new`, the same way: AI Hive makes the folder and
+leaves the planning instructions in it (BRIEF_FILE), which name its files.
+The command prints only where they are, since a CLI may cut long output.
+
 NEVER ASKED TWICE. A call is ASKED on disk before its CLI starts. One that
 comes back ASKED after a restart is UNSURE: it may have been answered and
 paid for, so only the user's Retry runs it again. A retry asks the calls that
@@ -62,8 +67,10 @@ ADVICE_FILE = "advice.md"
 FINAL_FILE = "final.hive.md"
 DECISIONS_FILE = "decisions.md"
 REQUEST_FILE = "consult.request.json"
+BRIEF_FILE = "brief.md"         # the planning instructions, for a plan begun in chat
 COMMAND = "aihive-consult"
-CONSULT_ENV = "AIHIVE_CONSULT"  # the file that names the draft's folder
+NEW_COMMAND = "aihive-plan new"
+CONSULT_ENV = "AIHIVE_CONSULT"  # the file that says where the two may ask
 _ID = re.compile(r"[0-9a-f]{32}")
 PLANS_DIRNAME = "plans"         # in the workspace's .aihive folder
 
@@ -361,13 +368,20 @@ def reply(got: Consultation, again: bool = False) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-# --------------------------------------------- the command's two files ---
+# -------------------------------------------- the commands' two files ---
 
 def pointer_path(folder: str, uid: str) -> str:
-    """The file in AI Hive's own folder that tells the command of the agent
-    `uid` where its draft is. "" without a folder."""
+    """The file in AI Hive's own folder that tells the commands of the agent
+    `uid` where its draft is ("folder") and where to ask for a new plan
+    ("new"). "" without a folder."""
     near = reviewers.file_path(folder, uid)
     return near.removesuffix(".json") + ".consult.json" if near else ""
+
+
+def new_request(board_dir: str, uid: str) -> str:
+    """Where the Planner `uid` asks for a new plan. By its uid: workspaces on
+    one project share that folder."""
+    return os.path.join(board_dir, f"newplan.{uid}.json")
 
 
 def answer_path(folder: str, request_id: str) -> str:
@@ -383,12 +397,11 @@ def read_json(path: str) -> dict | None:
     return got if isinstance(got, dict) else None
 
 
-def take_request(folder: str) -> str:
-    """The id of the request that waits in `folder`, which is then gone, ""
+def take_request(path: str) -> str:
+    """The id of the request that waits at `path`, which is then gone, ""
     for none. One that can't be read or removed right now (a virus scanner
     holds a new file for a moment) stays for the next look: dropped, its
     command would wait for an answer nobody is going to write."""
-    path = os.path.join(folder, REQUEST_FILE)
     try:
         with open(path, encoding="utf-8") as f:
             text = f.read()

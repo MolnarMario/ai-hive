@@ -385,6 +385,8 @@ def test_planner_role():
               "uid", m2.planner(w2.id).spec.uid == other.spec.uid
               and w2.collaborators == [SOL, NEON]
               and "the Planner of the" in m2.planner(w2.id).spec.system_prompt
+              and m2.planner(w2.id).spec.fresh_prompt
+              == other.spec.session_id
               and m2.workspace_reviewers(w2.id, "lane") == had)
         m3, w3 = load(lambda w: w.update(planner=lead.spec.uid))
         check("planner role: a file that gives one agent both keeps the "
@@ -1049,12 +1051,12 @@ def test_planner_sweep():
             raise PermissionError(13, "in use")
         consult.open = locked       # shadows the builtin in that module
         try:
-            first = consult.take_request(d.folder)
+            first = consult.take_request(str(request))
         finally:
             del consult.open
         check("planner sweep: a request that can't be read yet is kept",
               first == "" and request.exists()
-              and consult.take_request(d.folder) == "ab" * 16
+              and consult.take_request(str(request)) == "ab" * 16
               and not request.exists())
         check("planner sweep: the advice is the Planner's to judge, and the "
               "user gets recommendations",
@@ -1189,10 +1191,110 @@ def test_planner_sweep_models():
             check("planner sweep: no usual model asks the user who checks it",
                   not ok and "not installed" in said
                   and "user" in said.lower() and d.last is None, said)
-    check("planner sweep: exactly the command runs without asking",
-          session_hook.CONSULT_COMMAND == consult.COMMAND
-          and session_hook.CONSULT_ALLOW_RULES == (
-              f"Bash({consult.COMMAND})", f"PowerShell({consult.COMMAND})"))
+    check("planner sweep: exactly its two commands run without asking",
+          session_hook.PLANNER_COMMANDS
+          == (consult.NEW_COMMAND, consult.COMMAND)
+          and session_hook.PLANNER_ALLOW_RULES == tuple(
+              f"{shell}({c})" for c in (consult.NEW_COMMAND, consult.COMMAND)
+              for shell in ("Bash", "PowerShell")))
+
+
+@outside_git()
+def test_planner_in_chat():
+    """The user just tells the Planner what to build. It gets its files and
+    instructions by its own command, and sends nobody to New plan."""
+    import io
+    import threading
+    from contextlib import redirect_stdout
+    from app import collaborators, consult, coordination, plan_check
+    told = coordination.planner_text("W", "P", "C:/x/board.md")
+    check("planner chat: asked for something, it begins by itself",
+          consult.NEW_COMMAND in told and "tell the user to use" not in told
+          and "Never send the user there" in told
+          and "separate plan" in told, told)
+    with _app("ai-hive-planner-chat-", Claude="claude") as r:
+        m, ws, p = r.win.manager, r.ws, r.win.planning
+        c = r.by["Claude"]
+
+        def command():
+            out, code = io.StringIO(), []
+            with redirect_stdout(out):
+                t = threading.Thread(target=lambda: code.append(
+                    plan_check.main(["new"])), daemon=True)
+                t.start()
+                until = time.monotonic() + 20
+                while t.is_alive() and time.monotonic() < until:
+                    p.tick()
+                    pump(30)
+                t.join(1)
+            return (code or [None])[0], out.getvalue()
+        old = os.environ.get(consult.CONSULT_ENV)
+        os.environ[consult.CONSULT_ENV] = c.spec.env[consult.CONSULT_ENV]
+        try:
+            code, said = command()
+            check("planner chat: an agent that is not the Planner gets no "
+                  "files", code == 2 and "Make planner" in said
+                  and not ws.drafts, said)
+            m.set_planner(ws.id, c.id)
+            p._timer.stop()
+            p.start()
+            check("planner chat: AI Hive listens before there is any draft",
+                  p._timer.isActive())
+            p.tick()
+            code, said = command()
+            d = ws.drafts[-1] if ws.drafts else None
+            check("planner chat: the Planner gets a folder and its "
+                  "instructions, and nothing is typed into it",
+                  code == 0 and d is not None
+                  and d.file(consult.BRIEF_FILE) in said
+                  and not r.typed_in(c), said)
+            brief = Path(d.file(consult.BRIEF_FILE)).read_text(
+                encoding="utf-8")
+            check("planner chat: they name the files and go by the chat",
+                  all(d.file(n) in brief for n in (
+                      consult.DRAFT_FILE, consult.FINAL_FILE,
+                      consult.DECISIONS_FILE)) and "told you in our chat"
+                  in brief and "asking me what I want" not in brief,
+                  brief[:600])
+            check("planner chat: the draft is the Planner's, and kept",
+                  (d.planner, d.session) == (c.spec.uid, c.spec.session_id)
+                  and len(_saved_ws(r)["drafts"]) == 1)
+            check("planner chat: git sees none of it, and no request is left",
+                  ".aihive" not in _git(r.work, "status", "--porcelain")
+                  and not list(Path(ws.board.dir).glob("newplan.*"))
+                  and not list(Path(ws.board.dir).glob("consult.*")))
+            Path(d.path).write_text(_draft(), encoding="utf-8")
+            r.win._on_lane_action(ws.id, c.id, "draft")
+            check("planner chat: the draft goes by its title",
+                  "Workspace search" in p.windows[ws.id].pick.itemText(0))
+            code, said = command()
+            check("planner chat: a separate plan gets a folder of its own",
+                  code == 0 and len(ws.drafts) == 2
+                  and ws.drafts[-1].folder != d.folder
+                  and Path(d.path).read_text(encoding="utf-8") == _draft(),
+                  said)
+            p.overrides[ws.id] = [NEON]
+            with _swap((collaborators, "missing",
+                        lambda row: f"No {row['provider']} here.")):
+                code, said = command()
+            last = ws.drafts[-1]
+            brief = Path(last.file(consult.BRIEF_FILE)).read_text(
+                encoding="utf-8")
+            check("planner chat: ...also while the one before is still being "
+                  "talked about", code == 0
+                  and len({x.folder for x in ws.drafts}) == 3, said)
+            check("planner chat: who is picked in New plan is for that plan",
+                  last.override is None and p.overrides[ws.id] == [NEON])
+            check("planner chat: a model this PC lacks is asked about, each "
+                  "for its own job",
+                  "No claude here. So ask me which provider, model and effort "
+                  "builds" in brief and "No openai here. So ask me which "
+                  "provider, model and effort reviews" in brief, brief)
+        finally:
+            if old is None:
+                os.environ.pop(consult.CONSULT_ENV)
+            else:
+                os.environ[consult.CONSULT_ENV] = old
 
 
 def test_planner_old_draft():

@@ -620,7 +620,7 @@ class WorkspaceManager(QObject):
         return self._review_programs_cache
 
     def _apply_consult(self, agent: TerminalAgent) -> None:
-        """Tell `aihive-consult` in this agent where to look for its draft.
+        """Tell the Planner's commands in this agent where AI Hive listens.
         Every AI agent, since most CLIs keep running when they become the
         Planner. The file is there only for the Planner
         (planning.Planning._point). Per run, never saved."""
@@ -2124,6 +2124,9 @@ class WorkspaceManager(QObject):
         if (isinstance(uid, str) and uid and agent is not None
                 and not self.can_plan(agent)):
             ws.planner_uid = uid
+            # its instructions may be a newer AI Hive's than the ones its
+            # conversation began with
+            agent.spec.fresh_prompt = agent.spec.session_id
             self._apply_coordination(ws, agent)
         notes = wd.get("role_notes")
         present = {a.spec.uid for a in ws.agents}

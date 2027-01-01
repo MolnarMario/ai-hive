@@ -13,7 +13,8 @@ run going whether that window is open or not.
     NewPlanDialog, ApproveDialog, TextDialog, ReportDialog
                   (and CrewDialog, plan_crew.py: who does and reviews what)
 
-THE WAY THROUGH. New plan, then the plan as a page (plan_view.py) with
+THE WAY THROUGH. The user tells the Planner in its chat what to build, or
+uses New plan, then the plan as a page (plan_view.py) with
 Confirm plan under it, then the board with Start implementation. Read plan
 goes back to the page, and Models picks who builds and reviews, for all tasks
 or one. Importing a file by hand, checking one, and the brief for a model
@@ -78,8 +79,10 @@ HEADER_TIP = ("Plans: write a job down in stages and let a team of agents "
               "work through it, one merge per stage.")
 INTRO = (
     "Describe what you want, and a team of agents builds it.\n\n"
-    "1. New plan: the Planner asks you what matters and writes a draft. Your "
-    "Collaborators check it, and the finished plan shows up here by itself.\n"
+    "1. Make an agent your Planner on its card and tell it in its chat what "
+    "you want. It asks you what matters and writes a draft, your "
+    "Collaborators check it, and the finished plan shows up here by itself. "
+    "New plan begins the same from here.\n"
     "2. Read it and confirm it.\n"
     "3. Pick who builds and who reviews each task, then click Start "
     "implementation. Each agent works in its own lane, and your integrator "

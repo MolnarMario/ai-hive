@@ -2031,19 +2031,20 @@ def test_lane_hooks():
     # danger-full-access`, so auto mode's check was skipped for whatever
     # Codex was then told to run. Only the exact text is allowed.
     check("lane settings: only the exact review command is pre-approved",
-          len(allow) == 10 and all(
+          len(allow) == 12 and all(
               ("(" + reviewers.REVIEW_COMMAND + " --base ") in r
               and "*" not in r for r in allow
-              if r not in session_hook.CONSULT_ALLOW_RULES), allow)
+              if r not in session_hook.PLANNER_ALLOW_RULES), allow)
     check("lane settings: the hook script's command name is the runner's",
           session_hook.REVIEW_COMMAND == reviewers.REVIEW_COMMAND
           and all(c == reviewers.prompt_command(c.split()[-1])
                   for c in session_hook.LANE_REVIEW_COMMANDS))
     from app import consult
     check("lane settings: the shared file pre-approves only the Planner's "
-          "own command, which takes no arguments",
+          "two commands, which can be handed nothing",
           json.loads(base_p.read_text())["permissions"] == {"allow": [
-              f"Bash({consult.COMMAND})", f"PowerShell({consult.COMMAND})"]})
+              f"{shell}({c})" for c in (consult.NEW_COMMAND, consult.COMMAND)
+              for shell in ("Bash", "PowerShell")]})
     shutil.rmtree(tmp, ignore_errors=True)
 
 
