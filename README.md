@@ -242,6 +242,11 @@ switching projects never pauses anything.
   new workspaces** opens every later one with the same team.
 - **Layouts.** Auto tiling or any grid from 1x1 to 4x3. Drag cards to
   reorder them. Changing layout never restarts an agent.
+- **Search conversations** with Ctrl+Shift+F or the magnifier in the top
+  bar. It starts in the selected agent's conversation; tick **Whole
+  workspace** or **All workspaces** to look in the others too, closed agents
+  included. Every result says where it is, the closest ones come first, and
+  a click goes to the agent or resumes the closed conversation.
 - **Find in a conversation** with Ctrl+F, and a scrollbar with a dot at
   every prompt you sent, so you can jump back to any exchange.
 - **Ctrl+click** a path or link in a reply to open it, right-click for
@@ -606,6 +611,7 @@ focused terminal.
 | Ctrl+Shift+Tab | Next workspace, top to bottom |
 | Ctrl+Up, Ctrl+Down | Maximize the selected agent, show all again |
 | Ctrl+Shift+B | Show or hide the sidebar |
+| Ctrl+Shift+F | Search conversations, closed agents included |
 | Ctrl+Shift+L | Open or close the event log |
 | Ctrl+Shift+J | Jump to the next agent that needs you |
 | F11 | Fullscreen, only the agent grid |
@@ -712,6 +718,7 @@ app/
   muse_usage.py
   usage_poll.py                            usage pills
   token_usage.py        token history and API-price cost, from transcripts
+  conversation_search.py   search over what was said, from transcripts
   self_update.py        updating AI Hive from GitHub
   widgets/              the Qt UI
 tests/

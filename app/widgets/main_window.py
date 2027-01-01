@@ -70,6 +70,7 @@ from ..terminal_agent import AgentStatus
 from ..workspace_manager import (MAX_AGENTS_PER_WORKSPACE, Workspace,
                                  WorkspaceManager)
 from .. import coordination
+from .. import conversation_search
 from .. import event_log
 from ..event_hub import QUESTION_SETTLE_MS, EventHub
 from ..lane_ops import LaneOps
@@ -84,6 +85,8 @@ from ..orchestrator_bridge import OrchestratorBridge
 from .activity_panel import PANEL_WIDTH as ACTIVITY_PANEL_WIDTH, ActivityPanel
 from .agent_file_map import AgentFileMapWindow
 from .diff_view import DiffWindow
+from .conversation_search_window import (Action, ConversationSearchWindow,
+                                         Snapshot)
 from .event_log_window import EventLogWindow
 from .fullscreen import FullscreenController
 from .lane_team_panel import LaneTeamPanel
@@ -94,7 +97,7 @@ from . import ornaments
 from .ornaments import (DropDownComboBox, LogoRoundel,
                         PageBorder, PlanUsageBadge, RefreshGlyphButton,
                         ToggleSwitch, close_on_anchor_press)
-from .header_icons import PlusButton, SidebarToggleButton
+from .header_icons import IconToolButton, PlusButton, SidebarToggleButton
 from .kind_icons import kind_icon
 from . import options_panel as op
 from .options_panel import OptionLabel, OptionsPanel
@@ -747,6 +750,7 @@ class TopBar(QFrame):
     usageRefreshRequested = Signal()       # user clicked the readout
     # user right-clicked a readout: (its tracker key, global QPoint)
     usageAccountMenuRequested = Signal(str, object)
+    searchClicked = Signal()               # search the conversations
     eventLogClicked = Signal()             # open the event log window
     fullscreenToggled = Signal()           # the Options switch twin of F11
     appUpdateClicked = Signal()            # check for / show an AI Hive update
@@ -1268,6 +1272,13 @@ class TopBar(QFrame):
         self.options_btn.clicked.connect(self._open_options)
         self._refresh_options_btn()
 
+        self.search_btn = IconToolButton("search", self, text_height=True)
+        self.search_btn.setObjectName("SearchBtn")
+        self.search_btn.setToolTip("Search conversations (Ctrl+Shift+F)")
+        self.search_btn.setAccessibleName("Search conversations")
+        self.search_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.search_btn.clicked.connect(self.searchClicked)
+
         # the event log: every agent's prompts, questions, replies and limit
         # cut-offs across all workspaces. It counts the questions nobody has
         # answered yet, so a "?" in a workspace you are not looking at still
@@ -1347,6 +1358,7 @@ class TopBar(QFrame):
         lay.addStretch(1)
         lay.addWidget(self._extras_scroll)
         lay.addSpacing(8)
+        lay.addWidget(self.search_btn)
         lay.addWidget(self.log_btn)
         lay.addWidget(self.options_btn)
 
@@ -2338,6 +2350,12 @@ class AddTerminalDialog(QDialog):
     when the list arrives: an agent that started meanwhile holds its
     conversation by then. `audit` takes one line for session.log when the
     read fails.
+
+    `resume` (conversation_search.Conversation) opens the dialog for that
+    one closed conversation, found by the conversation search: its Type and
+    Conversation are set and can't be changed, and no list is read. It works
+    for every AI kind, and the agent starts on Default, so the CLI keeps the
+    model the conversation was on.
     """
 
     @perf_section("dialog")
@@ -2346,9 +2364,10 @@ class AddTerminalDialog(QDialog):
                  max_count: int = MAX_AGENTS_PER_WORKSPACE,
                  lane_default: bool = False, repo_root: str = "",
                  live_lane_roots=(), audit=None, join_lanes=(),
-                 agent_default=None):
+                 agent_default=None, resume=None, resume_title: str = ""):
         super().__init__(parent)
-        self.setWindowTitle("New Agent")
+        self.setWindowTitle("Resume conversation" if resume else "New Agent")
+        self._resume = resume
         # the setup the user made the default ({} = the built-in start pick)
         self._default = clean_agent_default(agent_default)
         self.setMinimumWidth(480)
@@ -2590,7 +2609,26 @@ class AddTerminalDialog(QDialog):
         if self.join_combo is not None:
             self.join_combo.currentIndexChanged.connect(
                 lambda _i: self._refresh_lane_check())
+        if resume is not None:
+            self._preset_resume(resume, resume_title)
         self._on_kind_changed(0)
+
+    def _preset_resume(self, conv, title: str) -> None:
+        """Lock Type and Conversation on the one closed conversation this
+        dialog was opened for."""
+        self._resume_loaded = True      # never read the folder's list
+        if conv.lane is not None:
+            self._lane_convs[conv.session_id] = conv.lane
+        kind = next(k for k, key in AI_KINDS.items() if key == conv.provider)
+        when = time.strftime("%b %d %H:%M", time.localtime(conv.mtime))
+        for combo in (self.kind_combo, self.resume_combo):
+            combo.blockSignals(True)
+        self.kind_combo.setCurrentIndex(self.kind_combo.findData(kind))
+        self.resume_combo.addItem(f"{when}  ·  {title}", conv.session_id)
+        for combo in (self.kind_combo, self.resume_combo):
+            combo.blockSignals(False)
+            combo.setEnabled(False)
+        self.resume_combo.setToolTip(title)
 
     def count(self) -> int:
         """How many agents OK opens (1 unless the stepper was used)."""
@@ -2665,6 +2703,9 @@ class AddTerminalDialog(QDialog):
             if self.resume_pending() or self.resume_combo.count() > 1:
                 for w in self._resume_widgets:
                     w.setVisible(True)
+        if self._resume is not None:
+            for w in self._resume_widgets:
+                w.setVisible(True)
 
         if is_ai:
             # a hand pick belongs to the Type it was made in: another
@@ -2684,7 +2725,7 @@ class AddTerminalDialog(QDialog):
                 self._populate_efforts(prov)
                 self._effort_label.setVisible(True)
                 self.effort_combo.setVisible(True)
-            if kind != AgentKind.CLAUDE:
+            if kind != AgentKind.CLAUDE and self._resume is None:
                 # Claude's start pick is _follow_resume_pick's
                 default = self._default_for(kind)
                 if default:
@@ -4537,6 +4578,8 @@ class MainWindow(QMainWindow):
         self._diff_split = False        # side by side (user pref, persisted)
         self._diff_reads = 0            # View changes read counter
         self._event_log_state: dict = {}  # its filters/size (persisted)
+        # the conversation search, made on first use, then reused
+        self._search_window: ConversationSearchWindow | None = None
         self.event_hub: EventHub | None = None
         self._focused_card: TerminalCard | None = None
         self._closing = False
@@ -5292,6 +5335,8 @@ class MainWindow(QMainWindow):
         # no auto-repeat: a held key would flap the window open and closed
         QShortcut(QKeySequence("Ctrl+Shift+L"), self,
                   self.toggle_event_log).setAutoRepeat(False)
+        QShortcut(QKeySequence("Ctrl+Shift+F"), self,
+                  self.toggle_conversation_search).setAutoRepeat(False)
         QShortcut(QKeySequence("Ctrl+Shift+J"), self,
                   self._jump_to_waiting_agent)
         # The two exceptions to the Ctrl+Shift rule, at the user's request.
@@ -5313,6 +5358,7 @@ class MainWindow(QMainWindow):
         # entering reparents the bar the click came from
         self.top_bar.fullscreenToggled.connect(
             lambda: QTimer.singleShot(0, self._fullscreen.toggle))
+        self.top_bar.searchClicked.connect(self.toggle_conversation_search)
         self.top_bar.eventLogClicked.connect(self.toggle_event_log)
         self.top_bar.appUpdateClicked.connect(self.check_for_app_update)
         self.top_bar.shortcutsHelpRequested.connect(
@@ -12212,6 +12258,103 @@ class MainWindow(QMainWindow):
             self._event_log_window = win
         bring_up(self._event_log_window)
 
+    def toggle_conversation_search(self) -> None:
+        """The search button and Ctrl+Shift+F: search from the selected
+        agent, or close the window when that is where it already started."""
+        win, origin = self._search_window, self._search_snapshot()
+        if (win is not None and win.origin is not None
+                and (win.origin.ws_id, win.origin.agent_id)
+                == (origin.ws_id, origin.agent_id) and close_if_open(win)):
+            return
+        if win is None:
+            win = self._search_window = ConversationSearchWindow(
+                self._search_snapshot, self._found_action, self)
+            win.openRequested.connect(self._open_found)
+        bring_up(win)
+        win.start_from(origin)
+
+    def _search_snapshot(self) -> Snapshot:
+        """Where a conversation search starts, and every workspace with the
+        conversations its agents hold, read here for its worker thread."""
+        rows = []               # (workspace id, its sidebar group)
+        for node in self.manager.sidebar_layout():
+            if node["type"] == "workspace":
+                rows.append((node["id"], ""))
+            else:
+                rows += [(c, node["id"]) for c in node["children"]]
+        places = []
+        for order, (ws_id, group) in enumerate(rows):
+            ws = self.manager.workspace(ws_id)
+            if ws is not None:
+                places.append(conversation_search.Place(
+                    ws.id, ws.name, ws.project_path, group, order,
+                    tuple(conversation_search.OpenAgent(
+                        a.id, a.spec.name, a.spec.provider, a.spec.cwd,
+                        a.spec.session_id, a.spec.lane.get("root", ""))
+                        for a in ws.agents)))
+        ws = self.manager.workspace(self.manager.active_id)
+        page = self._pages.get(self.manager.active_id)
+        card = self._focused_card
+        if page is not None and card not in page.cards:
+            card = page.return_card()
+        agent = card.agent if page is not None and card is not None else None
+        return Snapshot(ws.id if ws else "", ws.name if ws else "",
+                        agent.id if agent else "",
+                        agent.spec.name if agent else "", tuple(places))
+
+    def _found_holder(self, conv) -> tuple:
+        """(the agent to go to for a found conversation, whether it holds
+        it) as of now. An agent holds its conversation running or stopped,
+        and another one resuming it would truncate the transcript. One that
+        only works in the conversation's lane keeps that lane from being
+        revived. (None, False): it is free to resume."""
+        for a in self.manager.all_agents():
+            if (a.spec.session_id == conv.session_id
+                    and a.spec.provider == conv.provider):
+                return a, True
+        mates = self._lane_in_use(conv.lane.lane_dict()) if conv.lane else ()
+        return (mates[0] if mates else None), False
+
+    def _found_action(self, conv) -> Action:
+        """What the conversation search offers for `conv`."""
+        agent, holds = self._found_holder(conv)
+        if agent is not None:
+            if holds:
+                return Action(f"Go to {agent.spec.name}")
+            how = ("type /resume in its card" if conv.provider == "claude"
+                   and agent.spec.provider == "claude"
+                   else "close that agent first")
+            return Action(f"Go to {agent.spec.name}",
+                          f"{agent.spec.name} works in this conversation's "
+                          f"lane now. To go back to it, {how}.")
+        if self.manager.workspace(conv.ws_id) is None:
+            return Action("", "Its workspace is no longer in AI Hive.")
+        if conv.lane and any(lanes.same_path(conv.lane.root, r)
+                             for r in self._lane_retiring):
+            return Action("", "Its lane is being removed. Try again in a "
+                              "moment.")
+        return Action("Resume…", "It ran in a lane, which is brought back."
+                      if conv.lane else "")
+
+    def _open_found(self, conv, title: str, query: str) -> None:
+        """The conversation search's button: go to the agent that holds
+        `conv`, with Ctrl+F on the same words when its card still has them,
+        or open New Agent on a closed one."""
+        agent, holds = self._found_holder(conv)
+        if agent is None:
+            if self._found_action(conv).label:
+                self._on_add_terminal_clicked(conv.ws_id, resume=conv,
+                                              resume_title=title)
+            return
+        ws = self.manager.workspace_of(agent.id)
+        self._reveal_agent(ws.id, agent.id)
+        card = self._pages[ws.id].card_for(agent.id)
+        bar = getattr(card, "find_bar", None)
+        if holds and bar is not None:
+            bar.open(query)
+            if not card.terminal.find_matches():
+                bar.close_find()    # cleared or compacted away since
+
     def _reveal_workspace(self, ws_id: str) -> None:
         if self.manager.workspace(ws_id) is None:
             return
@@ -13290,7 +13433,9 @@ class MainWindow(QMainWindow):
         if getattr(self, "_workspace_sync_box", None) is box:
             self._workspace_sync_box = None
 
-    def _on_add_terminal_clicked(self, ws_id: str = "") -> None:
+    def _on_add_terminal_clicked(self, ws_id: str = "", resume=None,
+                                 resume_title: str = "") -> None:
+        # resume: the closed conversation the search found, to open it on
         # ws_id lets an empty grid slot request an agent for its own workspace;
         # default is the active workspace.
         ws = self.manager.workspace(ws_id) if ws_id else \
@@ -13322,7 +13467,8 @@ class MainWindow(QMainWindow):
                                    live_lane_roots=self._live_lane_roots,
                                    audit=self._store_audit,
                                    join_lanes=self._joinable_lanes(ws),
-                                   agent_default=self._agent_default)
+                                   agent_default=self._agent_default,
+                                   resume=resume, resume_title=resume_title)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         default = dialog.default_setup()
