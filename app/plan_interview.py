@@ -206,6 +206,8 @@ def _designated(to: Handoff) -> str:
    confirm the draft.
 6. Once I have, run this command by itself, with nothing before or after it:
    aihive-consult
+   It reads the draft that was saved last. So if we have more than one plan
+   in this chat, first write this draft's file once more, unchanged.
    The Collaborators I picked read the draft, which takes some minutes, and
    it prints their advice, as {to.advice} holds it, and what to do with it.
    Follow that, the same way a code review goes on until nothing is left to

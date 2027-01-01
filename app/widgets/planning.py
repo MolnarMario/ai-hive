@@ -573,23 +573,20 @@ class Planning(QObject):
 
     def _meant(self, ws, agent) -> consult.Draft:
         """The draft an aihive-consult is about: of the plans the Planner
-        has in this conversation the one it wrote in last. The user may have
-        gone back to an earlier one in the chat, which nothing else tells."""
+        has in this conversation the one whose draft it saved last. With more
+        than one it is told to save the confirmed one right before it asks
+        (coordination.planner_text, plan_interview). The order of ws.drafts
+        stays: a final plan goes by it (_take_final)."""
         def wrote(d):
             try:
                 return os.stat(d.path).st_mtime_ns
             except OSError:
                 return 0
-        found = ws.drafts[-1]
-        if self._own(found, agent):
-            found = max(reversed([d for d in ws.drafts
-                                  if self._own(d, agent)]), key=wrote)
-        if found is not ws.drafts[-1]:
-            ws.drafts.remove(found)
-            ws.drafts.append(found)
-            self._point(ws)
-            self._saved(ws.id)
-        return found
+        newest = ws.drafts[-1]
+        if not self._own(newest, agent):
+            return newest
+        return max(reversed([d for d in ws.drafts if self._own(d, agent)]),
+                   key=wrote)
 
     def _begin_in_chat(self, ws, agent, request: str) -> None:
         """The Planner ran aihive-plan new: the user told it in its chat what

@@ -22,7 +22,7 @@ draft's folder and prints the reply AI Hive puts there (planning.Planning).
 So the models run on the logins the user picked, outside whatever sandbox the
 Planner has, and end with AI Hive. A request can name nothing: no model, no
 file, no text. What it is about is the Planner's own newest draft, or the one
-it wrote in last when it has more than one (planning._meant).
+it saved last when it has more than one (planning._meant).
 
 A PLAN BEGUN IN CHAT. The user tells the Planner what to build, and the
 Planner runs `aihive-plan new`, the same way: AI Hive makes the folder and

@@ -1280,14 +1280,32 @@ def test_planner_in_chat():
             p.ask = lambda row, text, *_a, **_k: (
                 calls.append(text), ("Advice", ""))[1]
             m.set_collaborators(ws.id, [SOL])
+            def save(draft, text, at):
+                Path(draft.path).write_text(text, encoding="utf-8")
+                os.utime(draft.path, (at, at))
+            now = time.time()
+            order = list(ws.drafts)
             code, said = command(lambda: consult_command.main([]))
             check("planner chat: back at an earlier plan, its draft is the "
                   "one that is checked, not the newest", code == 0
                   and len(calls) == 1 and "Advice" in said
-                  and ws.drafts[-1] is d and d.last is not None
-                  and other.last is None and json.loads(Path(
-                      os.environ[consult.CONSULT_ENV]).read_text(
-                          encoding="utf-8"))["folder"] == d.folder, said)
+                  and d.last is not None and other.last is None, said)
+            save(other, _draft(old="newest first", new="oldest first"),
+                 now + 10)
+            save(d, _draft(old="newest first", new="by name"), now + 20)
+            save(other, Path(other.path).read_text(encoding="utf-8"),
+                 now + 30)
+            code, said = command(lambda: consult_command.main([]))
+            check("planner chat: one saved again unchanged, as it is told "
+                  "to, goes before another that was changed", code == 0
+                  and len(calls) == 2 and "oldest first" in calls[1]
+                  and other.last is not None
+                  and len(d.consultations) == 1, said)
+            check("planner chat: neither moves the plans' order, which tells "
+                  "a new version from another plan", ws.drafts == order)
+            check("planner chat: both its instructions say so",
+                  "once more, unchanged" in told
+                  and "once more, unchanged" in brief)
 
             # a network folder that is gone blocks each look
             looks, real = [], consult.take_request
