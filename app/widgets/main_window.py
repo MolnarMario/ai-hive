@@ -77,6 +77,7 @@ from .. import lane_service as lane_svc
 from ..lane_service import LaneService
 from .event_wait_panel import WhenPanel
 from .event_waits import EventWaits
+from .saved_prompts import SavedPrompts
 from .staged_ships import StagedShips
 from .plan_window import HEADER_TIP as PLANS_TIP, Plans
 from .planning import Planning, RoleDialog, handoff_text
@@ -748,6 +749,7 @@ class TopBar(QFrame):
     # user right-clicked a readout: (its tracker key, global QPoint)
     usageAccountMenuRequested = Signal(str, object)
     eventLogClicked = Signal()             # open the event log window
+    savedPromptsClicked = Signal()         # open the Saved prompts window
     fullscreenToggled = Signal()           # the Options switch twin of F11
     appUpdateClicked = Signal()            # check for / show an AI Hive update
     shortcutsHelpRequested = Signal()      # Options > Help > Keyboard shortcuts
@@ -1277,6 +1279,16 @@ class TopBar(QFrame):
         self.log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.log_btn.clicked.connect(self.eventLogClicked)
         self.set_log_attention(0)
+        # saved prompts go to agents in any workspace, so their button sits
+        # on the bar too
+        self.prompts_btn = QToolButton(self)
+        self.prompts_btn.setObjectName("PromptsBtn")
+        self.prompts_btn.setText("\u270e Prompts")
+        self.prompts_btn.setToolTip(
+            "Saved prompts: messages you reuse, for one agent or several "
+            "(Ctrl+Shift+P)")
+        self.prompts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.prompts_btn.clicked.connect(self.savedPromptsClicked)
 
         # The usage readouts are the one thing left on the bar that keeps
         # changing and is worth glancing at, so they stay - inside a scroll
@@ -1347,6 +1359,7 @@ class TopBar(QFrame):
         lay.addStretch(1)
         lay.addWidget(self._extras_scroll)
         lay.addSpacing(8)
+        lay.addWidget(self.prompts_btn)
         lay.addWidget(self.log_btn)
         lay.addWidget(self.options_btn)
 
@@ -4779,6 +4792,7 @@ class MainWindow(QMainWindow):
         self.event_waits = EventWaits(self)
         # Auto-ship's third way: groups of lanes in an approved order
         self.staged_ships = StagedShips(self)
+        self.saved_prompts = SavedPrompts(self)
         # Hive Plans: the header's Plans button and every run (plan_window.py)
         self.plans = Plans(self)
         # the Planner role, its drafts and who advises on them
@@ -5294,6 +5308,8 @@ class MainWindow(QMainWindow):
                   self.toggle_event_log).setAutoRepeat(False)
         QShortcut(QKeySequence("Ctrl+Shift+J"), self,
                   self._jump_to_waiting_agent)
+        QShortcut(QKeySequence("Ctrl+Shift+P"), self,
+                  self.saved_prompts.open).setAutoRepeat(False)
         # The two exceptions to the Ctrl+Shift rule, at the user's request.
         # TerminalView leaves Ctrl+T unclaimed so this one wins over a
         # focused terminal; F11 carries no modifier, so no terminal claims it.
@@ -5314,6 +5330,7 @@ class MainWindow(QMainWindow):
         self.top_bar.fullscreenToggled.connect(
             lambda: QTimer.singleShot(0, self._fullscreen.toggle))
         self.top_bar.eventLogClicked.connect(self.toggle_event_log)
+        self.top_bar.savedPromptsClicked.connect(self.saved_prompts.open)
         self.top_bar.appUpdateClicked.connect(self.check_for_app_update)
         self.top_bar.shortcutsHelpRequested.connect(
             self.toggle_shortcuts_help)
@@ -7187,7 +7204,7 @@ class MainWindow(QMainWindow):
         if late >= SCHEDULE_GIVE_UP_S:
             # tried and held every tick until now: the hold says why. Never
             # tried: the tick itself did not run (sleep, a stalled loop)
-            why = ((self._schedule_hold(agent)
+            why = ((self._message_hold(agent, msg)
                     or f"it could not go in within "
                        f"{SCHEDULE_GIVE_UP_S // 60} minutes of its time")
                    if msg.attempts
@@ -7196,7 +7213,13 @@ class MainWindow(QMainWindow):
             self._miss_scheduled(agent, msg, why)
             return
         mid = msg.id
-        if not self._schedule_hold(agent) and agent.nudge(
+        hold = self._message_hold(agent, msg)
+        if msg.saved and msg.held != hold:
+            msg.held = hold             # the card says why it waits
+            card = self._card_for_agent(agent.id)
+            if card is not None:
+                card.refresh_schedule()
+        if not hold and agent.nudge(
                 msg.text, lambda ok: self._scheduled_done(agent, mid, ok),
                 deadline=msg.due_ts + SCHEDULE_GIVE_UP_S):
             agent.set_scheduled_in_flight(mid, True)
@@ -7207,6 +7230,11 @@ class MainWindow(QMainWindow):
             self._schedule_audit(f"WAKE agent={agent.spec.name} "
                                  f"late={int(late)}s")
         agent.note_scheduled_attempt(msg.id)
+
+    def _message_hold(self, agent, msg) -> str:
+        """`_schedule_hold`, and for a saved prompt its own stricter one."""
+        return self._schedule_hold(agent) or (
+            self.saved_prompts.hold(agent) if msg.saved else "")
 
     def _schedule_hold(self, agent) -> str:
         """Why a due message can't be typed into `agent` right now, or "".
@@ -7249,9 +7277,11 @@ class MainWindow(QMainWindow):
         late = time.time() - msg.due_ts
         if ok:
             agent.mark_scheduled_sent(mid)
-            agent.notice("[scheduled message sent]")
+            agent.notice("[saved prompt sent]" if msg.saved
+                         else "[scheduled message sent]")
             if self.event_hub is not None:
-                self.event_hub.scheduled(agent, True, msg.text)
+                self.event_hub.scheduled(agent, True, msg.text,
+                                         saved=bool(msg.saved))
             self._schedule_audit(f"SENT agent={agent.spec.name} "
                                  f"late={int(late)}s")
             return
@@ -7274,9 +7304,11 @@ class MainWindow(QMainWindow):
 
     def _miss_scheduled(self, agent, msg, why: str) -> None:
         if agent.mark_scheduled_missed(msg.id):
-            agent.notice(f"[scheduled message NOT sent: {why}]")
+            what = "saved prompt" if msg.saved else "scheduled message"
+            agent.notice(f"[{what} NOT sent: {why}]")
             if self.event_hub is not None:
-                self.event_hub.scheduled(agent, False, msg.text, why)
+                self.event_hub.scheduled(agent, False, msg.text, why,
+                                         saved=bool(msg.saved))
             self._schedule_audit(f"MISSED agent={agent.spec.name} "
                                  f"tries={msg.attempts} ({why})")
 
@@ -10943,6 +10975,8 @@ class MainWindow(QMainWindow):
         self._reply_sound_enabled = bool(ui.get("reply_sound_enabled", False))
         saved_log = ui.get("event_log")
         self._event_log_state = saved_log if isinstance(saved_log, dict) else {}
+        # an additive key under "ui", so no SESSION_VERSION bump
+        self.saved_prompts.restore(ui.get("saved_prompts"))
         # custom chime sounds: keep only kinds we know whose copy still exists
         saved_sounds = ui.get("custom_sounds")
         self._custom_sounds = {
@@ -14135,6 +14169,7 @@ class MainWindow(QMainWindow):
             "custom_sound_names": {
                 k: self.top_bar.custom_sound_name(k)
                 for k in self._custom_sounds},
+            "saved_prompts": self.saved_prompts.to_list(),
             "usage_trackers": dict(self._usage_trackers),
             "event_log": (self._event_log_window.state()
                           if self._event_log_window is not None

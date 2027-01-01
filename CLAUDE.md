@@ -208,6 +208,11 @@ This file holds only the rules that protect user data or fail silently.
   `lanes.bring_in` on `lane_ops`, fast-forward only, never a shared one. A
   message goes only into the conversation it was armed for (`session`), and
   Send now skips the condition, never a hold.
+- Saved prompts (`app/saved_prompts.py`, `app/widgets/saved_prompts.py`) go
+  out only on the user's shortcut or Send click, and no bridge op may send,
+  add or change one. They go through the scheduled queue as due now
+  (`ScheduledMessage.saved`), never straight to `nudge`: that is what holds
+  them off a draft or an open approval (`SavedPrompts.hold`).
 - `request_repaint` takes a ROW away and gives it back, never a column.
   Claude redraws a width change from the home position with its old line
   choice, so one column narrower writes past the screen and leaves a copy

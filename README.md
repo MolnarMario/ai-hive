@@ -215,6 +215,11 @@ switching projects never pauses anything.
   that limit resets.
 - **Scheduled messages.** Type a prompt and press Ctrl+Shift+Enter to send
   it in 20 minutes, or at 03:30. Chain agents while you sleep.
+- **Saved prompts.** Keep the messages you type over and over under
+  **Prompts** in the top bar. Give one a shortcut and a key press sends it to
+  the selected agent, or tick several agents, in any workspace, and send it
+  to all of them at once. It never joins a half-typed draft or answers an
+  open approval: it waits, and the card says why.
 - **Start an agent when another's work is ready.** In the same window pick
   **When…** and one or more lanes: the message goes out once their work is
   merged, marked done and verified, or just committed. For merged work the
@@ -608,6 +613,7 @@ focused terminal.
 | Ctrl+Shift+B | Show or hide the sidebar |
 | Ctrl+Shift+L | Open or close the event log |
 | Ctrl+Shift+J | Jump to the next agent that needs you |
+| Ctrl+Shift+P | Saved prompts; each can have its own Ctrl+Shift shortcut |
 | F11 | Fullscreen, only the agent grid |
 | Esc | Close the window or dialog in front; holding it does the same as a tap (the button that opened a window like Log or Map closes it too) |
 | Ctrl+F | Find in the conversation |

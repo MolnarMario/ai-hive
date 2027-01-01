@@ -1866,6 +1866,14 @@ class TerminalCard(QFrame):
                 + (f"\n(+{others} more)" if others else "")
                 + "\n\nClick to edit, cancel or send now")
             self._set_sched_missed(bool(stuck))
+        elif msg is not None and msg.saved:
+            self.sched_mark.setText("⏱ sending prompt" if not msg.held
+                                    else "⏱ prompt waiting")
+            self.sched_mark.setToolTip(
+                f"Saved prompt “{msg.saved}”"
+                + (f" waits, because {msg.held}" if msg.held else "")
+                + f":\n{_snippet(msg.text)}\n\nClick to change or cancel")
+            self._set_sched_missed(False)
         elif msg is not None:
             count = len(self.agent.pending_scheduled())
             self.sched_mark.setText(

@@ -3134,6 +3134,7 @@ class TerminalAgent(QObject):
         if msg.due_ts > time.time():
             msg.state = PENDING
             msg.attempts = 0
+            msg.saved = ""      # it has a time of its own now
         self.scheduled_changed.emit()
         return True
 

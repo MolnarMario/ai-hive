@@ -82,6 +82,11 @@ class ScheduledMessage:
     attempts: int = 0
     # typed, its Enter not written yet (see IN FLIGHT above). Transient.
     in_flight: bool = field(default=False, compare=False)
+    # a saved prompt's title when it is one sent now rather than a message
+    # with a time (app/widgets/saved_prompts.py), and what last held it.
+    # Transient too: after a restart it is a message whose time has passed.
+    saved: str = field(default="", compare=False)
+    held: str = field(default="", compare=False)
 
     def is_pending(self) -> bool:
         return self.state == PENDING

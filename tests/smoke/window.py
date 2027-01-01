@@ -6347,11 +6347,12 @@ def test_options_panel():
     bar_buttons = [w for w in bar.findChildren(QToolButton)
                    if w.parent() is bar]
     # the Log button is no setting: it opens something (the event log
-    # window), so it belongs on the bar. So is the AI Hive update button
+    # window), so it belongs on the bar. So does Prompts. So is the AI Hive update button
     # beside the version badge: an action, not a preference.
-    check("options: the bar itself carries exactly four buttons",
+    check("options: the bar itself carries exactly five buttons",
           set(bar_buttons) == {bar.toggle_btn, bar.options_btn,
-                               bar.log_btn, bar.app_update_btn},
+                               bar.log_btn, bar.prompts_btn,
+                               bar.app_update_btn},
           [w.objectName() for w in bar_buttons])
     bar.deleteLater()
 
