@@ -70,7 +70,7 @@ def test_conversation_search_scopes_and_order():
     f_closed, g_closed = conv(far), conv(grouped, 100)
     n_open, outside = conv(near, 8000), conv(tmp)
     me = cs.OpenAgent("a1", "Agent 1", "claude", str(lane_a), mine,
-                      str(lane_a))
+                      {"root": str(lane_a)})
     mate = cs.OpenAgent("a2", "Agent 2", "claude", str(repo), sib)
     other = cs.OpenAgent("b1", "Agent 1", "claude", str(near), n_open)
     places = (cs.Place("far", "Far", str(far), "", 0),
@@ -292,7 +292,6 @@ def test_conversation_search_window():
         a1, a2 = add("Agent 1", held), add("Agent 2", second)
         pump(50)
         win._reveal_agent(ws.id, a1.id)
-        win._set_focused_card(win._pages[ws.id].card_for(a1.id))
         win.top_bar.search_btn.click()
         s = win._search_window
         check("search window: the button opens it with both boxes off",
@@ -378,7 +377,27 @@ def test_conversation_search_window():
               "beside it", label == "Go to Agent 2" and len(opened) == n
               and "/resume" in s._action_of(
                   s.current().conversation).note, label)
-        a2.spec.lane = {}
+        # a result of an open agent in a lane, which then left it: the
+        # conversation must not resume in the main checkout
+        a2.spec.session_id, a2.spec.cwd = laned, str(lane)
+        s.run()
+        _settled(s)
+        label = pick(1)
+        a2.spec.session_id = str(uuid.uuid4())      # /clear
+        cleared = s._action_of(s.current().conversation)
+        a2.spec.lane, a2.spec.cwd = {}, str(repo)   # closed
+        s.go_btn.click()
+        spec = opened[-1].result_spec(cwd=str(repo))
+        check("search window: a lane agent's result still knows its lane "
+              "once the agent is gone",
+              label == "Go to Agent 2" and "/resume" in cleared.note
+              and len(opened) == n + 1 and spec.session_id == laned
+              and Path(spec.cwd) == lane and bool(spec.lane),
+              (label, cleared, spec.cwd, spec.lane))
+        a2.spec.session_id = second
+        n = len(opened)
+        s.run()
+        _settled(s)
         # an agent took the closed conversation since the search
         pick(2)
         a2.spec.session_id = closed
@@ -405,6 +424,29 @@ def test_conversation_search_window():
                   and not dlg.wants_lane(),
                   (spec.kind, spec.session_id, spec.effective_args()))
             dlg.deleteLater()
+
+        # the saved default of a new agent never switches a resumed one's
+        # model, not even when the login's model list arrives later
+        from app import providers
+        model = next(v for _l, v in providers.get("openai").models if v)
+        dlg = real("Agent 9", cwd=str(repo), agent_default={
+            "kind": "openai", "model": model, "effort": "",
+            "permission_mode": ""}, resume=Conversation(
+                "openai", str(uuid.uuid4()), "", time.time(), ws.id, "Home"))
+        had = bool(dlg._default)
+        dlg._on_codex_checked(None)
+        check("search window: a saved default model leaves a resume alone",
+              had and dlg.result_spec(cwd=str(repo)).model == "",
+              (had, dlg.result_spec(cwd=str(repo)).model))
+        dlg.deleteLater()
+
+        page = win._pages[ws.id]
+        win._reveal_agent(ws.id, a1.id)
+        page.maximize_card(page.card_for(a2.id))
+        check("search window: it starts from the maximized agent",
+              win._search_snapshot().agent_id == a2.id)
+        page.restore_tiling()
+        win._reveal_agent(ws.id, a1.id)
 
         s.edit.setText("nothing says this")
         _settled(s)

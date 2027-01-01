@@ -2725,7 +2725,7 @@ class AddTerminalDialog(QDialog):
                 self._populate_efforts(prov)
                 self._effort_label.setVisible(True)
                 self.effort_combo.setVisible(True)
-            if kind != AgentKind.CLAUDE and self._resume is None:
+            if kind != AgentKind.CLAUDE:
                 # Claude's start pick is _follow_resume_pick's
                 default = self._default_for(kind)
                 if default:
@@ -3031,7 +3031,11 @@ class AddTerminalDialog(QDialog):
         self._name_effort_default()
 
     def _default_for(self, kind) -> dict:
-        """The saved default when it is for `kind`, else {}."""
+        """The saved default when it is for `kind`, else {}. None for a
+        conversation the search found, which keeps the model it was on;
+        Claude's (`_follow_resume_pick`) already knows a resume."""
+        if self._resume is not None and kind != AgentKind.CLAUDE:
+            return {}
         if self._default and kind is not None and \
                 self._default["kind"] == AgentKind(kind).value:
             return self._default
@@ -12290,14 +12294,14 @@ class MainWindow(QMainWindow):
                     ws.id, ws.name, ws.project_path, group, order,
                     tuple(conversation_search.OpenAgent(
                         a.id, a.spec.name, a.spec.provider, a.spec.cwd,
-                        a.spec.session_id, a.spec.lane.get("root", ""))
+                        a.spec.session_id, dict(a.spec.lane))
                         for a in ws.agents)))
         ws = self.manager.workspace(self.manager.active_id)
         page = self._pages.get(self.manager.active_id)
-        card = self._focused_card
-        if page is not None and card not in page.cards:
-            card = page.return_card()
-        agent = card.agent if page is not None and card is not None else None
+        # the maximized card when there is one: the focus can still sit on a
+        # card hidden behind it
+        card = page.return_card() if page is not None else None
+        agent = card.agent if card is not None else None
         return Snapshot(ws.id if ws else "", ws.name if ws else "",
                         agent.id if agent else "",
                         agent.spec.name if agent else "", tuple(places))

@@ -42,7 +42,7 @@ import json
 import os
 import re
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import lanes, session_sync, transcripts
 
@@ -67,7 +67,11 @@ class OpenAgent:
     provider: str
     cwd: str
     session_id: str
-    lane_root: str = ""
+    lane: dict = field(default_factory=dict)    # AgentSpec.lane
+
+    @property
+    def lane_root(self) -> str:
+        return self.lane.get("root", "")
 
 
 @dataclass(frozen=True)
@@ -93,7 +97,9 @@ class Conversation:
     ws_name: str
     agent_id: str = ""      # the open agent that holds it, "" when closed
     agent_name: str = ""
-    # a closed one that ran in a lane: what reviving that lane needs
+    # one that ran in a lane: what reviving that lane needs. Set for an open
+    # one too, since its agent can close while the result is on screen and
+    # it must then never resume in the main checkout
     lane: lanes.LaneConversation | None = None
 
     @property
@@ -603,8 +609,15 @@ def conversations(scope: str, ws_id: str, agent_id: str, places) -> list:
 
 
 def _opened(place: Place, agent: OpenAgent, path: str) -> Conversation:
-    return Conversation(agent.provider, agent.session_id, path, _mtime(path),
-                        place.ws_id, place.name, agent.id, agent.name)
+    mtime, lane = _mtime(path), None
+    if agent.lane:
+        lane = lanes.LaneConversation(
+            session_id=agent.session_id, mtime=mtime, preview="",
+            root=agent.lane_root, cwd=os.path.normpath(agent.cwd),
+            branch=agent.lane.get("branch", ""),
+            repo=agent.lane.get("repo", ""))
+    return Conversation(agent.provider, agent.session_id, path, mtime,
+                        place.ws_id, place.name, agent.id, agent.name, lane)
 
 
 # ------------------------------------------------------------- searching ---
