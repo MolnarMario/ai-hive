@@ -516,9 +516,9 @@ class WorkspacePage(QWidget):
         lanes_lay.addWidget(self.lanes_label)
         lanes_lay.addWidget(self.lanes_switch)
         lanes_lay.addWidget(self.lanes_help_btn)
-        lanes_lay.addWidget(self.reviewers_btn)
         lanes_lay.addWidget(self.tests_label)
         lanes_lay.addWidget(self.tests_switch)
+        lanes_lay.addWidget(self.reviewers_btn)
         lanes_lay.addWidget(self.plans_btn)
         self.lanes_box.hide()
 

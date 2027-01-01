@@ -448,7 +448,7 @@ Lanes are for git projects where several agents change code at once.
    it changed. AI Hive checks the flag itself: a `Task done` no
    finished review saw, or one with work left uncommitted, shows `✓?` on a
    dashed chip that says what is missing, and Auto-ship waits for it.
-   With **GitHub tests** on (beside Reviewers in the header, or for every
+   With **GitHub tests** on (beside Lanes in the header, or for every
    workspace in Options; off by default), that review also runs the
    project's tests on GitHub instead of on this PC, and failed tests mean
    the work is not done. It needs a logged-in `gh` and a workflow on the
