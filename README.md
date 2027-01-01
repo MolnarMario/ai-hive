@@ -152,21 +152,29 @@ switching projects never pauses anything.
   the lanes you picked are, after a minute's wait and a second look. Its
   third way, **Ship in stages**, ships groups of lanes in an order you
   approve once. **Build from scheduled messages** proposes the groups from
-  the merges your messages wait for. A stage never ships without all of its
+  the merges your messages wait for. Before a ship, an integrator whose
+  conversation is large and no longer cached starts a new one, which is
+  cheaper. The old one can still be resumed. A stage never ships without all of its
   lanes, and lanes in no stage neither ship nor hold it up. An edited
   message, a closed lane, another integrator or another target branch holds
   it and says why. The integrator's chip shows how far it is, such as
   `Stage 2/4 · 2/3 ready`. It can't run beside a Hive Plan.
-- **Hive Plans.** Write a job down as stages and tasks, and let a team of
-  agents work through it while you are away. An agent interviews you and
-  writes the plan, you read and approve it, and AI Hive opens a lane agent
-  per task, has each one reviewed and asks the integrator to merge a stage
-  before the next one starts. **Plans** in the workspace header shows where
-  it stands and what needs you.
+- **Hive Plans.** Write a job down as a few stages of tasks, and let a team
+  of agents work through it while you are away. A new stage begins only where
+  work needs something from the one before. Tasks in the same files run side
+  by side, and the integrator merges them so that each still does its job. An agent interviews you and
+  writes the plan, you read it as a formatted page and confirm it, and AI
+  Hive opens a lane agent per task, has each one reviewed and asks the
+  integrator to merge a stage before the next one starts. Pick who builds and
+  who reviews with dropdowns, for all tasks at once or one by one. **Plans**
+  in the workspace header shows where it stands and what needs you.
 - **A Planner and its Collaborators.** Make any agent of a workspace its
   Planner, in place and in the same conversation. It interviews you and
-  writes the plan in stages. If you want, other models read the draft once,
-  side by side, and the Planner brings you only what changes the result.
+  writes the plan. Once you confirm the draft in its chat, other models check
+  it by themselves, technically and as a real person would use the result.
+  They look again only at what changed, and only what is yours to decide
+  comes back to you, with a recommendation. The final plan then waits in
+  **Plans**, with no file to look for.
 - **Agent/File Map.** A diagram of which agent read or edited which file.
 
 ### Keep working while you're away
@@ -472,23 +480,28 @@ It needs a git project with an integrator (above) and a logged-in `gh`.
 1. Click **Plans** beside Reviewers in the workspace header. The button is
    there wherever the Lanes toggle is.
 2. **New plan**: say what you want and pick the agent that plans it (the
-   Planner, below, when there is one). It
-   reads the project, asks you about every open choice and writes the file.
-   **Copy planning instructions** gives the same text to an agent anywhere
-   else. **Copy collaboration brief** has a second model look for open
-   choices, by hand. **Validate plan** checks a file without importing it,
-   as `aihive-plan validate <file>` does for an agent.
-3. **Import plan** shows the file as a board. Nothing starts. A file with
-   mistakes is refused with the lines to fix.
-4. **Read and approve** shows the whole text and what it allows: the branch
-   it merges into, how many agents, their models, reviewers, permissions
-   and what is left of your usage limits. Approving starts nothing.
-5. **Start** turns on once every check passes. What is missing is listed
-   above the board, a CLI that would stop to ask you for permission, a PC
-   that may go to sleep or Auto-ship left on among it. Fix it, then click
-   **Check again**. When the plan names another integrator or other
-   reviewers than the workspace has, both are shown side by side: update the
-   plan to match, or change the workspace yourself.
+   Planner, below, when there is one). It reads the project, asks you about
+   every open choice and writes the plan.
+3. The finished plan opens as a page: what gets built, the stages and tasks,
+   and what it allows, such as the branch it merges into, its agents, their
+   permissions and what is left of your usage limits.
+4. **Models** picks who builds and who reviews, for all tasks at once or for
+   each one. New plans use Claude Opus 5.6 at high effort to build and
+   GPT-6.3-Astra at high effort to review. When your logins lack one of
+   them, the Planner asks you who does what.
+5. **Confirm plan** goes on to the board. **Read plan** there brings the page
+   back. Confirming starts nothing.
+6. **Start implementation** turns on once every check passes. What is missing
+   is listed above the board, a CLI that would stop to ask you for
+   permission, a PC that may go to sleep or Auto-ship left on among it. Fix
+   it, then click **Check again**. When the plan names another integrator or
+   other reviewers than the workspace has, both are shown side by side:
+   update the plan to match, or change the workspace yourself.
+
+**More** holds what you rarely need: **Import plan** for a file from
+elsewhere, **Validate plan**, which checks a file without importing it as
+`aihive-plan validate <file>` does for an agent, and the collaboration brief
+to paste into a model by hand.
 
 ### With a Planner
 
@@ -496,19 +509,22 @@ It needs a git project with an integrator (above) and a logged-in `gh`.
    role, one agent per workspace. It stays in its folder and its
    conversation. Claude and Codex restart for their new instructions, the
    others get them as a message.
-2. **New plan** sends the Planner your goal and the exact files to write,
-   in a folder of their own under `.aihive`, which git ignores.
-3. Click the **planner** badge, then **Preview draft**, to read the draft
-   and see what is still open. **Collaborators** picks the models that may
-   advise on it: any CLI you are signed in to, remembered per workspace or
-   kept to one plan. They are not your code reviewers.
-4. **Consult 3 models** sends each of them that draft once, at the same
-   time. They can't change files. If one gives no answer you can retry just
-   that one or go on with the rest. **Continue without consultation** asks
-   nobody.
-5. **Send advice to Planner** hands it the answers. It settles with you what
-   changes the result and writes the final plan. **Open in Plans** imports
-   that. Approving and starting it are still your clicks there.
+2. **New plan** sends the Planner your goal. Talk it through in its chat
+   until the draft is what you want, and say so there.
+3. The Planner then runs `aihive-consult`. Every Collaborator reads the draft
+   at the same time, and none of them can change files. The Planner works in
+   what is clearly right and brings you the decisions that are left in one
+   go, each with a recommendation. When that changed the plan it asks them
+   once more, about the changes only. What is settled stays settled.
+4. It writes the final plan, and the **Plans** button lights up. Click it to
+   read and confirm the plan, as above.
+
+**Collaborators** on the Planner's card, where other cards have Reviewers,
+picks who checks: any CLI you are signed in to, remembered per workspace or
+kept to one plan. Without a pick it is GPT-6.3-Astra at high effort. They are
+not your code reviewers. **Preview draft** on the planner badge shows the
+draft, what changed and what each model said. If one gives no answer you can
+retry just that one there or go on with the rest.
 
 The plan then runs by itself, with the window closed too: up to its number
 of agents at once, one pull request per stage, and other lanes in the
@@ -520,7 +536,8 @@ on. After a restart AI Hive looks up what had happened and asks you only
 where it can't tell. **Report** lists results, pull requests, reviews and
 what is left.
 
-To change a running plan, import the new version, pause, and click **Review
+To change a running plan, have the Planner write it again (or import the new
+version), pause, and click **Review
 changes**: you see the diff, approve it, and resume. What is merged or
 already started stays as it was. A workspace runs one plan at a time.
 
@@ -651,7 +668,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-8061 checks drive the real app headlessly with real child processes, in up
+8154 checks drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
@@ -683,8 +700,9 @@ app/
   plan_store.py, plan_report.py            saving a run, picking it up after a
                         restart, and its report
   plan_dispatch.py      opens a plan's agents and asks for its ships
-  collaborators.py, consult.py             the models that advise on a draft,
-                        and the one consultation on it
+  collaborators.py, consult.py             the models that check a draft,
+                        and the rounds of it
+  consult_command.py    the aihive-consult command the Planner runs
   plan_check.py         Validate plan, and the aihive-plan command
   mcp_server.py         the log_activity MCP server (stdlib only)
   claude_usage.py, codex_usage.py, gemini_usage.py, grok_usage.py,

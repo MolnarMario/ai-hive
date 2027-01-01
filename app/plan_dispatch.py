@@ -468,6 +468,9 @@ class HiveDispatcher:
     def _ship_stage(self, action, state, say, _wanted) -> None:
         win = self.win
         lead = win.manager.integrator(self.ws_id)
+        if win._fresh_to_ship(self._ws(), lead):
+            say(pc.HELD, f"{lead.spec.name} starts a new conversation")
+            return
         if lead.is_asleep():
             win._wake_agent(lead)
             say(pc.HELD, f"Waking {lead.spec.name}")
@@ -480,7 +483,8 @@ class HiveDispatcher:
                       "submitted": lead.last_submit_at(), "say": say}
         win._store_audit(f"PLAN-SHIP agent={lead.spec.name!r} "
                          f"stage={action.stage}")
-        win._send_ship(lead, done, only)
+        win._send_ship(lead, done, only,
+                       plans.ship_note(state.plan, action.stage))
         self._follow_ship()
 
     def _follow_ship(self) -> None:

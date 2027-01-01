@@ -209,6 +209,10 @@ def _app(prefix):
     def capabilities(_self, p):
         caps.asked += 1
         good = pc.example_capabilities(p)
+        good = replace(good, providers=tuple(
+            replace(c, models=c.models + (pc.ModelCapability(
+                "gpt-6.3-astra", ("high",)),)) if c.provider == "openai"
+            else c for c in good.providers))
         return replace(good, agents_open=2, **caps.more)
     with _hive(prefix) as h, _swap(
             (plan_dispatch.HiveDispatcher, "capabilities", capabilities)):
@@ -247,7 +251,7 @@ def _import(app, text, name="plan.md"):
     path.write_text(text, encoding="utf-8", newline="\n")
     with _swap((pw.QFileDialog, "getOpenFileName",
                 staticmethod(lambda *_a, **_k: (str(path), "")))):
-        app.window.import_btn.click()
+        app.window.import_act.trigger()
 
 
 @outside_git()
@@ -313,7 +317,8 @@ def test_plan_g_window():
         plan = desk.plan
         check("plan window: importing shows the plan and does nothing else",
               plan is not None and plan.source == pc.example_plan().source
-              and w.board.isVisible() and desk.run is None
+              and w.page.isVisible() and not w.board.isVisible()
+              and desk.run is None
               and len(app.agents) == 2 and app.button() == ""
               and desk.store.load(app.ws_id).approved == "")
         start = w.board.start_btn
@@ -322,34 +327,38 @@ def test_plan_g_window():
         desk.act(pc.UserIntent(pc.START))
         check("plan window: ...not even when asked for", desk.run is None
               and desk.message, desk.message)
-        w.brief_btn.click()
+        w.brief_act.trigger()
         check("plan window: a second model's brief carries the plan",
               "### Task search-api" in QApplication.clipboard().text())
 
-        # Approve
-        with _dialogs(answer=False) as seen:
-            w.approve_btn.click()
-        dialog = seen[0]
-        said = "\n".join(x.text() for x in
-                         dialog.terms.findChildren(pw.QLabel))
-        check("plan window: approving shows the text and what it allows",
-              dialog.text.toPlainText() == plan.source.rstrip("\n")
-              or dialog.text.toPlainText() == plan.source, said)
-        check("plan window: ...branch, agents, limits, reviewers, usage, "
+        # the page, and Confirm
+        said = w.reader.view.toPlainText()
+        check("plan window: the plan opens as a page, not as a file",
+              all(x in said for x in (
+                  plan.title, "Stage 1: Foundation", "Search api",
+                  "Done when")) and "##" not in said and "- agent:" not in said
+              and "**" not in said, said[:400])
+        check("plan window: ...with branch, agents, limits, reviewers, usage, "
               "permissions and Auto-ship",
               all(x in said for x in (
                   "merges into main by itself", "6 in all", "Up to 3 at once",
-                  "Integration tests: Codex GPT-6.2-Sol (high), reviewed by "
                   "Claude Opus 5.6 (high), Codex GPT-6.2-Sol (high)",
                   "Codex: 80% left", "without asking you",
                   "Off in this workspace")), said)
-        check("plan window: Cancel approves nothing",
+        check("plan window: nothing is confirmed before the click",
               desk.store.load(app.ws_id).approved == ""
-              and not start.isEnabled())
+              and not start.isEnabled() and w.confirm_btn.isEnabled())
+        w.read_btn.click()
+        check("plan window: the board can be seen before that",
+              w.board.isVisible() and not w.page.isVisible()
+              and desk.store.load(app.ws_id).approved == "")
+        w.read_btn.click()
         app.caps.more = {"stays_awake": pc.Check(False, "This PC may sleep.")}
-        with _dialogs():
-            w.approve_btn.click()
-        check("plan window: approved, but a failed check keeps Start off",
+        w.confirm_btn.click()
+        check("plan window: confirming goes on to the board",
+              w.board.isVisible() and not w.confirm_btn.isVisible()
+              and w.read_btn.text() == "Read plan")
+        check("plan window: confirmed, but a failed check keeps Start off",
               desk.store.load(app.ws_id).approved == plan.revision
               and not start.isEnabled() and desk.run is None
               and any("sleep" in f.message for f in desk.readiness.blockers))
@@ -366,17 +375,15 @@ def test_plan_g_window():
         _import(app, text.replace("newest first", "oldest first"))
         check("plan window: another file is not approved by that",
               not start.isEnabled() and desk.run is None)
-        with _dialogs(answer=False) as seen:
-            w.approve_btn.click()
-        check("plan window: its approval opens on what changed",
-              seen[0].only.isChecked()
-              and "oldest first" in seen[0].text.toPlainText()
-              and "### Task index-cache" not in seen[0].text.toPlainText(),
-              seen[0].text.toPlainText())
+        changed = w.reader.text.toPlainText()
+        check("plan window: its page can show only what changed",
+              w.page.isVisible() and w.reader.only.isVisible()
+              and "oldest first" in changed
+              and "### Task index-cache" not in changed, changed)
         _import(app, text.replace("state: final", "state: draft"))
         check("plan window: a draft can't be approved",
-              not w.approve_btn.isEnabled()
-              and "draft" in w.approve_btn.toolTip())
+              not w.confirm_btn.isEnabled()
+              and "draft" in w.confirm_btn.toolTip())
 
         app.restart()
         check("plan window: the file is there after a restart, unstarted",
@@ -399,8 +406,7 @@ def test_plan_g_end_to_end():
         plan = pc.example_plan()
         app.page.plans_btn.click()
         _import(app, pc.EXAMPLE_PLAN)
-        with _dialogs():
-            app.window.approve_btn.click()
+        app.window.confirm_btn.click()
         app.window.board.start_btn.click()
         check("plan e2e: Start is the user's click on the board",
               app.run is not None and app.run.status == pc.RUNNING
@@ -539,8 +545,7 @@ def test_plan_g_crash():
         _import(app, text)
         app.win.manager.set_workspace_reviewers(
             app.ws_id, "integrator", app.desk.plan.reviewer_list(("build",)))
-        with _dialogs():
-            app.window.approve_btn.click()
+        app.window.confirm_btn.click()
         app.window.board.start_btn.click()
         app.tick(0, 1)
         for t in three:
@@ -582,40 +587,93 @@ def test_plan_g_changes():
     """A running plan stays as approved: a new file is a proposal, taken
     over only paused, after its diff. And what a plan's workspace refuses."""
     from app import plan_contracts as pc
+    from app import plans
+    from app.widgets import plan_window as pw
     with _app("ai-hive-plan-g-change-") as app:
         plan = pc.example_plan()
         app.page.plans_btn.click()
         _import(app, pc.EXAMPLE_PLAN)
-        with _dialogs():
-            app.window.approve_btn.click()
+        app.window.confirm_btn.click()
         w, board, desk = app.window, app.window.board, app.desk
         board.start_btn.click()
         _import(app, pc.EXAMPLE_PLAN.replace("Cache the index", "Cache it"))
         check("plan change: a file imported meanwhile changes no run",
               app.run.plan == plan and board.run is app.run
-              and not w.approve_btn.isEnabled()
-              and w.approve_btn.toolTip() == "Pause the plan first.",
-              w.approve_btn.toolTip())
+              and not w.review_btn.isEnabled()
+              and w.review_btn.toolTip() == "Pause the plan first."
+              and not w.models_btn.isEnabled(), w.review_btn.toolTip())
         board.pause_btn.click()
         check("plan change: paused", app.run.status == pc.PAUSED
-              and app.button() == "paused" and w.approve_btn.isEnabled())
+              and app.button() == "paused" and w.review_btn.isEnabled())
         with _dialogs(answer=False) as seen:
-            w.approve_btn.click()
-        shown = seen[0].text.toPlainText()
+            w.review_btn.click()
+        shown = seen[0].reader.text.toPlainText()
         check("plan change: the diff is against the plan that runs",
               "-Cache the index" in shown and "+Cache it" in shown
               and app.run.plan == plan, shown)
         with _dialogs():
-            w.approve_btn.click()
+            w.review_btn.click()
         check("plan change: approved, the paused plan has it, still paused",
               app.run.plan == desk.plan != plan
               and app.run.status == pc.PAUSED, desk.message)
-        with _dialogs() as seen:
-            desk.act(pc.UserIntent(pc.SET_REVIEWERS, task="filters",
-                                   reviewers=("build",)))
-        check("plan change: other reviewers are a change to approve too",
-              len(seen) == 1 and "reviewers: build" in seen[0].diff
-              and app.run.plan.task("filters").reviewers == ("build",),
+        ASTRA = {"provider": "openai", "model": "gpt-6.3-astra",
+                 "effort": "high"}
+
+        def pick(dialog):
+            seen.append(dialog)
+            box = dialog.boxes["filters"]
+            box.set_value(box.value()[0], [ASTRA])
+            return pw.QDialog.DialogCode.Accepted
+        seen = []
+        with _swap((pw.CrewDialog, "exec", pick)):
+            desk.act(pc.UserIntent(pc.PICK_MODELS, task="filters"))
+        plan = app.run.plan
+        check("plan change: models the user picks go in without a second look",
+              len(seen) == 1 and plan == desk.plan
+              and plan.reviewer_list(plan.task("filters").reviewers)
+              == [ASTRA] and app.run.status == pc.PAUSED, desk.message)
+
+        # the integrator's reviewers, through the workspace's own dialog
+        had, answer = app.run.plan, [None]
+        with _swap((app.win, "_ask_reviewers", lambda *_a: answer[0])):
+            desk.act(pc.UserIntent(pc.PICK_MODELS))
+            check("plan change: a cancelled reviewers dialog changes nothing",
+                  app.run.plan == had and desk.plan == had)
+            # a newer version waits to be looked at
+            desk.take(plans.parse(had.source.replace(
+                "up to", "at most", 1) + "\n").plan
+                or pc.example_plan())
+            newer = desk.plan
+            waits = desk.proposed()
+            answer[0] = {"integrator": [ASTRA]}
+            desk.act(pc.UserIntent(pc.PICK_MODELS))
+            check("plan change: a newer version goes on waiting, with the "
+                  "same reviewers", waits and desk.proposed()
+                  and desk.plan.goal == newer.goal
+                  and desk.plan.reviewer_list(
+                      desk.plan.integrator.reviewers) == [ASTRA]
+                  and app.window.review_btn.isVisible(), desk.message)
+            # one the running plan can't take, with that version waiting
+            runs, waiting, kept = app.run.plan, desk.plan, dict(desk.picks)
+            app.caps.more = {"repository": pc.Check(False, "Not today.")}
+
+            def refuse(dialog):
+                dialog.boxes["filters"].set_value(
+                    {"provider": "claude", "model": "claude-opus-5-6",
+                     "effort": "low"}, [ASTRA])
+                return pw.QDialog.DialogCode.Accepted
+            with _swap((pw.CrewDialog, "exec", refuse)):
+                desk.act(pc.UserIntent(pc.PICK_MODELS, task="filters"))
+            app.caps.more = {}
+            check("plan change: a refused pick says why, and changes neither "
+                  "version", "Not today" in desk.message
+                  and app.run.plan == runs and desk.plan == waiting
+                  and desk.picks == kept, desk.message)
+            desk.take(app.run.plan)
+        check("plan change: a saved one reaches the paused plan",
+              app.run.plan.reviewer_list(app.run.plan.integrator.reviewers)
+              == [ASTRA] and app.run.plan.integrator.agent
+              == had.integrator.agent and app.run.status == pc.PAUSED,
               desk.message)
         board.resume_btn.click()
         check("plan change: Resume goes on", app.run.status == pc.RUNNING,
@@ -685,3 +743,94 @@ def test_plan_g_changes():
               app.run.status == pc.CANCELLED and len(app.agents) == 3
               and not app.win.plans.going(app.ws_id)
               and not app.win.plans.at_work(api))
+
+
+@outside_git()
+def test_plan_g_crew():
+    """Who builds and who reviews: for every task at once, or one by one, and
+    a confirmed plan stays confirmed."""
+    from app import collaborators as co
+    from app import plan_contracts as pc
+    from app.widgets import plan_window as pw
+    SOL_LOW = {"provider": "openai", "model": "gpt-6.2-sol", "effort": "low"}
+    real = co.model_choices
+    offered = {"claude": [("Opus 5.6", "claude-opus-5-6", True),
+                          ("Gone", "claude-gone", False)],
+               "openai": [("Sol", "gpt-6.2-sol", True),
+                          ("Astra", "gpt-6.3-astra", True)]}
+    with _app("ai-hive-plan-g-crew-") as app, _swap(
+            (co, "model_choices", lambda p: offered.get(p) or real(p)),
+            (co, "cant_run", lambda p: "")):
+        app.page.plans_btn.click()
+        _import(app, pc.EXAMPLE_PLAN)
+        w, desk = app.window, app.desk
+        plan, todo, got = desk.plan, [], []
+
+        def run(dialog):
+            got.append(dialog)
+            todo.pop(0)(dialog)
+            return pw.QDialog.DialogCode(1)
+
+        def every(dialog):
+            dialog.every.set_value(co.DEFAULT_DOER, [co.DEFAULT_ADVISER])
+            dialog.all_btn.click()
+            one = dialog.boxes["filters"]
+            one.set_value({"provider": "openai", "model": "gpt-6.2-sol",
+                           "effort": "low"}, one.value()[1])
+        with _swap((pw.CrewDialog, "exec", run)):
+            todo.append(every)
+            w.models_btn.click()
+            new = desk.plan
+
+            def crew(t):
+                return (new.profile(t.agent).reviewer(),
+                        new.reviewer_list(t.reviewers))
+            check("plan models: one pick for all tasks, and one task apart",
+                  len(got[0].boxes) == len(plan.tasks) and all(
+                      crew(t) == (co.DEFAULT_DOER, [co.DEFAULT_ADVISER])
+                      for t in new.tasks if t.id != "filters")
+                  and crew(new.task("filters"))[0]["model"] == "gpt-6.2-sol"
+                  and new.integrator == plan.integrator, desk.message)
+            check("plan models: picking them confirms nothing",
+                  desk.store.load(app.ws_id).approved == ""
+                  and w.page.isVisible())
+            w.confirm_btn.click()
+
+            def one(dialog):
+                box = dialog.boxes["filters"]
+                box.set_value(co.DEFAULT_DOER, box.value()[1])
+            todo.append(one)
+            w.board.select("filters")
+            w.board.models_btn.click()
+            check("plan models: on a confirmed plan they need no second yes",
+                  desk.plan != new and w.board.isVisible()
+                  and desk.store.load(app.ws_id).approved
+                  == desk.plan.revision and w.board.start_btn.isEnabled()
+                  and desk.run is None, desk.message)
+
+        loose = {"provider": "claude", "model": "", "effort": ""}
+        from app import plans
+        other = plans.with_crew(desk.plan, {"filters": (
+            loose, [co.DEFAULT_ADVISER])}).plan
+        dialog = pw.CrewDialog(other, other.tasks)
+        box = dialog.boxes["filters"]
+        box.set_value(box.value()[0], [SOL_LOW])
+        check("plan models: a builder left to the CLI's default stays that "
+              "when only its reviewer changes",
+              dialog.picks() == {"filters": (loose, [SOL_LOW])},
+              dialog.picks())
+        dialog.deleteLater()
+
+        dialog = pw.CrewDialog(desk.plan, desk.plan.tasks)
+        box = dialog.boxes["filters"]
+        check("plan models: nothing changed is no change", dialog.picks()
+              == {})
+        box.set_value({"provider": "claude", "model": "claude-gone",
+                       "effort": "high"}, box.value()[1])
+        done = []
+        dialog.accepted.connect(lambda: done.append(1))
+        dialog._save()
+        check("plan models: a model this login lacks can't be saved",
+              not done and "Filters" in dialog.problem.text(),
+              dialog.problem.text())
+        dialog.deleteLater()

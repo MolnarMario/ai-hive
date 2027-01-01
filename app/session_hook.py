@@ -106,6 +106,12 @@ LANE_REVIEW_COMMANDS = tuple(
     for base in ("origin/main", "origin/master", "main", "master"))
 LANE_ALLOW_RULES = tuple(f"{shell}({cmd})" for cmd in LANE_REVIEW_COMMANDS
                          for shell in ("Bash", "PowerShell"))
+# The same for the command a workspace's Planner asks its Collaborators with
+# (app/consult_command.py). In both files, since a Planner needs no lane. It
+# takes no arguments and does nothing for an agent that is not the Planner.
+CONSULT_COMMAND = "aihive-consult"      # consult.COMMAND
+CONSULT_ALLOW_RULES = tuple(f"{shell}({CONSULT_COMMAND})"
+                            for shell in ("Bash", "PowerShell"))
 LANE_UID_ENV = "AIHIVE_AGENT_UID"        # AgentSpec.uid
 LANE_ROOT_ENV = "AIHIVE_LANE_ROOT"       # the agent's own worktree
 LANE_REPO_ENV = "AIHIVE_LANE_REPO"       # the main checkout
@@ -188,7 +194,8 @@ def write_settings_file(settings_path: str, mapping_path: str,
     reach the model, and a UserPromptSubmit hook does NOT drop the first
     delivered task (it fires after the submit, unlike SessionStart/startup).
     The lane file also pre-approves the exact `aihive-review` command
-    (LANE_ALLOW_RULES) a laned agent must run before it flags its work.
+    (LANE_ALLOW_RULES) a laned agent must run before it flags its work. Both
+    files pre-approve the Planner's `aihive-consult` (CONSULT_ALLOW_RULES).
     """
     cmd = _hook_command(mapping_path, events_path, python_exe)
     hooks: dict = {
@@ -228,7 +235,8 @@ def write_settings_file(settings_path: str, mapping_path: str,
         hooks.setdefault("PostToolUse", []).append(
             {"matcher": EDIT_TOOLS, "hooks": lane_hook})
         hooks["UserPromptSubmit"] = [{"hooks": lane_hook}]
-    payload: dict = {"hooks": hooks}
+    payload: dict = {"hooks": hooks,
+                     "permissions": {"allow": list(CONSULT_ALLOW_RULES)}}
     if lanes:
         # A laned agent is told to run `aihive-review` before it flags its
         # work (coordination.agent_instructions). That instruction reaches
@@ -240,7 +248,7 @@ def write_settings_file(settings_path: str, mapping_path: str,
         # Allow rules from --settings merge with the user's own. They match
         # the read-only review command exactly (LANE_ALLOW_RULES), so no
         # other command is pre-approved.
-        payload["permissions"] = {"allow": list(LANE_ALLOW_RULES)}
+        payload["permissions"]["allow"] += LANE_ALLOW_RULES
     if tui:
         # deliberately a sibling of `hooks`, never folded into it: the matchers
         # above are timing-critical (see the `startup` exclusion) and a

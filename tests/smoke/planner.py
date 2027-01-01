@@ -718,9 +718,9 @@ def test_planner_consultation():
         w.look()
         check("planner flow: the preview shows the plan and sends nothing",
               "Workspace search" in w.head.text()
-              and "STAGE 1: Foundation" in w.text.toPlainText()
-              and not calls and w.consult_btn.text() == "Consult…",
-              w.text.toPlainText()[:200])
+              and "Stage 1: Foundation" in w.page.toPlainText()
+              and "##" not in w.page.toPlainText()
+              and not calls, w.page.toPlainText()[:200])
 
         # the picker
         picks = [None]
@@ -732,7 +732,7 @@ def test_planner_consultation():
         w.consult_btn.click()
         check("planner flow: saving a list is not sending a draft",
               not calls and ws.collaborators == [SOL, SOL_LOW, NEON]
-              and w.consult_btn.text() == "Consult 3 models")
+              and w.consult_btn.text() == "Consult 3 models now")
         picks[0] = ([NEON], True)
         p.edit_collaborators(ws.id, w, d)
         check("planner flow: a list for one plan leaves the workspace's",
@@ -838,6 +838,54 @@ def test_planner_consultation():
               and consult.revision(w.source)[:12] in r.asked[-1][1])
         r.answer = True
 
+        # the same text again: only a model that has not answered it
+        now = Path(d.path).read_text(encoding="utf-8")
+        Path(d.path).write_text(d.last.source, encoding="utf-8")
+        w.look()
+        asked = len(r.asked)
+        w._consult()
+        check("planner flow: a draft everybody answered goes to nobody again",
+              len(calls) == 4 and len(r.asked) == asked
+              and "nobody was asked again" in w.note.text(), w.note.text())
+        m.set_collaborators(ws.id, [SOL, SOL_LOW, NEON, SPARK])
+        w._consult()
+        _wait(lambda: not d.last.running())
+        check("planner flow: a model picked later reads it alone, the "
+              "answers there stay", len(calls) == 5 and calls[4][0] == SPARK
+              and calls[4][1] == calls[0][1] and len(d.consultations) == 1
+              and [x.state for x in d.last.calls] == [consult.DONE] * 4,
+              (len(calls), d.last.calls))
+        # one that failed, replaced by another: the old pick is out of it
+        OTHER = {**SPARK, "effort": "low"}
+        d.last.calls[3].state = consult.FAILED
+        m.set_collaborators(ws.id, [SOL, SOL_LOW, NEON, OTHER])
+        w._consult()
+        _wait(lambda: not d.last.running())
+        check("planner flow: a failed model the user replaced is not waited "
+              "for or asked again", [x[0] for x in calls[5:]] == [OTHER]
+              and [x.row() for x in d.last.calls] == [SOL, SOL_LOW, NEON, OTHER]
+              and d.last.ready(), d.last.calls)
+        # another round, then the first text once more
+        first = d.last
+        Path(d.path).write_text(now, encoding="utf-8")
+        w.look()
+        w._consult()
+        _wait(lambda: not d.last.running())
+        n = len(calls)
+        Path(d.path).write_text(first.source, encoding="utf-8")
+        w.look()
+        w._consult()
+        check("planner flow: a change taken back shows the advice on that "
+              "text again", d.last is first and len(calls) == n
+              and len(d.consultations) == 2
+              and "nobody was asked again" in w.note.text()
+              and first.revision[:12] in Path(d.file(consult.ADVICE_FILE))
+              .read_text(encoding="utf-8"), w.note.text())
+        del calls[4:]
+        m.set_collaborators(ws.id, [SOL, SOL_LOW, NEON])
+        Path(d.path).write_text(now, encoding="utf-8")
+        w.look()
+
         # the final file
         check("planner flow: nothing to open before there is a final file",
               w.open_btn.isHidden() and p.open_final(ws.id, d, w))
@@ -896,6 +944,288 @@ def test_planner_consultation():
               and back[0].last.ready() and len(calls) == 7)
         gate[0] = False
         _wait(lambda: not d2.last.running())
+
+
+@outside_git()
+def test_planner_sweep():
+    """The Planner runs aihive-consult by itself: every Collaborator reads the
+    draft once, a changed draft goes round again with what was decided, and
+    nothing that is settled comes back. Its final plan is then in Plans,
+    unconfirmed, without anyone picking a file."""
+    import io
+    import threading
+    from contextlib import redirect_stdout
+    from app import consult, consult_command, plans
+    from app.widgets import plan_window as pw
+    with _app("ai-hive-planner-sweep-", Claude="claude") as r:
+        win, m, ws, p = r.win, r.win.manager, r.ws, r.win.planning
+        c = r.by["Claude"]
+        pointer = c.spec.env[consult.CONSULT_ENV]
+        calls, bad = [], set()
+
+        def ask(row, text, *_a, **_k):
+            calls.append((row, text))
+            return (("", "It ran out of usage.") if row["model"] in bad
+                    else (f"Advice {len(calls)}", ""))
+        p.ask = ask
+
+        def command(**kw):
+            """The real command, in a thread, while AI Hive ticks."""
+            out, code = io.StringIO(), []
+            old = os.environ.get(consult.CONSULT_ENV)
+            os.environ[consult.CONSULT_ENV] = pointer
+
+            def run():
+                code.append(consult_command.main([], **kw))
+            with redirect_stdout(out):
+                t = threading.Thread(target=run, daemon=True)
+                t.start()
+                until = time.monotonic() + 20
+                while t.is_alive() and time.monotonic() < until:
+                    p.tick()
+                    pump(30)
+                t.join(1)
+            if old is None:
+                os.environ.pop(consult.CONSULT_ENV)
+            else:
+                os.environ[consult.CONSULT_ENV] = old
+            return (code or [None])[0], out.getvalue()
+
+        code, said = command()
+        check("planner sweep: an agent with no draft is told so", code == 2
+              and "no draft open" in said and not calls, said)
+        m.set_planner(ws.id, c.id)
+        m.set_collaborators(ws.id, [SOL, NEON])
+        dlg = pw.NewPlanDialog(win.plans.desk(ws.id), win)
+        dlg.goal.setPlainText("Search my chats")
+        dlg._send()
+        r.enter(c)
+        d = ws.drafts[-1]
+        check("planner sweep: its brief has it run the command, after the "
+              "user confirmed", consult.COMMAND in r.typed_in(c)
+              and "confirm" in r.typed_in(c))
+        code, said = command()
+        check("planner sweep: no draft yet asks nobody", code == 1
+              and "no draft at" in said and not calls, said)
+        Path(d.path).write_text("# Nope\n", encoding="utf-8")
+        code, said = command()
+        check("planner sweep: nor does a broken one", code == 1
+              and "format problems" in said and not calls, said)
+
+        Path(d.path).write_text(_draft(), encoding="utf-8")
+        bad.add(NEON["model"])
+        code, said = command()
+        check("planner sweep: one that gave no answer is named, and the user "
+              "decides", len(calls) == 2 and code == 0
+              and "ran out of usage" in said and "ask whether to" in said,
+              said)
+        bad.clear()
+        code, said = command()
+        check("planner sweep: running it again asks only that one",
+              len(calls) == 3 and calls[-1][0] == NEON
+              and "Not everyone answered" not in said
+              and consult.RULES in said, said)
+        code, said = command()
+        check("planner sweep: an unchanged draft is never sent twice",
+              len(calls) == 3 and code == 0 and "exactly as it is now" in said,
+              (len(calls), code, said))
+        # a virus scanner holds each of the two files for a moment
+        real, held = consult.write, []
+
+        def locked_answer(path, text):
+            if "consult.request" not in path and len(held) < 3:
+                held.append(path)
+                raise PermissionError(13, "in use")
+            real(path, text)
+        with _swap((consult, "write", locked_answer)):
+            code, said = command()
+        check("planner sweep: an answer that can't be written yet still "
+              "arrives", len(held) == 3 and code == 0
+              and "exactly as it is now" in said, (len(held), code, said[:200]))
+        request = Path(d.folder) / consult.REQUEST_FILE
+        request.write_text(json.dumps({"id": "ab" * 16}), encoding="utf-8")
+
+        def locked(*_a, **_k):
+            raise PermissionError(13, "in use")
+        consult.open = locked       # shadows the builtin in that module
+        try:
+            first = consult.take_request(d.folder)
+        finally:
+            del consult.open
+        check("planner sweep: a request that can't be read yet is kept",
+              first == "" and request.exists()
+              and consult.take_request(d.folder) == "ab" * 16
+              and not request.exists())
+        check("planner sweep: the advice is the Planner's to judge, and the "
+              "user gets recommendations",
+              "recommend" in consult.RULES.lower()
+              and c.typed_tasks() == 1)
+
+        Path(d.path).write_text(_draft(old="newest first", new="oldest "
+                                       "first"), encoding="utf-8")
+        code, said = command()
+        again = calls[-1][1]
+        check("planner sweep: a changed draft goes round again with what "
+              "changed", len(calls) == 5 and code == 0
+              and "+" in again and "oldest first" in again
+              and "already" in again.lower() and len(d.consultations) == 2,
+              again[:600])
+        Path(d.path).write_text(_draft(), encoding="utf-8")
+        code, said = command()
+        check("planner sweep: a change taken back asks nobody again, the "
+              "first round answers", len(calls) == 5 and code == 0
+              and len(d.consultations) == 2 and "Advice 1" in said, said[:300])
+        check("planner sweep: ...and is the round the preview and advice.md "
+              "show", d.last.revision == consult.revision(_draft())
+              and "Advice 1" in Path(d.file(consult.ADVICE_FILE)).read_text(
+                  encoding="utf-8"))
+        Path(d.path).write_text(_draft(old="newest first", new="oldest "
+                                       "first"), encoding="utf-8")
+
+        code, said = command()
+        check("planner sweep: ...and back once more, its own round",
+              len(calls) == 5 and code == 0 and "Advice 4" in said
+              and d.last.revision == consult.revision(d.read()), said[:300])
+
+        # the user sends the Planner back to this draft after a newer one
+        newer = p._new_draft(ws, "Something else")
+        Path(newer.folder).mkdir(parents=True, exist_ok=True)
+        ws.drafts.append(newer)
+        p._point(ws)
+        before = json.loads(Path(pointer).read_text(encoding="utf-8"))
+        said = p.send_advice(ws.id, d, win)
+        r.enter(c)
+        check("planner sweep: the command follows the draft the Planner was "
+              "sent back to", said == "" and before["folder"] == newer.folder
+              and json.loads(Path(pointer).read_text(encoding="utf-8"))
+              ["folder"] == d.folder and ws.drafts[-1] is d, said)
+        check("planner sweep: nothing of it is left in the folder",
+              not list(Path(d.folder).glob("consult.*")),
+              os.listdir(d.folder))
+
+        # a file the user only looks at, while the Planner writes this one
+        from app.widgets import planning as pl
+        other = r.tmp / "other.hive.md"
+        other.write_text(_draft(), encoding="utf-8")
+        with _swap((pl.QFileDialog, "getOpenFileName", staticmethod(
+                lambda *_a, **_k: (str(other), "")))):
+            looked = p.choose(ws.id, win)
+        p._point(ws)
+        check("planner sweep: a draft opened to look at is not the one the "
+              "command sends", looked in ws.drafts and ws.drafts[-1] is d
+              and json.loads(Path(pointer).read_text(encoding="utf-8"))
+              ["folder"] == d.folder)
+
+        # the final plan
+        desk = win.plans.desk(ws.id)
+        final = Path(d.file(consult.FINAL_FILE))
+        final.write_text(_draft("final")[:300], encoding="utf-8")
+        p.tick(), p.tick()
+        check("planner final: half a file is not shown", desk.plan is None)
+        final.write_text(_draft("final"), encoding="utf-8")
+        p.tick()
+        check("planner final: nor one that may still be written",
+              desk.plan is None)
+        p.tick()
+        btn = win._pages[ws.id].plans_btn
+        check("planner final: then it is in Plans by itself, and the button "
+              "says so", desk.plan is not None and desk.unseen
+              and btn.property("plan") == "ready",
+              (desk.message, btn.property("plan")))
+        check("planner final: nothing is confirmed or started",
+              desk.store.load(ws.id).approved == "" and desk.run is None)
+        btn.click()
+        w = win.plans.windows[ws.id]
+        check("planner final: its window opens on the plan",
+              w.page.isVisible()
+              and "Workspace search" in w.reader.view.toPlainText()
+              and not desk.unseen and btn.property("plan") != "ready")
+
+        # the same plan once more, and the file the user saw before it
+        desk.picks = {"filters": (SPARK, [SOL_LOW])}
+        final.write_text(_draft("final", "newest first", "oldest first"),
+                         encoding="utf-8")
+        p.tick(), p.tick()
+        t = desk.plan.task("filters")
+        check("planner final: written again it replaces the plan and keeps "
+              "the models the user picked", "oldest first" in desk.plan.source
+              and desk.plan.reviewer_list(t.reviewers) == [SOL_LOW], t)
+        had = desk.plan
+        p.tick(), p.tick()
+        check("planner final: an unchanged file is taken once",
+              desk.plan is had)
+        check("planner final: what was taken is remembered",
+              _saved_ws(r)["drafts"][-1]["final"] == d.final
+              and plans.parse(final.read_text(encoding="utf-8")).plan)
+
+
+@outside_git()
+def test_planner_sweep_models():
+    """Without a pick, Astra checks a plan. Without Astra the user is asked,
+    and no other model stands in."""
+    from app import collaborators as co
+    from app import consult, session_hook
+    check("collaborators: Opus 5.6 builds and Astra 6.3 checks by default",
+          co.DEFAULT_DOER == {"provider": "claude",
+                              "model": "claude-opus-5-6", "effort": "high"}
+          and co.DEFAULT_ADVISER == {"provider": "openai",
+                                     "model": "gpt-6.3-astra",
+                                     "effort": "high"})
+    with _swap((co, "missing", lambda _row: "")):
+        check("collaborators: with no pick it is the usual one",
+              co.picked([]) == [co.DEFAULT_ADVISER]
+              and co.picked([SOL]) == [SOL])
+    with _swap((co, "missing", lambda _row: "Codex is not installed.")):
+        check("collaborators: nobody stands in for it", co.picked([]) == [])
+        with _app("ai-hive-planner-nobody-", Claude="claude") as r:
+            ws, p = r.ws, r.win.planning
+            r.win.manager.set_planner(ws.id, r.by["Claude"].id)
+            p._usual = (0.0, [])
+            d = p._new_draft(ws, "Search")
+            ws.drafts.append(d)
+            Path(d.folder).mkdir(parents=True, exist_ok=True)
+            Path(d.path).write_text(_draft(), encoding="utf-8")
+            ok, said = p._next_round(ws, d)
+            check("planner sweep: no usual model asks the user who checks it",
+                  not ok and "not installed" in said
+                  and "user" in said.lower() and d.last is None, said)
+    check("planner sweep: exactly the command runs without asking",
+          session_hook.CONSULT_COMMAND == consult.COMMAND
+          and session_hook.CONSULT_ALLOW_RULES == (
+              f"Bash({consult.COMMAND})", f"PowerShell({consult.COMMAND})"))
+
+
+def test_planner_old_draft():
+    """A draft kept by an older AI Hive loads, and its finished plan is not
+    offered as news."""
+    from app import consult
+    old = consult.Draft("C:/x", "C:/x/draft.md")
+    data = old.to_dict()
+    data.pop("final")
+    got = consult.load([data])
+    check("planner records: an older draft loads, its final plan unknown",
+          len(got) == 1 and got[0].final == consult.UNKNOWN, got)
+
+
+@outside_git()
+def test_planner_card_collaborators():
+    """The Planner's card offers Collaborators where others have Reviewers."""
+    with _app("ai-hive-planner-tray-") as r:
+        win, ws, a = r.win, r.ws, r.by["Other"]
+        card = win._card_for_agent(a.id)
+        before = win._integration_info(a)
+        check("planner tray: a laned agent has reviewers",
+              "reviewers" in before and card._judges() == "reviewers")
+        win.manager.set_planner(ws.id, a.id)
+        info = win._integration_info(a)
+        check("planner tray: the Planner has Collaborators in their place",
+              "reviewers" not in info and "collaborators" in info
+              and card._judges() == "collaborators", list(info))
+        opened = []
+        win.planning.edit_collaborators = lambda ws_id, *_a, **_k: \
+            opened.append(ws_id)
+        card.btn_reviewers.click()
+        check("planner tray: the button opens them", opened == [ws.id])
 
 
 @outside_git()
@@ -966,6 +1296,9 @@ def test_planner_integrator_strip():
         from app import plans
         desk.take(plans.parse(_draft("final")).plan)
         s = w.strip
+        check("integrator strip: it stays off the page that is read",
+              w.page.isVisible() and s.isHidden())
+        w.read_btn.click()
         check("integrator strip: a mismatch shows both sides",
               not s.isHidden() and "(high)" in s.cells[1, 1].text()
               and "(medium)" in s.cells[1, 2].text()
@@ -978,7 +1311,17 @@ def test_planner_integrator_strip():
               and s.isHidden() and desk.store.load(ws.id).approved == ""
               and m.integrator(ws.id) is lead
               and m.workspace_reviewers(ws.id, "integrator") == [SOL])
+        desk.take(old)
+        desk._confirm(old)
+        w.refresh()
+        s.match_btn.click()
+        check("integrator strip: a confirmed plan that was matched has to be "
+              "confirmed again", desk.plan.revision != old.revision
+              and desk.store.load(ws.id).approved == old.revision
+              and w.page.isVisible() and w.confirm_btn.isVisible(),
+              desk.message)
         m.set_integrator(ws.id, "")
+        w.reading = False
         w.refresh()
         check("integrator strip: nobody yet links to Make Integrator",
               not s.isHidden() and s.match_btn.isHidden()

@@ -600,6 +600,10 @@ def test_plan_e_whole_run():
               all(x.spec.lane["branch"] in ask for x in two)
               and h.other.spec.lane["branch"] not in ask,
               (ask, rt.state.actions[-1]))
+        check("plan run: ...that says what each of the two must still do",
+              "In the merged result" in ask
+              and all(" ".join(rt.state.plan.task(t).accept.split())
+                      .rstrip(".") in ask for t in ("panel", "filters")), ask)
         h.enter(h.lead)
         h.rest(h.lead)
         _land(h, *two)

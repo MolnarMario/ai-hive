@@ -622,7 +622,8 @@ class WorkspacePage(QWidget):
 
     def set_plans_state(self, state: str, tip: str) -> None:
         """The header Plans button: "running", "paused", "held" (the plan
-        needs the user) or "" for no plan at work."""
+        needs the user), "ready" (a finished one waits to be read) or "" for
+        no plan at work."""
         # a plan's text is somebody's file, and a tooltip would render it
         self.plans_btn.setToolTip(
             "<qt>" + html.escape(tip).replace("\n", "<br>") + "</qt>")

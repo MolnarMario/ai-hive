@@ -29,7 +29,8 @@ committed.
 
 BLOCKER or WARNING. All that would stop a run or make its result a guess
 blocks. Usage, load and card count only warn: the user may well start a long
-plan on a low limit that resets halfway.
+plan on a low limit that resets halfway. Two tasks of a stage in one file are
+no finding at all: the integrator merges them (plans.ship_note).
 
 Qt-free.
 """
@@ -176,7 +177,7 @@ def check(plan: Plan, capabilities: Capabilities) -> Readiness:
     """All that keeps this revision from starting, and what the user should
     know before it does."""
     found = [*_approval(plan, capabilities), *_text(plan),
-             *_ownership(plan), *_workspace(plan, capabilities),
+             *_workspace(plan, capabilities),
              *_asset_findings(plan, capabilities),
              *_profiles(plan, capabilities),
              *_integrator(plan, capabilities), *_warnings(plan, capabilities)]
@@ -189,7 +190,7 @@ def offline(plan: Plan) -> tuple:
     from starting), each a tuple of Finding by line. For Validate
     (app/plan_check.py): nothing about this PC is known or asked."""
     outside = Capabilities()
-    setup = [*_text(plan), *_ownership(plan), *_sizes(plan),
+    setup = [*_text(plan), *_sizes(plan),
              *(f for f in _asset_findings(plan, outside)
                if f.kind == INVALID)]
     for task, owner, field, role, name in _uses(plan):
@@ -224,10 +225,10 @@ def _approval(plan: Plan, caps: Capabilities):
     yield from _open_items(plan)
     # a draft has nothing to approve yet
     if plan.state == plans.FINAL and caps.approved_revision != plan.revision:
-        yield _blocker(APPROVAL, "You approved another version of this plan. "
-                       "Read the changes and approve this one."
+        yield _blocker(APPROVAL, "You confirmed another version of this plan. "
+                       "Read the changes and confirm this one."
                        if caps.approved_revision else
-                       "Read the plan and approve it.")
+                       "Read the plan and confirm it.")
 
 
 def _open_items(plan: Plan):
@@ -268,49 +269,6 @@ def _text(plan: Plan):
             yield _blocker(INVALID, f"\"{name}: {value}\" says nothing an "
                            "agent can work by. Write down what it is.", task,
                            name, owner.line_of(name))
-
-
-# ownership is free text, so only paths can be compared: a folder ending in
-# /, a file with an extension below a folder, or either (a bare file name
-# too) in backticks. `search()` is no path, and two tasks may both name it.
-_OWNED = re.compile(r"`([\w./\\ -]*(?:[/\\]|\.[A-Za-z]\w*))`"
-                    r"|(?<![\w./\\-])((?:[\w.-]+[/\\])+"
-                    r"(?:[\w-][\w.-]*\.[A-Za-z]\w*)?)(?![\w/\\])")
-_EXCEPT = re.compile(r"\b(?:except|excluding|but|not|without)\b", re.I)
-
-
-def _paths(text: str) -> set:
-    found = ((a or b).strip().replace("\\", "/").lower()
-             for a, b in _OWNED.findall(text))
-    return {p.removeprefix("./") for p in found if p.strip("./")}
-
-
-def _covers(paths: set, path: str) -> bool:
-    return any(path == p or (p.endswith("/") and path.startswith(p))
-               for p in paths)
-
-
-def _ownership(plan: Plan):
-    """Two tasks that run side by side and both claim one file."""
-    for stage in plan.stages:
-        seen: list = []
-        for t in stage.tasks:
-            cut = _EXCEPT.search(t.owns)
-            end = cut.start() if cut else len(t.owns)
-            mine, spared = _paths(t.owns[:end]), _paths(t.owns[end:])
-            for other, theirs, their_spared in seen:
-                both = sorted(
-                    {p for p in mine if _covers(theirs, p)
-                     and not _covers(their_spared, p)}
-                    | {p for p in theirs if _covers(mine, p)
-                       and not _covers(spared, p)})
-                if both:
-                    yield _blocker(
-                        INVALID, f"{t.id} and {other} both own "
-                        f"{', '.join(both)} in stage {stage.number}. Give it "
-                        "to one of them, or move one task to a later stage.",
-                        t.id, "owns", t.line_of("owns"))
-            seen.append((t.id, mine, spared))
 
 
 def _workspace(plan: Plan, caps: Capabilities):

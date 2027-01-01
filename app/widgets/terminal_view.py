@@ -29,9 +29,8 @@ instead of breaking at every row. Ctrl+V pastes (a clipboard IMAGE is
 spilled to a temp PNG and its path pasted, since Claude Code reads images
 by path and a native-Windows child can't take a raw clipboard image),
 Ctrl+Shift+A selects all painted text. Ctrl+A highlights the text you're
-typing (best-effort: the contiguous block of non-blank rows around the
-cursor, so wrapped/multi-line input highlights in full, like Cursor / the
-Claude desktop input box) and
+typing (every row of the input box, blank lines included, wherever the
+caret is in it, see _input_block_span) and
 Backspace/Del on that highlight empties the child's ENTIRE input box, every
 row of it, whatever the highlight covers, by Backspacing over it
 (_empty_input_box). Typing a printable character, a paste or an IME commit
@@ -296,6 +295,12 @@ _MASK_RUNS = re.compile(rb"\x00+|\x01+|\x02+")
 # you're typing into begins (so the highlight stops there, not up in the
 # transcript). Claude Code draws '>'; '❯' covers common shell/other prompts.
 _INPUT_PROMPTS = (">", "❯")
+# The same for a box read off its two border rows (_ruled_box_span), Codex's
+# '›' included. Kept apart from _INPUT_PROMPTS, which also answers "is this
+# Claude's box" (_has_prompt_box, has_draft).
+_BOX_PROMPTS = _INPUT_PROMPTS + ("›",)
+# A run of Up/Down presses, as _send sees them (_caret_keys)
+_VERTICAL_RE = re.compile(r"(?:\x1b(?:O|\[[\d;]*)[AB])+")
 # Cells that end a word for double-click and Ctrl+Shift+Arrow: the cells
 # between Claude's prompt glyph and the input. Claude paints a no-break space
 # after its '❯', so with only a plain space a double-click on the prompt's
@@ -1155,6 +1160,7 @@ class TerminalView(QWidget):
         # the find bar forwards its wheel here with the left button down too.
         self._mouse_selecting = False
         self._input_selected = False  # Ctrl+A input-line highlight is active
+        self._goal_column = False   # last key was Up/Down (_caret_keys)
         # Keyboard-driven selection (Shift+Arrow/Home/End, Ctrl for word) reuses
         # _sel_anchor/_sel_end -- purely a local copy overlay, no child bytes.
         # Triple-click (whole-line select) needs the last double-click's
@@ -2972,9 +2978,8 @@ class TerminalView(QWidget):
             event.accept()
             return
 
-        # Ctrl+A highlights the text you're typing (best-effort: from Claude's
-        # '>' prompt row down to the cursor, so wrapped/multi-line input
-        # highlights in full but the transcript above is never grabbed). It
+        # Ctrl+A highlights the text you're typing (the whole input box, the
+        # transcript above is never grabbed, see _select_input_line). It
         # sends NOTHING to the child -- it's a visual mark that pairs with
         # Backspace/Del below. A terminal can't know the child's true buffer.
         if ctrl and not shift and key == Qt.Key.Key_A:
@@ -3479,10 +3484,51 @@ class TerminalView(QWidget):
             return None
         return above[0], cy
 
+    def _row_is_box_edge(self, r: int) -> bool:
+        """Row r is a border Claude or Codex draws above and below its input
+        box: a rule from the very first column. Typed text is indented two
+        cells, so dashes typed into the box never read as one."""
+        row = self.screen.buffer[r]
+        return all(row[c].data == "─" for c in range(3))
+
+    def _ruled_box_span(self, cy: int):
+        """(top, bottom) rows of the input box around row `cy`, read off the
+        borders right above and below it, or None when it isn't drawn that
+        way. Measured on Claude 2.1.358 and codex 0.180.0: the prompt glyph
+        sits in column 0 of the first row and every row below is indented
+        two cells, so all rows between the borders are the user's text,
+        blank ones and a typed "> quote" included."""
+        if not self._prompt_box:
+            return None
+        buf = self.screen.buffer
+        blank = ("", " ")
+        top = cy
+        while top >= 0 and buf[top][0].data in blank:
+            if buf[top][1].data not in blank:
+                return None
+            top -= 1
+        if top < 1 or buf[top][0].data not in _BOX_PROMPTS \
+                or buf[top][1].data not in input_caret.PROMPT_GAP \
+                or not self._row_is_box_edge(top - 1):
+            return None
+        for r in range(cy + 1, self.screen.lines):
+            if self._row_is_box_edge(r):
+                return top, r - 1
+            if buf[r][0].data not in blank or buf[r][1].data not in blank:
+                return None
+        return None
+
     def _input_block_span(self, cy=None):
-        """(top, bottom) live-screen rows of the contiguous input box, or None.
+        """(top, bottom) live-screen rows of the input box, or None.
         `cy` is the caret row, the cursor's own unless a caller asks about
         another row.
+
+        A box drawn between two borders is read off them (_ruled_box_span).
+        The rest is the guess for every other shape, a contiguous block of
+        rows. On its own it lost a prompt with a blank line in it: Ctrl+A
+        took the caret's row alone, and a click on another paragraph did
+        nothing.
+
         `top` is the nearest '>'/'❯' prompt row at/above the caret (as
         _select_input_line finds it -- when there is no prompt glyph it stays on
         the caret's own row, so a promptless transcript above is never absorbed);
@@ -3500,6 +3546,9 @@ class TerminalView(QWidget):
         buf = self.screen.buffer
         if cy is None:
             cy = self.screen.cursor.y
+        ruled = self._ruled_box_span(cy)
+        if ruled is not None:
+            return ruled
         if self._row_content(cy) == (-1, -1):
             return None
         top = cy
@@ -3584,7 +3633,13 @@ class TerminalView(QWidget):
                  for r in range(span[0], span[1] + 1)}
         return input_caret.CaretMap(
             cells, (self.screen.cursor.y, self.screen.cursor.x),
-            _INPUT_PROMPTS)
+            _BOX_PROMPTS)
+
+    def _box_range(self, span) -> tuple:
+        """Selection range over all of the input box rows `span`. Its last
+        row can be blank, when the prompt ends in a newline."""
+        top, bottom = span
+        return (top, 0), (bottom, self._caret_map(span).row_end(bottom) - 1)
 
     def _drive_caret(self, carets, target) -> None:
         """Send the arrows that walk the child's caret to `target`, a caret
@@ -3597,12 +3652,24 @@ class TerminalView(QWidget):
         of `carets`. On the caret's own row that is the Left/Right run
         `carets` counts. On another row Up/Down go first and carry the
         caret's column, which the editor clamps to the target row's end,
-        and the Left/Right run starts from that predicted landing."""
+        and the Left/Right run starts from that predicted landing.
+
+        Claude remembers that column through a run of Up/Down presses: up
+        from column 40 onto a blank row and up again is column 40, not the
+        blank row's 2 (measured on 2.1.358, a quarter of the clicks around
+        a prompt with blank lines missed). Any Left or Right makes it
+        forget, so one press out and back goes first when the last key was
+        vertical."""
         keys = []
         cy, cx = self.screen.cursor.y, self.screen.cursor.x
         row = target[0]
         src = (cy, cx)
         if row != cy:
+            if self._goal_column:
+                # at the box's very start a Left would not move
+                first = src <= (carets.top, carets.row_start(carets.top))
+                keys += [self._arrow_keys(f, 1)
+                         for f in ("CD" if first else "DC")]
             keys.append(self._arrow_keys("B" if row > cy else "A",
                                          abs(row - cy)))
             src = (row, max(carets.row_start(row),
@@ -3767,9 +3834,7 @@ class TerminalView(QWidget):
             return False
         else:
             span = self._input_block_span()   # set: _has_prompt_box read it
-            last = self._row_content(span[1])[1]
-            keys = (self._erase_keys(((span[0], 0), (span[1], last)))
-                    if last >= 0 else None)
+            keys = self._erase_keys(self._box_range(span))
             if keys is None:
                 return False
         state = self._emptying
@@ -4535,37 +4600,27 @@ class TerminalView(QWidget):
         return all(row[c].data in _RULE_CHARS for c in range(first, last + 1))
 
     def _select_input_line(self) -> None:
-        """Best-effort highlight of the text you're typing. Claude Code's input
-        box opens with a prompt glyph ('>'), so we anchor the TOP of the
-        selection at the nearest prompt row at/above the cursor and run down to
-        the cursor row -- a wrapped/multi-line prompt highlights in full WITHOUT
-        climbing into the transcript above it (the over-reach that happened when
-        output butts straight against the box). If no prompt glyph is found
-        before a blank line or the top of the screen, we fall back to the
-        cursor's row only: better to under-reach than to grab output. A terminal
-        can't see the child's real buffer, so this is inference from painted
+        """Highlight the whole prompt you're typing, wherever the caret is
+        in it: every row of the input box (_input_block_span), blank lines
+        included, and never the transcript above. A box without a prompt
+        glyph gives no top to trust, so there only the caret's row is
+        taken: better to under-reach than to grab output. A terminal can't
+        see the child's real buffer, so this is inference from painted
         rows. Purely a view mark. Backspace/Del, Ctrl+X, a typed character
         and a paste act on it via _clear_input_selection, which empties the
         whole input box whatever the highlight covers (_empty_input_box). A
-        blank cursor row selects nothing."""
+        blank cursor row outside a box selects nothing."""
         self._snap_to_bottom()  # cursor.y is a live-screen row; align the view
-        buf = self.screen.buffer
-        cy = self.screen.cursor.y
-        if self._row_content(cy) == (-1, -1):
+        span = self._input_block_span()
+        if span is None:
             self._clear_input_selection(send=False)
             return
-        top = cy  # conservative default if we never find a prompt row
-        r = cy
-        while r >= 0:
-            first, _ = self._row_content(r)
-            if first < 0:
-                break  # blank line: the input box doesn't extend past it
-            if buf[r][first].data in _INPUT_PROMPTS:
-                top = r  # the input box's first line -- stop, never go higher
-                break
-            r -= 1
+        top, bottom = span
+        if self.screen.buffer[top][self._row_content(top)[0]].data \
+                not in _BOX_PROMPTS:
+            top = bottom = self.screen.cursor.y
         self._sel_anchor = (top, 0)
-        self._sel_end = (cy, self._row_content(cy)[1])
+        self._sel_end = (bottom, max(0, self._row_content(bottom)[1]))
         self._input_selected = True
         self.update()
 
@@ -4582,7 +4637,7 @@ class TerminalView(QWidget):
 
     def _empty_input_box(self) -> None:
         """Backspace over the WHOLE input box, not just the rows the Ctrl+A
-        highlight painted (it stops at the caret's row).
+        highlight painted (the caret's row alone in a box without a glyph).
 
         Not Claude's double-Escape clear-prompt gesture, measured live: the
         first Escape only closes an open menu (a prompt ending in '@' has
@@ -4595,12 +4650,9 @@ class TerminalView(QWidget):
         deleted = False
         span = self._input_block_span()
         if span is not None:
-            top, bottom = span
-            last = self._row_content(bottom)[1]
-            if last >= 0:
-                # a span of its own: undo must not wipe a transcript
-                # selection the user still means to copy
-                deleted = self._delete_selection(((top, 0), (bottom, last)))
+            # a span of its own: undo must not wipe a transcript
+            # selection the user still means to copy
+            deleted = self._delete_selection(self._box_range(span))
         if not deleted:
             self._clear_prompt()
 
@@ -4611,6 +4663,8 @@ class TerminalView(QWidget):
         round would Backspace what they typed after asking for it.
         `typing` False marks a send that leaves the box alone, as a wheel
         report does; a focus report always does."""
+        if typing and seq not in FOCUS_REPORTS:
+            self._goal_column = _VERTICAL_RE.fullmatch(seq) is not None
         state = self._emptying
         if state is not None and typing and not state["own"] \
                 and seq not in FOCUS_REPORTS:
@@ -4684,6 +4738,8 @@ class TerminalView(QWidget):
         text = self._painted_input(rows)
         if not text:
             return text
+        if self.codex_box_empty():
+            return ""           # Codex's own hint, drawn faint
         hint = text.startswith(_HINT_OPEN)
         if ((hint or (self._rows_all_faint(rows) and self._has_prompt_box()))
                 and not self.has_draft()):
@@ -4706,7 +4762,7 @@ class TerminalView(QWidget):
                 rows.append((r, 0, -1))
                 continue
             start = first
-            if r == top and buf[r][first].data in _INPUT_PROMPTS:
+            if r == top and buf[r][first].data in _BOX_PROMPTS:
                 start = first + 1
                 # Claude's "❯" is followed by a no-break space
                 while start <= last \
@@ -4804,7 +4860,13 @@ class TerminalView(QWidget):
         if found is None:
             return
         row, text = found
-        if _NUM_OPTION_RE.search(text):
+        # In a box between its borders only the first row can be a menu's
+        # highlighted one: the rest is the user's text, numbered lists too.
+        if self._ruled_box_span(self.screen.cursor.y) is not None:
+            menu_row = text.split("\n", 1)[0]
+        else:
+            menu_row = text
+        if _NUM_OPTION_RE.search(menu_row):
             return
         self.promptSubmitted.emit(text, self.history_pushed() + row)
 
