@@ -1289,7 +1289,7 @@ class TopBar(QFrame):
         self._refresh_options_btn()
 
         self.search_btn = IconToolButton("search", self, text_height=True)
-        self.search_btn.setObjectName("SearchBtn")
+        self.search_btn.setObjectName("ConversationSearchBtn")
         self.search_btn.setToolTip("Search conversations (Ctrl+Shift+F)")
         self.search_btn.setAccessibleName("Search conversations")
         self.search_btn.setCursor(Qt.CursorShape.PointingHandCursor)

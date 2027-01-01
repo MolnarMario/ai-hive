@@ -1200,11 +1200,11 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
     border-color: {p.ACCENT_GOLD}; color: {p.ACCENT_GOLD};
 }}
 /* the event log: its bar button lights up while a question is unanswered */
-#EventLogBtn, #PromptsBtn, #SearchBtn {{
+#EventLogBtn, #PromptsBtn, #ConversationSearchBtn {{
     background: transparent; border: 1px solid {p.BORDER}; border-radius: 3px;
     padding: 3px 9px; color: {p.TEXT_DIM}; font-size: 12px;
 }}
-#EventLogBtn:hover, #PromptsBtn:hover, #SearchBtn:hover {{
+#EventLogBtn:hover, #PromptsBtn:hover, #ConversationSearchBtn:hover {{
     background: {p.BG_HOVER}; border-color: {p.ACCENT_GOLD}; color: {p.TEXT};
 }}
 #EventLogBtn[attention="true"] {{ border-color: {p.YELLOW}; color: {p.YELLOW}; }}

@@ -292,6 +292,11 @@ def test_conversation_search_window():
         a1, a2 = add("Agent 1", held), add("Agent 2", second)
         pump(50)
         win._reveal_agent(ws.id, a1.id)
+        # one name for both once gave the sidebar's magnifier this button's
+        # frame and padding
+        check("search window: its button shares no style with the sidebar's",
+              win.top_bar.search_btn.objectName()
+              != win.sidebar.search_btn.objectName())
         win.top_bar.search_btn.click()
         s = win._search_window
         check("search window: the button opens it with both boxes off",
