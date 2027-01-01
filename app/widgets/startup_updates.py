@@ -170,12 +170,11 @@ class StartupUpdates(QObject):
         else:
             self._call(run)
 
-    @staticmethod
-    def _call(run) -> None:
+    def _call(self, run) -> None:
         try:
             run()
-        except Exception:  # noqa: BLE001 - never worth a launch
-            pass
+        except Exception as e:  # noqa: BLE001 - never worth a launch
+            self._audit(f"UPDATE-AFTER failed: {type(e).__name__}: {e}")
 
     # ------------------------------------------------------------- events ---
 

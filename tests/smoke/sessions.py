@@ -2192,6 +2192,15 @@ def test_resume_list_skips_and_reports():
           dlg is not None and not any(c is ws for c in cells), cells)
     check("resume skip: the click wires session.log in as the audit",
           dlg is not None and dlg._audit == win._store_audit)
+    from app.process_worker import AgentKind, build_spec
+    spec = build_spec(AgentKind.CLAUDE, "Waiting", cwd=SCRATCH_CWD, pty=True)
+    spec.session_id = "sid-waiting"
+    waiting = win.manager.add_terminal(ws.id, spec, autostart=False)
+    idle = dlg._busy_ids() if dlg is not None else None
+    waiting.queue_start()
+    check("resume skip: a conversation whose agent is about to start is "
+          "taken, one whose agent is stopped is not",
+          idle == set() and dlg._busy_ids() == {"sid-waiting"}, idle)
     win.manager.remove_workspace(ws.id)
     check("resume skip: ...and asks nothing of a deleted workspace",
           dlg is not None and dlg._busy_ids() == set())

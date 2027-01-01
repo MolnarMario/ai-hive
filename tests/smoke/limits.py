@@ -2050,6 +2050,59 @@ def test_startup_recovery_arms_cut_offs():
     win.close()
 
 
+def test_startup_recovery_waits_for_cli_check():
+    """The window opens while the CLIs are checked for updates, so the
+    recovery scan can finish before a cut-off agent was able to start. A
+    start clears the limit latch, so an agent armed before its start would
+    never carry on: it is armed once its CLI's check is over."""
+    import time as _time
+    from PySide6.QtWidgets import QApplication
+    from app.process_worker import AgentKind, WorkerState, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window
+    from .updates import _Gate, _gate_targets
+
+    QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-startup-wait-"))
+    win = create_main_window(SessionStore(path=tmp / "s.json"))
+    win._save_timer.stop()
+    ws = win.manager.workspaces[0]
+    at = _time.time() - 3600
+    _write_records(str(tmp), "sid-cut", [
+        _reply("You've hit your session limit \xb7 resets 3am", at)])
+    spec = build_spec(AgentKind.CLAUDE, "Cut", cwd=str(tmp), pty=True)
+    spec.session_id = "sid-cut"
+    agent = win.manager.add_terminal(ws.id, spec, autostart=False)
+    agent.spec.resume = True
+    starts = []
+    agent.worker.start = lambda: (
+        starts.append(agent.spec.session_id),
+        agent.worker._set_state(WorkerState.STARTING))
+    agent.worker.is_running = lambda: bool(starts)
+    gate = _Gate(_gate_targets()[:1])
+    try:
+        win.arm_cli_updates(gate.updates)
+        agent.start()
+        win.recover_blocked_at_startup()
+        deadline = _time.monotonic() + 10
+        while win.startup_scan_pending() and _time.monotonic() < deadline:
+            pump(10)
+        check("startup-recovery: an agent waiting for its CLI's check is "
+              "not armed before it starts",
+              starts == [] and not agent.is_limit_blocked()
+              and not win.startup_scan_pending())
+        gate.ends("claude")
+        check("startup-recovery: ...and is armed once it started, on its own "
+              "conversation", starts == ["sid-cut"]
+              and agent.is_limit_blocked() and win._startup_armed == 1,
+              (starts, agent.is_limit_blocked(), win._startup_armed))
+    finally:
+        gate.over()
+        win.close()
+        QApplication.processEvents()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_startup_recovery_scan_races():
     """The startup transcript reads run off the GUI thread, and an agent
     that changed meanwhile is not armed: one whose pin moved to another

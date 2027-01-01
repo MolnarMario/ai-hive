@@ -1757,7 +1757,24 @@ class MainWindow(QMainWindow):
         if isinstance(results, Exception):   # Job's report of a crashed read
             self._limit_audit(f"STARTUP-SCAN failed: {results!r}")
             return
-        self._startup_armed = self._arm_startup_cut_offs(results)
+        # An agent waiting for its CLI's update check is armed once it
+        # started: a start clears the latch (TerminalAgent.start), so one
+        # armed before its start would never carry on.
+        ready, late = [], {}
+        providers_of = {a.id: a.spec.provider
+                        for a in self.manager.all_agents()}
+        for row in results:
+            provider = providers_of.get(row[0], "")
+            (late.setdefault(provider, [])
+             if self._cli_update_wait(provider) else ready).append(row)
+        self._startup_armed = self._arm_startup_cut_offs(ready)
+        for provider, rows in late.items():
+            self._cli_updates.after(
+                provider, lambda rows=rows: self._arm_late_cut_offs(rows))
+
+    def _arm_late_cut_offs(self, rows) -> None:
+        if not self._closing and self._startup_recovery:
+            self._startup_armed += self._arm_startup_cut_offs(rows)
 
     def _arm_startup_cut_offs(self, results) -> int:
         """The GUI-thread half of `recover_blocked_at_startup`: `results` is
@@ -9500,7 +9517,8 @@ class MainWindow(QMainWindow):
         if ws is None:
             return
         # per-workspace numbering: each workspace counts Agent 1, 2, 3…
-        # busy_ids: conversations a running agent already holds. Never offer
+        # busy_ids: conversations an agent already holds, running or about
+        # to start (queued, or waiting for its CLI's update check). Never offer
         # them for resume (two agents on one transcript race/truncate it).
         # Asked again when the resume list arrives, after the dialog shows.
         # It looks the workspace up by id: the dialog outlives this call and
@@ -9510,7 +9528,8 @@ class MainWindow(QMainWindow):
         def busy_ids() -> set:
             now = self.manager.workspace(ws_id)
             return {a.spec.session_id for a in (now.agents if now else ())
-                    if a.is_running() and a.spec.session_id}
+                    if (a.is_running() or a.start_coming())
+                    and a.spec.session_id}
         free = MAX_AGENTS_PER_WORKSPACE - len(ws.agents)
         # found by a folder walk, not git: with no lane anywhere this dialog
         # must start no git process at all. It is the one lane-related read
