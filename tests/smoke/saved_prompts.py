@@ -147,6 +147,48 @@ def test_saved_prompt_shortcut():
               codex.worker.writes == ["Review my changes"],
               codex.worker.writes)
 
+        # missed, then sent by hand while the draft is still there
+        from app.widgets.main_window import ScheduleMessageDialog
+        late = f.seated("Late", screen=f.box + "half a thought")
+        win._set_focused_card(win._card_for_agent(late.id))
+        prompts.fire(pid)
+        msg = late.next_scheduled()
+        late.mark_scheduled_missed(msg.id)
+        later = ScheduleMessageDialog(late, parent=win)
+        later._send_now(msg)
+        win._tick_schedules()
+        check("saved prompts: 'send now' on a missed one still spares a draft",
+              not late.worker.writes and msg.is_pending(),
+              (late.worker.writes, msg.state))
+        win._card_for_agent(late.id).terminal.feed(f.box)
+        win._tick_schedules()
+        check("saved prompts: ...and sends it once the box is free",
+              late.worker.writes == ["Review my changes"], late.worker.writes)
+        later.reject()
+        from app.scheduled_send import ScheduledMessage
+        check("saved prompts: a stored one is still known as a saved prompt",
+              ScheduledMessage.from_dict(msg.to_dict()).saved == "Review")
+
+        # Grok's screen can't be read: typed now into the card on screen, or
+        # refused, and never left in a queue
+        grok = f.seated("Grok", kind=AgentKind.GROK, screen="ready")
+        win._set_focused_card(win._card_for_agent(grok.id))
+        grok._last_key_ts = grok.last_submit_at() + 1e9     # typed, erased
+        prompts.fire(pid)
+        check("saved prompts: the shortcut reaches a Grok card, also after a "
+              "draft was erased", grok.worker.writes == ["Review my changes"],
+              (grok.worker.writes, tips[-1]))
+        prompts.fire(pid)
+        check("saved prompts: ...and queues nothing when it can't go in",
+              not grok.scheduled_messages() and "Not sent" in tips[-1], tips)
+        grok._drop_pending_submits()
+        grok.worker.writes.clear()
+        said = prompts.send(prompts.rows[0], [grok.id])
+        check("saved prompts: a send to several agents never types into a "
+              "screen that can't be read",
+              not grok.worker.writes and not grok.scheduled_messages()
+              and "shortcut" in said[grok.id], said)
+
         # the maximized card is the one the user sees
         f.win._pages[f.ws.id].maximize_card(win._card_for_agent(one.id))
         prompts.fire(pid)
@@ -193,6 +235,7 @@ def test_saved_prompt_window():
         off = f.seated("Off")
         off.worker.is_running = lambda: False
         shell = f.seated("Shell", kind=AgentKind.POWERSHELL, screen=None)
+        muse = f.seated("Muse", kind=AgentKind.MUSE, screen=None)
         far = f.seated("Far", workspace=f.other)
         win._set_focused_card(win._card_for_agent(a.id))
         opened = []
@@ -221,11 +264,11 @@ def test_saved_prompt_window():
               and "Ctrl+Shift+2" in _keys(win), prompts.to_list())
         items = {i.data(0, Qt.ItemDataRole.UserRole): i for i in dlg._items()}
         check("saved prompts: AI agents only, the selected one ticked",
-              set(items) == {x.id for x in (a, b, off, far)}
+              set(items) == {x.id for x in (a, b, off, muse, far)}
               and shell.id not in items and dlg.picked() == [a.id])
         items[a.id].parent().setCheckState(0, Qt.CheckState.Checked)
         check("saved prompts: a workspace's tick takes its agents, never a "
-              "stopped one", set(dlg.picked()) == {a.id, b.id}, dlg.picked())
+              "stopped or unreadable one", set(dlg.picked()) == {a.id, b.id}, dlg.picked())
         items[b.id].setCheckState(0, Qt.CheckState.Unchecked)
         check("saved prompts: ...and shows when only some of them are ticked",
               items[a.id].parent().checkState(0)

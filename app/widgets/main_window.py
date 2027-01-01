@@ -3837,8 +3837,14 @@ class ScheduleMessageDialog(QDialog):
         become an assignment. A refusal (the agent is stopped, or another
         message is still going in) leaves the entry alone so it is still
         there to try again. So does an Enter a restart dropped: the entry
-        goes only once its Enter was written (`_sent_now`)."""
+        goes only once its Enter was written (`_sent_now`). A saved prompt
+        is queued again instead: the draft or approval that held it may
+        still be there, and only the tick checks for it."""
         agent, mid = self.agent, msg.id
+        if msg.saved:
+            agent.retry_scheduled(mid)
+            self.refresh_pending()
+            return
         if not msg.in_flight and agent.nudge(
                 msg.text, lambda ok: _sent_now(agent, mid, ok)):
             agent.set_scheduled_in_flight(mid, True)

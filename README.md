@@ -219,7 +219,9 @@ switching projects never pauses anything.
   **Prompts** in the top bar. Give one a shortcut and a key press sends it to
   the selected agent, or tick several agents, in any workspace, and send it
   to all of them at once. It never joins a half-typed draft or answers an
-  open approval: it waits, and the card says why.
+  open approval: it waits, and the card says why. Sending to several works
+  for Claude and Codex agents. Gemini, Grok and Muse agents take a prompt
+  from its shortcut, in the card you have selected.
 - **Start an agent when another's work is ready.** In the same window pick
   **When…** and one or more lanes: the message goes out once their work is
   merged, marked done and verified, or just committed. For merged work the

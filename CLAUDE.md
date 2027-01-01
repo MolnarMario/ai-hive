@@ -212,7 +212,10 @@ This file holds only the rules that protect user data or fail silently.
   out only on the user's shortcut or Send click, and no bridge op may send,
   add or change one. They go through the scheduled queue as due now
   (`ScheduledMessage.saved`), never straight to `nudge`: that is what holds
-  them off a draft or an open approval (`SavedPrompts.hold`).
+  them off a draft or an open approval (`SavedPrompts.hold`). Gemini, Grok
+  and Muse screens don't show either for sure, so there a prompt is only
+  typed on its shortcut into the card on screen (`_type_seen`), never queued
+  and never part of a send to several.
 - `request_repaint` takes a ROW away and gives it back, never a column.
   Claude redraws a width change from the home position with its old line
   choice, so one column narrower writes past the screen and leaves a copy

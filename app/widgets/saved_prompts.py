@@ -12,6 +12,13 @@ SCHEDULE_GIVE_UP_S instead of being lost. `ScheduledMessage.saved` marks it, and
 adds `hold`: a shortcut is pressed while the user works in that very card, so
 a draft or an open approval is far likelier than when a timer fires.
 
+WHOSE BOX CAN BE READ. Only Claude's and Codex's screens tell AI Hive that the
+box is empty and that nothing is being asked (READABLE). A Gemini, Grok or Muse
+agent may have an approval open that looks like a quiet prompt, and Enter would
+answer it. Those get a prompt only from its shortcut, in the card the user has
+in front of them, typed there and then or refused (`_type_seen`). It is never
+queued for them and never part of a send to several agents.
+
 Only AI agents get one. Several lines pasted into a shell would run.
 """
 
@@ -34,6 +41,7 @@ from .ornaments import DropDownComboBox
 from .shortcuts_help import WINDOW_ROWS
 
 ID = Qt.ItemDataRole.UserRole
+READABLE = ("claude", "openai")
 
 
 def window_keys() -> set:
@@ -103,7 +111,11 @@ class SavedPrompts:
             self._tip(None, "Click an agent first, then press the shortcut.")
             return
         agent = card.agent
-        why = self.send(row, [agent.id]).get(agent.id, "")
+        why = self.refusal(agent)
+        if not why:
+            why = (self.send(row, [agent.id]).get(agent.id, "")
+                   if agent.spec.provider in READABLE
+                   else self._type_seen(agent, card, row))
         if why:
             self._tip(card, f"“{sp.title(row)}”: {why}")
 
@@ -124,6 +136,34 @@ class SavedPrompts:
             return "Not sent. Start the agent first."
         return ""
 
+    @classmethod
+    def window_refusal(cls, agent) -> str:
+        """The same for the window, where the user does not see the card."""
+        return cls.refusal(agent) or (
+            "" if agent.spec.provider in READABLE else
+            "Not sent. AI Hive can't tell whether this agent is asking you "
+            "something. Click its card and press the prompt's shortcut.")
+
+    def _type_seen(self, agent, card, row: dict) -> str:
+        """Type `row` into the card on screen now, or say why not."""
+        if agent.is_asleep() or not agent.prompt_ready():
+            return "Not sent. Wait until the agent is up."
+        if agent.is_waiting() and not agent.only_asks_in_words():
+            return "Not sent. Answer its question first."
+        if card.has_draft() or agent.typed_text_left():
+            return "Not sent. Send or clear the text in its input box first."
+        text = sanitize_text(row["text"]).strip()
+
+        def done(ok: bool) -> None:
+            if self.win.event_hub is not None:
+                self.win.event_hub.scheduled(
+                    agent, ok, text, "" if ok else "its Enter could not go in",
+                    saved=True)
+        if not agent.nudge(text, done):
+            return "Not sent. Another message is still going in."
+        self.win._schedule_audit(f"SAVED-PROMPT to={agent.spec.name}")
+        return ""
+
     def send(self, row: dict, agent_ids) -> dict:
         """Send `row` to each agent. Returns what the user should know,
         {agent id: text}: why one was refused, or what its prompt waits
@@ -136,7 +176,7 @@ class SavedPrompts:
             if agent is None:
                 said[aid] = "Not sent. It was closed."
                 continue
-            why = self.refusal(agent)
+            why = self.window_refusal(agent)
             if why:
                 said[aid] = why
                 continue
@@ -182,7 +222,7 @@ class SavedPrompts:
         may be the answer."""
         if agent.is_waiting() and not agent.only_asks_in_words():
             return "it is asking you something"
-        # Claude's box was read already; the others' needs the keys too
+        # Claude's box was read already (_schedule_hold)
         if (agent.spec.provider != "claude"
                 and self.win.event_waits._draft(agent)):
             return "there may be a draft in its input box"
@@ -387,9 +427,10 @@ class SavedPromptsDialog(QDialog):
                 continue
             top = QTreeWidgetItem(self.targets, [ws.name])
             for agent in agents:
-                why = self.prompts.refusal(agent)
+                why = self.prompts.window_refusal(agent)
                 about = ("limit reached" if agent.is_limit_blocked()
-                         else "stopped" if why
+                         else "stopped" if self.prompts.refusal(agent)
+                         else "only from its card, with the shortcut" if why
                          else "asleep, wakes up for it" if agent.is_asleep()
                          else agent.summary())
                 item = QTreeWidgetItem(
