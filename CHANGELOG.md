@@ -8,6 +8,11 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.90.2
+
+- No change you will notice in the app: AI Hive's own checks now also run on
+  GitHub for every pull request.
+
 ## 0.90.1
 
 - Tell the Planner in its chat what you want and it begins the plan there.
