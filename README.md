@@ -744,13 +744,15 @@ app/
   conversation_search.py   search over what was said, from transcripts
   self_update.py        updating AI Hive from GitHub
   github_tests.py       a lane's tests on GitHub, run during its review
-  widgets/              the Qt UI
+  widgets/              the Qt UI: main_window.py wires it to the model,
+                        top_bar.py and the dialogs are modules of their own
 tests/
   smoke_test.py         test runner
   smoke/<area>.py       tests, one module per area
 docs/agents/            integrator and planner notes, terminal rendering, issue tracker
 tools/                  render capture and replay for terminal bugs,
-                        perf_summary.py for the PERF lines in session.log
+                        perf_summary.py for the PERF lines in session.log,
+                        bench_terminal_load.py for the speed of busy cards
 ```
 
 ## License

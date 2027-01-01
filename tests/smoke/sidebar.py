@@ -2552,7 +2552,7 @@ def test_workspace_clone_default_branch():
     leaves nothing behind for the retry; an empty repository clones. Local
     bare repos stand in for GitHub so this runs offline."""
     from PySide6.QtWidgets import QApplication
-    from app.widgets.main_window import clone_default_branch
+    from app.repo_clone import clone_default_branch
 
     QApplication.instance() or QApplication([])
     tmp = tempfile.mkdtemp(prefix="aihive-clone-")
@@ -2598,8 +2598,8 @@ def test_workspace_clone_default_branch():
         check("clone: a bad remote returns git's error", bool(err), err)
         check("clone: a failed clone leaves no folder", not os.path.exists(dest))
 
-        from app.widgets import main_window as mw
-        real_run = mw.subprocess.run
+        from app import repo_clone
+        real_run = repo_clone.subprocess.run
 
         # git clones straight to the real path: config keyed to it applies
         fwork = os.path.join(tmp, "filter-work")
@@ -2641,11 +2641,11 @@ def test_workspace_clone_default_branch():
             return real_run(args, **kw)
 
         dest = os.path.join(tmp, "decoded")
-        mw.subprocess.run = recording
+        repo_clone.subprocess.run = recording
         try:
             err = clone_default_branch(os.path.join(tmp, "no-such.git"), dest)
         finally:
-            mw.subprocess.run = real_run
+            repo_clone.subprocess.run = real_run
         check("clone: every git call decodes its output as UTF-8, never "
               "raising on a byte the code page lacks",
               len(kwargs) >= 1
@@ -2701,13 +2701,13 @@ def test_workspace_clone_destination_safety():
     destination is left alone. Each error says where and what was kept. A
     failed clone once deleted a destination another process had made."""
     from PySide6.QtWidgets import QApplication
-    from app.widgets import main_window as mw
-    from app.widgets.main_window import clone_default_branch
+    from app import repo_clone
+    from app.repo_clone import clone_default_branch
 
     QApplication.instance() or QApplication([])
     tmp = tempfile.mkdtemp(prefix="aihive-clone-safe-")
     try:
-        real_run = mw.subprocess.run
+        real_run = repo_clone.subprocess.run
         ran = []
 
         def counting(args, **kw):
@@ -2718,11 +2718,11 @@ def test_workspace_clone_destination_safety():
         os.makedirs(dest)
         Path(dest, "theirs.txt").write_text("theirs")
         good = _bare_repo(tmp, "race", ["main"], "main")
-        mw.subprocess.run = counting
+        repo_clone.subprocess.run = counting
         try:
             err = clone_default_branch(good, dest)
         finally:
-            mw.subprocess.run = real_run
+            repo_clone.subprocess.run = real_run
         check("clone: a destination that appeared after the dialog's check "
               "is reported, left as it was, and git never runs",
               "appeared" in err and os.listdir(dest) == ["theirs.txt"]
@@ -2735,11 +2735,11 @@ def test_workspace_clone_destination_safety():
             return run
 
         dest = os.path.join(tmp, "written-into")
-        mw.subprocess.run = writing(dest)
+        repo_clone.subprocess.run = writing(dest)
         try:
             err = clone_default_branch(good, dest)
         finally:
-            mw.subprocess.run = real_run
+            repo_clone.subprocess.run = real_run
         check("clone: a file another process wrote into the folder before "
               "git started is kept, and the error says where",
               bool(err) and dest in err and "left as it is" in err
@@ -2754,11 +2754,11 @@ def test_workspace_clone_destination_safety():
             return run
 
         dest = os.path.join(tmp, "inited-into")
-        mw.subprocess.run = initing(dest)
+        repo_clone.subprocess.run = initing(dest)
         try:
             err = clone_default_branch(good, dest)
         finally:
-            mw.subprocess.run = real_run
+            repo_clone.subprocess.run = real_run
         check("clone: a repository another process made in the folder "
               "before git started is not taken for a partial clone",
               bool(err) and "left as it is" in err
@@ -2774,11 +2774,11 @@ def test_workspace_clone_destination_safety():
 
         dest, aside = (os.path.join(tmp, "swapped"),
                        os.path.join(tmp, "swapped-aside"))
-        mw.subprocess.run = swapping(dest, aside)
+        repo_clone.subprocess.run = swapping(dest, aside)
         try:
             err = clone_default_branch(os.path.join(tmp, "no-such.git"), dest)
         finally:
-            mw.subprocess.run = real_run
+            repo_clone.subprocess.run = real_run
         check("clone: a failed clone never deletes a folder put at the "
               "destination in place of the one it made",
               "left alone" in err

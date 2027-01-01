@@ -188,6 +188,9 @@ class UsageSource:
     every pill closed, which only Claude needs: the plan-limit edges and
     auto-continue hang off its reading, not off the pill.
 
+    `runs_cli`: `fetch` starts the provider's own CLI, so it waits while the
+    startup update check holds that CLI (widgets/startup_updates.py).
+
     `login` names the login the pill reads now ("" = the main one, the
     default) and `fetch_on(login)` reads any other: see WHICH LOGIN.
     """
@@ -199,6 +202,7 @@ class UsageSource:
     always: bool = False
     login: Callable[[], str] | None = None
     fetch_on: Callable[[str], object] | None = None
+    runs_cli: bool = False
 
 
 @dataclass
@@ -235,13 +239,17 @@ class UsagePoller(QObject):
                  active: Callable[[], bool],
                  wanted: Callable[[], bool],
                  parent=None, clock: Callable[[], float] = time.time,
-                 used: Callable[[], bool] | None = None):
+                 used: Callable[[], bool] | None = None,
+                 held: Callable[[], bool] | None = None):
         super().__init__(parent)
         self.source = source
         self._pills = pills
         self._active = active
         # does any workspace have an agent of this provider? None: always yes
         self._used = used
+        # may not fetch now (`UsageSource.runs_cli`). The owner polls again
+        # once it may
+        self._held = held
         self._wanted = wanted
         self._clock = clock
         self._running = False
@@ -335,6 +343,8 @@ class UsagePoller(QObject):
         """Kick one fetch on a daemon thread. `_inflight` is the guard that
         matters: a slow fetch must never let a timer stack threads behind it."""
         if self._inflight or not self.wanted():
+            return
+        if self._held is not None and self._held():
             return
         self._inflight = True
         login = self._current_login()

@@ -781,6 +781,7 @@ class TerminalAgent(QObject):
     # the start hold's reason changed or the hold went: a terminal card
     # shows it on its stopped banner, since a notice reaches only line mode
     start_hold_changed = Signal()
+    cli_wait_changed = Signal()       # cli_wait_text has other words
 
     def __init__(self, spec: AgentSpec, parent: QObject | None = None):
         super().__init__(parent)
@@ -901,6 +902,11 @@ class TerminalAgent(QObject):
         # the launch restore owes this agent a start it has not made yet
         # (MainWindow's launch queue). Transient, see queue_start.
         self._start_queued = False
+        # the start or restart asked for while the startup update check holds
+        # this agent's CLI (_waits_for_cli). Transient. `cli_updates` is set
+        # by the manager: a callable giving the check, or None without one
+        self.cli_updates = None
+        self._cli_wait = None
         # what AI Hive's lane poller last saw in this agent's lane
         # (lanes.LaneView: ahead, dirty, overlaps), for the board roster.
         # Transient: set by WorkspaceManager.set_lane_views, never persisted.
@@ -1223,7 +1229,8 @@ class TerminalAgent(QObject):
         return self._start_hold
 
     def start_coming(self) -> bool:
-        return self._start_coming or self._start_queued
+        return (self._start_coming or self._start_queued
+                or self._cli_wait is not None)
 
     def _set_start_coming(self, coming: bool) -> None:
         before = self.start_coming()
@@ -1254,6 +1261,67 @@ class TerminalAgent(QObject):
         self._start_queued = queued
         if self.start_coming() != before:
             self.start_coming_changed.emit(not before)
+
+    # ---- the startup update check (app/widgets/startup_updates.py) --------
+    # A CLI being checked or updated must not be run: the file may be half
+    # written, and a child of ours would hold it. The start waits, whoever
+    # asked for it, and goes ahead by itself when that CLI's check ends.
+
+    def cli_wait_text(self) -> str:
+        """The line a card waiting for its CLI's check shows, "" when it
+        waits for nothing."""
+        if self._cli_wait is None:
+            return ""
+        updates = self.cli_updates() if self.cli_updates else None
+        return updates.wait_text(self.spec.provider) if updates else ""
+
+    def awaiting_cli(self) -> bool:
+        return self._cli_wait is not None
+
+    def _waits_for_cli(self, launch, replace: bool = False) -> bool:
+        """Hold `launch` while this agent's CLI is being checked. A start
+        asked for again changes nothing, and a Restart (`replace`) takes the
+        place of a start that waits."""
+        updates = self.cli_updates() if self.cli_updates else None
+        if updates is None or self.worker.is_running():
+            return False
+        why = updates.wait_text(self.spec.provider)
+        if not why:
+            return False
+        if self._cli_wait is None:
+            self.notice(f"[{why}]")
+            before = self.start_coming()
+            self._cli_wait = launch
+            if not before:
+                self.start_coming_changed.emit(True)
+            self.cli_wait_changed.emit()
+        elif replace:
+            self._cli_wait = launch
+        return True
+
+    def end_cli_wait(self) -> None:
+        """This agent's CLI is free: make the start it was waiting for."""
+        launch = self._cli_wait
+        if launch is None:
+            return
+        try:
+            if not self._disposing and not self.is_running():
+                launch()
+        finally:
+            # after the start, as in release_start: no stopped frame between
+            self._clear_cli_wait()
+
+    def _clear_cli_wait(self) -> None:
+        before = self.start_coming()
+        self._cli_wait = None
+        if self.start_coming() != before:
+            self.start_coming_changed.emit(not before)
+
+    def skip_cli_wait(self) -> None:
+        """A key on a waiting card (StartupUpdates.skip)."""
+        updates = self.cli_updates() if self.cli_updates else None
+        if updates is not None:
+            updates.skip(self.spec.provider)
 
     def _held(self) -> bool:
         if not self._start_hold:
@@ -1296,6 +1364,9 @@ class TerminalAgent(QObject):
     def start(self) -> None:
         if self._held():
             # a sleep screen would cover the banner that says why
+            self._wake()
+            return
+        if self._waits_for_cli(self.start):
             self._wake()
             return
         self._held_since_restore = False
@@ -1732,6 +1803,9 @@ class TerminalAgent(QObject):
         """A new conversation. `keep_mode`: in the permission mode it is in
         now, for a restart the user did not ask for."""
         if self._held():
+            return
+        if self._waits_for_cli(lambda: self.restart(keep_mode), replace=True):
+            self._wake()
             return
         self._held_since_restore = False
         self.starting.emit()
@@ -4830,6 +4904,7 @@ class TerminalAgent(QObject):
             # a child is on its way by whatever path, so the launch queue
             # owes this agent nothing more (restart() never calls start())
             self._set_start_queued(False)
+            self._clear_cli_wait()
             if self._fresh_screen:
                 # Restart's new child. _on_pty_output dropped the old one's
                 # last frames while it died, so the buffer is still the

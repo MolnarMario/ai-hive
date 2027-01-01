@@ -10595,7 +10595,7 @@ def test_new_workspace_team_panel():
     count per installed CLI with model and effort, and who reviews them,
     one list for all or one each. Setting a workspace with lanes up meant
     a New Agent dialog per agent and a Reviewers dialog per card."""
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QPushButton
     from app import lane_team
     from app.widgets import main_window as mw
 
@@ -10671,7 +10671,7 @@ def test_new_workspace_team_panel():
                   lane_team.agent_count(dlg.team()))
             check("team: no button in the panel takes Enter from Create",
                   not any(b.autoDefault() for b in
-                          panel.findChildren(mw.QPushButton)))
+                          panel.findChildren(QPushButton)))
             dlg.lanes_check.click()
             check("team: unticking Lanes drops the team",
                   dlg.result_data()["team"] == {} and panel.isHidden())
