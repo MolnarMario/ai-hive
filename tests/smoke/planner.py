@@ -1325,7 +1325,17 @@ def test_planner_in_chat():
                 p.tick(), p.tick()
                 check("planner chat: another plan waits until that is over",
                       len(got) == 1 and not other.final)
+                p.open_final(ws.id, other, r.win)
+                check("planner chat: opening it beside the running one "
+                      "changes nothing about which runs",
+                      p._in_plans(ws) is d)
                 side.unlink()
+            side.write_text(_draft("final"), encoding="utf-8")
+            p.open_final(ws.id, other, r.win)
+            check("planner chat: with none running, the one that was opened "
+                  "is the one in Plans", p._in_plans(ws) is other)
+            side.unlink()
+            other.shown = 0.0
             kept = consult.load(_saved_ws(r)["drafts"])
             check("planner chat: a restart still knows which one it is",
                   p._in_plans(ws) is d and max(

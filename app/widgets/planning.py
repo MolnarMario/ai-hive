@@ -1299,7 +1299,10 @@ class Planning(QObject):
                     "final.hive.md once nothing is open any more.")
         self.win.plans.open_file(ws_id, path, parent)
         plan = self.win.plans.desk(ws_id).plan
-        if plan is not None and plan.source == consult.read_text(path):
+        # beside a running plan it is only looked at: that one stays the one
+        # whose new versions are shown (_in_plans)
+        if (plan is not None and not self.win.plans.going(ws_id)
+                and plan.source == consult.read_text(path)):
             draft.shown = time.time()
             self._saved(ws_id)
         return ""
