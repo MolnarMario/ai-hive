@@ -137,8 +137,8 @@ def test_plan_a_errors():
           == [plans.E_DUPLICATE])
     got = _parse(lead, "\n".join([lead] + [
         f"- r{n}: claude / claude-opus-5-{n} / high" for n in range(4)]))
-    got = plans.with_reviewers(got.plan, "search-api",
-                               ["lead", "r0", "r1", "r2", "r3"])
+    got = reviewed_by(got.plan, "search-api",
+                      ["lead", "r0", "r1", "r2", "r3"])
     check("plans: too many reviewers", [e.code for e in got.errors]
           == [plans.E_VALUE])
     _bad("a duplicate field", "- parallel: 3", "- parallel: 3\n- parallel: 4",
@@ -261,21 +261,37 @@ def test_plan_a_drafts():
           and [e.code for e in got.errors] == [plans.E_MISSING])
 
 
+def reviewed_by(plan, task_id, names):
+    """`plan` with other reviewers, named by profile, for one task."""
+    from app import plans
+    return plans.with_crew(plan, {task_id: (
+        plan.profile(plan.task(task_id).agent).reviewer(),
+        plan.reviewer_list(names))})
+
+
 def test_plan_a_using():
     from app import plan_contracts as pc
     from app import plans
     p = pc.example_plan()
-    new = plans.with_reviewers(p, "search-api", ["build", "lead"]).plan
+    new = reviewed_by(p, "search-api", ["build", "lead"]).plan
     check("plans: other reviewers for one task", new is not None
           and new.task("search-api").reviewers == ("build", "lead")
           and new.revision != p.revision
           and new.task("filters") == p.task("filters"))
-    new = plans.with_reviewers(p, "", ["build"]).plan
-    check("plans: other reviewers for the integrator",
-          new is not None and new.integrator.reviewers == ("build",)
-          and new.tasks == p.tasks)
     check("plans: no reviewers is an error, not a default",
-          plans.with_reviewers(p, "filters", []).plan is None)
+          reviewed_by(p, "filters", []).plan is None)
+    new_one = {"provider": "openai", "model": "gpt-6.3-astra",
+               "effort": "high"}
+    doer = {"provider": "grok", "model": "", "effort": ""}
+    new = plans.with_crew(p, {t.id: (doer, [new_one]) for t in p.tasks}).plan
+    check("plans: one pick for every task adds each new model once",
+          new is not None and len(new.profiles) == len(p.profiles) + 2
+          and {new.profile(t.agent).provider for t in new.tasks} == {"grok"}
+          and all(new.reviewer_list(t.reviewers) == [new_one]
+                  for t in new.tasks)
+          and new.integrator.agent == p.integrator.agent
+          and [(t.id, t.text, t.owns) for t in new.tasks]
+          == [(t.id, t.text, t.owns) for t in p.tasks])
     text = plans.assignment(p, "filters")
     t = p.task("filters")
     check("plans: an assignment holds all the agent needs",

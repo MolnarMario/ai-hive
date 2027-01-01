@@ -2761,6 +2761,10 @@ class TerminalAgent(QObject):
         return prompt_cache.reason(reading, now, model,
                                    self._cache_login != self.spec.account)
 
+    def context_tokens(self) -> int:
+        """How much its conversation held at the last turn, 0 when unknown."""
+        return max(0, self._token_used)
+
     def cache_state(self) -> str:
         """prompt_cache.CACHED, UNCACHED, or "" when nothing says."""
         return prompt_cache.state(self._cache_reason(time.time()))

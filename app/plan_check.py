@@ -30,7 +30,7 @@ if __package__ in (None, ""):
     sys.path[:] = [os.path.dirname(_here)] + [
         p for p in sys.path if os.path.abspath(p or ".") != _here]
 
-from app import plan_preflight, plans       # noqa: E402
+from app import plan_contracts, plan_preflight, plans       # noqa: E402
 
 COMMAND = "aihive-plan"
 NOT_CHECKED = ("Not checked here: models and logins, the repository and its "
@@ -76,10 +76,13 @@ def report(got: Result, name: str) -> str:
     if got.open:
         lines("Still open, so this stays a draft:", got.open)
     elif plan.state == plans.DRAFT:
-        out.append("\nNothing is open. Set state to final once the user has "
-                   "confirmed the choices.")
-    if got.setup:
-        lines("Would keep it from starting:", got.setup)
+        # not "set it to final": a Planner did that before anyone had read it
+        out.append("\nNothing is open.")
+    stops = [f for f in got.setup if f.level == plan_contracts.BLOCKER]
+    if stops:
+        lines("Would keep it from starting:", stops)
+    if len(stops) < len(got.setup):
+        lines("Worth a look:", [f for f in got.setup if f not in stops])
     out.append(f"\n{NOT_CHECKED}")
     return "\n".join(out)
 

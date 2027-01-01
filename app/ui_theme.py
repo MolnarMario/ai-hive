@@ -1600,6 +1600,7 @@ QScrollArea {{ background: transparent; border: none; }}
 #HeaderPlans:hover {{ border-color: {p.ACCENT_BLUE}; }}
 /* a plan at work here: running, paused, or on hold until the user acts */
 #HeaderPlans[plan="running"] {{ border-color: {p.GREEN}; color: {p.GREEN}; }}
+#HeaderPlans[plan="ready"] {{ border-color: {p.ACCENT_GOLD}; color: {p.ACCENT_GOLD}; }}
 #HeaderPlans[plan="paused"] {{ border-color: {p.YELLOW}; color: {p.YELLOW}; }}
 #HeaderPlans[plan="held"] {{ border-color: {p.RED}; color: {p.RED}; }}
 #PlanWindow {{ background: {p.BG_ROOT}; }}
@@ -1608,6 +1609,17 @@ QScrollArea {{ background: transparent; border: none; }}
     border-color: {p.ACCENT_GOLD}; color: {p.ACCENT_GOLD};
 }}
 #PlanIntro {{ color: {p.TEXT}; font-size: 14px; }}
+#PlanConfirm {{
+    border: 1px solid {p.ACCENT_GOLD}; color: {p.ACCENT_GOLD};
+    border-radius: 5px; padding: 8px 20px; font-size: 14px; font-weight: 700;
+}}
+#PlanConfirm:hover {{ background: {p.BG_HOVER}; }}
+#PlanConfirm:focus {{ border-color: {p.ACCENT_ORANGE}; }}
+#PlanConfirm:disabled {{ color: {p.TEXT_FAINT}; border-color: {p.BORDER_SOFT}; }}
+#MarkdownView {{
+    background: {p.BG_PANEL}; color: {p.TEXT}; font-size: 14px;
+    border: 1px solid {p.BORDER}; border-radius: 8px;
+}}
 #ActivityToggle:checked {{
     border-color: {p.ACCENT_BLUE}; color: {p.ACCENT_BLUE};
 }}

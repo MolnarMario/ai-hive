@@ -5,7 +5,7 @@ import sys
 from dataclasses import replace
 
 from .harness import ROOT, check
-from .plan_a import check_interfaces
+from .plan_a import check_interfaces, reviewed_by
 
 API = "search-api"
 PANEL, FILTERS, CACHE = "search-panel", "filters", "index-cache"
@@ -605,7 +605,7 @@ def test_plan_d_adopt():
             ("a merged stage", text("Expose search(", "Offer search(")),
             ("a started task", text("Connect the menu", "Join the menu")),
             ("a started task's reviewers",
-             plans.with_reviewers(old, PANEL, ["lead"]).plan),
+             reviewed_by(old, PANEL, ["lead"]).plan),
             ("a started task's model",
              text("claude-opus-5-6 / high", "claude-opus-5-6 / low")),
             ("the decisions an agent works by",
@@ -624,7 +624,7 @@ def test_plan_d_adopt():
     check("plan engine: a new plan needs its own check",
           s.click(pc.ADOPT, plan=later, readiness=pc.Readiness(
               old.revision)) != "")
-    new = plans.with_reviewers(old, CACHE, ["lead"]).plan
+    new = reviewed_by(old, CACHE, ["lead"]).plan
     new = plans.parse(new.source.replace("- parallel: 2", "- parallel: 3")
                       .replace("### Task help-and-shortcuts",
                                "### Task help")).plan

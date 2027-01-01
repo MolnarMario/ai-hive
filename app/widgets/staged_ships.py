@@ -300,6 +300,9 @@ class StagedShips(QObject):
                 entry["why"] = why
                 self._audit(f"WAIT ws={ws.id} why={why!r}")
             return why
+        if self.win._fresh_to_ship(ws, lead):
+            self._woke.pop(ws.id, None)
+            return f"{lead.spec.name} starts a new conversation"
         if lead.is_asleep():
             self._woke[ws.id] = lead.spec.session_id
             self.win._wake_agent(lead)

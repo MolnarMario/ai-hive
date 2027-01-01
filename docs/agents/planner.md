@@ -39,6 +39,19 @@ For each other CLI, before `workspace_manager.INTEGRATOR_GAPS` drops it:
 
 ## Collaborators
 
+The Planner asks for them with `aihive-consult`. The command only leaves a
+request in the draft's folder; AI Hive runs the models and writes back what
+the command prints (`app/consult.py`, THE COMMAND ASKS, AI HIVE ACTS).
+
+- Claude may run exactly that command without asking
+  (`session_hook.CONSULT_ALLOW_RULES`). Any other CLI may ask the user for
+  permission the first time.
+- The command waits for the models, which can take longer than a CLI lets
+  one command run. Run again on the same draft, it joins the round that is
+  under way or prints its result. It never asks a model twice.
+- A Planner that runs in a sandbox needs to write to the draft's folder,
+  which it already does for the draft.
+
 Each runs headless in an empty temporary folder. The flags were read from
 each CLI's own help and docs. No real consultation was run to verify them, so
 the first one per CLI is worth a look.

@@ -13,7 +13,7 @@ The list is the workspace's. Opened for one plan it can be kept to that plan
 alone (`for_plan`), which leaves the workspace's as it is.
 
 `value()` is the rows, `only_this_plan()` where they go. Nothing is sent by
-saving.
+saving: the Planner asks them once the user confirmed a draft.
 """
 
 from __future__ import annotations
@@ -33,8 +33,9 @@ BUILT_IN = "Built into model"
 
 
 def footer_text(n: int) -> str:
-    return (f"{n} {'model' if n == 1 else 'models'} · One parallel "
-            "consultation per draft") if n else "No model picked yet"
+    return (f"{n} {'model' if n == 1 else 'models'} · They check a draft "
+            "once you confirmed it, and again only what changed"
+            ) if n else "No model picked yet"
 
 
 def receivers(rows) -> str:
@@ -187,8 +188,8 @@ class CollaboratorsDialog(QDialog):
         box.setContentsMargins(18, 16, 18, 14)
         box.setSpacing(12)
         intro = self._label(
-            "These models read a draft plan and advise on it, each on its "
-            "own. They can't change files or approve anything, and they are "
+            "Once you confirm a draft in the Planner's chat, these models "
+            "check it, each on its own, and again only what changed. They can't change files or approve anything, and they are "
             "not code reviewers. One is enough, even the Planner's own "
             "model: it answers in a fresh conversation.", "ReviewersIntro")
         box.addWidget(intro)

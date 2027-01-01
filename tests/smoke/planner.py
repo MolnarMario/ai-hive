@@ -718,9 +718,9 @@ def test_planner_consultation():
         w.look()
         check("planner flow: the preview shows the plan and sends nothing",
               "Workspace search" in w.head.text()
-              and "STAGE 1: Foundation" in w.text.toPlainText()
-              and not calls and w.consult_btn.text() == "Consult…",
-              w.text.toPlainText()[:200])
+              and "Stage 1: Foundation" in w.page.toPlainText()
+              and "##" not in w.page.toPlainText()
+              and not calls, w.page.toPlainText()[:200])
 
         # the picker
         picks = [None]
@@ -732,7 +732,7 @@ def test_planner_consultation():
         w.consult_btn.click()
         check("planner flow: saving a list is not sending a draft",
               not calls and ws.collaborators == [SOL, SOL_LOW, NEON]
-              and w.consult_btn.text() == "Consult 3 models")
+              and w.consult_btn.text() == "Consult 3 models now")
         picks[0] = ([NEON], True)
         p.edit_collaborators(ws.id, w, d)
         check("planner flow: a list for one plan leaves the workspace's",
@@ -896,6 +896,246 @@ def test_planner_consultation():
               and back[0].last.ready() and len(calls) == 7)
         gate[0] = False
         _wait(lambda: not d2.last.running())
+
+
+@outside_git()
+def test_planner_sweep():
+    """The Planner runs aihive-consult by itself: every Collaborator reads the
+    draft once, a changed draft goes round again with what was decided, and
+    nothing that is settled comes back. Its final plan is then in Plans,
+    unconfirmed, without anyone picking a file."""
+    import io
+    import threading
+    from contextlib import redirect_stdout
+    from app import consult, consult_command, plans
+    from app.widgets import plan_window as pw
+    with _app("ai-hive-planner-sweep-", Claude="claude") as r:
+        win, m, ws, p = r.win, r.win.manager, r.ws, r.win.planning
+        c = r.by["Claude"]
+        pointer = c.spec.env[consult.CONSULT_ENV]
+        calls, bad = [], set()
+
+        def ask(row, text, *_a, **_k):
+            calls.append((row, text))
+            return (("", "It ran out of usage.") if row["model"] in bad
+                    else (f"Advice {len(calls)}", ""))
+        p.ask = ask
+
+        def command(**kw):
+            """The real command, in a thread, while AI Hive ticks."""
+            out, code = io.StringIO(), []
+            old = os.environ.get(consult.CONSULT_ENV)
+            os.environ[consult.CONSULT_ENV] = pointer
+
+            def run():
+                code.append(consult_command.main([], **kw))
+            with redirect_stdout(out):
+                t = threading.Thread(target=run, daemon=True)
+                t.start()
+                until = time.monotonic() + 20
+                while t.is_alive() and time.monotonic() < until:
+                    p.tick()
+                    pump(30)
+                t.join(1)
+            if old is None:
+                os.environ.pop(consult.CONSULT_ENV)
+            else:
+                os.environ[consult.CONSULT_ENV] = old
+            return (code or [None])[0], out.getvalue()
+
+        code, said = command()
+        check("planner sweep: an agent with no draft is told so", code == 2
+              and "no draft open" in said and not calls, said)
+        m.set_planner(ws.id, c.id)
+        m.set_collaborators(ws.id, [SOL, NEON])
+        dlg = pw.NewPlanDialog(win.plans.desk(ws.id), win)
+        dlg.goal.setPlainText("Search my chats")
+        dlg._send()
+        r.enter(c)
+        d = ws.drafts[-1]
+        check("planner sweep: its brief has it run the command, after the "
+              "user confirmed", consult.COMMAND in r.typed_in(c)
+              and "confirm" in r.typed_in(c))
+        code, said = command()
+        check("planner sweep: no draft yet asks nobody", code == 1
+              and "no draft at" in said and not calls, said)
+        Path(d.path).write_text("# Nope\n", encoding="utf-8")
+        code, said = command()
+        check("planner sweep: nor does a broken one", code == 1
+              and "format problems" in said and not calls, said)
+
+        Path(d.path).write_text(_draft(), encoding="utf-8")
+        bad.add(NEON["model"])
+        code, said = command()
+        check("planner sweep: one that gave no answer is named, and the user "
+              "decides", len(calls) == 2 and code == 0
+              and "ran out of usage" in said and "ask whether to" in said,
+              said)
+        bad.clear()
+        code, said = command()
+        check("planner sweep: running it again asks only that one",
+              len(calls) == 3 and calls[-1][0] == NEON
+              and "Not everyone answered" not in said
+              and consult.RULES in said, said)
+        code, said = command()
+        check("planner sweep: an unchanged draft is never sent twice",
+              len(calls) == 3 and code == 0 and "has not changed" in said,
+              (len(calls), code, said))
+        # a virus scanner holds each of the two files for a moment
+        real, held = consult.write, []
+
+        def locked_answer(path, text):
+            if "consult.request" not in path and len(held) < 3:
+                held.append(path)
+                raise PermissionError(13, "in use")
+            real(path, text)
+        with _swap((consult, "write", locked_answer)):
+            code, said = command()
+        check("planner sweep: an answer that can't be written yet still "
+              "arrives", len(held) == 3 and code == 0
+              and "has not changed" in said, (len(held), code, said[:200]))
+        request = Path(d.folder) / consult.REQUEST_FILE
+        request.write_text(json.dumps({"id": "ab" * 16}), encoding="utf-8")
+
+        def locked(*_a, **_k):
+            raise PermissionError(13, "in use")
+        consult.open = locked       # shadows the builtin in that module
+        try:
+            first = consult.take_request(d.folder)
+        finally:
+            del consult.open
+        check("planner sweep: a request that can't be read yet is kept",
+              first == "" and request.exists()
+              and consult.take_request(d.folder) == "ab" * 16
+              and not request.exists())
+        check("planner sweep: the advice is the Planner's to judge, and the "
+              "user gets recommendations",
+              "recommend" in consult.RULES.lower()
+              and c.typed_tasks() == 1)
+
+        Path(d.path).write_text(_draft(old="newest first", new="oldest "
+                                       "first"), encoding="utf-8")
+        code, said = command()
+        again = calls[-1][1]
+        check("planner sweep: a changed draft goes round again with what "
+              "changed", len(calls) == 5 and code == 0
+              and "+" in again and "oldest first" in again
+              and "already" in again.lower() and len(d.consultations) == 2,
+              again[:600])
+        check("planner sweep: nothing of it is left in the folder",
+              not list(Path(d.folder).glob("consult.*")),
+              os.listdir(d.folder))
+
+        # the final plan
+        desk = win.plans.desk(ws.id)
+        final = Path(d.file(consult.FINAL_FILE))
+        final.write_text(_draft("final")[:300], encoding="utf-8")
+        p.tick(), p.tick()
+        check("planner final: half a file is not shown", desk.plan is None)
+        final.write_text(_draft("final"), encoding="utf-8")
+        p.tick()
+        check("planner final: nor one that may still be written",
+              desk.plan is None)
+        p.tick()
+        btn = win._pages[ws.id].plans_btn
+        check("planner final: then it is in Plans by itself, and the button "
+              "says so", desk.plan is not None and desk.unseen
+              and btn.property("plan") == "ready",
+              (desk.message, btn.property("plan")))
+        check("planner final: nothing is confirmed or started",
+              desk.store.load(ws.id).approved == "" and desk.run is None)
+        btn.click()
+        w = win.plans.windows[ws.id]
+        check("planner final: its window opens on the plan",
+              w.page.isVisible()
+              and "Workspace search" in w.reader.view.toPlainText()
+              and not desk.unseen and btn.property("plan") != "ready")
+
+        # the same plan once more, and the file the user saw before it
+        desk.picks = {"filters": (SPARK, [SOL_LOW])}
+        final.write_text(_draft("final", "newest first", "oldest first"),
+                         encoding="utf-8")
+        p.tick(), p.tick()
+        t = desk.plan.task("filters")
+        check("planner final: written again it replaces the plan and keeps "
+              "the models the user picked", "oldest first" in desk.plan.source
+              and desk.plan.reviewer_list(t.reviewers) == [SOL_LOW], t)
+        had = desk.plan
+        p.tick(), p.tick()
+        check("planner final: an unchanged file is taken once",
+              desk.plan is had)
+        check("planner final: what was taken is remembered",
+              _saved_ws(r)["drafts"][-1]["final"] == d.final
+              and plans.parse(final.read_text(encoding="utf-8")).plan)
+
+
+@outside_git()
+def test_planner_sweep_models():
+    """Without a pick, Astra checks a plan. Without Astra the user is asked,
+    and no other model stands in."""
+    from app import collaborators as co
+    from app import consult, session_hook
+    check("collaborators: Opus 5.6 builds and Astra 6.3 checks by default",
+          co.DEFAULT_DOER == {"provider": "claude",
+                              "model": "claude-opus-5-6", "effort": "high"}
+          and co.DEFAULT_ADVISER == {"provider": "openai",
+                                     "model": "gpt-6.3-astra",
+                                     "effort": "high"})
+    with _swap((co, "missing", lambda _row: "")):
+        check("collaborators: with no pick it is the usual one",
+              co.picked([]) == [co.DEFAULT_ADVISER]
+              and co.picked([SOL]) == [SOL])
+    with _swap((co, "missing", lambda _row: "Codex is not installed.")):
+        check("collaborators: nobody stands in for it", co.picked([]) == [])
+        with _app("ai-hive-planner-nobody-", Claude="claude") as r:
+            ws, p = r.ws, r.win.planning
+            r.win.manager.set_planner(ws.id, r.by["Claude"].id)
+            p._usual = (0.0, [])
+            d = p._new_draft(ws, "Search")
+            ws.drafts.append(d)
+            Path(d.folder).mkdir(parents=True, exist_ok=True)
+            Path(d.path).write_text(_draft(), encoding="utf-8")
+            ok, said = p._next_round(ws, d)
+            check("planner sweep: no usual model asks the user who checks it",
+                  not ok and "not installed" in said
+                  and "user" in said.lower() and d.last is None, said)
+    check("planner sweep: exactly the command runs without asking",
+          session_hook.CONSULT_COMMAND == consult.COMMAND
+          and session_hook.CONSULT_ALLOW_RULES == (
+              f"Bash({consult.COMMAND})", f"PowerShell({consult.COMMAND})"))
+
+
+def test_planner_old_draft():
+    """A draft kept by an older AI Hive loads, and its finished plan is not
+    offered as news."""
+    from app import consult
+    old = consult.Draft("C:/x", "C:/x/draft.md")
+    data = old.to_dict()
+    data.pop("final")
+    got = consult.load([data])
+    check("planner records: an older draft loads, its final plan unknown",
+          len(got) == 1 and got[0].final == consult.UNKNOWN, got)
+
+
+@outside_git()
+def test_planner_card_collaborators():
+    """The Planner's card offers Collaborators where others have Reviewers."""
+    with _app("ai-hive-planner-tray-") as r:
+        win, ws, a = r.win, r.ws, r.by["Other"]
+        card = win._card_for_agent(a.id)
+        before = win._integration_info(a)
+        check("planner tray: a laned agent has reviewers",
+              "reviewers" in before and card._judges() == "reviewers")
+        win.manager.set_planner(ws.id, a.id)
+        info = win._integration_info(a)
+        check("planner tray: the Planner has Collaborators in their place",
+              "reviewers" not in info and "collaborators" in info
+              and card._judges() == "collaborators", list(info))
+        opened = []
+        win.planning.edit_collaborators = lambda ws_id, *_a, **_k: \
+            opened.append(ws_id)
+        card.btn_reviewers.click()
+        check("planner tray: the button opens them", opened == [ws.id])
 
 
 @outside_git()

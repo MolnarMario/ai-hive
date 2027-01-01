@@ -29,7 +29,8 @@ committed.
 
 BLOCKER or WARNING. All that would stop a run or make its result a guess
 blocks. Usage, load and card count only warn: the user may well start a long
-plan on a low limit that resets halfway.
+plan on a low limit that resets halfway. So does one file in two tasks of a
+stage: lanes merge, and a stage more for it costs a whole test run.
 
 Qt-free.
 """
@@ -224,10 +225,10 @@ def _approval(plan: Plan, caps: Capabilities):
     yield from _open_items(plan)
     # a draft has nothing to approve yet
     if plan.state == plans.FINAL and caps.approved_revision != plan.revision:
-        yield _blocker(APPROVAL, "You approved another version of this plan. "
-                       "Read the changes and approve this one."
+        yield _blocker(APPROVAL, "You confirmed another version of this plan. "
+                       "Read the changes and confirm this one."
                        if caps.approved_revision else
-                       "Read the plan and approve it.")
+                       "Read the plan and confirm it.")
 
 
 def _open_items(plan: Plan):
@@ -305,10 +306,11 @@ def _ownership(plan: Plan):
                     | {p for p in theirs if _covers(mine, p)
                        and not _covers(spared, p)})
                 if both:
-                    yield _blocker(
-                        INVALID, f"{t.id} and {other} both own "
-                        f"{', '.join(both)} in stage {stage.number}. Give it "
-                        "to one of them, or move one task to a later stage.",
+                    yield Finding(
+                        WARNING, INVALID, f"{t.id} and {other} both change "
+                        f"{', '.join(both)} in stage {stage.number}. The "
+                        "integrator merges the two. If they rewrite the same "
+                        "part of it, one task for both is safer.",
                         t.id, "owns", t.line_of("owns"))
             seen.append((t.id, mine, spared))
 

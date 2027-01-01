@@ -757,23 +757,24 @@ def _stage(sec: _Section, named: dict, seen: dict, errors: _Errors) -> Stage:
 
 # --------------------------------------------------------- using a plan ---
 
-def with_reviewers(plan: Plan, task_id: str, names) -> ParseResult:
-    """`plan` with other reviewers (profile names) for one task, or for the
-    integrator with task_id "". It is a new revision, which the user has not
-    approved yet."""
-    owner = plan.task(task_id) if task_id else plan.integrator
-    if owner is None:
-        raise KeyError(task_id)
-    first, last = owner.spans["reviewers"]
-    lines = plan.source.split("\n")
-    lines[first - 1:last] = [f"- reviewers: {', '.join(names)}"]
-    return parse("\n".join(lines))
+def with_crew(plan: Plan, picks: dict) -> ParseResult:
+    """`plan` with the models the user picked: {task id: (who does it, [who
+    reviews it])}, each a {"provider", "model", "effort"}. A new revision."""
+    return _recast(plan, [
+        (plan.task(task_id), who, reviewers, "build", "review")
+        for task_id, (who, reviewers) in picks.items()])
 
 
 def with_integrator(plan: Plan, who: dict, reviewers) -> ParseResult:
-    """`plan` with the integrator and reviewers the workspace has: `who` and
-    each of `reviewers` are {"provider", "model", "effort"}. A profile that
-    says the same is used, else one is added. A new revision, not approved."""
+    """`plan` with the integrator and reviewers the workspace has, as
+    with_crew takes them. A new revision, not approved."""
+    return _recast(plan, [(plan.integrator, who, reviewers, "integrator",
+                           "integration-review")])
+
+
+def _recast(plan: Plan, owners: list) -> ParseResult:
+    """Each (Task or Integrator, who, reviewers, two names for new profiles).
+    A profile that says the same is used, else one is added."""
     lines = plan.source.split("\n")
     taken = {p.name for p in plan.profiles}
     known = {(p.provider, p.model, p.effort): p.name for p in plan.profiles}
@@ -791,11 +792,12 @@ def with_integrator(plan: Plan, who: dict, reviewers) -> ParseResult:
             added.append(f"- {name}: " + " / ".join(
                 [key[0], key[1] or DEFAULT, key[2] or DEFAULT]))
         return known[key]
-    agent = named(who, "integrator")
-    names = dict.fromkeys(named(r, "integration-review") for r in reviewers)
-    edits = [(plan.integrator.spans["agent"], [f"- agent: {agent}"]),
-             (plan.integrator.spans["reviewers"],
-              [f"- reviewers: {', '.join(names)}"])]
+    edits = []
+    for owner, who, reviewers, agent_base, review_base in owners:
+        names = dict.fromkeys(named(r, review_base) for r in reviewers)
+        edits += [
+            (owner.spans["agent"], [f"- agent: {named(who, agent_base)}"]),
+            (owner.spans["reviewers"], [f"- reviewers: {', '.join(names)}"])]
     if added:
         # above the first one: the last may go on in indented lines
         top = min(p.line for p in plan.profiles)

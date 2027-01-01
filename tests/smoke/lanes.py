@@ -2031,15 +2031,19 @@ def test_lane_hooks():
     # danger-full-access`, so auto mode's check was skipped for whatever
     # Codex was then told to run. Only the exact text is allowed.
     check("lane settings: only the exact review command is pre-approved",
-          len(allow) == 8 and all(
+          len(allow) == 10 and all(
               ("(" + reviewers.REVIEW_COMMAND + " --base ") in r
-              and ":*" not in r and "*" not in r for r in allow), allow)
+              and "*" not in r for r in allow
+              if r not in session_hook.CONSULT_ALLOW_RULES), allow)
     check("lane settings: the hook script's command name is the runner's",
           session_hook.REVIEW_COMMAND == reviewers.REVIEW_COMMAND
           and all(c == reviewers.prompt_command(c.split()[-1])
                   for c in session_hook.LANE_REVIEW_COMMANDS))
-    check("lane settings: the shared file pre-approves nothing",
-          "permissions" not in json.loads(base_p.read_text()))
+    from app import consult
+    check("lane settings: the shared file pre-approves only the Planner's "
+          "own command, which takes no arguments",
+          json.loads(base_p.read_text())["permissions"] == {"allow": [
+              f"Bash({consult.COMMAND})", f"PowerShell({consult.COMMAND})"]})
     shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -7086,6 +7090,109 @@ def test_auto_ship_from_integrator_chip():
               ws.auto_ship["sent"] == [["k", "s"]], ws.auto_ship)
         check("auto-ship: no message box was raised", told == [], told)
         win.lane_service.blockSignals(False)
+        for agent in list(ws.agents):
+            win._close_agent(ws.id, agent.id)
+        win.lane_ops.drain(60)
+    win.close()
+    app.processEvents()
+    for lane in made:
+        if os.path.isdir(lane["root"]):
+            _drop_lane_folder(lane["root"])
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_ship_fresh_conversation():
+    """Before a ship, an integrator whose big conversation fell out of the
+    prompt cache starts a new one. Never while it is cached (right after a
+    merge), small, drafted in, or still owes a ship."""
+    from PySide6.QtWidgets import QApplication
+    from app import auto_ship, lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from app.widgets import main_window as mw
+    from main import create_main_window
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="ai-hive-ship-fresh-"))
+    work = _make_repo(tmp)
+    win = create_main_window(SessionStore(path=tmp / "session.json"))
+    win._save_timer.stop()
+    ws = win.manager.create_workspace("Repo", str(work))
+    made = []
+
+    def laned(name, uid, sid):
+        lane = _lane_for(work, name, uid)
+        made.append(lane)
+        spec = build_spec(AgentKind.CLAUDE, name, cwd=lane["root"], pty=True)
+        spec.uid, spec.lane = uid, lane
+        agent = win.manager.add_terminal(ws.id, spec, autostart=False)
+        agent.spec.session_id = sid
+        return agent
+
+    with _stub_starts() as starts:
+        a = laned("Agent A", "5d1e01" + "0" * 26,
+                  "5d1e0a00-0000-4000-8000-000000000001")
+        i = laned("Integrator", "5d1eee" + "0" * 26,
+                  "5d1e0a00-0000-4000-8000-0000000000ee")
+        app.processEvents()
+        win._toggle_integrator(ws.id, i)
+        old = i.spec.session_id
+        now = {"cache": "cached", "size": mw.FRESH_SHIP_TOKENS + 1,
+               "draft": False, "run": True}
+        i.cache_state = lambda: now["cache"]
+        i.context_tokens = lambda: now["size"]
+        i.stop_would_lose = lambda *_a: ""
+        i.is_running = lambda: now["run"]
+        i.prompt_ready = lambda: now["run"]
+        i.is_busy = i.is_waiting = lambda: False
+        win._maybe_draft = lambda _a: now["draft"]
+        audit, delivered, told = [], [], []
+        i.nudge = lambda text: (delivered.append(text), True)[1]
+        win._store_audit = audit.append
+        win._lane_message = lambda title, text: told.append(text)
+        win._confirm_ship = lambda agent, done: True
+        root = a.spec.lane["root"]
+        win._on_lanes_changed(ws.id, {a.spec.uid: lanes.LaneView(
+            uid=a.spec.uid, branch=a.spec.lane["branch"], root=root,
+            ahead=1, done="a" * 40)})
+        stale = lambda: win._stale_for_ship(ws, i)     # noqa: E731
+        check("ship fresh: a cached conversation stays, however big",
+              not stale())
+        now["cache"] = "uncached"
+        check("ship fresh: a big one out of the cache goes", stale())
+        now["size"] = mw.FRESH_SHIP_TOKENS - 1
+        check("ship fresh: a small one stays", not stale())
+        now.update(size=mw.FRESH_SHIP_TOKENS + 1, draft=True)
+        check("ship fresh: so does one with text in its box", not stale())
+        now["draft"] = False
+        win.manager.set_auto_ship(ws.id, {
+            **ws.auto_ship, "sent": [[auto_ship.lane_key(root),
+                                         "a" * 40]]})
+        check("ship fresh: and one that was asked to ship what has not "
+              "landed", not stale())
+        win.manager.set_auto_ship(ws.id, {**ws.auto_ship, "sent": []})
+
+        real = i.restart
+
+        def restart():
+            now["run"] = False
+            real()
+        i.restart = restart
+        win._ship_lanes(ws.id, i)
+        uid = i.spec.uid
+        check("ship fresh: Ship restarts it in a new conversation, and waits "
+              "for its prompt", i.spec.session_id not in ("", old)
+              and not delivered and uid in win._ship_waking and not told
+              and any(f"was={old}" in x for x in audit), (audit, told))
+        now["run"] = True
+        win._ship_wake_tick(uid)
+        check("ship fresh: the request goes into the new one, once",
+              len(delivered) == 1 and uid not in win._ship_waking and not told,
+              (delivered, told))
+        check("ship fresh: a new one is never left again at once",
+              not win._stale_for_ship(ws, i, []))
+        check("ship fresh: the lane's own agent was not touched",
+              starts.cwds("Agent A") == [])
         for agent in list(ws.agents):
             win._close_agent(ws.id, agent.id)
         win.lane_ops.drain(60)

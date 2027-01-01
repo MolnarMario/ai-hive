@@ -36,8 +36,7 @@ from __future__ import annotations
 import html
 
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
-from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog,
-                               QDialogButtonBox, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QApplication, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QMenu, QMessageBox,
                                QPushButton, QScrollArea, QSizePolicy,
                                QSplitter, QVBoxLayout, QWidget)
@@ -68,6 +67,11 @@ NOTICES_MAX_PX = 150
 
 
 # ------------------------------------------------------------ the words ---
+
+def _said(text: str) -> str:
+    """Plan text for a plain label: without its code marks."""
+    return text.replace("`", "")
+
 
 def task_title(task_id: str) -> str:
     """ "help-and-shortcuts" as "Help and shortcuts"."""
@@ -311,66 +315,6 @@ class _Stage(QFrame):
         return QSize(super().minimumSizeHint().width(), 0)
 
 
-class ReviewerPicker(QDialog):
-    """Which profiles review one task, or the integrator's pull requests.
-    The plan's own parser says whether a choice is valid."""
-
-    def __init__(self, plan, task_id: str, parent):
-        super().__init__(parent)
-        self.plan, self.task_id = plan, task_id
-        owner = plan.task(task_id) if task_id else plan.integrator
-        self.before = owner.reviewers
-        self.setObjectName("PlanReviewers")
-        self.setWindowTitle("Change reviewers")
-        self.setMinimumWidth(380)
-        box = QVBoxLayout(self)
-        box.setContentsMargins(18, 16, 18, 14)
-        box.setSpacing(8)
-        head = _label("PlanDim", self)
-        head.setText(
-            (f"Who reviews {task_title(task_id)}." if task_id else
-             "Who reviews the integrator's pull requests.")
-            + " This changes the plan, so you approve it again.")
-        box.addWidget(head)
-        self.boxes = {}
-        for p in plan.profiles:
-            can = p.provider in reviewers.REVIEWER_PROVIDERS
-            text = f"{p.name}: {profile_label(plan, p.name)}"
-            tick = QCheckBox((text if can else f"{text}, can't review")
-                             .replace("&", "&&"), self)
-            tick.setChecked(p.name in self.before)
-            tick.setEnabled(can or tick.isChecked())
-            tick.toggled.connect(self._sync)
-            self.boxes[p.name] = tick
-            box.addWidget(tick)
-        self.problem = _label("PlanProblem", self)
-        box.addWidget(self.problem)
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Cancel
-            | QDialogButtonBox.StandardButton.Save, parent=self)
-        self.save = buttons.button(QDialogButtonBox.StandardButton.Save)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        box.addWidget(buttons)
-        self._sync()
-
-    def names(self) -> tuple:
-        """The ones it had keep their order, new ones follow."""
-        on = [n for n, tick in self.boxes.items() if tick.isChecked()]
-        return tuple([n for n in self.before if n in on]
-                     + [n for n in on if n not in self.before])
-
-    def _sync(self) -> None:
-        names = self.names()
-        problem = "Pick at least one reviewer."
-        if names:
-            got = plans.with_reviewers(self.plan, self.task_id, names)
-            problem = got.errors[0].message if got.errors else ""
-        self.problem.setText(problem)
-        self.problem.setVisible(bool(problem))
-        self.save.setEnabled(not problem and names != self.before)
-
-
 class PlanBoard(QWidget):
     intent = Signal(object)     # a plan_contracts.UserIntent
 
@@ -382,7 +326,7 @@ class PlanBoard(QWidget):
         self.selected = ""          # a task id
         self.cards: dict = {}       # task id -> TaskCard
         self.stages: list = []      # _Stage
-        self.picker = self.confirm = None
+        self.confirm = None
         self._given = self._shape = None
         self._notices_shown: list = []
         self.notice_buttons: list = []
@@ -427,7 +371,7 @@ class PlanBoard(QWidget):
         self.status.hide()
         row.addWidget(self.title, 1)
         row.addWidget(self.status)
-        self.start_btn = _Button("Start", self,
+        self.start_btn = _Button("Start implementation", self,
                                  lambda: self._emit(pc.START))
         self.start_btn.setObjectName("PlanStart")
         self.pause_btn = _Button("Pause", self, lambda: self._emit(pc.PAUSE))
@@ -477,9 +421,9 @@ class PlanBoard(QWidget):
             "Open terminal", panel, lambda: self._emit_task(pc.OPEN_TERMINAL))
         self.diff_btn = _Button(
             "View diff", panel, lambda: self._emit_task(pc.OPEN_DIFF))
-        self.reviewers_btn = _Button(
-            "Change reviewers", panel,
-            lambda: self._pick_reviewers(self.selected))
+        self.models_btn = _Button(
+            "Change models", panel,
+            lambda: self._emit_task(pc.PICK_MODELS))
         self.retry_btn = _Button("Retry", panel,
                                  lambda: self._emit_task(pc.RETRY))
         self.retry_btn.setToolTip(_tip("Start this task over"))
@@ -489,7 +433,7 @@ class PlanBoard(QWidget):
         self.reassign_menu = QMenu(self.reassign_btn)
         self.reassign_btn.setMenu(self.reassign_menu)
         self.task_buttons = (self.preview_btn, self.terminal_btn,
-                             self.diff_btn, self.reviewers_btn,
+                             self.diff_btn, self.models_btn,
                              self.retry_btn, self.reassign_btn)
         for btn in self.task_buttons:
             links.addWidget(btn)
@@ -541,7 +485,7 @@ class PlanBoard(QWidget):
         right.addWidget(self.integrator)
         row = QHBoxLayout()
         self.lead_btn = _Button("Change its reviewers", panel,
-                                lambda: self._pick_reviewers(""))
+                                lambda: self._emit(pc.PICK_MODELS))
         row.addWidget(self.lead_btn)
         row.addStretch(1)
         right.addLayout(row)
@@ -589,9 +533,6 @@ class PlanBoard(QWidget):
         self.plan = run.plan if run is not None else plan
         self.readiness = readiness
         self._changed_since = plan.revision != self.plan.revision
-        if self.picker is not None and (self.plan != old or not
-                                        self._can_review(self.picker.task_id)):
-            self.picker.reject()
         if self.confirm is not None and not self._active():
             self.confirm.reject()
         shape = [(s.number, s.name, [t.id for t in s.tasks])
@@ -744,8 +685,8 @@ class PlanBoard(QWidget):
             for b in run.blockers:
                 out.append((BAD, b.message, b.task, self._ways_out(b)))
         if run is not None and self._changed_since and self._active():
-            out.append((QUIET, "The plan file changed after you approved "
-                        "this run. The run keeps the version you approved.",
+            out.append((QUIET, "The plan file changed after you confirmed "
+                        "this run. The run keeps the version you confirmed.",
                         "", ()))
         if run is None or run.status in (pc.READY, pc.PAUSED):
             ready = self.readiness
@@ -886,7 +827,8 @@ class PlanBoard(QWidget):
                                    else ()) if b.task == task_id]
         values = {
             "Now": "\n".join(now) or tr.note,
-            "Scope": task.owns, "Accept": task.accept, "Verify": task.verify,
+            "Scope": _said(task.owns), "Accept": _said(task.accept),
+            "Verify": _said(task.verify),
             "Review": reviewer_lines(plan, task.reviewers, tr.reviews),
             "Tests": "\n".join(
                 f"{t.command}: {'passed' if t.passed else 'failed'}"
@@ -896,8 +838,8 @@ class PlanBoard(QWidget):
                 f"{what}. Why: {why}" for r in tr.reviews
                 for what, why in r.ignored),
             "Choices": "\n".join(tr.choices),
-            "Stage passes when": plan.stage_of(task_id).passes,
-            "Prompt": task.text}
+            "Stage passes when": _said(plan.stage_of(task_id).passes),
+            "Prompt": _said(task.text)}
         for name, (key, value) in self.rows.items():
             value.setText(values[name])
             key.setVisible(bool(values[name]))
@@ -908,14 +850,16 @@ class PlanBoard(QWidget):
             btn.setEnabled(tr.agent is not None)
             btn.setToolTip(_tip(what if tr.agent is not None else
                                 "This task has no agent yet."))
-        for btn, owner in ((self.reviewers_btn, task_id),
+        for btn, owner in ((self.models_btn, task_id),
                            (self.lead_btn, "")):
-            can = self._can_review(owner)
+            can = self.can_pick(owner)
             btn.setEnabled(can)
             btn.setToolTip(_tip(
-                "" if can else "The plan is over." if not self._active() else
+                ("Who does this task and who reviews it" if owner else
+                 "This workspace's own reviewers for its integrator") if can
+                else "The plan is over." if not self._active() else
                 "Pause the plan first." if self.run.status != pc.PAUSED else
-                "This task has started, so its reviewers stay."))
+                "This task has started, so its models stay."))
         stuck = (self._active() and not self.run.recovering
                  and tr.status == pc.T_BLOCKED)
         self.retry_btn.setVisible(stuck)
@@ -972,9 +916,9 @@ class PlanBoard(QWidget):
     def _emit_task(self, kind: str) -> None:
         self._emit(kind, task=self.selected)
 
-    def _can_review(self, task_id: str) -> bool:
-        """An approved run takes other reviewers only as a new revision,
-        while paused, and never for a task that has started (ADOPT)."""
+    def can_pick(self, task_id: str) -> bool:
+        """A run takes other models only as a new revision, while paused, and
+        never for a task that has started (ADOPT)."""
         if self.run is None or self.run.status == pc.READY:
             return not task_id or self.plan.task(task_id) is not None
         if self.run.status != pc.PAUSED or self.run.recovering:
@@ -983,20 +927,6 @@ class PlanBoard(QWidget):
             self.plan.task(task_id) is not None
             and self._task_run(task_id).agent is None
             and self._task_run(task_id).status in (pc.T_WAITING, pc.T_QUEUED))
-
-    def _pick_reviewers(self, task_id: str) -> None:
-        if self.picker is not None:
-            return
-        picker = self.picker = ReviewerPicker(self.plan, task_id, self)
-
-        def done(result):
-            self.picker = None
-            picker.deleteLater()
-            if result == QDialog.DialogCode.Accepted:
-                self._emit(pc.SET_REVIEWERS, task=task_id,
-                           reviewers=picker.names())
-        picker.finished.connect(done)
-        picker.open()
 
     def _ask_cancel(self) -> None:
         if self.confirm is not None:
