@@ -42,6 +42,7 @@ from .. import grok_usage
 from .. import keep_awake
 from .. import lane_team
 from .. import fsopen
+from .. import github_tests
 from .. import lanes
 from .. import limit_ledger
 from .. import plan_check
@@ -730,6 +731,7 @@ class TopBar(QFrame):
     keepAwakeToggled = Signal(bool)
     # "Lanes in every workspace": does every new agent start with Own lane
     agentLanesToggled = Signal(bool)
+    githubTestsToggled = Signal(bool)
     # "Confirm Ship finished lanes": ask before typing the request (True)
     shipConfirmToggled = Signal(bool)
     # "Confirm Close merged agents": ask before closing them (True)
@@ -936,6 +938,14 @@ class TopBar(QFrame):
         self.agent_lanes_btn = ToggleSwitch(self)
         self.agent_lanes_btn.clicked.connect(self._on_agent_lanes_clicked)
         self._refresh_agent_lanes_btn()
+
+        # "GitHub tests in every workspace" (app/github_tests.py). Default
+        # OFF: it puts unfinished work on GitHub.
+        self._github_tests = False
+        self.github_tests_label = toggle_label(op.ICON_CLOUD)
+        self.github_tests_btn = ToggleSwitch(self)
+        self.github_tests_btn.clicked.connect(self._on_github_tests_clicked)
+        self.set_github_tests(False)
 
         # "Confirm Ship finished lanes". Default ON. The dialog's "Don't ask
         # again" turns it off, and this switch is the way back.
@@ -1202,6 +1212,8 @@ class TopBar(QFrame):
         self.options_panel.add_section("Agents")
         self.options_panel.add_switch_row(self.agent_lanes_label,
                                           self.agent_lanes_btn)
+        self.options_panel.add_switch_row(self.github_tests_label,
+                                          self.github_tests_btn)
         self.options_panel.add_switch_row(self.ship_confirm_label,
                                           self.ship_confirm_btn)
         self.options_panel.add_switch_row(self.close_merged_confirm_label,
@@ -1653,6 +1665,34 @@ class TopBar(QFrame):
             "Existing lanes are never touched.\nClick to turn on.")
         self.agent_lanes_btn.setToolTip(tip)
         self.agent_lanes_label.setToolTip(tip)
+
+    def _on_github_tests_clicked(self) -> None:
+        # the window asks first and sets the switch to what was decided
+        self.githubTestsToggled.emit(not self._github_tests)
+
+    def github_tests_on(self) -> bool:
+        """What the user confirmed: the switch itself already shows on while
+        the question is open."""
+        return self._github_tests
+
+    def set_github_tests(self, on: bool) -> None:
+        """Reflect "GitHub tests in every workspace" (no signal)."""
+        self._github_tests = bool(on)
+        self.github_tests_btn.setChecked(self._github_tests)
+        self.github_tests_label.setText("GitHub tests in every workspace")
+        tip = (
+            "GitHub tests in every workspace: ON. Before an agent flags work "
+            "in its lane as done, its review also runs the project's tests on "
+            "GitHub, so they don't slow this PC down. A project without a "
+            "test workflow is still tested on this PC.\n"
+            "Click to turn off. Each workspace's own switch decides again."
+            if self._github_tests else
+            "GitHub tests in every workspace: OFF. Each workspace's GitHub "
+            "tests switch (in its header) decides where finished work is "
+            "tested.\nClick to turn on everywhere. That puts unfinished work "
+            "on GitHub while the tests run.")
+        self.github_tests_btn.setToolTip(tip)
+        self.github_tests_label.setToolTip(tip)
 
     def _on_ship_confirm_clicked(self) -> None:
         self.set_ship_confirm(not self._ship_confirm)
@@ -5243,6 +5283,8 @@ class MainWindow(QMainWindow):
             self._on_app_auto_update_toggled)
         self.top_bar.keepAwakeToggled.connect(self._on_keep_awake_toggled)
         self.top_bar.agentLanesToggled.connect(self._on_agent_lanes_toggled)
+        self.top_bar.githubTestsToggled.connect(
+            self._on_github_tests_everywhere)
         self.top_bar.shipConfirmToggled.connect(self._on_ship_confirm_toggled)
         self.top_bar.closeMergedConfirmToggled.connect(
             self._on_close_merged_confirm_toggled)
@@ -5415,6 +5457,7 @@ class MainWindow(QMainWindow):
         mgr.workspacePathChanged.connect(self._on_workspace_path_changed)
         mgr.workspaceLanesChanged.connect(
             lambda ws_id, _on: self._refresh_workspace_lane_toggles(ws_id))
+        mgr.githubTestsChanged.connect(self._refresh_workspace_lane_toggles)
         mgr.reviewersChanged.connect(self._on_reviewers_changed)
         mgr.layoutChanged.connect(self._on_layout_changed)
         # an agent just settled on a question ("?" appeared) -> sound the chime
@@ -7807,6 +7850,48 @@ class MainWindow(QMainWindow):
             return
         self.manager.set_workspace_lanes(ws_id, on)
 
+    # Test finished work on GitHub (app/github_tests.py): the same two
+    # scopes as lanes. Only these clicks turn it on, each after a yes to
+    # what it shows others.
+
+    def _confirm_github_tests(self, where: str, flow: str) -> bool:
+        """The user's yes to unfinished work on GitHub (tests replace it)."""
+        return QMessageBox.question(
+            self, "GitHub tests",
+            f"Test finished work on GitHub in {where}?\n\nBefore an agent "
+            f"flags its work as done, AI Hive pushes its lane's branch to "
+            f"the project's GitHub repository, starts {flow} on it and "
+            f"removes the branch again. Everything that workflow does when "
+            f"started by hand runs, so make sure it only tests and doesn't "
+            f"also publish or deploy.\n\nIf the repository is public, "
+            f"anyone can see that work, and its commits can stay visible "
+            f"after the branch is gone. On a private one the runs use your "
+            f"GitHub Actions minutes.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+
+    def _on_github_tests_everywhere(self, enabled: bool) -> None:
+        """User flipped "GitHub tests in every workspace". A UI preference
+        (additive key under "ui", no SESSION_VERSION bump)."""
+        if enabled and not self._confirm_github_tests(
+                "every workspace",
+                "the project's tests.yml, test.yml or ci.yml workflow"):
+            enabled = False
+        self.top_bar.set_github_tests(enabled)
+        self.manager.set_github_tests_everywhere(enabled)
+        self._schedule_save()
+        self._refresh_workspace_lane_toggles()
+
+    def _on_workspace_github_tests(self, ws_id: str, on: bool) -> None:
+        """A workspace header's GitHub tests switch."""
+        ws = self.manager.workspace(ws_id)
+        root = lanes.find_repo_root(ws.project_path) if ws else None
+        if (ws is not None and not self.top_bar.github_tests_on()
+                and (not on or self._confirm_github_tests(
+                    ws.name, github_tests.workflow(str(root or ""))))):
+            self.manager.set_workspace_github_tests(ws_id, on)
+        self._refresh_workspace_lane_toggles(ws_id)
+
     def _refresh_workspace_lane_toggles(self, ws_id: str = "") -> None:
         for wid, page in self._pages.items():
             if ws_id and wid != ws_id:
@@ -7815,10 +7900,14 @@ class MainWindow(QMainWindow):
             if ws is None:
                 continue
             # a folder walk for .git, not a git process (lanes.find_repo_root)
+            root = lanes.find_repo_root(ws.project_path)
             page.set_lanes_state(self.lane_default(ws),
                                  forced=self._agent_lanes,
-                                 available=bool(lanes.find_repo_root(
-                                     ws.project_path)))
+                                 available=bool(root))
+            page.set_github_tests_state(
+                self.manager.github_tests_on(ws),
+                forced=self.top_bar.github_tests_on(),
+                workflow=github_tests.workflow(str(root)) if root else "")
             page.set_reviewers_tip(self._reviewers_tip(ws))
 
     # Lane lifetime (spec "Lane lifetime"). LIVE from creation until the card
@@ -11035,6 +11124,10 @@ class MainWindow(QMainWindow):
         # change in what new agents get.
         self._agent_lanes = bool(ui.get("agent_lanes", False))
         self.top_bar.set_agent_lanes(self._agent_lanes)
+        # "GitHub tests in every workspace" (default OFF)
+        everywhere = ui.get("github_tests") is True
+        self.top_bar.set_github_tests(everywhere)
+        self.manager.set_github_tests_everywhere(everywhere)
         self._refresh_workspace_lane_toggles()
         self._ship_skip_confirm = bool(ui.get("ship_skip_confirm", False))
         self._diff_split = bool(ui.get("diff_split", False))
@@ -11143,6 +11236,7 @@ class MainWindow(QMainWindow):
         page.reorderCommitted.connect(self.manager.reorder_agents)
         page.laneActionRequested.connect(self._on_lane_action)
         page.lanesToggled.connect(self._on_workspace_lanes_toggled)
+        page.githubTestsToggled.connect(self._on_workspace_github_tests)
         page.reviewersRequested.connect(self._edit_workspace_reviewers)
         page.plansRequested.connect(self.plans.toggle)
         page.set_plans_state("", PLANS_TIP)
@@ -12506,6 +12600,8 @@ class MainWindow(QMainWindow):
             self._repo_activity.pop(ws_id, None)
             page.reset_repo_activity()
         page.set_repo_connected(connected)
+        # a test workflow may have arrived since (a sync, a merge)
+        self._refresh_workspace_lane_toggles(ws_id)
 
     def _connect_workspace_repo(self, ws_id: str, url: str = "") -> bool:
         """Connect to repo: ask for a GitHub URL, then check it and add it
@@ -14157,6 +14253,7 @@ class MainWindow(QMainWindow):
             "workspace_auto_sync": self._workspace_auto_sync,
             "keep_awake": self._keep_awake,
             "agent_lanes": self._agent_lanes,
+            "github_tests": self.top_bar.github_tests_on(),
             "ship_skip_confirm": self._ship_skip_confirm,
             "diff_split": self._diff_split,
             "close_merged_skip_confirm": self._close_merged_skip_confirm,

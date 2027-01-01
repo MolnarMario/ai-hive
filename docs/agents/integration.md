@@ -93,7 +93,9 @@ reviewed the work looks only at what changed since.
 - A lane agent commits each finished task on its lane branch and runs the
   tests for the area it changed (`-m <area>` here, the module in
   `tests/smoke/`, or `--quick`). It never
-  needs the full suite.
+  needs the full suite. With the user's GitHub tests switch on
+  (`app/github_tests.py`), its `aihive-review` runs `--quick` on GitHub
+  instead, so here it runs only single tests (`-k`) while it works.
 - The integrator runs the full suite, e2e included, once per pull request,
   on the commit it pushes.
 - After that run only the README count may change, with no rerun. Any
@@ -123,7 +125,8 @@ every other lane in the batch waits.
    both sides meant, never one side whole ("Resolving conflicts" below
    applies here too). If they can't both hold, stop and tell the user.
    Never rebase.
-3. Run the area tests (Testing policy above).
+3. Run the area tests (Testing policy above). With GitHub tests on, skip
+   this: step 4 runs them on GitHub.
 4. Review everything the lane adds: `aihive-review --base origin/main`
    ("Reviewers" above).
    Run it exactly as written, as a command of its own. AI Hive

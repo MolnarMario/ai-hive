@@ -153,6 +153,8 @@ class Workspace:
     # the workspace's lanes toggle: ON ticks "Own lane" for its new Claude agents. It only
     # sets that default; it never touches an agent that exists.
     lanes: bool = False
+    # test finished lanes on GitHub (app/github_tests.py); the user's pick
+    github_tests: bool = False
     # the reviewers the user picked for this workspace (app/reviewers.py),
     # by role: "lane" (every implementer) and "integrator". A role that is
     # missing uses reviewers.DEFAULT_REVIEWERS. An implementer's card may
@@ -237,6 +239,7 @@ class WorkspaceManager(QObject):
     workspaceStatsChanged = Signal(str, dict)  # ws_id, {total,active,idle,error}
     workspacePathChanged = Signal(str, str)  # ws_id, new project_path
     workspaceLanesChanged = Signal(str, bool)  # ws_id, lanes toggle
+    githubTestsChanged = Signal(str)         # ws_id, "" for every one
     # a workspace's reviewers or one of its cards' own changed
     reviewersChanged = Signal(str)           # ws_id
     layoutChanged = Signal(str, str)         # ws_id, layout
@@ -259,6 +262,8 @@ class WorkspaceManager(QObject):
         self._shell_poll_running = False
         self._shell_checked.connect(self._apply_shell_check)
         self._shell_poll_done.connect(self._end_shell_poll)
+        # "Test finished work on GitHub in every workspace" (Options)
+        self._github_tests_everywhere = False
         self._review_programs_cache = None   # _review_programs
         self._review_programs_at = 0.0
         # where agents' reviewers files go (_apply_reviewers); MainWindow
@@ -463,6 +468,47 @@ class WorkspaceManager(QObject):
             self._touch(ws_id)
         return True
 
+    # Testing finished work on GitHub (app/github_tests.py). Only the USER
+    # turns it on, and no bridge op can: it pushes unfinished work, which on
+    # a public repository anyone can read.
+
+    def github_tests_on(self, ws: Workspace | None) -> bool:
+        """Does this workspace test finished lanes on GitHub? The Options
+        switch forces it on everywhere, else its own switch decides."""
+        return bool(self._github_tests_everywhere
+                    or (ws is not None and ws.github_tests))
+
+    def set_workspace_github_tests(self, ws_id: str, on: bool) -> bool:
+        """The workspace's own switch. Persisted, and it reaches each lane's
+        next review without a restart (_apply_reviewers)."""
+        ws = self.workspace(ws_id)
+        if ws is None:
+            return False
+        on = bool(on)
+        if ws.github_tests != on:
+            ws.github_tests = on
+            self._reapply_lanes(ws)
+            self.githubTestsChanged.emit(ws_id)
+            self._touch(ws_id)
+        return True
+
+    def set_github_tests_everywhere(self, on: bool) -> None:
+        """The Options switch. The window keeps it with its other settings;
+        each workspace's own switch stays as the user left it."""
+        if self._github_tests_everywhere == bool(on):
+            return
+        self._github_tests_everywhere = bool(on)
+        for ws in self._workspaces:
+            self._reapply_lanes(ws)
+        self.githubTestsChanged.emit("")
+
+    def _reapply_lanes(self, ws: Workspace) -> None:
+        """Every laned agent's reviewers file now, and its prompt for its
+        next start."""
+        for agent in ws.agents:
+            if agent.spec.lane:
+                self._apply_coordination(ws, agent)
+
     # ------------------------------------------------------- reviewers ---
     # Picked only by the USER (the workspace header's Reviewers, a card's
     # tray or lane chip). No bridge op can change them: an agent choosing
@@ -586,9 +632,7 @@ class WorkspaceManager(QObject):
 
     def _reviewers_changed(self, ws: Workspace) -> None:
         self._review_programs_cache = None   # a CLI may have been installed
-        for agent in ws.agents:
-            if agent.spec.lane:
-                self._apply_coordination(ws, agent)
+        self._reapply_lanes(ws)
         self.reviewersChanged.emit(ws.id)
         self._touch(ws.id)
 
@@ -600,6 +644,12 @@ class WorkspaceManager(QObject):
                 self._apply_consult(agent)
                 if agent.spec.lane:
                     self._apply_reviewers(ws, agent)
+
+    def _tests_on_github(self, ws: Workspace, agent: TerminalAgent) -> bool:
+        """Does this agent's review test its lane on GitHub? Never the
+        integrator's: its pull request is tested there already."""
+        return (self.github_tests_on(ws)
+                and ws.integrator_uid != agent.spec.uid)
 
     def _review_programs(self) -> dict:
         """The reviewer CLIs as AI Hive finds them, for the runner: an
@@ -663,7 +713,9 @@ class WorkspaceManager(QObject):
         if not reviewers.write_file(path, rl, role,
                                     self._review_programs(),
                                     accounts=self.review_accounts,
-                                    logins=self.review_logins):
+                                    logins=self.review_logins,
+                                    github_tests=self._tests_on_github(
+                                        ws, agent)):
             self._audit(f"REVIEWERS-FAIL agent={agent.spec.name!r}: "
                         f"{path} could not be written")
         return rl
@@ -1840,8 +1892,8 @@ class WorkspaceManager(QObject):
                                 and ws.integrator_uid == agent.spec.uid),
                 reviewer_list=rl)
 
-    @staticmethod
-    def _instructions(ws: Workspace, agent: TerminalAgent, **about) -> str:
+    def _instructions(self, ws: Workspace, agent: TerminalAgent,
+                      **about) -> str:
         """The launch instructions of `agent`: the Planner's, or those of an
         ordinary agent, lane or integrator."""
         if ws.planner_uid and ws.planner_uid == agent.spec.uid:
@@ -1849,7 +1901,8 @@ class WorkspaceManager(QObject):
                 ws.name, agent.spec.name, ws.board.path,
                 about.get("lane"), about.get("provider", "claude"))
         return coordination.system_prompt_text(
-            ws.name, agent.spec.name, ws.board.path, **about)
+            ws.name, agent.spec.name, ws.board.path,
+            github_tests=self._tests_on_github(ws, agent), **about)
 
     def _apply_muse_rules(self, ws: Workspace, agent: TerminalAgent, rl,
                           folder_ok: bool) -> None:
@@ -2197,6 +2250,9 @@ class WorkspaceManager(QObject):
                     # resets the toggle to OFF; lanes themselves are kept.
                     "lanes": w.lanes,
                     # additive like "lanes": an older build drops it, which
+                    # only keeps the tests on this PC
+                    "github_tests": w.github_tests,
+                    # additive like "lanes": an older build drops it, which
                     # only puts the default reviewers back
                     "reviewers": {role: [dict(r) for r in rs]
                                   for role, rs in w.reviewers.items()},
@@ -2230,6 +2286,12 @@ class WorkspaceManager(QObject):
         # (its original threshold) so later SESSION_VERSION bumps never
         # re-trigger it and flip a user's deliberately line-mode shell to pty.
         migrate_shells = data.get("version", 1) < 3 and HAS_CONPTY
+        # the window restores this switch too, but only after the agents are
+        # built: applying it then would ask each folder again, which costs a
+        # timeout per agent on a dead share
+        ui = data.get("ui")
+        self._github_tests_everywhere = (isinstance(ui, dict)
+                                         and ui.get("github_tests") is True)
         # lanes arrived in v5: an older file has none, whatever it holds
         with_lanes = data.get("version", 1) >= LANES_SESSION_VERSION
         # ...and the integrator in v6
@@ -2259,6 +2321,7 @@ class WorkspaceManager(QObject):
                            layout=wd.get("layout", DEFAULT_LAYOUT),
                            board=coordination.WorkspaceBoard(path),
                            lanes=wd.get("lanes") is True,
+                           github_tests=wd.get("github_tests") is True,
                            # as it is, readable or not: plan_store says
                            # what is wrong and never drops it
                            plan=wd.get("plan") or {},

@@ -967,6 +967,15 @@ def test_plan_e_repo_reads():
               == [(1, False), (2, True)], got)
         check("plan reads: what was ignored and why",
               got[-1].ignored and "plain text" in got[-1].ignored[0][0], got)
+        real = reviewers.read_receipts
+        reviewers.read_receipts = lambda d: [
+            {**r, "tests": "failed"} for r in real(d)]
+        try:
+            check("plan reads: a round whose tests failed on GitHub is not "
+                  "clean", not any(x.clean for x in pd.read_reviews(lane,
+                                                                    done)))
+        finally:
+            reviewers.read_receipts = real
         key = {"provider": "openai", "model": "gpt-6.2-sol", "effort": "high"}
         check("plan reads: a reviewer goes by its label",
               pd._key_label(reviewers.reviewer_key(key))

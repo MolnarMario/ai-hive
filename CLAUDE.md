@@ -93,7 +93,11 @@ This file holds only the rules that protect user data or fail silently.
   every change, so a change needs no restart. Reviewers run read-only from
   argv lists: Codex with `sandbox_mode=read-only`, Claude with `--tools`,
   `--setting-sources=` and `dontAsk`. Only the user picks reviewers; no
-  bridge op may. A Gemini lane's
+  bridge op may. Test finished work on GitHub (`app/github_tests.py`) is
+  part of that command: off by default, turned on only by the user's Options
+  or workspace switch after a yes, no bridge op may, since it pushes
+  unfinished work. It pushes only the lane's own `hive/` branch, never by
+  force, and a run that could not happen is never a failed one. A Gemini lane's
   instructions reach agy as the `AGENTS.md` of its own `--add-dir` folder
   (`coordination.write_gemini_rules`): agy has no system-prompt flag. A
   Grok lane's go in one grok `--rules` argument (`coordination.grok_lane_text`).

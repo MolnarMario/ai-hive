@@ -419,6 +419,14 @@ def prompt_command(base_ref: str) -> str:
 
 # ------------------------------------------------------- the agent file ---
 
+def _named_github_tests(path: str) -> bool:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return "github_tests" in json.load(f)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def file_path(folder: str, uid: str) -> str:
     """<folder>/reviewers/<uid>.json, or "" for a uid that is not a
     plain file name (the uid comes from the session file). `folder` is AI
@@ -512,10 +520,14 @@ def clean_logins(value) -> dict:
 def write_file(path: str, reviewers, role: str = "lane",
                programs: dict | None = None,
                accounts: dict | None = None,
-               logins: dict | None = None) -> bool:
+               logins: dict | None = None,
+               github_tests: bool = False) -> bool:
     """Write an agent's reviewers for the runner, with the CLI paths AI
     Hive resolves now (a CLI installed after the agent started is found
-    at its next review), the login each reviewer runs on (`clean_logins`)
+    at its next review), the login each reviewer runs on (`clean_logins`),
+    whether the review also tests the lane on GitHub (app/github_tests.py;
+    once it was on for an agent the file keeps saying so when it is off, for
+    the review to tell an agent that was told otherwise, over a restart too)
     and, when the user turned on Retry reviews on another account, the
     logins to retry on. Rewritten only when it changed. False when it
     could not be written."""
@@ -531,6 +543,8 @@ def write_file(path: str, reviewers, role: str = "lane",
     picked = clean_logins(logins or {})
     if picked:
         data["logins"] = picked
+    if github_tests or _named_github_tests(path):
+        data["github_tests"] = bool(github_tests)
     text = json.dumps(data, indent=1)
     try:
         try:
@@ -569,7 +583,8 @@ def read_file(path: str) -> tuple:
     programs = data.get("programs")
     labels = {"programs": programs if isinstance(programs, dict) else {},
               "accounts": clean_accounts(data.get("accounts")),
-              "logins": clean_logins(data.get("logins"))}
+              "logins": clean_logins(data.get("logins")),
+              "github_tests": data.get("github_tests")}
     for item in data.get("reviewers") or []:
         if isinstance(item, dict) and isinstance(item.get("label"), str):
             key = (item.get("provider"), item.get("model"), item.get("effort"))
@@ -658,14 +673,19 @@ def clear_limit_state(path: str) -> None:
 # ------------------------------------------------ the review receipt ---
 
 def _git_exe(cwd: str) -> str:
-    """git's absolute path from PATH, never a git in `cwd`: this runs inside
-    a lane under a pre-approved command, so a repository must not be able
-    to put its own git.exe there (_program does the same for reviewers)."""
+    return _tool_exe("git", cwd)
+
+
+def _tool_exe(name: str, cwd: str) -> str:
+    """git's or gh's absolute path from PATH, never one in `cwd`: this runs
+    inside a lane under a pre-approved command, so a repository must not be
+    able to put its own git.exe there (_program does the same for
+    reviewers)."""
     here = os.path.normcase(os.path.abspath(cwd))
     dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
             if d and os.path.isabs(d)
             and os.path.normcase(os.path.abspath(d)) != here]
-    found = shutil.which("git", path=os.pathsep.join(dirs)) or ""
+    found = shutil.which(name, path=os.pathsep.join(dirs)) or ""
     if found and os.path.normcase(os.path.dirname(
             os.path.abspath(found))) == here:
         return ""
@@ -738,7 +758,8 @@ def receipt_writable(cwd: str) -> bool:
 
 
 def write_receipt(cwd: str, base: str, now: float | None = None,
-                  state: dict | None = None, ran=()) -> bool:
+                  state: dict | None = None, ran=(),
+                  tests: str = "") -> bool:
     """Record that every reviewer finished on the committed state of the
     worktree at `cwd`: its HEAD's tree, and the commit `base` named. AI
     Hive checks a "Task done" commit against these (lanes._done_issues):
@@ -750,6 +771,9 @@ def write_receipt(cwd: str, base: str, now: float | None = None,
     since, or nothing is. The base may have (another lane's fetch moves
     a shared origin/main); the receipt keeps the one reviewed against.
     `ran`: the reviewer_key of each reviewer that ran (earlier_review).
+    `tests`: how the lane's tests went on GitHub, when they ran there. A
+    failed one is recorded too, so the next round looks only at the fix, and
+    its files never count as done (lanes._done_issues).
     False when it could not be read or written."""
     git_dir = _git_out(["rev-parse", "--absolute-git-dir"], cwd)
     now_state = reviewed_state(cwd, base)
@@ -760,6 +784,8 @@ def write_receipt(cwd: str, base: str, now: float | None = None,
         return False
     entry = {**state, "at": time.time() if now is None else now,
              "reviewers": list(ran)}
+    if tests:
+        entry["tests"] = tests
     reviews = read_receipts(git_dir)[-(RECEIPT_KEEP - 1):] + [entry]
     path = receipt_path(git_dir)
     tmp = ""
@@ -1137,9 +1163,52 @@ def _wait(threads: list) -> None:
             t.join(0.5)
 
 
+def _test_on_github(state: dict):
+    """Start the project's tests on GitHub for the commit under review."""
+    if __package__:
+        from . import github_tests
+    else:       # the shim runs this file as a script
+        import github_tests
+    cwd = os.getcwd()
+    run = github_tests.Run(cwd, state["head"],
+                           lambda tool: _tool_exe(tool, cwd),
+                           threading.Event())
+    run.ran = lambda: run.state != github_tests.NOT_RUN
+    run.thread = threading.Thread(target=run.start, daemon=True)
+    run.thread.start()
+    print(f"{REVIEW_COMMAND}: testing this commit on GitHub meanwhile.",
+          flush=True)
+    return run
+
+
+def _stop_tests(run) -> None:
+    """End a test run nobody waits for any more, its branch on GitHub
+    included. What this can't finish in time the next review does."""
+    run.stop()
+    run.thread.join(30)
+
+
+def _print_tests(run) -> None:
+    print(f"\n===== Tests on GitHub: {run.state} =====", flush=True)
+    if run.url:
+        print(run.url)
+    if run.text:
+        print(run.text)
+    if run.ran():
+        print(f"[{REVIEW_COMMAND}: GitHub runs the project's tests on every "
+              f"review here, so don't run whole test areas on this PC too. "
+              f"Single tests while you fix something are fine.]", flush=True)
+    else:
+        print(f"[{REVIEW_COMMAND}: this says nothing about your work. Run the "
+              f"tests that cover what you changed on this PC instead, and "
+              f"tell the user GitHub didn't run them.]", flush=True)
+
+
 def main(args=None) -> int:
     """`aihive-review --base <ref>`: run this agent's reviewers on every
-    change since <ref>, all at once, and print each one's findings."""
+    change since <ref>, all at once, and print each one's findings. With
+    Test finished work on GitHub on, the project's tests run there
+    meanwhile (app/github_tests.py)."""
     args = list(sys.argv[1:] if args is None else args)
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -1169,6 +1238,7 @@ def main(args=None) -> int:
     programs = {**_env_programs(), **labels.pop("programs", {})}
     fallback = labels.pop("accounts", {})
     picked = labels.pop("logins", {})
+    on_github = labels.pop("github_tests", None)
     # this run answers whatever an earlier one left: no nudge while it runs
     limit_path = limit_state_path(path)
     chain = _limit_chain(limit_path) + 1
@@ -1193,6 +1263,8 @@ def main(args=None) -> int:
               f"sandbox), so no review ran. Run {prompt_command(base)} "
               f"again with approval to run outside your sandbox.")
         return 1
+    tests = _test_on_github(before) if on_github is True and before \
+        else None
     # the Codex login a reviewer runs on, for a sandbox failure's message
     own_login = ("this agent's own login", _codex_home(os.environ))
     for r in rs:
@@ -1305,6 +1377,8 @@ def main(args=None) -> int:
             _kill_tree(proc)
         print(f"\n{REVIEW_COMMAND}: interrupted; every reviewer was "
               f"stopped and no review counts.", flush=True)
+        if tests is not None:
+            _stop_tests(tests)
         return 130
     failed, limited, no_shell, hints = [], [], [], []
     for i, (r, out) in enumerate(results, 1):
@@ -1324,6 +1398,29 @@ def main(args=None) -> int:
                     hints.append(hint)
             elif hit_limit(out["text"]):
                 limited.append((r, name(r), out["text"]))
+    if tests is not None and failed:
+        # this review won't count, and a usage limit's note can't wait for
+        # the tests: the agent's CLI may stop the command first
+        _stop_tests(tests)
+        print(f"\n[{REVIEW_COMMAND}: the tests on GitHub were stopped too. "
+              f"The next review runs them again.]", flush=True)
+    elif tests is not None:
+        try:
+            if tests.thread.is_alive():
+                print(f"\n{REVIEW_COMMAND}: waiting for the tests on GitHub.",
+                      flush=True)
+            _wait([tests.thread])
+        except KeyboardInterrupt:
+            print(f"\n{REVIEW_COMMAND}: interrupted before the tests on "
+                  f"GitHub ended, so this review does not count.", flush=True)
+            _stop_tests(tests)
+            return 130
+        _print_tests(tests)
+    elif on_github is False:
+        print(f"\n[{REVIEW_COMMAND}: the user turned GitHub tests off, so the "
+              f"project's tests no longer run there. Run the tests that cover "
+              f"what you changed on this PC before \"Task done\".]",
+              flush=True)
     print()
     # only when a limit is all that stopped the review: a reviewer that is
     # not installed fails the retry too, so the user has to act anyway
@@ -1362,7 +1459,17 @@ def main(args=None) -> int:
     print(f"{REVIEW_COMMAND}: every reviewer finished. How to act on the "
           f"findings: {REVIEW_RULES}")
     ran = [out.get("ran") or reviewer_key(r) for r, out in results]
-    if before and write_receipt(os.getcwd(), base, state=before, ran=ran):
+    tested = tests.state if tests is not None and tests.ran() else ""
+    saved = before and write_receipt(os.getcwd(), base, state=before, ran=ran,
+                                     tests=tested)
+    if tested == "failed":
+        print(f"{REVIEW_COMMAND}: the tests failed on GitHub, so this work is "
+              f"not ready for \"Task done\". Fix what they found, run just "
+              f"those tests here to check it, commit, and run "
+              f"{prompt_command(base)} again. If a test fails for a reason "
+              f"that is not your change, tell the user.")
+        return 1
+    if saved:
         print(f"{REVIEW_COMMAND}: AI Hive recorded this review for your "
               f"commit {_git_out(['rev-parse', '--short', 'HEAD'], os.getcwd())}"
               f". A \"Task done\" commit counts as reviewed only when its "

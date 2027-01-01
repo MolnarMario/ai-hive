@@ -40,6 +40,20 @@ from . import reviewers
 REVIEW_RULES = reviewers.REVIEW_RULES
 
 
+def _tests_text(github_tests: bool) -> str:
+    """Which tests a lane runs before its review. With Test finished work on
+    GitHub on, the review runs them there (app/github_tests.py). No
+    CMD_UNSAFE character, as _review_text. An agent started before the
+    switch changed hears it from the review's own output."""
+    if not github_tests:
+        return "Run the tests that cover what you changed."
+    return ("The user has finished work tested on GitHub: the review command "
+            "below also pushes your lane's branch there, runs the project's "
+            "tests on it while the reviewers read, and prints how they went. "
+            "So do not run whole test areas on this PC, only single tests "
+            "while you write or fix something.")
+
+
 def _review_text(base_ref: str, reviewer_list, who: str = "you") -> str:
     """What `aihive-review` is, for a prompt: the exact command, who it runs
     now, and that the user can change that (app/reviewers.py). No character
@@ -118,7 +132,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
                        board_path: str, lane: dict | None = None,
                        aware: bool = False, integrator: bool = False,
                        provider: str = "claude",
-                       reviewer_list=None) -> str:
+                       reviewer_list=None,
+                       github_tests: bool = False) -> str:
     """The board etiquette every Claude agent gets, plus a lane section for
     an agent with its own git worktree (app/lanes.py). The board path is
     always the workspace's own absolute one: a lane has no board of its own.
@@ -157,6 +172,9 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     (app/reviewers.py), named in the prompt as the ones it started with.
     Every review runs through `aihive-review`, which reads the current
     ones, so a later change needs no new prompt.
+
+    `github_tests`: that command also tests the lane on GitHub
+    (app/github_tests.py), so the lane runs only single tests here.
     Every other laned agent flags finished work with a "Task
     done" commit line (lanes.DONE_MARK). The flag only marks the work
     ready: the integrator starts when the user asks it to, never because a
@@ -164,16 +182,16 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     laned = bool(lane and lane.get("root") and lane.get("branch"))
     if provider == "openai":
         return codex_lane_text(workspace_name, agent_name, board_path, lane,
-                               reviewer_list)
+                               reviewer_list, github_tests)
     if provider == "gemini":
         return gemini_lane_text(workspace_name, agent_name, board_path, lane,
-                                reviewer_list)
+                                reviewer_list, github_tests)
     if provider == "grok":
         return grok_lane_text(workspace_name, agent_name, board_path, lane,
-                              reviewer_list)
+                              reviewer_list, github_tests)
     if provider == "muse":
         return muse_lane_text(workspace_name, agent_name, board_path, lane,
-                              reviewer_list)
+                              reviewer_list, github_tests)
     if laned and aware:
         roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
         read = (f"Before starting substantial work, read the roster at "
@@ -287,8 +305,8 @@ def system_prompt_text(workspace_name: str, agent_name: str,
             f"repo with no origin, use plain {base} here and in the review "
             f"below. Resolve a conflict by keeping what "
             f"both sides meant, never one side whole, and if they can't both "
-            f"hold, stop and tell the user. Never rebase. Run the tests that "
-            f"cover what you changed. Then have your reviewers review "
+            f"hold, stop and tell the user. Never rebase. "
+            f"{_tests_text(github_tests)} Then have your reviewers review "
             f"everything your lane adds: "
             f"{_review_text('origin/' + base, reviewer_list)}. Run "
             f"that review as written (with plain {base} in a repo with no "
@@ -389,7 +407,8 @@ def planner_text(workspace_name: str, agent_name: str, board_path: str,
 
 
 def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
-                    lane: dict | None, reviewer_list=None) -> str:
+                    lane: dict | None, reviewer_list=None,
+                    github_tests: bool = False) -> str:
     """The lane instructions a laned Codex agent gets, or "" for a Codex
     agent without a lane (it gets none, as before lanes took Codex).
 
@@ -406,7 +425,7 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
     if not (lane and lane.get("root") and lane.get("branch")):
         return ""
     text = _cli_lane_text(workspace_name, agent_name, board_path, lane,
-                          reviewer_list) + (
+                          reviewer_list, github_tests) + (
         " Your sandbox keeps .git read-only, so git add, commit, merge and "
         "fetch in your lane ask for approval: ask for it, never work around "
         "it.")
@@ -415,7 +434,8 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
 
 
 def _cli_lane_text(workspace_name: str, agent_name: str, board_path: str,
-                   lane: dict, reviewer_list=None) -> str:
+                   lane: dict, reviewer_list=None,
+                   github_tests: bool = False) -> str:
     """The lane flow Codex, Gemini, Grok and Muse lanes share: commit, merge the
     newest base, test, the review, then the "Task done" line. One line of
     its own, for a Codex shim."""
@@ -435,7 +455,7 @@ def _cli_lane_text(workspace_name: str, agent_name: str, board_path: str,
         f"a repo with no origin, use plain {base} here and in the review "
         f"below. Resolve a conflict by keeping what both sides meant, never "
         f"one side whole, and if they cannot both hold, stop and tell the "
-        f"user. Never rebase. Run the tests that cover what you changed. "
+        f"user. Never rebase. {_tests_text(github_tests)} "
         f"Then have your reviewers review everything your lane adds, by "
         f"running this as written, as a command of its own: "
         f"{_review_text('origin/' + base, reviewer_list)}. {REVIEW_RULES} "
@@ -464,7 +484,8 @@ def _cli_lane_text(workspace_name: str, agent_name: str, board_path: str,
 
 
 def grok_lane_text(workspace_name: str, agent_name: str, board_path: str,
-                   lane: dict | None, reviewer_list=None) -> str:
+                   lane: dict | None, reviewer_list=None,
+                   github_tests: bool = False) -> str:
     """The lane instructions a laned Grok agent gets, or "" for a Grok agent
     without a lane (it gets none, as before lanes took Grok).
 
@@ -475,13 +496,14 @@ def grok_lane_text(workspace_name: str, agent_name: str, board_path: str,
     if not (lane and lane.get("root") and lane.get("branch")):
         return ""
     text = _cli_lane_text(workspace_name, agent_name, board_path, lane,
-                          reviewer_list)
+                          reviewer_list, github_tests)
     # one line: a newline would end a shim's command line
     return " ".join(text.splitlines())
 
 
 def gemini_lane_text(workspace_name: str, agent_name: str, board_path: str,
-                     lane: dict | None, reviewer_list=None) -> str:
+                     lane: dict | None, reviewer_list=None,
+                     github_tests: bool = False) -> str:
     """The lane instructions a laned Gemini agent gets, or "" for a Gemini
     agent without a lane (it relies on the project's own context files, as
     before lanes took Gemini).
@@ -497,12 +519,13 @@ def gemini_lane_text(workspace_name: str, agent_name: str, board_path: str,
     return (f"# AI Hive lane rules{nl}{nl}AI Hive writes this file for you. "
             f"It is not part of the project: never edit or commit it.{nl}{nl}"
             + _cli_lane_text(workspace_name, agent_name, board_path, lane,
-                             reviewer_list)
+                             reviewer_list, github_tests)
             + nl)
 
 
 def muse_lane_text(workspace_name: str, agent_name: str, board_path: str,
-                   lane: dict | None, reviewer_list=None) -> str:
+                   lane: dict | None, reviewer_list=None,
+                   github_tests: bool = False) -> str:
     """The lane instructions a laned Muse agent gets, or "" for a Muse
     agent without a lane (it gets none, as before lanes took Muse).
 
@@ -525,7 +548,7 @@ def muse_lane_text(workspace_name: str, agent_name: str, board_path: str,
             f"ignores it in this lane, and you never edit, add or commit "
             f"it.{nl}{nl}"
             + _cli_lane_text(workspace_name, agent_name, board_path, lane,
-                             reviewer_list)
+                             reviewer_list, github_tests)
             + " Your sandbox runs commands as another Windows user, so git "
             "refuses your lane there (dubious ownership) and the review "
             "command's reviewers can't reach the network: run git and the "
