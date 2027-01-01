@@ -556,14 +556,10 @@ class Planning(QObject):
             consult.new_request(ws.board.dir, agent.spec.uid))
         if not request:
             return
-        # a folder it has not used yet will do: it asked twice, or the user
-        # had begun with New plan
-        d = (ws.drafts[-1] if self._at_work(ws, agent)
-             and not ws.drafts[-1].consultations
-             and not os.path.exists(ws.drafts[-1].path)
-             and os.path.isdir(ws.drafts[-1].folder) else None)
+        # always a folder of its own: a plan whose interview still goes on has
+        # no draft file yet, and a separate one must not get its paths
         try:
-            draft = d or self._new_draft(ws, "")
+            draft = self._new_draft(ws, "")
             brief = draft.file(consult.BRIEF_FILE)
             consult.write(brief, plan_interview.planning_brief(
                 "", self._handoff(ws, draft)._replace(in_chat=True)))
@@ -572,13 +568,10 @@ class Planning(QObject):
                                f"{exc.strerror or exc}. Tell the user.")
         else:
             ok, text = True, BEGUN.format(brief=brief)
-            draft.goal = ""
             draft.planner = agent.spec.uid
             draft.session = agent.spec.session_id
-            if ws.id in self.overrides:
-                draft.override = self.overrides.pop(ws.id)
-            if d is None:
-                self._remember(ws, draft)
+            # not self.overrides: those belong to the New plan dialog's plan
+            self._remember(ws, draft)
             self._point(ws)
             self.win._store_audit(f"PLAN-DRAFT ws={ws.id} {draft.folder} "
                                   "in chat")

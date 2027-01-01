@@ -1206,7 +1206,7 @@ def test_planner_in_chat():
     import io
     import threading
     from contextlib import redirect_stdout
-    from app import consult, coordination, plan_check
+    from app import collaborators, consult, coordination, plan_check
     told = coordination.planner_text("W", "P", "C:/x/board.md")
     check("planner chat: asked for something, it begins by itself",
           consult.NEW_COMMAND in told and "tell the user to use" not in told
@@ -1263,10 +1263,6 @@ def test_planner_in_chat():
                   ".aihive" not in _git(r.work, "status", "--porcelain")
                   and not list(Path(ws.board.dir).glob("newplan.*"))
                   and not list(Path(ws.board.dir).glob("consult.*")))
-            code, said = command()
-            check("planner chat: asked twice it is the same plan",
-                  code == 0 and ws.drafts == [d]
-                  and d.file(consult.BRIEF_FILE) in said, said)
             Path(d.path).write_text(_draft(), encoding="utf-8")
             r.win._on_lane_action(ws.id, c.id, "draft")
             check("planner chat: the draft goes by its title",
@@ -1277,6 +1273,23 @@ def test_planner_in_chat():
                   and ws.drafts[-1].folder != d.folder
                   and Path(d.path).read_text(encoding="utf-8") == _draft(),
                   said)
+            p.overrides[ws.id] = [NEON]
+            with _swap((collaborators, "missing",
+                        lambda row: f"No {row['provider']} here.")):
+                code, said = command()
+            last = ws.drafts[-1]
+            brief = Path(last.file(consult.BRIEF_FILE)).read_text(
+                encoding="utf-8")
+            check("planner chat: ...also while the one before is still being "
+                  "talked about", code == 0
+                  and len({x.folder for x in ws.drafts}) == 3, said)
+            check("planner chat: who is picked in New plan is for that plan",
+                  last.override is None and p.overrides[ws.id] == [NEON])
+            check("planner chat: a model this PC lacks is asked about, each "
+                  "for its own job",
+                  "No claude here. So ask me which provider, model and effort "
+                  "builds" in brief and "No openai here. So ask me which "
+                  "provider, model and effort reviews" in brief, brief)
         finally:
             if old is None:
                 os.environ.pop(consult.CONSULT_ENV)

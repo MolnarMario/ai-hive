@@ -171,11 +171,11 @@ class Handoff(NamedTuple):
     final: str
     decisions: str
     integrator: str = ""
-    # the user said in the Planner's chat what they want (aihive-plan new)
-    in_chat: bool = False
     # why this PC can't use the usual crew, "" when it can
     no_doer: str = ""
     no_reviewer: str = ""
+    # the user said in the Planner's chat what they want (aihive-plan new)
+    in_chat: bool = False
 
 
 _BY_HAND = """\
