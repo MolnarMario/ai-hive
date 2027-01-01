@@ -1301,8 +1301,35 @@ def test_planner_in_chat():
                   and len(calls) == 2 and "oldest first" in calls[1]
                   and other.last is not None
                   and len(d.consultations) == 1, said)
-            check("planner chat: neither moves the plans' order, which tells "
-                  "a new version from another plan", ws.drafts == order)
+            check("planner chat: neither moves the plans' order",
+                  ws.drafts == order)
+
+            # the earlier plan is finished and started, the newer a draft
+            plan_desk, got = r.win.plans, []
+            final = Path(d.file(consult.FINAL_FILE))
+            final.write_text(_draft("final"), encoding="utf-8")
+            p.tick(), p.tick()
+            shown = plan_desk.desk(ws.id).plan
+            with _swap((plan_desk, "going", lambda _ws: True),
+                       (plan_desk, "receive",
+                        lambda _w, plan, again: got.append((plan, again)))):
+                final.write_text(_draft("final", "newest first",
+                                        "oldest first"), encoding="utf-8")
+                p.tick(), p.tick()
+                check("planner chat: a new version of the plan that runs is "
+                      "shown, whichever plan is newest", shown is not None
+                      and len(got) == 1 and got[0][1]
+                      and "oldest first" in got[0][0].source, got)
+                side = Path(other.file(consult.FINAL_FILE))
+                side.write_text(_draft("final"), encoding="utf-8")
+                p.tick(), p.tick()
+                check("planner chat: another plan waits until that is over",
+                      len(got) == 1 and not other.final)
+                side.unlink()
+            kept = consult.load(_saved_ws(r)["drafts"])
+            check("planner chat: a restart still knows which one it is",
+                  p._in_plans(ws) is d and max(
+                      kept, key=lambda x: x.shown).id == d.id)
             check("planner chat: both its instructions say so",
                   "once more, unchanged" in told
                   and "once more, unchanged" in brief)

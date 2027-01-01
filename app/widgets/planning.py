@@ -575,8 +575,7 @@ class Planning(QObject):
         """The draft an aihive-consult is about: of the plans the Planner
         has in this conversation the one whose draft it saved last. With more
         than one it is told to save the confirmed one right before it asks
-        (coordination.planner_text, plan_interview). The order of ws.drafts
-        stays: a final plan goes by it (_take_final)."""
+        (coordination.planner_text, plan_interview)."""
         def wrote(d):
             try:
                 return os.stat(d.path).st_mtime_ns
@@ -613,6 +612,14 @@ class Planning(QObject):
             self._saved(ws.id)
         self._reply(ws.board.dir, request, ok, text)
 
+    @staticmethod
+    def _in_plans(ws) -> consult.Draft:
+        """The draft whose final plan Plans got last, so the one on its board
+        or at work there. Any of the drafts can be it, whichever is newest. A
+        record of an older AI Hive doesn't say, and then it is the newest."""
+        got = max(ws.drafts, key=lambda d: d.shown)
+        return got if got.shown else ws.drafts[-1]
+
     def _take_final(self, ws, draft) -> None:
         """Show a final plan the Planner wrote in Plans. Looked at once per
         change of the file, and only when it held still since the last look:
@@ -629,7 +636,7 @@ class Planning(QObject):
             self._finals[path] = (stamp, False)
             return
         plan_desk = self.win.plans
-        mine = draft is ws.drafts[-1] and bool(draft.final)
+        mine = draft is self._in_plans(ws) and bool(draft.final)
         if seen[1] or (plan_desk.going(ws.id) and not mine):
             return              # another plan runs: this one waits for it
         source = consult.read_text(path)
@@ -648,6 +655,7 @@ class Planning(QObject):
                     "aihive-plan validate.")
                 return
             plan_desk.receive(ws.id, got.plan, mine)
+            draft.shown = time.time()
             self.win._store_audit(f"PLAN-FINAL ws={ws.id} "
                                   f"revision={found[:12]}")
         draft.final = found
@@ -1290,4 +1298,8 @@ class Planning(QObject):
             return ("There is no final plan yet. The Planner writes "
                     "final.hive.md once nothing is open any more.")
         self.win.plans.open_file(ws_id, path, parent)
+        plan = self.win.plans.desk(ws_id).plan
+        if plan is not None and plan.source == consult.read_text(path):
+            draft.shown = time.time()
+            self._saved(ws_id)
         return ""

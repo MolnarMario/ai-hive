@@ -192,6 +192,8 @@ class Draft:
     # the revision of its final file that Plans got. UNKNOWN: an older AI
     # Hive kept no record, so a file that is there is no news
     final: str = ""
+    # when Plans last got its final plan, 0.0 for never or not known
+    shown: float = 0.0
 
     @property
     def last(self) -> Consultation | None:
@@ -245,7 +247,7 @@ def read_text(path: str) -> str | None:
     return normalize(data)
 
 
-LATER = {"decisions": "", "final": UNKNOWN}
+LATER = {"decisions": "", "final": UNKNOWN, "shown": 0.0}
 
 
 def _typed(cls, value, skip=()):
