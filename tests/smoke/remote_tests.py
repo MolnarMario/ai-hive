@@ -179,7 +179,8 @@ def test_remote_run_fails():
               and "no error shown" not in run.text
               and run.text.endswith("line 39"), run.text)
         for command, gone in (("nosuch-npm test", "nosuch-npm"),
-                              ("echo x&& nosuch-npm test", "nosuch-npm"),
+                              (".venv\\Scripts\\python.exe -m pytest",
+                               ".venv\\Scripts\\python.exe"),
                               ("exit 9009",
                                "a program the command needs")):
             run = _run(work, _entry_for(tmp, command))
@@ -187,7 +188,8 @@ def test_remote_run_fails():
                   f"failed test", run.state == r.NOT_RUN
                   and f"{gone} was not found on the test PC" in run.text,
                   (run.state, run.text))
-        for command in ("where nosuch-npm", "cd . && nosuch-npm",
+        for command in ("where nosuch-npm 2>&1",
+                        "where nosuch-npm && build\\tests.exe",
                         '"C:\\Windows\\System32\\where.exe" "a & b"'):
             run = _run(work, _entry_for(tmp, command))
             check(f"remote run: {command!r} counts as failed", run.state

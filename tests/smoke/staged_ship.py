@@ -925,7 +925,13 @@ def test_staged_ship_owner_and_dialog():
         check("stages dialog: a lane is offered in one stage only",
               not panel.rows[_lane_key(desk, ws, "A3")][0].isEnabled()
               and panel.rows[key5][0].isEnabled())
-        panel.rows[key5][0].click()
+        box, gone = panel.rows[key5][0], []
+        box.destroyed.connect(lambda *_a: gone.append(1))
+        box.toggled.connect(lambda _on: gone.append("still there"))
+        box.click()
+        check("stages dialog: a ticked lane's box outlives its own click",
+              gone == ["still there"] and panel.rows[key5][0] is not box
+              and not box.isVisible(), gone)
         panel.name_edit.textEdited.emit("Tools")
         check("stages dialog: added by hand, renamed, with its warning",
               ok.isEnabled() and "Stage 3: Tools" in
