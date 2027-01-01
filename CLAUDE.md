@@ -166,8 +166,8 @@ This file holds only the rules that protect user data or fail silently.
   (`unreachable`). A new or changed host key needs the user's yes
   (`StrictHostKeyChecking=yes`, AI Hive's own `known_hosts`). The private key
   stays in its own file, never in the session, a log, a prompt or a reviewers
-  file. Never send a login, a `.env` or any other ignored or uncommitted file
-  there. The helper (`app/remote_test_helper.ps1`) writes only inside its
+  file. Only commits go there, never an ignored or uncommitted file (a login,
+  a `.env`). The helper (`app/remote_test_helper.ps1`) writes only inside its
   marked folder, never deletes a slot or a project (junctions, see the lanes
   rule) and never cleans with `-x`. Never tell the user to open SSH to the
   internet.

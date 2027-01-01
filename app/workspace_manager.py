@@ -534,12 +534,17 @@ class WorkspaceManager(QObject):
 
     def set_test_pc(self, value) -> None:
         """Set, switch or ({}) forget the test PC. The window keeps it with
-        its other settings. Every lane's next review follows."""
+        its other settings. Every lane's next review follows. Forgetting it
+        also ends each workspace's pick: another PC set up later gets no
+        project's commits until the user picks it there. The commands stay."""
         value = remote_tests.clean_pc(value)
         if value == self._test_pc:
             return
         self._test_pc = value
         for ws in self._workspaces:
+            if not value and ws.tests_on == "pc":
+                ws.tests_on = ""
+                self._touch(ws.id)
             self._reapply_lanes(ws)
         self.testsChanged.emit("")
 

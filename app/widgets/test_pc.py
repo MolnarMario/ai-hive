@@ -295,7 +295,8 @@ class TestPcDialog(QDialog):
             self, "Test PC",
             f"Forget {self._saved.get('name', 'this PC')}?\n\nThis deletes "
             f"AI Hive's key for it from this PC, and the workspaces that "
-            f"tested there test on this PC.\n\nThe other PC keeps its files "
+            f"tested there test on this PC again, or on GitHub if Options "
+            f"has that on for every workspace.\n\nThe other PC keeps its files "
             f"in %LOCALAPPDATA%\\AIHiveTests of that user, and its copy of "
             f"the key: the line that ends with \"aihive\" and this PC's name "
             f"in that user's .ssh\\authorized_keys, or for an administrator "
@@ -490,7 +491,9 @@ class TestPc:
             other += " (turn it on in Options)"
         elif not manager.test_pc_on():
             other += " (switched off in Options)"
-        out = [("", here, not (everywhere and place), place == ""),
+        # never clickable under that switch: for a workspace whose test PC is
+        # off it would mean GitHub
+        out = [("", here, not everywhere, place == ""),
                ("github", github, bool(flow or everywhere
                                        or place == "github"),
                 place == "github"),

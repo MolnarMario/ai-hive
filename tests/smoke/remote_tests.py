@@ -178,6 +178,22 @@ def test_remote_run_fails():
               run.text.startswith("[FAIL] cart: the total adds up, \u00e9\n")
               and "no error shown" not in run.text
               and run.text.endswith("line 39"), run.text)
+        for command, gone in (("nosuch-npm test", "nosuch-npm"),
+                              ("echo x&& nosuch-npm test", "nosuch-npm"),
+                              ("exit 9009",
+                               "a program the command needs")):
+            run = _run(work, _entry_for(tmp, command))
+            check(f"remote run: {command!r}, a program that PC lacks, is no "
+                  f"failed test", run.state == r.NOT_RUN
+                  and f"{gone} was not found on the test PC" in run.text,
+                  (run.state, run.text))
+        for command in ("where nosuch-npm", "cd . && nosuch-npm",
+                        '"C:\\Windows\\System32\\where.exe" "a & b"'):
+            run = _run(work, _entry_for(tmp, command))
+            check(f"remote run: {command!r} counts as failed", run.state
+                  == r.FAILED, (run.state, run.text))
+        for log in desk.logs()[1:]:
+            log.unlink()
         check("remote run: a failed one is run again",
               _run(work, _entry_for(tmp, "exit 1")).text.startswith(
                   "The command ended with exit code 1")
@@ -507,6 +523,28 @@ def test_remote_setup_script():
           "-Profile Private" in script
           and "-Profile Any -RemoteAddress '100.64.0.0/10'" in script
           and script.count("-Profile Any") == 1)
+    part = script[script.index("# The port."):script.index("# 3. ")]
+    config = Path(files) / "sshd_config"
+
+    def port(had, text, want):
+        config.write_text(text)
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             f"& {{ $had={had}; $Port={want}; $config=$env:CONFIG\n{part}\n"
+             "'went on' }"], env={**os.environ, "CONFIG": str(config)},
+            capture_output=True, text=True, timeout=60).stdout
+        return out, config.read_text()
+    out, now = port("$null", "#Port 22\nX y\n", 2222)
+    check("test PC setup: a new SSH server gets the port that was typed",
+          "went on" in out and now.split("\n")[:2] == ["Port 2222",
+                                                       "#Port 22"], now)
+    out, now = port("$true", "Port 2200\n", 2222)
+    check("test PC setup: one that was there keeps its own, and it is said",
+          "listens on port 2200" in out and "went on" not in out
+          and now == "Port 2200\n", out)
+    out, now = port("$true", "#Port 22\n", 22)
+    check("test PC setup: the usual port changes nothing",
+          "went on" in out and now == "#Port 22\n", out)
     for bad in ("", "-x", "a'b"):
         try:
             s.setup_script(key, bad)
@@ -846,6 +884,11 @@ def test_remote_settings():
               and ws.tests_on == "pc" and not rows()["pc"][0]
               and "switched off" in rows()["pc"][2], rows())
         off = saved()
+        win.top_bar.github_tests_on = lambda: True
+        check("test PC: off, with GitHub tests in every workspace, This PC "
+              "can't be clicked into GitHub", rows()[""][:2] == (False, True),
+              rows())
+        del win.top_bar.github_tests_on
         switch.click()
         check("test PC: on again asks nothing", len(opened) == 1
               and len(asked) == 1 and switch.isChecked()
@@ -891,6 +934,10 @@ def test_remote_settings():
               not win.manager.test_pc() and not switch.isChecked()
               and not (Path(files) / r.KEY_FILE).exists()
               and win.manager.tests_place(ws) == "")
+        win.manager.set_test_pc({**PC, "host": "another"})
+        check("test PC: another one set up later gets no workspace by itself",
+              win.manager.tests_place(ws) == "" and not entry(worker)
+              and ws.test_commands["finish"] == "npm test")
     win._save_timer.stop()
     win.close()
     app.processEvents()

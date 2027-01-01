@@ -493,6 +493,38 @@ function Invoke-Command-Here([string]$command, [string]$cwd, [string]$log) {
     $code
 }
 
+# what cmd.exe runs by itself. After one that changes the folder or the PATH,
+# nothing can be said about the programs that follow
+$BUILT_IN = 'assoc break cls color copy date del dir echo erase exit for ftype goto if md mkdir mklink move rd rem ren rename rmdir time title type ver verify vol'.Split(' ')
+$MOVES = 'call cd chdir path popd pushd set setlocal endlocal start'.Split(' ')
+
+# The program a command names that this PC doesn't have, or ''. cmd.exe ends
+# with 1 for it, the same as for failed tests.
+function Get-Missing([string]$command, [string]$cwd) {
+    foreach ($part in [regex]::Split($command, '[&|]+(?=(?:[^"]*"[^"]*")*[^"]*$)')) {
+        if ($part -notmatch '^\s*(?:"([^"]+)"|([^\s"]+))') { return '' }
+        $name = "$($Matches[1])$($Matches[2])"
+        if ($name -match '[%!^<>()@:;,=*?]' -and $name -notmatch '^[A-Za-z]:\\[^%!^<>@:;,=*?]+$') { return '' }
+        if ($name -in $MOVES -or $name -match '^(cd|chdir)[.\\/]') { return '' }
+        if ($name -in $BUILT_IN -or $name -match '^echo\W') { continue }
+        $places = @($cwd) + @($env:Path -split ';' | Where-Object { $_ })
+        if ($name -match '[\\/]') { $places = @($cwd) }
+        $found = $false
+        foreach ($place in $places) {
+            foreach ($end in @('') + $env:PATHEXT.Split(';')) {
+                try {
+                    $file = [IO.Path]::Combine($place.Trim('"'), $name + $end)
+                    # a Store alias is a link File.Exists can't follow
+                    if ([IO.File]::Exists($file) -or (Test-Path -LiteralPath $file)) { $found = $true }
+                } catch { $found = $true }
+            }
+            if ($found) { break }
+        }
+        if (-not $found) { return $name }
+    }
+    ''
+}
+
 function Invoke-Tests($ask) {
     if ($ask.key -notmatch '^[0-9a-f]{12}$' -or $ask.sha -notmatch '^[0-9a-f]{40,64}$' -or
             -not $ask.command -or $ask.slots -notin 1..4 -or
@@ -567,6 +599,14 @@ function Invoke-Tests($ask) {
         }
         if ($code -ne 0) {
             Send-Log $log
+            $missing = ''
+            if ($code -eq 1) { $missing = Get-Missing $ask.command $cwd }
+            # 9009 is a batch file's own "not found", and Python's Store alias
+            if ($missing -or $code -eq 9009) {
+                if (-not $missing) { $missing = 'a program the command needs' }
+                return @{ result = 'not run'; log = $log
+                          why = "$missing was not found on the test PC. Install it there. If it is installed, restart that PC once, so SSH sees it" }
+            }
             return @{ result = 'failed'; code = $code; log = $log; seconds = $took }
         }
         [IO.File]::WriteAllText($result, '')

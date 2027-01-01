@@ -219,6 +219,17 @@ Start-Service sshd
 $ssh = Join-Path $env:ProgramData 'ssh'
 $config = Join-Path $ssh 'sshd_config'
 
+# The port. A server that was here before keeps the one it has
+$ports = @(Select-String -LiteralPath $config -Pattern '^\s*Port\s+(\d+)' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value })
+if (-not $ports) { $ports = @(22) }
+if ($Port -notin $ports) {
+    if ($had) {
+        Write-Host "The SSH server here listens on port $($ports -join ', '), not $Port. Type that port in AI Hive, copy the setup script again and run it here." -ForegroundColor Yellow
+        return
+    }
+    [IO.File]::WriteAllLines($config, [string[]](@("Port $Port") + @(Get-Content -LiteralPath $config)))
+}
+
 # 3. The firewall: private networks only
 Get-NetFirewallRule -Name 'AIHive-SSH*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 [void](New-NetFirewallRule -Name 'AIHive-SSH' -DisplayName 'AI Hive tests (SSH, private networks)' -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow -Profile Private)
