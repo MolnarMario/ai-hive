@@ -38,5 +38,5 @@ jobs:
         env:
           AREAS: ${{ inputs.areas }}
         run: |
-          $picked = @(-split $env:AREAS | ForEach-Object { "-m"; $_ })
+          $picked = @(-split $env:AREAS | Where-Object { $_ } | ForEach-Object { "-m"; $_ })
           python tests/smoke_test.py --quick @picked
