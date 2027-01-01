@@ -567,6 +567,8 @@ class Planning(QObject):
             self._sweep(ws, self._meant(ws, agent), at, asked)
         if new:
             self._begin_in_chat(ws, agent, new)
+        if ws.drafts:
+            self._in_plans(ws)      # a run that just began gets its draft
         if not slow:
             for draft in list(ws.drafts):
                 self._take_final(ws, draft)
@@ -612,13 +614,28 @@ class Planning(QObject):
             self._saved(ws.id)
         self._reply(ws.board.dir, request, ok, text)
 
-    @staticmethod
-    def _in_plans(ws) -> consult.Draft:
-        """The draft whose final plan Plans got last, so the one on its board
-        or at work there. Any of the drafts can be it, whichever is newest. A
-        record of an older AI Hive doesn't say, and then it is the newest."""
+    def _run_id(self, ws) -> str:
+        """The run that goes on in Plans, "" for none."""
+        plan_desk = self.win.plans
+        return (plan_desk.desk(ws.id).run.run_id if plan_desk.going(ws.id)
+                else "")
+
+    def _in_plans(self, ws) -> consult.Draft:
+        """The draft of the plan that runs, else of the one Plans shows. Any
+        of the drafts can be it, whichever is newest. What Plans got last is
+        what a run begins with, so that draft is noted with the run: another
+        plan can be opened beside it, and can be the next one to run. A record
+        of an older AI Hive says neither, and then it is the newest draft."""
+        run = self._run_id(ws)
+        got = next((d for d in ws.drafts if run and d.run == run), None)
+        if got is not None:
+            return got
         got = max(ws.drafts, key=lambda d: d.shown)
-        return got if got.shown else ws.drafts[-1]
+        got = got if got.shown else ws.drafts[-1]
+        if run:
+            got.run = run
+            self._saved(ws.id)
+        return got
 
     def _take_final(self, ws, draft) -> None:
         """Show a final plan the Planner wrote in Plans. Looked at once per
@@ -1299,10 +1316,7 @@ class Planning(QObject):
                     "final.hive.md once nothing is open any more.")
         self.win.plans.open_file(ws_id, path, parent)
         plan = self.win.plans.desk(ws_id).plan
-        # beside a running plan it is only looked at: that one stays the one
-        # whose new versions are shown (_in_plans)
-        if (plan is not None and not self.win.plans.going(ws_id)
-                and plan.source == consult.read_text(path)):
+        if plan is not None and plan.source == consult.read_text(path):
             draft.shown = time.time()
             self._saved(ws_id)
         return ""

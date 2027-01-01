@@ -1310,7 +1310,9 @@ def test_planner_in_chat():
             final.write_text(_draft("final"), encoding="utf-8")
             p.tick(), p.tick()
             shown = plan_desk.desk(ws.id).plan
-            with _swap((plan_desk, "going", lambda _ws: True),
+            run = ["run-1"]
+            with _swap((plan_desk, "going", lambda _ws: bool(run[0])),
+                       (p, "_run_id", lambda _ws: run[0]),
                        (plan_desk, "receive",
                         lambda _w, plan, again: got.append((plan, again)))):
                 final.write_text(_draft("final", "newest first",
@@ -1329,17 +1331,26 @@ def test_planner_in_chat():
                 check("planner chat: opening it beside the running one "
                       "changes nothing about which runs",
                       p._in_plans(ws) is d)
+                kept = consult.load(_saved_ws(r)["drafts"])
+                check("planner chat: a restart still knows which one runs",
+                      [x.id for x in kept if x.run == "run-1"] == [d.id])
+                # the first run is over, and the opened one is started
+                run[0] = ""
+                check("planner chat: with none running it is the one Plans "
+                      "shows", p._in_plans(ws) is other)
+                other.final = consult.revision(_draft("final"))
+                run[0] = "run-2"
+                p.tick(), p.tick()
+                side.write_text(_draft("final", "newest first",
+                                       "by name"), encoding="utf-8")
+                p.tick(), p.tick()
+                check("planner chat: started after that run, it gets its own "
+                      "new versions shown", other.run == "run-2"
+                      and len(got) == 2 and got[1][1]
+                      and "by name" in got[1][0].source, got)
                 side.unlink()
-            side.write_text(_draft("final"), encoding="utf-8")
-            p.open_final(ws.id, other, r.win)
-            check("planner chat: with none running, the one that was opened "
-                  "is the one in Plans", p._in_plans(ws) is other)
-            side.unlink()
-            other.shown = 0.0
-            kept = consult.load(_saved_ws(r)["drafts"])
-            check("planner chat: a restart still knows which one it is",
-                  p._in_plans(ws) is d and max(
-                      kept, key=lambda x: x.shown).id == d.id)
+            d.run = other.run = other.final = ""
+            d.shown, other.shown = 1.0, 0.0
             check("planner chat: both its instructions say so",
                   "once more, unchanged" in told
                   and "once more, unchanged" in brief)

@@ -194,6 +194,8 @@ class Draft:
     final: str = ""
     # when Plans last got its final plan, 0.0 for never or not known
     shown: float = 0.0
+    # the run that builds its plan, or did (plan_contracts.PlanRun.run_id)
+    run: str = ""
 
     @property
     def last(self) -> Consultation | None:
@@ -247,7 +249,8 @@ def read_text(path: str) -> str | None:
     return normalize(data)
 
 
-LATER = {"decisions": "", "final": UNKNOWN, "shown": 0.0}
+LATER = {"decisions": "", "final": UNKNOWN, "shown": 0.0,
+         "run": ""}
 
 
 def _typed(cls, value, skip=()):
