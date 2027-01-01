@@ -1,6 +1,6 @@
 # The smoke suite on a GitHub machine, without the one test that needs a
-# logged-in Claude (--quick). The full suite still runs locally before a merge
-# (docs/agents/integration.md).
+# logged-in Claude (--quick). A merge waits for this to pass, and the tests it
+# can't run are run locally (docs/agents/integration.md).
 #
 # By hand, or from an agent, for a branch that is on GitHub:
 #   gh workflow run tests.yml --ref <branch> -f areas="lanes window"

@@ -35,14 +35,16 @@ does everything else in its own lane by the checklist below. An auto-ship
 request may come while the user is away: follow the checklist through to
 the merge the same way, and stop and tell the user only where it says so.
 
-Lanes never bump the version or touch the CHANGELOG or the README check
-count. The integrator does, once per pull request.
+Lanes never bump the version or touch the CHANGELOG. The integrator does,
+once per pull request.
 
 AI Hive gives every workspace's integrator the same prompt
 (`coordination.system_prompt_text`), and that prompt defers to this file
 on the base branch. Everything AI Hive-specific lives here: the version
-and CHANGELOG bump, the smoke suite, the README count and step 10's
-update of the main checkout. A project without this file gets the
+and CHANGELOG bump, the smoke suite, GitHub's tests as a merge condition and
+step 10's update of the main checkout. None of it is built into the app: in
+any other project tests run on the user's PC unless the user or that
+project's own doc says otherwise. A project without this file gets the
 prompt's default flow: test, pull request, a clean review, a
 merge commit. It leaves that project's main checkout alone, because it is
 the user's working copy and a pull could change files under their editor
@@ -96,17 +98,24 @@ reviewed the work looks only at what changed since.
   needs the full suite. With the user's GitHub tests switch on
   (`app/github_tests.py`), its `aihive-review` runs `--quick` on GitHub
   instead, so here it runs only single tests (`-k`) while it works.
-- The integrator runs the full suite, e2e included, once per pull request,
-  on the commit it pushes.
-- After that run only the README count may change, with no rerun. Any
-  other change means a new commit, a new full run and a new review.
+- For the integrator, GitHub runs the suite on the pull request, and the
+  merge waits for it. On this PC it runs only what GitHub can't: the
+  real-claude e2e test, and the clock-change test, part of which needs a
+  time zone with daylight saving. Step 6 of the checklist says when it runs
+  the full suite here as well.
+- Every result counts only for the commit it ran on. Any change after it
+  means a new review and new test runs.
 
-Test command: `.venv\Scripts\python.exe tests\smoke_test.py`
+Full suite: `.venv\Scripts\python.exe tests\smoke_test.py`
+
+Why GitHub: on the user's PC the full suite takes 8 to 18 minutes and, when
+the PC is busy, fails tests that pass alone (PRs #169, #170, #172, #177 and
+#191). GitHub runs all but those two tests in 6 to 9 minutes, and the PC
+stays free.
 
 GitHub runs `--quick` on a clean Windows machine for every pull request to
-main (`.github/workflows/tests.yml`, about 6 minutes) and shows the result on
-it. It has no logged-in Claude, so it never stands in for the full suite. It
-can also run a branch that is on GitHub, or some areas of it:
+main (`.github/workflows/tests.yml`) and shows the result on it. It has no
+logged-in Claude, so the real-claude test always runs here. It can also run a branch that is on GitHub, or some areas of it:
 `gh workflow run tests.yml --ref <branch> -f areas="lanes window"`. A test
 that fails only there usually needs something a clean PC lacks, such as an
 installed CLI: give the test a stand-in, don't skip it.
@@ -117,7 +126,7 @@ Before it writes `Task done`, a lane agent brings in the newest main and
 gets its own review. The lane prompt says so, and this section
 is what it reads for this project. The agent that wrote the lane fits it
 to what shipped and fixes its own findings best. Left to the integrator's
-pull request, each fix costs a full suite run and another review, and
+pull request, each fix costs another test run and another review, and
 every other lane in the batch waits.
 
 1. Commit the finished task on the lane branch, without the flag.
@@ -179,9 +188,9 @@ argument, which grok appends to its own system prompt.
 
 Lanes don't open pull requests of their own. Two lanes that each pass on
 their own can still break each other, and with one pull request per lane,
-the second would need main merged in, a new full run and a new review after
+the second would need main merged in, a new test run and a new review after
 the first one lands. The integrator's branch does those merges in one
-place and one full run and one review cover the result. That review is
+place and one test run and one review cover the result. That review is
 still required: it is the only one that sees lanes that break each other,
 the conflict resolutions between them and the version bump.
 
@@ -239,37 +248,59 @@ batch of green lanes in separate areas can be larger.
    never force-push.
 3. Bump `__version__` in `app/__init__.py` and add the matching `## x.y.z`
    section at the top of `CHANGELOG.md`, written for users, no em dash.
-4. Review before the full suite, so a fix costs its area tests and not a
-   full run. Commit, then run `/code-review` on the branch, and
+4. Commit, push with `git push -u origin <branch>` and open the pull
+   request now, before the reviews, with
+   `gh pr create --base main --head <branch>`. That starts the tests on
+   GitHub, so they run while the reviewers read. Not as a draft, which
+   can't be merged until it is marked ready. The body lists the lanes and
+   commits it ships and every conflict you resolved, with what the
+   resolution kept from each side. Steps 5 to 8 add the rest.
+5. Review while GitHub tests. Run `/code-review` on the branch, and
    `aihive-review --base origin/main` ("Reviewers" above; the integrator
    has its own list) as a command of its own, as lane agents do (step 4 of
-   "Lane agents"). Act on the findings of both by the review rules in your
-   integrator instructions (`coordination.REVIEW_RULES`, the same rules
-   the lanes follow; nothing in this file changes them). Fix a round's
-   findings in one commit, rerun the area tests and run `aihive-review`
-   again; `/code-review` runs once. If a reviewer is missing or fails,
-   stop and tell the user, who can pick another. Never merge without a
-   clean review from every reviewer.
-5. Run the FULL suite, including the real-claude e2e test, on that commit.
-   Don't shorten its timeouts. A failing check is never acceptable on your
-   say-so: fix it, or run it on `origin/main` and, if it fails there too,
-   say so in the PR body.
-6. Set the README check count from the suite's RESULT line and commit it.
-7. Push with `git push -u origin <branch>` and open the pull request with
-   `gh pr create --base main --head <branch>`. The body lists the lanes and
-   commits it ships, every conflict you resolved and what the resolution
-   kept from each side, each review finding and what you did about it,
-   `Tested-commit: <full sha the suite ran on>` and the suite's `RESULT`
-   line.
-8. A code change after step 4 (a fix the suite needed, a newer main merged
-   in) goes back to step 4 before the merge: the review, the suite, a push
-   and the PR body again. The README count commit doesn't.
-9. Merge only when all of these hold: the last review is clean and saw
-   the PR head (or the head adds only README.md on top of it), the suite
-   passed on the PR head (or the head adds only README.md on top of
-   the tested commit), `gh pr view` says MERGEABLE, and `origin/main` has
-   not moved since you tested. If main moved, merge it in (a conflict
-   follows "Resolving conflicts") and go back to step 4. Then:
+   "Lane agents"). Both are required here: `/code-review` comes on top of
+   the reviewers the user picked and never replaces one. Act on the
+   findings of both by the review rules in your integrator instructions
+   (`coordination.REVIEW_RULES`, the same rules the lanes follow; nothing
+   in this file changes them). Fix a round's findings in one commit, run
+   the single tests that cover the fix (`-k`), push, which restarts the
+   tests on GitHub, and run `aihive-review` again; `/code-review` runs
+   once. If a reviewer is missing or fails, stop and tell the user, who can
+   pick another. Never merge without a clean review from every reviewer.
+6. Once the reviews are clean, run the tests GitHub can't, on the PR head:
+   `.venv\Scripts\python.exe tests\smoke_test.py -k lifecycle_e2e -k reset_clock_zones`.
+   Don't shorten their timeouts. The RESULT line must say 0 failed and
+   0 skipped: a skipped real-claude test is not a pass, so find out why it
+   was skipped or stop and tell the user. Run the FULL suite here instead
+   (no `-k`) when one of these holds:
+   - the pull request changes the terminal, or how agents start, run or
+     stop (`app/pty_worker.py`, `app/process_worker.py`,
+     `app/terminal_agent.py`, the terminal's drawing, the launch arguments
+     in `app/providers.py`, closing and restoring);
+   - it is a big release: a new major version, or one the user calls big;
+   - the user asks for it.
+7. Wait for GitHub's result on the PR head: `gh pr checks <number> --watch`.
+   Right after a push it can say there are no checks yet, which is not a
+   pass: ask again. When a test fails, read it
+   (`gh run view <run id> --log-failed`). If it is clearly your change, fix
+   it. Otherwise rerun it once, `gh run rerun <run id> --failed`. A pass
+   then is a false alarm: name the test in the PR body. A test that fails
+   again must be fixed before the merge, even when it fails on main too.
+   The same goes for a test that fails in step 6: rerun it once, alone,
+   then fix it. Never merge over a failing test on your own say-so.
+8. A code change after the last clean review (a fix a test needed, a newer
+   main merged in) is pushed and goes back to step 5: the review, step 6
+   and GitHub's tests again. When all of it is done, complete the PR body
+   with `gh pr edit`: each review finding and what you did about it,
+   `Tested-commit: <full sha of the PR head>`, the `RESULT` line from
+   step 6 with what it ran, and any false alarm.
+9. Merge only when all of these hold for the PR head: the last review is
+   clean and saw it, GitHub's tests passed on it, step 6 passed on it with
+   the real-claude test not skipped, `gh pr view` says MERGEABLE, and
+   `origin/main` has not moved since. If main moved, merge it in (a
+   conflict follows "Resolving conflicts"), push and go back to step 5.
+   These hold whether or not GitHub itself blocks the merge, and never use
+   `--admin` to get past a block. Then:
    `gh pr merge <number> --merge --match-head-commit <head sha>`.
    If a permission check refuses the merge, stop and tell the user. Never
    retry it in another form to get past the check.
@@ -303,7 +334,7 @@ merges later adapts to what landed before it.
    the two lanes, and what the resolution keeps from each.
 4. Test the resolution before the next merge. Run each smoke area whose
    `tests/smoke/<area>.py` either side changed, and the areas covering the
-   conflicted files (`-m <area>`, or `--quick` when unsure). Both lanes'
+   conflicted files (`-m <area>`). GitHub runs the rest. Both lanes'
    regression checks passing on the merged tree is what shows neither
    side's behavior got lost. Fix a failure in a new commit before the next
    merge.
