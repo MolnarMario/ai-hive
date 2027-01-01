@@ -1216,11 +1216,11 @@ def test_planner_in_chat():
         m, ws, p = r.win.manager, r.ws, r.win.planning
         c = r.by["Claude"]
 
-        def command():
+        def command(run=lambda: plan_check.main(["new"])):
             out, code = io.StringIO(), []
             with redirect_stdout(out):
-                t = threading.Thread(target=lambda: code.append(
-                    plan_check.main(["new"])), daemon=True)
+                t = threading.Thread(target=lambda: code.append(run()),
+                                     daemon=True)
                 t.start()
                 until = time.monotonic() + 20
                 while t.is_alive() and time.monotonic() < until:
@@ -1273,6 +1273,42 @@ def test_planner_in_chat():
                   and ws.drafts[-1].folder != d.folder
                   and Path(d.path).read_text(encoding="utf-8") == _draft(),
                   said)
+            # the user goes back to the first one and confirms it
+            from app import consult_command
+            from app.widgets import planning as pl
+            other, calls = ws.drafts[-1], []
+            p.ask = lambda row, text, *_a, **_k: (
+                calls.append(text), ("Advice", ""))[1]
+            m.set_collaborators(ws.id, [SOL])
+            code, said = command(lambda: consult_command.main([]))
+            check("planner chat: back at an earlier plan, its draft is the "
+                  "one that is checked, not the newest", code == 0
+                  and len(calls) == 1 and "Advice" in said
+                  and ws.drafts[-1] is d and d.last is not None
+                  and other.last is None and json.loads(Path(
+                      os.environ[consult.CONSULT_ENV]).read_text(
+                          encoding="utf-8"))["folder"] == d.folder, said)
+
+            # a network folder that is gone blocks each look
+            looks, real = [], consult.take_request
+            with _swap((consult, "take_request", lambda path: (
+                    looks.append(path), time.sleep(0.05), "")[2]),
+                    (pl, "SLOW_LOOK_S", 0.04)):
+                for _ in range(4):
+                    p.tick()
+            check("planner chat: a dead folder is looked at once, then left "
+                  "alone for a while", len(looks) == 1
+                  and p._away[ws.id] > time.monotonic(), looks)
+            p._away.clear()
+            running, c.is_running = c.is_running, lambda: False
+            with _swap((consult, "take_request", lambda path: (
+                    looks.append(path), real(path))[1])):
+                p.tick()
+            c.is_running = running
+            check("planner chat: nor is a stopped Planner listened to for a "
+                  "new plan", len(looks) == 2
+                  and "newplan" not in looks[1], looks)
+
             p.overrides[ws.id] = [NEON]
             with _swap((collaborators, "missing",
                         lambda row: f"No {row['provider']} here.")):
