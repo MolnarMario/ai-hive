@@ -465,13 +465,16 @@ Lanes are for git projects where several agents change code at once.
    it changed. AI Hive checks the flag itself: a `Task done` no
    finished review saw, or one with work left uncommitted, shows `✓?` on a
    dashed chip that says what is missing, and Auto-ship waits for it.
-   With **GitHub tests** on (beside Lanes in the header, or for every
-   workspace in Options; off by default), that review also runs the
+   Agents test on this PC unless you pick another place under **Tests** in
+   the header. With **GitHub** (or the Options switch for every workspace;
+   off by default), that review also runs the
    project's tests on GitHub instead of on this PC, and failed tests mean
    the work is not done. It needs a logged-in `gh` and a workflow on the
    main branch named `tests.yml`, `test.yml` or `ci.yml` that can be started
    by hand (`workflow_dispatch`). The lane's branch is on GitHub while the
-   tests run, so on a public project anyone can see that work. A Codex lane gets no overlap notices, since those run
+   tests run, so on a public project anyone can see that work. With your own
+   **test PC** they run on another Windows PC of yours, for any project (see
+   below). A Codex lane gets no overlap notices, since those run
    on Claude Code hooks, and Codex's sandbox keeps `.git` read-only, so its
    commits and merges in the lane go through Codex's approval (answered by
    its auto-reviewer when you set `approvals_reviewer = "auto_review"`).
@@ -687,6 +690,42 @@ Each of these has a regression test:
 - The close and reopen journey is tested end to end against a real Claude
   Code agent.
 
+## Run tests on another PC
+
+If you have a second, stronger Windows PC, your agents' tests can run there
+instead of slowing down the one you work on. It works for any Git project,
+with or without GitHub. It is off until you set it up, once:
+
+1. Turn on **Test PC** in Options. The first time, that opens the setup.
+2. Type that PC's name and a Windows user name, and **Copy setup script**.
+   Read the script, then paste it on the other PC into PowerShell opened as
+   administrator. It installs the SSH server that comes with Windows, opens it
+   on private networks only, and lets AI Hive's own key sign in.
+3. **Connect**, and check that the key AI Hive shows is one the script printed.
+
+The setup stays saved. Turning the switch off and on again asks nothing.
+Nothing runs there until you pick the PC under **Tests** in a workspace's
+header and type its commands:
+
+- **Finish check**, e.g. `npm test`: what finished work must pass. It runs
+  while the reviewers read.
+- **Full tests**, optional: a slower, complete run. Agents start it with
+  `aihive-test full`, the integrator for example.
+- **Prepare**, optional, e.g. `npm ci`: runs the first time and when the
+  project's dependencies change.
+
+If that PC is off or asleep, the agent stops and tells you, and nothing heavy
+starts on this PC. You can choose to test on this PC instead then.
+
+The other PC needs Git for Windows and whatever your tests need. AI Hive sends
+commits only, never uncommitted files or files Git ignores, and keeps
+everything in `%LOCALAPPDATA%\AIHiveTests` of that user. Delete that folder to
+free its space. The tests run what your agents wrote, so a normal Windows user
+made for them is safer than your own. To use it away from home, put both PCs in
+a private VPN such as Tailscale. Never open SSH to the internet. Projects with
+Git LFS or submodules, and tests that need a visible desktop, don't work there
+yet.
+
 ## Development
 
 ```powershell
@@ -744,6 +783,9 @@ app/
   conversation_search.py   search over what was said, from transcripts
   self_update.py        updating AI Hive from GitHub
   github_tests.py       a lane's tests on GitHub, run during its review
+  remote_tests.py, remote_test_helper.ps1, test_pc_setup.py
+                        the same on the user's test PC, over SSH
+  test_command.py       aihive-test: those tests on request
   widgets/              the Qt UI: main_window.py wires it to the model,
                         top_bar.py and the dialogs are modules of their own
 tests/

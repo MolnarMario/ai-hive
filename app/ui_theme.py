@@ -1280,12 +1280,12 @@ QPushButton:default {{ border-color: {p.ACCENT_BLUE}; }}
 QPushButton:disabled {{ color: {p.TEXT_FAINT}; }}
 
 /* ------------------------------------------------- inputs & dialogs --- */
-QLineEdit {{
+QLineEdit, QSpinBox {{
     background: {p.BG_INPUT}; border: 1px solid {p.BORDER};
     border-radius: 3px; padding: 4px 8px;
 }}
-QLineEdit:focus {{ border-color: {p.ACCENT_BLUE}; }}
-QLineEdit:disabled {{ color: {p.TEXT_FAINT}; }}
+QLineEdit:focus, QSpinBox:focus {{ border-color: {p.ACCENT_BLUE}; }}
+QLineEdit:disabled, QSpinBox:disabled {{ color: {p.TEXT_FAINT}; }}
 /* Any plain QPlainTextEdit/QTextEdit dropped into a dialog (e.g. the
    schedule-message composer) with no objectName of its own used to fall back
    to the platform's native white base + default text color instead of the
@@ -1568,8 +1568,8 @@ QScrollArea {{ background: transparent; border: none; }}
    (#HeaderPath stays the dim caption the map and event log use) */
 #WsHeaderPath {{ color: {p.TEXT}; }}
 #HeaderPath {{ color: {p.TEXT_DIM}; font-size: 12px; }}
-#HeaderLanesLabel, #HeaderTestsLabel {{ color: {p.TEXT}; padding-left: 20px; }}
-#HeaderLanesLabel[forced="true"], #HeaderTestsLabel[forced="true"] {{ color: {p.TEXT_DIM}; }}
+#HeaderLanesLabel {{ color: {p.TEXT}; padding-left: 20px; }}
+#HeaderLanesLabel[forced="true"] {{ color: {p.TEXT_DIM}; }}
 #HeaderLanesHelp {{
     background: transparent; border: 1px solid {p.BORDER};
     border-radius: 8px; padding: 0 5px; color: {p.TEXT_DIM}; font-size: 11px;
@@ -1596,7 +1596,7 @@ QScrollArea {{ background: transparent; border: none; }}
 /* greyed while the folder has no repository (Connect to repo) */
 #RepoActivityMenuButton:disabled {{ color: {p.TEXT_FAINT}; }}
 /* padding-left leaves room for the line icon header_icons paints */
-#GridButton, #MapToggle, #ActivityToggle, #HeaderPlans {{
+#GridButton, #MapToggle, #ActivityToggle, #HeaderPlans, #HeaderTests {{
     background: {p.BG_HOVER}; border: 1px solid {p.BORDER};
     border-radius: 3px; padding: 3px 8px 3px 28px; color: {p.TEXT};
 }}
@@ -1612,18 +1612,20 @@ QScrollArea {{ background: transparent; border: none; }}
 #HeaderNewAgent[tight="true"] {{ padding: 3px 4px; }}
 #RepoActivityMenuButton[tight="true"] {{ padding-left: 4px; padding-right: 4px; }}
 #GridButton[tight="true"], #MapToggle[tight="true"],
-#ActivityToggle[tight="true"],
+#ActivityToggle[tight="true"], #HeaderTests[tight="true"],
 #HeaderPlans[tight="true"] {{ padding: 3px 4px 3px 24px; }}
-/* narrower still drops Map's, Activity's and Plans' labels: the icon is then
-   centred, so no room is reserved for it */
+/* narrower still drops Map's, Activity's, Tests' and Plans' labels: the icon
+   is then centred, so no room is reserved for it */
 #MapToggle[compact="true"], #ActivityToggle[compact="true"],
-#HeaderPlans[compact="true"] {{
+#HeaderTests[compact="true"], #HeaderPlans[compact="true"] {{
     padding: 3px 6px; min-width: 14px;
 }}
 #GridButton:hover, #MapToggle:hover, #ActivityToggle:hover,
 #HeaderOpenFolder:hover, #HeaderChangeFolder:hover,
-#HeaderReviewers:hover, #HeaderNewAgent:hover,
+#HeaderReviewers:hover, #HeaderNewAgent:hover, #HeaderTests:hover,
 #HeaderPlans:hover {{ border-color: {p.ACCENT_BLUE}; }}
+/* finished work is tested somewhere else than on this PC */
+#HeaderTests[away="true"] {{ border-color: {p.GREEN}; color: {p.GREEN}; }}
 /* a plan at work here: running, paused, or on hold until the user acts */
 #HeaderPlans[plan="running"] {{ border-color: {p.GREEN}; color: {p.GREEN}; }}
 #HeaderPlans[plan="ready"] {{ border-color: {p.ACCENT_GOLD}; color: {p.ACCENT_GOLD}; }}

@@ -419,10 +419,11 @@ def prompt_command(base_ref: str) -> str:
 
 # ------------------------------------------------------- the agent file ---
 
-def _named_github_tests(path: str) -> bool:
+def _named(path: str, key: str) -> bool:
+    """Whether the agent file at `path` has `key` already."""
     try:
         with open(path, encoding="utf-8") as f:
-            return "github_tests" in json.load(f)
+            return key in json.load(f)
     except (OSError, ValueError, TypeError):
         return False
 
@@ -521,13 +522,16 @@ def write_file(path: str, reviewers, role: str = "lane",
                programs: dict | None = None,
                accounts: dict | None = None,
                logins: dict | None = None,
-               github_tests: bool = False) -> bool:
+               github_tests: bool = False,
+               tests: dict | None = None) -> bool:
     """Write an agent's reviewers for the runner, with the CLI paths AI
     Hive resolves now (a CLI installed after the agent started is found
     at its next review), the login each reviewer runs on (`clean_logins`),
     whether the review also tests the lane on GitHub (app/github_tests.py;
     once it was on for an agent the file keeps saying so when it is off, for
-    the review to tell an agent that was told otherwise, over a restart too)
+    the review to tell an agent that was told otherwise, over a restart too),
+    the user's test PC for it (`tests`, remote_tests.entry; it names where
+    the key is and never holds it, and stays as an empty place likewise)
     and, when the user turned on Retry reviews on another account, the
     logins to retry on. Rewritten only when it changed. False when it
     could not be written."""
@@ -543,8 +547,10 @@ def write_file(path: str, reviewers, role: str = "lane",
     picked = clean_logins(logins or {})
     if picked:
         data["logins"] = picked
-    if github_tests or _named_github_tests(path):
+    if github_tests or _named(path, "github_tests"):
         data["github_tests"] = bool(github_tests)
+    if tests or _named(path, "tests"):
+        data["tests"] = tests or {"place": ""}
     text = json.dumps(data, indent=1)
     try:
         try:
@@ -584,7 +590,8 @@ def read_file(path: str) -> tuple:
     labels = {"programs": programs if isinstance(programs, dict) else {},
               "accounts": clean_accounts(data.get("accounts")),
               "logins": clean_logins(data.get("logins")),
-              "github_tests": data.get("github_tests")}
+              "github_tests": data.get("github_tests"),
+              "tests": data.get("tests")}
     for item in data.get("reviewers") or []:
         if isinstance(item, dict) and isinstance(item.get("label"), str):
             key = (item.get("provider"), item.get("model"), item.get("effort"))
@@ -759,7 +766,7 @@ def receipt_writable(cwd: str) -> bool:
 
 def write_receipt(cwd: str, base: str, now: float | None = None,
                   state: dict | None = None, ran=(),
-                  tests: str = "") -> bool:
+                  tests: str = "", tests_on: str = "") -> bool:
     """Record that every reviewer finished on the committed state of the
     worktree at `cwd`: its HEAD's tree, and the commit `base` named. AI
     Hive checks a "Task done" commit against these (lanes._done_issues):
@@ -771,9 +778,11 @@ def write_receipt(cwd: str, base: str, now: float | None = None,
     since, or nothing is. The base may have (another lane's fetch moves
     a shared origin/main); the receipt keeps the one reviewed against.
     `ran`: the reviewer_key of each reviewer that ran (earlier_review).
-    `tests`: how the lane's tests went on GitHub, when they ran there. A
-    failed one is recorded too, so the next round looks only at the fix, and
-    its files never count as done (lanes._done_issues).
+    `tests`: how the lane's tests went on `tests_on` ("github" or "pc"),
+    when they ran there, or "not run" when they could not and the user said
+    to stop then. Both that and a failed one are recorded, so the next round
+    looks only at the fix, and its files don't count as done
+    (lanes._done_issues).
     False when it could not be read or written."""
     git_dir = _git_out(["rev-parse", "--absolute-git-dir"], cwd)
     now_state = reviewed_state(cwd, base)
@@ -786,6 +795,7 @@ def write_receipt(cwd: str, base: str, now: float | None = None,
              "reviewers": list(ran)}
     if tests:
         entry["tests"] = tests
+        entry["tests_on"] = tests_on
     reviews = read_receipts(git_dir)[-(RECEIPT_KEEP - 1):] + [entry]
     path = receipt_path(git_dir)
     tmp = ""
@@ -1163,52 +1173,85 @@ def _wait(threads: list) -> None:
             t.join(0.5)
 
 
-def _test_on_github(state: dict):
-    """Start the project's tests on GitHub for the commit under review."""
+def _start_tests(state: dict, on_github: bool, pc: dict):
+    """Start the project's tests for the commit under review, on GitHub or
+    on the user's test PC (`pc`, remote_tests.clean_entry)."""
     if __package__:
-        from . import github_tests
+        from . import github_tests, remote_tests
     else:       # the shim runs this file as a script
         import github_tests
+        import remote_tests
     cwd = os.getcwd()
-    run = github_tests.Run(cwd, state["head"],
-                           lambda tool: _tool_exe(tool, cwd),
-                           threading.Event())
+
+    def exe(tool):
+        return _tool_exe(tool, cwd)
+    if pc:
+        run = remote_tests.Run(
+            cwd, state["head"], exe, threading.Event(), pc,
+            say=lambda text: print(f"{REVIEW_COMMAND}: {run.place}: {text}.",
+                                   flush=True))
+        run.place, run.where = f"the test PC ({run.name})", "pc"
+        # tests that can't run there: the user's choice for the workspace
+        run.stops = pc["commands"].get("unreachable") != remote_tests.HERE
+    else:
+        run = github_tests.Run(cwd, state["head"], exe, threading.Event())
+        run.place, run.where, run.stops = "GitHub", "github", False
     run.ran = lambda: run.state != github_tests.NOT_RUN
     run.thread = threading.Thread(target=run.start, daemon=True)
-    run.thread.start()
-    print(f"{REVIEW_COMMAND}: testing this commit on GitHub meanwhile.",
+    print(f"{REVIEW_COMMAND}: testing this commit on {run.place} meanwhile.",
           flush=True)
+    run.thread.start()
     return run
 
 
+def _review_pc(value) -> dict:
+    """The test PC this agent's review uses (remote_tests.clean_entry), {}
+    for none. The integrator's file names one too, for `aihive-test`."""
+    if __package__:
+        from . import remote_tests
+    else:
+        import remote_tests
+    got = remote_tests.clean_entry(value)
+    return got if got.get("in_review") else {}
+
+
 def _stop_tests(run) -> None:
-    """End a test run nobody waits for any more, its branch on GitHub
-    included. What this can't finish in time the next review does."""
+    """End a test run nobody waits for any more: its branch on GitHub, or
+    its processes on the test PC. What this can't finish in time the next
+    review does, or the test PC by itself."""
     run.stop()
     run.thread.join(30)
 
 
 def _print_tests(run) -> None:
-    print(f"\n===== Tests on GitHub: {run.state} =====", flush=True)
+    print(f"\n===== Tests on {run.place}: {run.state} =====", flush=True)
     if run.url:
         print(run.url)
     if run.text:
         print(run.text)
+    if getattr(run, "log", ""):
+        print(f"The full log on that PC: {run.log}")
     if run.ran():
-        print(f"[{REVIEW_COMMAND}: GitHub runs the project's tests on every "
-              f"review here, so don't run whole test areas on this PC too. "
-              f"Single tests while you fix something are fine.]", flush=True)
+        print(f"[{REVIEW_COMMAND}: {run.place} runs the project's tests on "
+              f"every review here, so don't run whole test areas on this PC "
+              f"too. Single tests while you fix something are fine.]",
+              flush=True)
+    elif run.stops:
+        print(f"[{REVIEW_COMMAND}: this says nothing about your work. The "
+              f"user chose to stop here then, so don't run the project's "
+              f"tests on this PC instead.]", flush=True)
     else:
         print(f"[{REVIEW_COMMAND}: this says nothing about your work. Run the "
               f"tests that cover what you changed on this PC instead, and "
-              f"tell the user GitHub didn't run them.]", flush=True)
+              f"tell the user {run.place} didn't run them.]", flush=True)
 
 
 def main(args=None) -> int:
     """`aihive-review --base <ref>`: run this agent's reviewers on every
-    change since <ref>, all at once, and print each one's findings. With
-    Test finished work on GitHub on, the project's tests run there
-    meanwhile (app/github_tests.py)."""
+    change since <ref>, all at once, and print each one's findings. Where
+    the user has finished work tested somewhere else, the project's tests
+    run there meanwhile: on GitHub (app/github_tests.py) or on their test PC
+    (app/remote_tests.py)."""
     args = list(sys.argv[1:] if args is None else args)
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -1239,6 +1282,8 @@ def main(args=None) -> int:
     fallback = labels.pop("accounts", {})
     picked = labels.pop("logins", {})
     on_github = labels.pop("github_tests", None)
+    named_pc = labels.pop("tests", None)
+    on_pc = _review_pc(named_pc)
     # this run answers whatever an earlier one left: no nudge while it runs
     limit_path = limit_state_path(path)
     chain = _limit_chain(limit_path) + 1
@@ -1263,8 +1308,8 @@ def main(args=None) -> int:
               f"sandbox), so no review ran. Run {prompt_command(base)} "
               f"again with approval to run outside your sandbox.")
         return 1
-    tests = _test_on_github(before) if on_github is True and before \
-        else None
+    tests = (_start_tests(before, on_github is True, on_pc)
+             if before and (on_pc or on_github is True) else None)
     # the Codex login a reviewer runs on, for a sandbox failure's message
     own_login = ("this agent's own login", _codex_home(os.environ))
     for r in rs:
@@ -1402,17 +1447,18 @@ def main(args=None) -> int:
         # this review won't count, and a usage limit's note can't wait for
         # the tests: the agent's CLI may stop the command first
         _stop_tests(tests)
-        print(f"\n[{REVIEW_COMMAND}: the tests on GitHub were stopped too. "
-              f"The next review runs them again.]", flush=True)
+        print(f"\n[{REVIEW_COMMAND}: the tests on {tests.place} were "
+              f"stopped too. The next review runs them again.]", flush=True)
     elif tests is not None:
         try:
             if tests.thread.is_alive():
-                print(f"\n{REVIEW_COMMAND}: waiting for the tests on GitHub.",
-                      flush=True)
+                print(f"\n{REVIEW_COMMAND}: waiting for the tests on "
+                      f"{tests.place}.", flush=True)
             _wait([tests.thread])
         except KeyboardInterrupt:
             print(f"\n{REVIEW_COMMAND}: interrupted before the tests on "
-                  f"GitHub ended, so this review does not count.", flush=True)
+                  f"{tests.place} ended, so this review does not count.",
+                  flush=True)
             _stop_tests(tests)
             return 130
         _print_tests(tests)
@@ -1421,6 +1467,10 @@ def main(args=None) -> int:
               f"project's tests no longer run there. Run the tests that cover "
               f"what you changed on this PC before \"Task done\".]",
               flush=True)
+    elif isinstance(named_pc, dict) and not named_pc.get("place"):
+        print(f"\n[{REVIEW_COMMAND}: the user no longer has finished work "
+              f"tested on their test PC. Run the tests that cover what you "
+              f"changed on this PC before \"Task done\".]", flush=True)
     print()
     # only when a limit is all that stopped the review: a reviewer that is
     # not installed fails the retry too, so the user has to act anyway
@@ -1459,12 +1509,22 @@ def main(args=None) -> int:
     print(f"{REVIEW_COMMAND}: every reviewer finished. How to act on the "
           f"findings: {REVIEW_RULES}")
     ran = [out.get("ran") or reviewer_key(r) for r, out in results]
-    tested = tests.state if tests is not None and tests.ran() else ""
-    saved = before and write_receipt(os.getcwd(), base, state=before, ran=ran,
-                                     tests=tested)
+    # ones that could not run count as no tests, unless the user said stop
+    tested = (tests.state if tests is not None
+              and (tests.ran() or tests.stops) else "")
+    saved = before and write_receipt(
+        os.getcwd(), base, state=before, ran=ran, tests=tested,
+        tests_on=tests.where if tested else "")
+    if tested == "not run":
+        print(f"{REVIEW_COMMAND}: {tests.place} could not run the tests, so "
+              f"this work is not ready for \"Task done\" yet. Fix the "
+              f"review's findings if any are worth it, leave the \"Task "
+              f"done\" line off and tell the user why the tests could not "
+              f"run. Run {prompt_command(base)} again when they say so.")
+        return 1
     if tested == "failed":
-        print(f"{REVIEW_COMMAND}: the tests failed on GitHub, so this work is "
-              f"not ready for \"Task done\". Fix what they found, run just "
+        print(f"{REVIEW_COMMAND}: the tests failed on {tests.place}, so this "
+              f"work is not ready for \"Task done\". Fix what they found, run just "
               f"those tests here to check it, commit, and run "
               f"{prompt_command(base)} again. If a test fails for a reason "
               f"that is not your change, tell the user.")
