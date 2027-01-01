@@ -131,8 +131,9 @@ This file holds only the rules that protect user data or fail silently.
   on every flag had the integrator shipping work the moment it landed.
   Only the user picks the integrator, and no bridge op may pick one, turn
   on auto-ship, merge or start an integration. The integrator, and no other agent, merges, and
-  only its own PR after a clean review from each of its reviewers and a
-  passing full suite on the PR head, with `--merge --match-head-commit`
+  only its own PR after a clean review from each of its reviewers and
+  passing tests on the PR head (here GitHub's, plus the ones only this PC can
+  run), with `--merge --match-head-commit`
   (never a squash: lanes clear their flag and fast-forward by ancestry).
   Just before a ship, never after a merge, an integrator whose conversation
   is over `FRESH_SHIP_TOKENS` and out of the prompt cache starts a new one
@@ -262,7 +263,7 @@ This file holds only the rules that protect user data or fail silently.
 ## Verifying changes
 
 ```powershell
-.venv\Scripts\python.exe tests\smoke_test.py             # full, before a merge
+.venv\Scripts\python.exe tests\smoke_test.py             # full, real claude included
 .venv\Scripts\python.exe tests\smoke_test.py --quick     # skips the real-claude e2e
 .venv\Scripts\python.exe tests\smoke_test.py -m lanes      # one area: tests/smoke/lanes.py
 .venv\Scripts\python.exe tests\smoke_test.py -k scrollbar  # tests whose name matches
@@ -299,7 +300,12 @@ pollute resume ordering. Use a scratch cwd.
   in-app updater shows it). A smoke check fails if the two disagree. An agent
   working in a lane doesn't: the integrator does it once per PR
   (`docs/agents/integration.md`).
-- Keep README.md's check count and feature list current.
+- Keep README.md's feature list current. It holds no test count: updating one
+  would restart GitHub's tests on every pull request.
+- In this repo GitHub's tests must pass before a merge, and the integrator runs
+  on this PC only what GitHub can't (`docs/agents/integration.md`, steps 6 and
+  7). That is this project's rule, not the app's: never build it into AI Hive,
+  where tests run on the user's PC by default.
 - `app/providers.py` and `app/mcp_server.py` stay Qt-free. `mcp_server` must
   not import PySide6 at all.
 - Comments explain constraints the code can't show. Update module docstrings
