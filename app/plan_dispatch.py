@@ -1247,7 +1247,8 @@ def read_reviews(lane: dict, done: str) -> tuple:
     receipts = reviewers.read_receipts(where.out)
     out = []
     for n, r in enumerate(receipts, 1):
-        clean = bool(tree) and r["tree"] == tree
+        clean = (bool(tree) and r["tree"] == tree
+                 and r.get("tests") != "failed")
         for i, key in enumerate(r.get("reviewers") or ()):
             out.append(Review(
                 _key_label(str(key)), str(r.get("head") or ""), n, clean,

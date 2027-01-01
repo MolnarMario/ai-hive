@@ -59,6 +59,9 @@ _BODIES = {
     "lanes": ("<line x1='6' x2='6' y1='3' y2='15'/>"
               "<circle cx='18' cy='6' r='3'/><circle cx='6' cy='18' r='3'/>"
               "<path d='M18 9a9 9 0 0 1-9 9'/>"),
+    # tests on GitHub: a cloud with a check mark in it
+    "github_tests": ("<path d='M17.5 19H9a7 7 0 1 1 6.7-9h1.8a4.5 4.5 0 0 1 "
+                     "0 9Z'/><path d='m8.5 13 2.3 2.3 4-4'/>"),
     # two lanes meeting in one: the integrator's chip (the lane chip's own
     # "lanes" icon, one line splitting in two, is every other agent's)
     "merge": ("<circle cx='6' cy='5' r='2.5'/><circle cx='18' cy='5' r='2.5'/>"
@@ -584,7 +587,8 @@ class CacheMark(QWidget):
 
 
 class IconLabel(QLabel):
-    """The Lanes label, and the textless folder icon before the path. Its
+    """The Lanes and GitHub tests labels, and the textless folder icon
+    before the path. Its
     `forced` property dims the text, so the icon dims with it."""
 
     def __init__(self, icon_name: str, text: str, parent=None,

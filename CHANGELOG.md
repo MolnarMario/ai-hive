@@ -8,6 +8,18 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.91.0
+
+- New **GitHub tests** switch in the workspace header, off by default. With it
+  on, an agent's finished work is tested on GitHub's computers during its
+  review instead of on your PC, which helps when several agents test at once.
+  Work whose tests failed doesn't count as done.
+- **GitHub tests in every workspace** in Options turns it on everywhere. Turn
+  it off and each workspace goes back to its own switch.
+- It asks before it turns on, because it puts unfinished work on GitHub: on a
+  public project anyone can see it. The project needs a test workflow on
+  GitHub, and the switch says so when there is none.
+
 ## 0.90.2
 
 - No change you will notice in the app: AI Hive's own checks now also run on

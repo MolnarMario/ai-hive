@@ -1542,8 +1542,8 @@ QScrollArea {{ background: transparent; border: none; }}
    (#HeaderPath stays the dim caption the map and event log use) */
 #WsHeaderPath {{ color: {p.TEXT}; }}
 #HeaderPath {{ color: {p.TEXT_DIM}; font-size: 12px; }}
-#HeaderLanesLabel {{ color: {p.TEXT}; padding-left: 20px; }}
-#HeaderLanesLabel[forced="true"] {{ color: {p.TEXT_DIM}; }}
+#HeaderLanesLabel, #HeaderTestsLabel {{ color: {p.TEXT}; padding-left: 20px; }}
+#HeaderLanesLabel[forced="true"], #HeaderTestsLabel[forced="true"] {{ color: {p.TEXT_DIM}; }}
 #HeaderLanesHelp {{
     background: transparent; border: 1px solid {p.BORDER};
     border-radius: 8px; padding: 0 5px; color: {p.TEXT_DIM}; font-size: 11px;

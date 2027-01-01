@@ -138,6 +138,7 @@ DONE_ISSUES = {
     "unreviewed": "no finished aihive-review saw these exact files",
     "base": "the base it was reviewed against was never merged in",
     "dirty": "uncommitted changes are left in the lane",
+    "tests": "the tests failed on GitHub for these exact files",
 }
 
 # reflog actions that record a commit made in the lane. The branch's
@@ -2181,6 +2182,8 @@ def _done_issues(root: str, snap: LaneSnap, cache) -> list:
     - "base": the newest such review ran against a base commit the flag
       does not contain: the lane never merged the base it was reviewed
       against.
+    - "tests": the newest such review also ran the tests on GitHub
+      (app/github_tests.py), and they failed.
     - "dirty": uncommitted changes while the flag is the head.
     Cached by (flag, receipt file's mtime); "dirty" is read fresh."""
     from . import reviewers
@@ -2206,6 +2209,8 @@ def _done_issues(root: str, snap: LaneSnap, cache) -> list:
                 and r.get("base") == snap.base_ref]
         if not seen:
             return ["unreviewed"]
+        if seen[-1].get("tests") == "failed":
+            return ["tests"]
         base_sha = seen[-1].get("base_sha")
         # passes only when git confirms the flag holds that base
         held = isinstance(base_sha, str) and base_sha and git(

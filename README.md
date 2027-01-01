@@ -291,7 +291,7 @@ Optional, for the lane workflow:
 
 | What | Needed for | Install |
 |---|---|---|
-| **GitHub CLI**, logged in | Ship finished lanes (the integrator opens and merges a pull request) | `winget install GitHub.cli`, then `gh auth login` |
+| **GitHub CLI**, logged in | Ship finished lanes (the integrator opens and merges a pull request), GitHub tests | `winget install GitHub.cli`, then `gh auth login` |
 | **Codex CLI** | A Codex reviewer, the default for lanes and the integrator (`codex review`) | as above |
 | **Claude Code** | A Claude reviewer, if you pick one (`claude -p`) | as above |
 | A GitHub remote on the project | Ship finished lanes, Sync with GitHub, the repo menu | |
@@ -447,7 +447,14 @@ Lanes are for git projects where several agents change code at once.
    and turns green, and **View changes** in the chip's menu shows the code
    it changed. AI Hive checks the flag itself: a `Task done` no
    finished review saw, or one with work left uncommitted, shows `✓?` on a
-   dashed chip that says what is missing, and Auto-ship waits for it. A Codex lane gets no overlap notices, since those run
+   dashed chip that says what is missing, and Auto-ship waits for it.
+   With **GitHub tests** on (beside Reviewers in the header, or for every
+   workspace in Options; off by default), that review also runs the
+   project's tests on GitHub instead of on this PC, and failed tests mean
+   the work is not done. It needs a logged-in `gh` and a workflow on the
+   main branch named `tests.yml`, `test.yml` or `ci.yml` that can be started
+   by hand (`workflow_dispatch`). The lane's branch is on GitHub while the
+   tests run, so on a public project anyone can see that work. A Codex lane gets no overlap notices, since those run
    on Claude Code hooks, and Codex's sandbox keeps `.git` read-only, so its
    commits and merges in the lane go through Codex's approval (answered by
    its auto-reviewer when you set `approvals_reviewer = "auto_review"`).
@@ -713,6 +720,7 @@ app/
   usage_poll.py                            usage pills
   token_usage.py        token history and API-price cost, from transcripts
   self_update.py        updating AI Hive from GitHub
+  github_tests.py       a lane's tests on GitHub, run during its review
   widgets/              the Qt UI
 tests/
   smoke_test.py         test runner
