@@ -2991,7 +2991,7 @@ def test_delete_workspace_with_its_folder():
     with a rename, which an open handle in the folder refuses just the same."""
     import time
     from PySide6.QtWidgets import QApplication, QCheckBox
-    from app import folder_delete, lanes
+    from app import accounts, folder_delete, lanes
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
     from main import create_main_window
@@ -3097,6 +3097,10 @@ def test_delete_workspace_with_its_folder():
                              os.path.dirname(os.path.expanduser("~"))),
                             ("a drive", os.path.splitdrive(tmp)[0] + os.sep),
                             ("AI Hive's data", str(tmp / "data")),
+                            ("Claude's folder", accounts.main_home("claude")),
+                            ("Codex's folder", accounts.main_home("openai")),
+                            ("an extra login's folder",
+                             os.path.join(accounts.root_dir(), "openai-1")),
                             ("AI Hive itself",
                              str(Path(mw.__file__).parents[2]))):
             check(f"delete folder: never offered for {label}",
@@ -3127,12 +3131,16 @@ def test_delete_workspace_with_its_folder():
             b.close()
 
         # lanes: an empty one goes first, one with work keeps the folder
-        for label, work in (("an empty lane", False), ("a lane with work",
-                                                       True)):
-            proj = _make_repo(tmp, "laned" + str(int(work)))
+        for n, (label, work, sub) in enumerate((
+                ("an empty lane", False, ""), ("a lane with work", True, ""),
+                ("a lane with work, workspace on a subfolder", True, "sub"))):
+            for b in list(win._lane_boxes):
+                b.close()
+            repo = _make_repo(tmp, f"laned{n}")
+            proj = repo / sub
             ws = win.manager.create_workspace(label, str(proj))
             spec = build_spec(AgentKind.CMD, "L", cwd=SCRATCH_CWD)
-            plan = lanes.plan_lane(str(proj), str(proj), "L", spec.uid)
+            plan = lanes.plan_lane(str(repo), str(proj), "L", spec.uid)
             spec.lane = lanes.create_lane(plan.lane_dict())
             spec.cwd = plan.cwd
             win.manager.add_terminal(ws.id, spec, autostart=False)
@@ -3144,9 +3152,9 @@ def test_delete_workspace_with_its_folder():
                 _git(root, "commit", "-q", "-m", "work")
             delete(ws, True)
             if work:
-                check("delete folder: a lane with work keeps the folder and "
-                      "its commits, and the user is told why",
-                      settle(lambda: any(str(proj) in t and "need it" in t
+                check(f"delete folder: {label}: the folder and the commits "
+                      f"are kept, and the user is told why",
+                      settle(lambda: any(str(proj) in t and "still there and" in t
                                          for t in boxes()))
                       and "unfinished work" in seen[0][0] and not trashed
                       and proj.is_dir()

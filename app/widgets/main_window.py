@@ -13596,15 +13596,17 @@ class MainWindow(QMainWindow):
                         folder, (), uids, roots, attempt + 1))
             elif code == folder_delete.LANES:
                 self._folder_kept(
-                    folder, "These git worktrees (lanes) still need it, their "
-                            "commits are stored in it:\n" + "\n".join(kept))
+                    folder, "These lanes (git worktrees) of the project are "
+                            "still there and may hold work:\n"
+                            + "\n".join(kept))
             else:
                 self._folder_kept(
                     folder, "Windows could not move it to the Recycle Bin. A "
                             "program may still be using it, or its drive has "
                             "no Recycle Bin.")
         self.lane_ops.submit(folder, folder_delete.delete_folder, folder,
-                             tuple(pids), label="delete folder",
+                             tuple(pids), tuple(sorted(roots)),
+                             label="delete folder",
                              callback=done)
 
     def _folder_kept(self, folder: str, why: str) -> None:
