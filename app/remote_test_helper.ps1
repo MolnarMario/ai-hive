@@ -499,8 +499,8 @@ function Invoke-Command-Here([string]$command, [string]$cwd, [string]$log) {
 function Get-Missing([string]$command, [string]$cwd) {
     if ($command -notmatch '^\s*(?:"([^"]+)"|([^\s"&|<>]+))') { return '' }
     $name = "$($Matches[1])$($Matches[2])"
-    # a variable, a bracket, or what cmd.exe runs by itself
-    if ($name -match '[%!^()@;,=*?]' -or $name -match ('^(assoc|break|call|cd|chdir|cls|color|copy|date|del|dir|echo|' +
+    # a variable, a bracket outside quotes, or what cmd.exe runs by itself
+    if ($name -match '[%!*?]' -or "$($Matches[2])" -match '[\^()@;,=]' -or $name -match ('^(assoc|break|call|cd|chdir|cls|color|copy|date|del|dir|echo|' +
             'endlocal|erase|exit|for|ftype|goto|if|md|mkdir|mklink|move|path|pause|popd|prompt|pushd|rd|rem|ren|rename|' +
             'rmdir|set|setlocal|shift|start|time|title|type|ver|verify|vol)(\W|$)')) { return '' }
     $places = @($cwd)

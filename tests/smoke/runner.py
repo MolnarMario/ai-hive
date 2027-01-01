@@ -97,6 +97,7 @@ def test_parallel_runner():
     check("runner: a hung test is killed at the limit and fails the run",
           hang.returncode == 1 and hang_counts and hang_counts[1] == 2
           and "test_ansi: ran past 3s, worker killed" in hang.stdout
+          and "most recent call first" in hang.stdout
           and time.monotonic() - started < 60,
           (hang_counts, round(time.monotonic() - started), hang.stdout[-400:]))
     check("runner: no worker sandbox outlives a crashed or killed worker",

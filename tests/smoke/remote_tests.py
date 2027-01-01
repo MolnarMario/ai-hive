@@ -181,6 +181,8 @@ def test_remote_run_fails():
         for command, gone in (("nosuch-npm test", "nosuch-npm"),
                               (".venv\\Scripts\\python.exe -m pytest",
                                ".venv\\Scripts\\python.exe"),
+                              ('"C:\\No (x86)\\vstest.exe" a.dll',
+                               "C:\\No (x86)\\vstest.exe"),
                               ("exit 9009",
                                "a program the command needs")):
             run = _run(work, _entry_for(tmp, command))
