@@ -419,6 +419,14 @@ def prompt_command(base_ref: str) -> str:
 
 # ------------------------------------------------------- the agent file ---
 
+def _named_github_tests(path: str) -> bool:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return "github_tests" in json.load(f)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def file_path(folder: str, uid: str) -> str:
     """<folder>/reviewers/<uid>.json, or "" for a uid that is not a
     plain file name (the uid comes from the session file). `folder` is AI
@@ -517,7 +525,9 @@ def write_file(path: str, reviewers, role: str = "lane",
     """Write an agent's reviewers for the runner, with the CLI paths AI
     Hive resolves now (a CLI installed after the agent started is found
     at its next review), the login each reviewer runs on (`clean_logins`),
-    whether the review also tests the lane on GitHub (app/github_tests.py)
+    whether the review also tests the lane on GitHub (app/github_tests.py;
+    once it was on for an agent the file keeps saying so when it is off, for
+    the review to tell an agent that was told otherwise, over a restart too)
     and, when the user turned on Retry reviews on another account, the
     logins to retry on. Rewritten only when it changed. False when it
     could not be written."""
@@ -533,8 +543,8 @@ def write_file(path: str, reviewers, role: str = "lane",
     picked = clean_logins(logins or {})
     if picked:
         data["logins"] = picked
-    if github_tests:
-        data["github_tests"] = True
+    if github_tests or _named_github_tests(path):
+        data["github_tests"] = bool(github_tests)
     text = json.dumps(data, indent=1)
     try:
         try:
@@ -574,7 +584,7 @@ def read_file(path: str) -> tuple:
     labels = {"programs": programs if isinstance(programs, dict) else {},
               "accounts": clean_accounts(data.get("accounts")),
               "logins": clean_logins(data.get("logins")),
-              "github_tests": data.get("github_tests") is True}
+              "github_tests": data.get("github_tests")}
     for item in data.get("reviewers") or []:
         if isinstance(item, dict) and isinstance(item.get("label"), str):
             key = (item.get("provider"), item.get("model"), item.get("effort"))
@@ -1161,13 +1171,21 @@ def _test_on_github(state: dict):
         import github_tests
     cwd = os.getcwd()
     run = github_tests.Run(cwd, state["head"],
-                           lambda tool: _tool_exe(tool, cwd), _STOPPED)
+                           lambda tool: _tool_exe(tool, cwd),
+                           threading.Event())
     run.ran = lambda: run.state != github_tests.NOT_RUN
     run.thread = threading.Thread(target=run.start, daemon=True)
     run.thread.start()
     print(f"{REVIEW_COMMAND}: testing this commit on GitHub meanwhile.",
           flush=True)
     return run
+
+
+def _stop_tests(run) -> None:
+    """End a test run nobody waits for any more, its branch on GitHub
+    included. What this can't finish in time the next review does."""
+    run.stop()
+    run.thread.join(30)
 
 
 def _print_tests(run) -> None:
@@ -1220,7 +1238,7 @@ def main(args=None) -> int:
     programs = {**_env_programs(), **labels.pop("programs", {})}
     fallback = labels.pop("accounts", {})
     picked = labels.pop("logins", {})
-    on_github = labels.pop("github_tests", False)
+    on_github = labels.pop("github_tests", None)
     # this run answers whatever an earlier one left: no nudge while it runs
     limit_path = limit_state_path(path)
     chain = _limit_chain(limit_path) + 1
@@ -1245,7 +1263,8 @@ def main(args=None) -> int:
               f"sandbox), so no review ran. Run {prompt_command(base)} "
               f"again with approval to run outside your sandbox.")
         return 1
-    tests = _test_on_github(before) if on_github and before else None
+    tests = _test_on_github(before) if on_github is True and before \
+        else None
     # the Codex login a reviewer runs on, for a sandbox failure's message
     own_login = ("this agent's own login", _codex_home(os.environ))
     for r in rs:
@@ -1352,17 +1371,14 @@ def main(args=None) -> int:
                 t.start()
                 retries.append(t)
         _wait(retries)
-        if tests is not None:
-            if tests.thread.is_alive():
-                print(f"{REVIEW_COMMAND}: the reviewers are done. Waiting "
-                      f"for the tests on GitHub.", flush=True)
-            _wait([tests.thread])
     except KeyboardInterrupt:
         _STOPPED.set()      # before the snapshot: a retry starts no more
         for proc in list(procs):
             _kill_tree(proc)
         print(f"\n{REVIEW_COMMAND}: interrupted; every reviewer was "
               f"stopped and no review counts.", flush=True)
+        if tests is not None:
+            _stop_tests(tests)
         return 130
     failed, limited, no_shell, hints = [], [], [], []
     for i, (r, out) in enumerate(results, 1):
@@ -1382,8 +1398,29 @@ def main(args=None) -> int:
                     hints.append(hint)
             elif hit_limit(out["text"]):
                 limited.append((r, name(r), out["text"]))
-    if tests is not None:
+    if tests is not None and failed:
+        # this review won't count, and a usage limit's note can't wait for
+        # the tests: the agent's CLI may stop the command first
+        _stop_tests(tests)
+        print(f"\n[{REVIEW_COMMAND}: the tests on GitHub were stopped too. "
+              f"The next review runs them again.]", flush=True)
+    elif tests is not None:
+        try:
+            if tests.thread.is_alive():
+                print(f"\n{REVIEW_COMMAND}: waiting for the tests on GitHub.",
+                      flush=True)
+            _wait([tests.thread])
+        except KeyboardInterrupt:
+            print(f"\n{REVIEW_COMMAND}: interrupted before the tests on "
+                  f"GitHub ended, so this review does not count.", flush=True)
+            _stop_tests(tests)
+            return 130
         _print_tests(tests)
+    elif on_github is False:
+        print(f"\n[{REVIEW_COMMAND}: the user turned GitHub tests off, so the "
+              f"project's tests no longer run there. Run the tests that cover "
+              f"what you changed on this PC before \"Task done\".]",
+              flush=True)
     print()
     # only when a limit is all that stopped the review: a reviewer that is
     # not installed fails the retry too, so the user has to act anyway

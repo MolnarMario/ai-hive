@@ -22,8 +22,9 @@ class _Gh:
     """gh as the runner calls it: the runs it lists, and how a started one
     ends. `down`: every call fails, as offline or signed out."""
 
-    def __init__(self, ends="success", runs=(), down=""):
+    def __init__(self, ends="success", runs=(), down="", killed=False):
         self.ends, self.runs, self.down = ends, list(runs), down
+        self.killed = killed
         self.calls, self.seen = [], []
 
     def __call__(self, run, args):
@@ -48,6 +49,8 @@ class _Gh:
                        "error shown\n"
                        + "".join(f"smoke\tTests\t2027-01-01T10:00:01Z line "
                                  f"{n}\n" for n in range(40))), ""
+        if self.killed:
+            raise SystemExit
         return 0, json.dumps({"status": "completed",
                               "conclusion": self.ends}), ""
 
@@ -63,7 +66,7 @@ class _fake_gh:
 
     def __enter__(self):
         from app import github_tests as g
-        self.old = (g.Run._call, g.repo_slug, g.POLL_S)
+        self.old = (g.Run._call, g.repo_slug, g.POLL_S, g.PUSH_S)
         real, gh = g.Run._call, self.gh
 
         def call(run, tool, *args, **kw):
@@ -71,12 +74,12 @@ class _fake_gh:
                 else real(run, tool, *args, **kw)
         g.Run._call = call
         g.repo_slug = lambda _url: "github.com/me/proj"
-        g.POLL_S = 0.01
+        g.POLL_S = g.PUSH_S = 0.01
         return self.gh
 
     def __exit__(self, *exc):
         from app import github_tests as g
-        g.Run._call, g.repo_slug, g.POLL_S = self.old
+        g.Run._call, g.repo_slug, g.POLL_S, g.PUSH_S = self.old
         return False
 
 
@@ -138,7 +141,7 @@ def test_github_tests_reading():
 def test_github_tests_run():
     """A lane's commit is pushed to its own branch, tested, and the branch
     removed again. What keeps the tests from running is never a failure."""
-    from app import github_tests as g
+    from app import github_tests as g, reviewers
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-ghrun-"))
     work, lane = _flow_lane(tmp)
     root, branch = lane["root"], lane["branch"]
@@ -159,6 +162,11 @@ def test_github_tests_run():
     check("github run: the lane still has no upstream",
           f"branch.{branch}." not in _git(root, "config", "--list"))
 
+    partly = _Gh(runs=[{**gh.runs[0], "databaseId": 3, "status": "completed",
+                        "conclusion": "success"}])
+    run = _tested(root, partly)
+    check("github run: a run someone else started may be a partial one, so "
+          "it never counts", len(partly.started()) == 1, partly.calls)
     again = _Gh(runs=gh.runs)
     again.runs[0].update(status="completed", conclusion="success")
     run = _tested(root, again)
@@ -169,6 +177,12 @@ def test_github_tests_run():
     run = _tested(root, going)
     check("github run: one still going is waited for",
           run.state == g.PASSED and not going.started(), going.calls)
+
+    pushed = _Gh(runs=[{**gh.runs[0], "databaseId": 5, "event": "push",
+                        "status": "in_progress", "conclusion": ""}])
+    run = _tested(root, pushed)
+    check("github run: a project that tests every push isn't tested twice",
+          run.state == g.PASSED and not pushed.started(), pushed.calls)
 
     gh = _Gh(ends="failure")
     run = _tested(root, gh)
@@ -202,8 +216,25 @@ def test_github_tests_run():
     stopped = threading.Event()
     stopped.set()
     run = _tested(root, _Gh(), stopped)
-    check("github run: an interrupted review ends the wait",
-          run.state == g.NOT_RUN, run.state)
+    check("github run: an interrupted review ends the wait and takes its "
+          "branch along", run.state == g.NOT_RUN
+          and _git(origin, *HEADS) == "", run.state)
+    try:
+        _tested(root, _Gh(killed=True))
+    except SystemExit:
+        pass
+    left = _git(origin, *HEADS)
+    _tested(root, _Gh(down="no network"))
+    check("github run: a killed one leaves it to the next, which does",
+          left == f"{branch} {head}" and _git(origin, *HEADS) == "", left)
+    out = _Gh()
+    sub = Path(root) / "sub"
+    with _fake_gh(out):
+        run = g.Run(str(sub), head, lambda t: reviewers._tool_exe(
+            t, str(sub)), threading.Event())
+        run.start()
+    check("github run: an agent in a subfolder of its lane is tested too",
+          run.state == g.PASSED, run.text)
 
 
 @outside_git()
@@ -220,12 +251,12 @@ def test_github_tests_in_the_review():
     root, base = lane["root"], "origin/main"
     path = str(tmp / "r.json")
 
-    def review(gh, on=True):
+    def review(gh, on=True, code=0):
         reviewers.write_file(path, None, github_tests=on)
         out, here = io.StringIO(), os.getcwd()
 
         def fake(r, _base, _program, got, _procs, env=None):
-            got.update(code=0, text="NO FINDINGS")
+            got.update(code=code, text="NO FINDINGS")
         os.chdir(root)
         try:
             with (patch.dict(os.environ, {
@@ -235,10 +266,10 @@ def test_github_tests_in_the_review():
                   patch.object(reviewers, "_program",
                                lambda p, programs: "fake-" + p),
                   _fake_gh(gh), contextlib.redirect_stdout(out)):
-                code = reviewers.main(["--base", base])
+                got = reviewers.main(["--base", base])
         finally:
             os.chdir(here)
-        return code, out.getvalue()
+        return got, out.getvalue()
 
     def flag():
         _git(root, "commit", "-q", "--allow-empty", "-m", "x\n\nTask done")
@@ -248,6 +279,17 @@ def test_github_tests_in_the_review():
     code, text = review(gh, on=False)
     check("github review: off, GitHub is never asked",
           code == 0 and not gh.calls and "GitHub" not in text, text)
+    seen = reviewers.read_receipts(
+        _git(root, "rev-parse", "--absolute-git-dir"))
+    code, text = review(_Gh(), code=1)
+    check("github review: one whose reviewer failed doesn't count, tests or "
+          "not", code == 1 and "were stopped too" in text
+          and reviewers.read_receipts(_git(
+              root, "rev-parse", "--absolute-git-dir")) == seen, text)
+    code, text = review(gh, on=False)
+    check("github review: turned off while an agent works, it is told to "
+          "test here again", code == 0 and not gh.calls
+          and "turned GitHub tests off" in text, text)
 
     _commit(root, "f.txt", "2\n", "more")
     code, text = review(_Gh(ends="failure"))
@@ -295,8 +337,14 @@ def test_github_tests_switches():
     page_a, page_b = win._pages[a.id], win._pages[b.id]
     everywhere = win.top_bar.github_tests_btn
     asked, answer = [], [False]
-    win._confirm_github_tests = lambda where: (asked.append(where),
-                                               answer[0])[1]
+    saved_while_asked, flows = [], []
+
+    def confirm(where, flow):
+        asked.append(where)
+        flows.append(flow)
+        saved_while_asked.append(win._session_payload()["ui"]["github_tests"])
+        return answer[0]
+    win._confirm_github_tests = confirm
     check("github switch: both are off at first",
           not everywhere.isChecked() and not page_a.tests_switch.isChecked()
           and page_a.tests_switch.isEnabled()
@@ -321,6 +369,8 @@ def test_github_tests_switches():
             return reviewers.read_file(agent.spec.env[
                 reviewers.REVIEWERS_ENV])[1]["github_tests"]
         page_a.tests_switch.click()
+        check("github switch: the question names the workflow it starts",
+              flows == ["tests.yml"], flows)
         check("github switch: a No leaves it off", asked == ["A"]
               and not page_a.tests_switch.isChecked()
               and not a.github_tests and not reads(worker), asked)
@@ -344,8 +394,9 @@ def test_github_tests_switches():
         check("github switch: Options turns every workspace on and locks "
               "its switch", asked[-1] == "every workspace" and reads(worker)
               and page_a.tests_switch.isChecked()
-              and not page_a.tests_switch.isEnabled()
-              and not page_b.tests_switch.isChecked(), asked)
+              and not page_a.tests_switch.isEnabled(), asked)
+        check("github switch: a save while the question is open keeps it "
+              "off", saved_while_asked[-1] is False, saved_while_asked)
         win.manager.set_workspace_github_tests(b.id, True)
         win._save_session()
         kept = SessionStore(path=tmp / "session.json").load()
@@ -359,6 +410,15 @@ def test_github_tests_switches():
         check("github switch: off again gives each workspace its own back",
               not reads(worker) and not page_a.tests_switch.isChecked()
               and page_a.tests_switch.isEnabled() and b.github_tests)
+        check("github switch: one that is on can be turned off without a "
+              "workflow in the folder", page_b.tests_switch.isChecked()
+              and page_b.tests_switch.isEnabled())
+        from app.workspace_manager import WorkspaceManager
+        loaded = WorkspaceManager()
+        loaded.load_session_dict(kept)
+        check("github switch: a restart knows it while it builds the agents",
+              loaded.github_tests_on(None))
+        loaded.deleteLater()
         win._restore_ui_state({"ui": {"github_tests": True}})
         check("github switch: a restart brings the Options switch back, and "
               "the lanes' reviews with it",

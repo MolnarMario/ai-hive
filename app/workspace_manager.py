@@ -2286,6 +2286,12 @@ class WorkspaceManager(QObject):
         # (its original threshold) so later SESSION_VERSION bumps never
         # re-trigger it and flip a user's deliberately line-mode shell to pty.
         migrate_shells = data.get("version", 1) < 3 and HAS_CONPTY
+        # the window restores this switch too, but only after the agents are
+        # built: applying it then would ask each folder again, which costs a
+        # timeout per agent on a dead share
+        ui = data.get("ui")
+        self._github_tests_everywhere = (isinstance(ui, dict)
+                                         and ui.get("github_tests") is True)
         # lanes arrived in v5: an older file has none, whatever it holds
         with_lanes = data.get("version", 1) >= LANES_SESSION_VERSION
         # ...and the integrator in v6

@@ -641,17 +641,18 @@ class WorkspacePage(QWidget):
                                workflow: str = "") -> None:
         """Reflect "Test finished work on GitHub" here (no signal).
         `forced`: the Options switch is on for every workspace. `workflow`:
-        the project's test workflow; without one there is nothing to run,
-        so the switch is off and can't be turned on."""
-        self.tests_switch.setChecked(bool(on and workflow))
-        self.tests_switch.setEnabled(bool(workflow) and not forced)
+        the project's test workflow in the workspace's folder; without one
+        the switch can't be turned on. One that is on stays on and can be
+        turned off: the lanes may still hold the workflow."""
+        self.tests_switch.setChecked(bool(on))
+        self.tests_switch.setEnabled(bool(workflow or on) and not forced)
         dim = bool(forced or not workflow)
         if self.tests_label.property("forced") is not dim:
             self.tests_label.setProperty("forced", dim)
             repolish(self.tests_label)
         if not workflow:
-            tip = ("GitHub tests: this project has no test workflow yet, so "
-                   "its agents test on this PC. Ask an agent to add "
+            tip = ("GitHub tests: this folder has no test workflow, so agents "
+                   "without one in their lane test on this PC. Ask an agent to add "
                    ".github/workflows/tests.yml that runs the project's tests "
                    "and can be started by hand (workflow_dispatch), and ship "
                    "it. Then you can turn this on.")

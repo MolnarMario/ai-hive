@@ -1670,6 +1670,11 @@ class TopBar(QFrame):
         # the window asks first and sets the switch to what was decided
         self.githubTestsToggled.emit(not self._github_tests)
 
+    def github_tests_on(self) -> bool:
+        """What the user confirmed: the switch itself already shows on while
+        the question is open."""
+        return self._github_tests
+
     def set_github_tests(self, on: bool) -> None:
         """Reflect "GitHub tests in every workspace" (no signal)."""
         self._github_tests = bool(on)
@@ -7849,14 +7854,16 @@ class MainWindow(QMainWindow):
     # scopes as lanes. Only these clicks turn it on, each after a yes to
     # what it shows others.
 
-    def _confirm_github_tests(self, where: str) -> bool:
+    def _confirm_github_tests(self, where: str, flow: str) -> bool:
         """The user's yes to unfinished work on GitHub (tests replace it)."""
         return QMessageBox.question(
             self, "GitHub tests",
             f"Test finished work on GitHub in {where}?\n\nBefore an agent "
             f"flags its work as done, AI Hive pushes its lane's branch to "
-            f"the project's GitHub repository, runs the tests there and "
-            f"removes the branch again.\n\nIf the repository is public, "
+            f"the project's GitHub repository, starts {flow} on it and "
+            f"removes the branch again. Everything that workflow does when "
+            f"started by hand runs, so make sure it only tests and doesn't "
+            f"also publish or deploy.\n\nIf the repository is public, "
             f"anyone can see that work, and its commits can stay visible "
             f"after the branch is gone. On a private one the runs use your "
             f"GitHub Actions minutes.",
@@ -7866,7 +7873,9 @@ class MainWindow(QMainWindow):
     def _on_github_tests_everywhere(self, enabled: bool) -> None:
         """User flipped "GitHub tests in every workspace". A UI preference
         (additive key under "ui", no SESSION_VERSION bump)."""
-        if enabled and not self._confirm_github_tests("every workspace"):
+        if enabled and not self._confirm_github_tests(
+                "every workspace",
+                "the project's tests.yml, test.yml or ci.yml workflow"):
             enabled = False
         self.top_bar.set_github_tests(enabled)
         self.manager.set_github_tests_everywhere(enabled)
@@ -7876,8 +7885,10 @@ class MainWindow(QMainWindow):
     def _on_workspace_github_tests(self, ws_id: str, on: bool) -> None:
         """A workspace header's GitHub tests switch."""
         ws = self.manager.workspace(ws_id)
-        if (ws is not None and not self.top_bar.github_tests_btn.isChecked()
-                and (not on or self._confirm_github_tests(ws.name))):
+        root = lanes.find_repo_root(ws.project_path) if ws else None
+        if (ws is not None and not self.top_bar.github_tests_on()
+                and (not on or self._confirm_github_tests(
+                    ws.name, github_tests.workflow(str(root or ""))))):
             self.manager.set_workspace_github_tests(ws_id, on)
         self._refresh_workspace_lane_toggles(ws_id)
 
@@ -7895,7 +7906,7 @@ class MainWindow(QMainWindow):
                                  available=bool(root))
             page.set_github_tests_state(
                 self.manager.github_tests_on(ws),
-                forced=self.top_bar.github_tests_btn.isChecked(),
+                forced=self.top_bar.github_tests_on(),
                 workflow=github_tests.workflow(str(root)) if root else "")
             page.set_reviewers_tip(self._reviewers_tip(ws))
 
@@ -14242,7 +14253,7 @@ class MainWindow(QMainWindow):
             "workspace_auto_sync": self._workspace_auto_sync,
             "keep_awake": self._keep_awake,
             "agent_lanes": self._agent_lanes,
-            "github_tests": self.top_bar.github_tests_btn.isChecked(),
+            "github_tests": self.top_bar.github_tests_on(),
             "ship_skip_confirm": self._ship_skip_confirm,
             "diff_split": self._diff_split,
             "close_merged_skip_confirm": self._close_merged_skip_confirm,
