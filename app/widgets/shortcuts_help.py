@@ -30,10 +30,15 @@ WINDOW_ROWS = (
     ("Ctrl+Up", "Maximize the selected agent"),
     ("Ctrl+Down", "Show every agent again"),
     ("Ctrl+Shift+B", "Show or hide the sidebar"),
+    ("Ctrl+Shift+F", "Search the conversations of the selected agent, the "
+     "workspace or all workspaces, closed agents included"),
     ("Ctrl+Shift+L", "Open or close the event log"),
     ("Ctrl+Shift+J",
      "Jump to the next agent that needs you, in any workspace. "
      "Press again for the one after that"),
+    ("Ctrl+Shift+P",
+     "Saved prompts. Each can have its own Ctrl+Shift shortcut, which sends "
+     "it to the selected agent"),
     ("F11", "Fullscreen: only the agent grid"),
 )
 

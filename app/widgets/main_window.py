@@ -12,6 +12,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import urlparse
@@ -41,6 +42,7 @@ from .. import codex_usage
 from .. import grok_usage
 from .. import keep_awake
 from .. import lane_team
+from .. import folder_delete
 from .. import fsopen
 from .. import github_tests
 from .. import lanes
@@ -68,9 +70,10 @@ from ..process_worker import (AI_KINDS, PTY_ONLY_KINDS, TERMINAL_KINDS,
 from ..pty_worker import HAS_CONPTY, agent_environment
 from ..session_store import SessionStore
 from ..terminal_agent import AgentStatus
-from ..workspace_manager import (MAX_AGENTS_PER_WORKSPACE, Workspace,
-                                 WorkspaceManager)
+from ..workspace_manager import (INTEGRATOR_GAPS, MAX_AGENTS_PER_WORKSPACE,
+                                 Workspace, WorkspaceManager)
 from .. import coordination
+from .. import conversation_search
 from .. import event_log
 from ..event_hub import QUESTION_SETTLE_MS, EventHub
 from ..lane_ops import LaneOps
@@ -78,6 +81,7 @@ from .. import lane_service as lane_svc
 from ..lane_service import LaneService
 from .event_wait_panel import WhenPanel
 from .event_waits import EventWaits
+from .saved_prompts import SavedPrompts
 from .staged_ships import StagedShips
 from .plan_window import HEADER_TIP as PLANS_TIP, Plans
 from .planning import Planning, RoleDialog, handoff_text
@@ -85,6 +89,8 @@ from ..orchestrator_bridge import OrchestratorBridge
 from .activity_panel import PANEL_WIDTH as ACTIVITY_PANEL_WIDTH, ActivityPanel
 from .agent_file_map import AgentFileMapWindow
 from .diff_view import DiffWindow
+from .conversation_search_window import (Action, ConversationSearchWindow,
+                                         Snapshot)
 from .event_log_window import EventLogWindow
 from .fullscreen import FullscreenController
 from .lane_team_panel import LaneTeamPanel
@@ -95,7 +101,7 @@ from . import ornaments
 from .ornaments import (DropDownComboBox, LogoRoundel,
                         PageBorder, PlanUsageBadge, RefreshGlyphButton,
                         ToggleSwitch, close_on_anchor_press)
-from .header_icons import PlusButton, SidebarToggleButton
+from .header_icons import IconToolButton, PlusButton, SidebarToggleButton
 from .kind_icons import kind_icon
 from . import options_panel as op
 from .options_panel import OptionLabel, OptionsPanel
@@ -749,7 +755,9 @@ class TopBar(QFrame):
     usageRefreshRequested = Signal()       # user clicked the readout
     # user right-clicked a readout: (its tracker key, global QPoint)
     usageAccountMenuRequested = Signal(str, object)
+    searchClicked = Signal()               # search the conversations
     eventLogClicked = Signal()             # open the event log window
+    savedPromptsClicked = Signal()         # open the Saved prompts window
     fullscreenToggled = Signal()           # the Options switch twin of F11
     appUpdateClicked = Signal()            # check for / show an AI Hive update
     shortcutsHelpRequested = Signal()      # Options > Help > Keyboard shortcuts
@@ -1280,6 +1288,13 @@ class TopBar(QFrame):
         self.options_btn.clicked.connect(self._open_options)
         self._refresh_options_btn()
 
+        self.search_btn = IconToolButton("search", self, text_height=True)
+        self.search_btn.setObjectName("ConversationSearchBtn")
+        self.search_btn.setToolTip("Search conversations (Ctrl+Shift+F)")
+        self.search_btn.setAccessibleName("Search conversations")
+        self.search_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.search_btn.clicked.connect(self.searchClicked)
+
         # the event log: every agent's prompts, questions, replies and limit
         # cut-offs across all workspaces. It counts the questions nobody has
         # answered yet, so a "?" in a workspace you are not looking at still
@@ -1289,6 +1304,16 @@ class TopBar(QFrame):
         self.log_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.log_btn.clicked.connect(self.eventLogClicked)
         self.set_log_attention(0)
+        # saved prompts go to agents in any workspace, so their button sits
+        # on the bar too
+        self.prompts_btn = QToolButton(self)
+        self.prompts_btn.setObjectName("PromptsBtn")
+        self.prompts_btn.setText("\u270e Prompts")
+        self.prompts_btn.setToolTip(
+            "Saved prompts: messages you reuse, for one agent or several "
+            "(Ctrl+Shift+P)")
+        self.prompts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.prompts_btn.clicked.connect(self.savedPromptsClicked)
 
         # The usage readouts are the one thing left on the bar that keeps
         # changing and is worth glancing at, so they stay - inside a scroll
@@ -1359,6 +1384,8 @@ class TopBar(QFrame):
         lay.addStretch(1)
         lay.addWidget(self._extras_scroll)
         lay.addSpacing(8)
+        lay.addWidget(self.prompts_btn)
+        lay.addWidget(self.search_btn)
         lay.addWidget(self.log_btn)
         lay.addWidget(self.options_btn)
 
@@ -2360,6 +2387,14 @@ class AddTerminalDialog(QDialog):
     instead of a new one. A fresh conversation only: a picked past one
     resumes where it started, so it turns the choice off.
 
+    Role (`role_holders`, {"integrator" or "planner": the name of the agent
+    that has it}): the new agent starts as the workspace's integrator or
+    Planner, never both. A role somebody holds is greyed out until that card
+    is closed or gives it up; taking it over is the card's Replace button,
+    which asks first. The integrator needs a lane of its own, so its tick
+    ticks Own lane too, and unticking Own lane takes it away again. A role
+    goes to one agent, so it pins Count to 1.
+
     Make this the default (`agent_default`, process_worker.
     clean_agent_default): ticked, OK saves this dialog's Type, Model,
     Effort and Mode, and every later New Agent opens on them instead of the
@@ -2378,6 +2413,12 @@ class AddTerminalDialog(QDialog):
     when the list arrives: an agent that started meanwhile holds its
     conversation by then. `audit` takes one line for session.log when the
     read fails.
+
+    `resume` (conversation_search.Conversation) opens the dialog for that
+    one closed conversation, found by the conversation search: its Type and
+    Conversation are set and can't be changed, and no list is read. It works
+    for every AI kind, and the agent starts on Default, so the CLI keeps the
+    model the conversation was on.
     """
 
     @perf_section("dialog")
@@ -2386,9 +2427,12 @@ class AddTerminalDialog(QDialog):
                  max_count: int = MAX_AGENTS_PER_WORKSPACE,
                  lane_default: bool = False, repo_root: str = "",
                  live_lane_roots=(), audit=None, join_lanes=(),
-                 agent_default=None):
+                 agent_default=None, role_holders=None, resume=None,
+                 resume_title: str = ""):
         super().__init__(parent)
-        self.setWindowTitle("New Agent")
+        self.setWindowTitle("Resume conversation" if resume else "New Agent")
+        self._resume = resume
+        self._role_holders = dict(role_holders or {})
         # the setup the user made the default ({} = the built-in start pick)
         self._default = clean_agent_default(agent_default)
         self.setMinimumWidth(480)
@@ -2512,6 +2556,15 @@ class AddTerminalDialog(QDialog):
                     f"{lane['root']}" + chr(10) + f"branch {lane['branch']}",
                     Qt.ItemDataRole.ToolTipRole)
 
+        self.role_checks = {
+            "integrator": QCheckBox("Integrator", self),
+            "planner": QCheckBox("Planner", self)}
+        for role, box in self.role_checks.items():
+            if self._role_holders.get(role):
+                box.setText(f"{box.text()} (taken)")
+            box.toggled.connect(
+                lambda on, r=role: self._on_role_toggled(r, on))
+
         # how many agents to open: [-] n [+]
         self.count_minus = QPushButton("-", self)
         self.count_value = QLabel(self)
@@ -2568,6 +2621,12 @@ class AddTerminalDialog(QDialog):
         if self.join_combo is not None:
             self._join_label = QLabel("Share lane", self)
             form.addRow(self._join_label, self.join_combo)
+        self._role_row = QHBoxLayout()
+        self._role_row.setSpacing(18)
+        for box in self.role_checks.values():
+            self._role_row.addWidget(box)
+        self._role_row.addStretch(1)
+        form.addRow("Role", self._role_row)
         self._cmd_label = QLabel("Command", self)
         form.addRow(self._cmd_label, self.command_edit)
         self._prog_label = QLabel("Program", self)
@@ -2630,14 +2689,36 @@ class AddTerminalDialog(QDialog):
         if self.join_combo is not None:
             self.join_combo.currentIndexChanged.connect(
                 lambda _i: self._refresh_lane_check())
+        if resume is not None:
+            self._preset_resume(resume, resume_title)
         self._on_kind_changed(0)
+
+    def _preset_resume(self, conv, title: str) -> None:
+        """Lock Type and Conversation on the one closed conversation this
+        dialog was opened for."""
+        self._resume_loaded = True      # never read the folder's list
+        if conv.lane is not None:
+            self._lane_convs[conv.session_id] = conv.lane
+        kind = next(k for k, key in AI_KINDS.items() if key == conv.provider)
+        when = time.strftime("%b %d %H:%M", time.localtime(conv.mtime))
+        for combo in (self.kind_combo, self.resume_combo):
+            combo.blockSignals(True)
+        self.kind_combo.setCurrentIndex(self.kind_combo.findData(kind))
+        self.resume_combo.addItem(f"{when}  ·  {title}", conv.session_id)
+        for combo in (self.kind_combo, self.resume_combo):
+            combo.blockSignals(False)
+            combo.setEnabled(False)
+        self.resume_combo.setToolTip(title)
 
     def count(self) -> int:
         """How many agents OK opens (1 unless the stepper was used)."""
         return self._count
 
     def _count_cap(self) -> int:
-        # a resumed conversation can only be held by one agent
+        # a resumed conversation can only be held by one agent, and so can
+        # a role
+        if self.role():
+            return 1
         if not self.resume_combo.isHidden() and self.resume_combo.currentData():
             return 1
         return self._max_count
@@ -2650,7 +2731,8 @@ class AddTerminalDialog(QDialog):
         self.count_plus.setEnabled(self._count < cap)
         if cap == 1 and self._max_count > 1:
             self.count_plus.setToolTip(
-                "A past conversation can only be resumed by one agent.")
+                f"Only one agent can be the {self.role()}." if self.role()
+                else "A past conversation can only be resumed by one agent.")
         elif self._count >= cap:
             self.count_plus.setToolTip(
                 f"This workspace has room for {cap} more agent"
@@ -2705,6 +2787,9 @@ class AddTerminalDialog(QDialog):
             if self.resume_pending() or self.resume_combo.count() > 1:
                 for w in self._resume_widgets:
                     w.setVisible(True)
+        if self._resume is not None:
+            for w in self._resume_widgets:
+                w.setVisible(True)
 
         if is_ai:
             # a hand pick belongs to the Type it was made in: another
@@ -2751,6 +2836,7 @@ class AddTerminalDialog(QDialog):
         else:
             self.pty_check.setEnabled(HAS_CONPTY)
         self._form.setRowVisible(self.pty_check, kind not in PTY_ONLY_KINDS)
+        self._form.setRowVisible(self._role_row, is_ai)
         self._validate()
         self._set_count(self._count)  # the resume picker may have come or gone
         self._refresh_lane_check()
@@ -3030,7 +3116,11 @@ class AddTerminalDialog(QDialog):
         self._name_effort_default()
 
     def _default_for(self, kind) -> dict:
-        """The saved default when it is for `kind`, else {}."""
+        """The saved default when it is for `kind`, else {}. None for a
+        conversation the search found, which keeps the model it was on;
+        Claude's (`_follow_resume_pick`) already knows a resume."""
+        if self._resume is not None and kind != AgentKind.CLAUDE:
+            return {}
         if self._default and kind is not None and \
                 self._default["kind"] == AgentKind(kind).value:
             return self._default
@@ -3290,14 +3380,85 @@ class AddTerminalDialog(QDialog):
     def _on_lane_toggled(self, on: bool) -> None:
         if self.lane_check is not None and self.lane_check.isEnabled():
             self._lane_wanted = bool(on)
+            if not on and self.role() == "integrator":
+                self.role_checks["integrator"].setChecked(False)
+
+    def role(self) -> str:
+        """The role OK gives the new agent: "integrator", "planner" or ""."""
+        return next((r for r, box in self.role_checks.items()
+                     if box.isEnabled() and box.isChecked()), "")
+
+    def _on_role_toggled(self, role: str, on: bool) -> None:
+        if on:
+            for other, box in self.role_checks.items():
+                if other != role:
+                    box.blockSignals(True)
+                    box.setChecked(False)
+                    box.blockSignals(False)
+        self._refresh_lane_check()
+
+    def _role_gap(self, role: str, resume_id: str, conv, join) -> str:
+        """Why the agent set up here can't have `role`, "" when it can."""
+        holder = self._role_holders.get(role)
+        if holder:
+            return (f"{holder} is this workspace's {role}. The role is free "
+                    "again once that agent is closed or its role is removed "
+                    "on its card.")
+        if not self._is_ai():
+            return "Only an AI agent can have a role."
+        if conv is not None:
+            # its lane may hold work that a role would keep from shipping,
+            # and nobody has read it yet (Planning.lane_hold)
+            return ("This conversation comes back in its own lane, which may "
+                    "hold work that is not shipped yet. Open it first, then "
+                    "give it the role on its card.")
+        if role == "planner":
+            return ""
+        gap = INTEGRATOR_GAPS.get(AI_KINDS[self._kind()])
+        if gap:
+            return gap
+        if self.lane_check is None:
+            return ("The integrator needs its own lane, and this folder is "
+                    "not a git repository.")
+        if join is not None:
+            return ("The integrator needs a lane of its own, not the one "
+                    "picked under Share lane.")
+        if resume_id:
+            return ("The integrator needs its own lane, and a past "
+                    "conversation from the workspace folder resumes there, "
+                    "without one.")
+        return ""
+
+    def _refresh_roles(self, resume_id: str, conv, join) -> None:
+        """Offer each role where it can apply; one that can't loses its
+        tick."""
+        tips = {
+            "integrator": "Starts this agent as the workspace's integrator, "
+                          "in its own lane. When you ask it to, it merges the "
+                          "finished lanes and ships them in one pull "
+                          "request.",
+            "planner": "Starts this agent as the workspace's Planner. Tell "
+                       "it in its chat what you want built: it asks you what "
+                       "matters, writes the plan and has your Collaborators "
+                       "check it. It builds nothing."}
+        for role, box in self.role_checks.items():
+            gap = self._role_gap(role, resume_id, conv, join)
+            box.blockSignals(True)
+            if gap:
+                box.setChecked(False)
+            box.setEnabled(not gap)
+            box.blockSignals(False)
+            box.setToolTip(gap or tips[role])
+        self._set_count(self._count)
 
     def _refresh_lane_check(self) -> None:
         cb = self.lane_check
-        if cb is None:
-            return
         resume_id = self._resume_id()
         conv = self._lane_convs.get(resume_id) if resume_id else None
         join = self._refresh_join(resume_id)
+        self._refresh_roles(resume_id, conv, join)
+        if cb is None:
+            return
         cb.blockSignals(True)
         if join is not None:
             cb.setText("Own lane (git worktree)")
@@ -3329,7 +3490,8 @@ class AddTerminalDialog(QDialog):
                           "resumes there, without a lane.")
             else:
                 reason = ""
-            cb.setChecked(not reason and self._lane_wanted)
+            cb.setChecked(not reason and (self._lane_wanted
+                                          or self.role() == "integrator"))
             cb.setEnabled(not reason)
             tip = reason or (
                 "Give this agent its own git worktree and branch beside the "
@@ -3418,6 +3580,9 @@ class AddTerminalDialog(QDialog):
             if resume_id:
                 spec.session_id = resume_id
                 spec.resume = True
+                # the closed card may have been the Planner or the
+                # integrator, and this one starts as whatever it is now
+                spec.fresh_prompt = resume_id
                 conv = self._lane_convs.get(resume_id)
                 if conv is not None:
                     # a lane conversation resumes in its lane, at the path it
@@ -3864,8 +4029,14 @@ class ScheduleMessageDialog(QDialog):
         become an assignment. A refusal (the agent is stopped, or another
         message is still going in) leaves the entry alone so it is still
         there to try again. So does an Enter a restart dropped: the entry
-        goes only once its Enter was written (`_sent_now`)."""
+        goes only once its Enter was written (`_sent_now`). A saved prompt
+        is queued again instead: the draft or approval that held it may
+        still be there, and only the tick checks for it."""
         agent, mid = self.agent, msg.id
+        if msg.saved:
+            agent.retry_scheduled(mid)
+            self.refresh_pending()
+            return
         if not msg.in_flight and agent.nudge(
                 msg.text, lambda ok: _sent_now(agent, mid, ok)):
             agent.set_scheduled_in_flight(mid, True)
@@ -4577,6 +4748,8 @@ class MainWindow(QMainWindow):
         self._diff_split = False        # side by side (user pref, persisted)
         self._diff_reads = 0            # View changes read counter
         self._event_log_state: dict = {}  # its filters/size (persisted)
+        # the conversation search, made on first use, then reused
+        self._search_window: ConversationSearchWindow | None = None
         self.event_hub: EventHub | None = None
         self._focused_card: TerminalCard | None = None
         self._closing = False
@@ -4819,6 +4992,7 @@ class MainWindow(QMainWindow):
         self.event_waits = EventWaits(self)
         # Auto-ship's third way: groups of lanes in an approved order
         self.staged_ships = StagedShips(self)
+        self.saved_prompts = SavedPrompts(self)
         # Hive Plans: the header's Plans button and every run (plan_window.py)
         self.plans = Plans(self)
         # the Planner role, its drafts and who advises on them
@@ -5334,8 +5508,12 @@ class MainWindow(QMainWindow):
         # no auto-repeat: a held key would flap the window open and closed
         QShortcut(QKeySequence("Ctrl+Shift+L"), self,
                   self.toggle_event_log).setAutoRepeat(False)
+        QShortcut(QKeySequence("Ctrl+Shift+F"), self,
+                  self.toggle_conversation_search).setAutoRepeat(False)
         QShortcut(QKeySequence("Ctrl+Shift+J"), self,
                   self._jump_to_waiting_agent)
+        QShortcut(QKeySequence("Ctrl+Shift+P"), self,
+                  self.saved_prompts.open).setAutoRepeat(False)
         # The two exceptions to the Ctrl+Shift rule, at the user's request.
         # TerminalView leaves Ctrl+T unclaimed so this one wins over a
         # focused terminal; F11 carries no modifier, so no terminal claims it.
@@ -5355,7 +5533,9 @@ class MainWindow(QMainWindow):
         # entering reparents the bar the click came from
         self.top_bar.fullscreenToggled.connect(
             lambda: QTimer.singleShot(0, self._fullscreen.toggle))
+        self.top_bar.searchClicked.connect(self.toggle_conversation_search)
         self.top_bar.eventLogClicked.connect(self.toggle_event_log)
+        self.top_bar.savedPromptsClicked.connect(self.saved_prompts.open)
         self.top_bar.appUpdateClicked.connect(self.check_for_app_update)
         self.top_bar.shortcutsHelpRequested.connect(
             self.toggle_shortcuts_help)
@@ -7230,7 +7410,7 @@ class MainWindow(QMainWindow):
         if late >= SCHEDULE_GIVE_UP_S:
             # tried and held every tick until now: the hold says why. Never
             # tried: the tick itself did not run (sleep, a stalled loop)
-            why = ((self._schedule_hold(agent)
+            why = ((self._message_hold(agent, msg)
                     or f"it could not go in within "
                        f"{SCHEDULE_GIVE_UP_S // 60} minutes of its time")
                    if msg.attempts
@@ -7239,7 +7419,13 @@ class MainWindow(QMainWindow):
             self._miss_scheduled(agent, msg, why)
             return
         mid = msg.id
-        if not self._schedule_hold(agent) and agent.nudge(
+        hold = self._message_hold(agent, msg)
+        if msg.saved and msg.held != hold:
+            msg.held = hold             # the card says why it waits
+            card = self._card_for_agent(agent.id)
+            if card is not None:
+                card.refresh_schedule()
+        if not hold and agent.nudge(
                 msg.text, lambda ok: self._scheduled_done(agent, mid, ok),
                 deadline=msg.due_ts + SCHEDULE_GIVE_UP_S):
             agent.set_scheduled_in_flight(mid, True)
@@ -7250,6 +7436,11 @@ class MainWindow(QMainWindow):
             self._schedule_audit(f"WAKE agent={agent.spec.name} "
                                  f"late={int(late)}s")
         agent.note_scheduled_attempt(msg.id)
+
+    def _message_hold(self, agent, msg) -> str:
+        """`_schedule_hold`, and for a saved prompt its own stricter one."""
+        return self._schedule_hold(agent) or (
+            self.saved_prompts.hold(agent) if msg.saved else "")
 
     def _schedule_hold(self, agent) -> str:
         """Why a due message can't be typed into `agent` right now, or "".
@@ -7292,9 +7483,11 @@ class MainWindow(QMainWindow):
         late = time.time() - msg.due_ts
         if ok:
             agent.mark_scheduled_sent(mid)
-            agent.notice("[scheduled message sent]")
+            agent.notice("[saved prompt sent]" if msg.saved
+                         else "[scheduled message sent]")
             if self.event_hub is not None:
-                self.event_hub.scheduled(agent, True, msg.text)
+                self.event_hub.scheduled(agent, True, msg.text,
+                                         saved=bool(msg.saved))
             self._schedule_audit(f"SENT agent={agent.spec.name} "
                                  f"late={int(late)}s")
             return
@@ -7317,9 +7510,11 @@ class MainWindow(QMainWindow):
 
     def _miss_scheduled(self, agent, msg, why: str) -> None:
         if agent.mark_scheduled_missed(msg.id):
-            agent.notice(f"[scheduled message NOT sent: {why}]")
+            what = "saved prompt" if msg.saved else "scheduled message"
+            agent.notice(f"[{what} NOT sent: {why}]")
             if self.event_hub is not None:
-                self.event_hub.scheduled(agent, False, msg.text, why)
+                self.event_hub.scheduled(agent, False, msg.text, why,
+                                         saved=bool(msg.saved))
             self._schedule_audit(f"MISSED agent={agent.spec.name} "
                                  f"tries={msg.attempts} ({why})")
 
@@ -11032,6 +11227,8 @@ class MainWindow(QMainWindow):
         self._reply_sound_enabled = bool(ui.get("reply_sound_enabled", False))
         saved_log = ui.get("event_log")
         self._event_log_state = saved_log if isinstance(saved_log, dict) else {}
+        # an additive key under "ui", so no SESSION_VERSION bump
+        self.saved_prompts.restore(ui.get("saved_prompts"))
         # custom chime sounds: keep only kinds we know whose copy still exists
         saved_sounds = ui.get("custom_sounds")
         self._custom_sounds = {
@@ -12306,6 +12503,103 @@ class MainWindow(QMainWindow):
             self._event_log_window = win
         bring_up(self._event_log_window)
 
+    def toggle_conversation_search(self) -> None:
+        """The search button and Ctrl+Shift+F: search from the selected
+        agent, or close the window when that is where it already started."""
+        win, origin = self._search_window, self._search_snapshot()
+        if (win is not None and win.origin is not None
+                and (win.origin.ws_id, win.origin.agent_id)
+                == (origin.ws_id, origin.agent_id) and close_if_open(win)):
+            return
+        if win is None:
+            win = self._search_window = ConversationSearchWindow(
+                self._search_snapshot, self._found_action, self)
+            win.openRequested.connect(self._open_found)
+        bring_up(win)
+        win.start_from(origin)
+
+    def _search_snapshot(self) -> Snapshot:
+        """Where a conversation search starts, and every workspace with the
+        conversations its agents hold, read here for its worker thread."""
+        rows = []               # (workspace id, its sidebar group)
+        for node in self.manager.sidebar_layout():
+            if node["type"] == "workspace":
+                rows.append((node["id"], ""))
+            else:
+                rows += [(c, node["id"]) for c in node["children"]]
+        places = []
+        for order, (ws_id, group) in enumerate(rows):
+            ws = self.manager.workspace(ws_id)
+            if ws is not None:
+                places.append(conversation_search.Place(
+                    ws.id, ws.name, ws.project_path, group, order,
+                    tuple(conversation_search.OpenAgent(
+                        a.id, a.spec.name, a.spec.provider, a.spec.cwd,
+                        a.spec.session_id, dict(a.spec.lane))
+                        for a in ws.agents)))
+        ws = self.manager.workspace(self.manager.active_id)
+        page = self._pages.get(self.manager.active_id)
+        # the maximized card when there is one: the focus can still sit on a
+        # card hidden behind it
+        card = page.return_card() if page is not None else None
+        agent = card.agent if card is not None else None
+        return Snapshot(ws.id if ws else "", ws.name if ws else "",
+                        agent.id if agent else "",
+                        agent.spec.name if agent else "", tuple(places))
+
+    def _found_holder(self, conv) -> tuple:
+        """(the agent to go to for a found conversation, whether it holds
+        it) as of now. An agent holds its conversation running or stopped,
+        and another one resuming it would truncate the transcript. One that
+        only works in the conversation's lane keeps that lane from being
+        revived. (None, False): it is free to resume."""
+        for a in self.manager.all_agents():
+            if (a.spec.session_id == conv.session_id
+                    and a.spec.provider == conv.provider):
+                return a, True
+        mates = self._lane_in_use(conv.lane.lane_dict()) if conv.lane else ()
+        return (mates[0] if mates else None), False
+
+    def _found_action(self, conv) -> Action:
+        """What the conversation search offers for `conv`."""
+        agent, holds = self._found_holder(conv)
+        if agent is not None:
+            if holds:
+                return Action(f"Go to {agent.spec.name}")
+            how = ("type /resume in its card" if conv.provider == "claude"
+                   and agent.spec.provider == "claude"
+                   else "close that agent first")
+            return Action(f"Go to {agent.spec.name}",
+                          f"{agent.spec.name} works in this conversation's "
+                          f"lane now. To go back to it, {how}.")
+        if self.manager.workspace(conv.ws_id) is None:
+            return Action("", "Its workspace is no longer in AI Hive.")
+        if conv.lane and any(lanes.same_path(conv.lane.root, r)
+                             for r in self._lane_retiring):
+            return Action("", "Its lane is being removed. Try again in a "
+                              "moment.")
+        return Action("Resume…", "It ran in a lane, which is brought back."
+                      if conv.lane else "")
+
+    def _open_found(self, conv, title: str, query: str) -> None:
+        """The conversation search's button: go to the agent that holds
+        `conv`, with Ctrl+F on the same words when its card still has them,
+        or open New Agent on a closed one."""
+        agent, holds = self._found_holder(conv)
+        if agent is None:
+            if self._found_action(conv).label:
+                self._on_add_terminal_clicked(conv.ws_id, resume=conv,
+                                              resume_title=title)
+            return
+        ws = self.manager.workspace_of(agent.id)
+        self._reveal_agent(ws.id, agent.id)
+        card = self._pages[ws.id].card_for(agent.id)
+        bar = getattr(card, "find_bar", None)
+        if holds and bar is not None:
+            bar.open(query)
+            if not card.terminal.find_matches():
+                bar.close_find()    # cleared or compacted away since
+
     def _reveal_workspace(self, ws_id: str) -> None:
         if self.manager.workspace(ws_id) is None:
             return
@@ -12855,7 +13149,7 @@ class MainWindow(QMainWindow):
         resolve = functools.cache(providers.resolve_program)
         registry = accounts.load()
 
-        def open_one(provider, model, effort, own=()):
+        def open_one(provider, model, effort, own=(), role=""):
             kind = next(k for k, key in AI_KINDS.items() if key == provider)
             default = self._agent_default
             mode = (default.get("permission_mode", "")
@@ -12868,18 +13162,13 @@ class MainWindow(QMainWindow):
                 spec.account = registry.active(provider)
             # before the add, whose own save and prompt then carry them
             spec.reviewers = list(own)
-            return self._add_new_agent(ws, spec, repo)
+            return self._add_new_agent(ws, spec, repo, role=role)
 
         if team["integrator"]:
-            agent = open_one("claude", team["integrator_model"],
-                             team["integrator_effort"])
-            if agent is None:
+            if open_one("claude", team["integrator_model"],
+                        team["integrator_effort"],
+                        role="integrator") is None:
                 return
-            if self.manager.can_integrate(agent):
-                agent.notice("[not the integrator: that needs a lane of its "
-                             "own]")
-            else:
-                self._make_integrator(ws.id, agent)
         shared = self.manager.workspace_reviewers(ws.id, "lane")
         for row in team["rows"]:
             own = row["reviewers"] if team["own_reviewers"] else []
@@ -13386,7 +13675,9 @@ class MainWindow(QMainWindow):
         if getattr(self, "_workspace_sync_box", None) is box:
             self._workspace_sync_box = None
 
-    def _on_add_terminal_clicked(self, ws_id: str = "") -> None:
+    def _on_add_terminal_clicked(self, ws_id: str = "", resume=None,
+                                 resume_title: str = "") -> None:
+        # resume: the closed conversation the search found, to open it on
         # ws_id lets an empty grid slot request an agent for its own workspace;
         # default is the active workspace.
         ws = self.manager.workspace(ws_id) if ws_id else \
@@ -13418,7 +13709,9 @@ class MainWindow(QMainWindow):
                                    live_lane_roots=self._live_lane_roots,
                                    audit=self._store_audit,
                                    join_lanes=self._joinable_lanes(ws),
-                                   agent_default=self._agent_default)
+                                   agent_default=self._agent_default,
+                                   role_holders=self._role_holders(ws),
+                                   resume=resume, resume_title=resume_title)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         default = dialog.default_setup()
@@ -13443,7 +13736,8 @@ class MainWindow(QMainWindow):
         first = None
         for spec in dialog.result_specs(cwd=ws.project_path):
             agent = self._add_new_agent(ws, spec, repo if new_lanes else "",
-                                        revive, join=join)
+                                        revive, join=join,
+                                        role=dialog.role())
             if agent is None:
                 break
             if first is None:
@@ -13465,15 +13759,40 @@ class MainWindow(QMainWindow):
         if first is not None:
             self._reveal_agent(ws.id, first.id)
 
+    @staticmethod
+    def _role_holders(ws) -> dict:
+        """{role: the name of the agent that has it} for `ws`."""
+        names = {a.spec.uid: a.spec.name for a in ws.agents}
+        return {role: names[uid] for role, uid in (
+            ("integrator", ws.integrator_uid), ("planner", ws.planner_uid))
+            if uid in names}
+
+    def _give_first_role(self, ws, agent, role: str) -> None:
+        """The role the user ticked for an agent that was just added and has
+        not started, so its first launch carries it. The integrator's lane is
+        recorded by now but may still fail, which takes the role back
+        (_on_lane_created)."""
+        if self._role_holders(ws).get(role):
+            agent.notice(f"[not made the {role}: this workspace got another "
+                         f"one meanwhile]")
+        elif role == "planner":
+            self.planning.seat(ws, agent)
+        elif self.manager.can_integrate(agent):
+            agent.notice("[not the integrator: that needs a lane of its "
+                         "own]")
+        else:
+            self._make_integrator(ws.id, agent)
+
     def _add_new_agent(self, ws, spec, lane_repo: str = "", revive=None,
-                       join=None):
+                       join=None, role: str = ""):
         """Add one agent the user just asked for and start it, in a new
         lane of `lane_repo` when one is given (a failed plan leaves it in
         the workspace folder, and says so), or in the existing lane `join`
-        (New Agent's Share lane). Returns the agent, or None at the
+        (New Agent's Share lane). `role`: "integrator" or "planner", given
+        before its first launch. Returns the agent, or None at the
         workspace's agent limit."""
         if join is not None:
-            return self._add_lane_mate(ws, spec, join)
+            return self._add_lane_mate(ws, spec, join, role)
         plan = None
         if lane_repo:
             try:
@@ -13487,7 +13806,8 @@ class MainWindow(QMainWindow):
                 spec.lane = plan.lane_dict()
                 spec.cwd = plan.cwd
         agent = self.manager.add_terminal(ws.id, spec,
-                                          autostart=not spec.lane)
+                                          autostart=not spec.lane
+                                          and not role)
         if agent is None:
             QMessageBox.warning(self, "AI Hive",
                                 "This workspace is at its agent limit.")
@@ -13499,19 +13819,26 @@ class MainWindow(QMainWindow):
         elif lane_repo:
             agent.notice("[no lane: this agent works in the workspace "
                          "folder]")
+        if role:
+            self._give_first_role(ws, agent, role)
+            if not spec.lane:
+                agent.start()
         return agent
 
-    def _add_lane_mate(self, ws, spec, lane: dict):
+    def _add_lane_mate(self, ws, spec, lane: dict, role: str = ""):
         """A new agent in an existing lane: recorded before the add, so the
         add's own save and its lane hooks carry it, then started at once
         (the worktree is already there)."""
         spec.lane = lanes.clean_lane(lane)
         spec.cwd = lanes.lane_cwd(spec.lane, ws.project_path)
-        agent = self.manager.add_terminal(ws.id, spec)
+        agent = self.manager.add_terminal(ws.id, spec, autostart=not role)
         if agent is None:
             QMessageBox.warning(self, "AI Hive",
                                 "This workspace is at its agent limit.")
             return None
+        if role:
+            self._give_first_role(ws, agent, role)
+            agent.start()
         self._joined_lane(ws.id, agent, adopt=False)
         return agent
 
@@ -13571,7 +13898,8 @@ class MainWindow(QMainWindow):
     def _confirm_delete_workspace(self, ws_id: str) -> None:
         """The header's Delete workspace. It always asks first, an empty
         workspace included: the button sits among everyday ones and there is
-        no undo."""
+        no undo. Its checkbox takes the project folder along
+        (app/folder_delete.py), and starts unticked every time."""
         ws = self.manager.workspace(ws_id)
         if ws is None:
             return
@@ -13587,14 +13915,40 @@ class MainWindow(QMainWindow):
             agents += " will be closed."
         if self.plans.going(ws_id):
             agents += " Its plan ends too. What is merged stays merged."
-        answer = QMessageBox.question(
-            self, "Delete workspace",
-            f"Delete the workspace “{ws.name}”?\n"
-            f"{agents} The project folder stays on disk.",
+        folder = os.path.abspath(ws.project_path)
+        there = os.path.isdir(folder)
+        why = self._folder_delete_blocked(folder, ws_id) if there else ""
+        if why:
+            agents += f" The project folder stays on disk: {why}."
+        elif there:
+            agents += (f" The project folder stays on disk unless you tick "
+                       f"the box below.\n\n{folder}")
+            if any(a.spec.lane for a in ws.agents):
+                agents += ("\n\nIf a lane holds unfinished work, the folder "
+                           "is kept even with the box ticked.")
+        box = QMessageBox(
+            QMessageBox.Icon.Question, "Delete workspace",
+            f"Delete the workspace “{ws.name}”?\n{agents}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        if answer != QMessageBox.StandardButton.Yes:
+            self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        # keep the Python reference, as in _confirm_ship
+        also = None
+        if there and not why:
+            also = QCheckBox("Also move this folder and everything in it to "
+                             "the Recycle Bin")
+            box.setCheckBox(also)
+        yes = box.exec() == QMessageBox.StandardButton.Yes
+        with_folder = yes and also is not None and also.isChecked()
+        box.deleteLater()
+        if not yes:
             return
+        # read before the agents go: the folder waits for all of them
+        all_pids = [p for a in ws.agents
+                    for p in self._lane_retire_args(a)[1]]
+        uids = {a.spec.uid for a in ws.agents}
+        roots = {a.spec.lane["root"] for a in ws.agents if a.spec.lane}
         # the workspace's laned agents retire their lanes like a closed card
         retiring: dict = {}
         for a in ws.agents:
@@ -13609,6 +13963,78 @@ class MainWindow(QMainWindow):
         self.manager.remove_workspace(ws_id)
         for lane, pids, name in retiring.values():
             self._retire_lane(lane, pids, name)
+        if with_folder:
+            self._store_audit(f"FOLDER-DELETE asked ws={ws.name!r} "
+                              f"folder={folder}")
+            self._delete_project_folder(folder, all_pids, uids, roots)
+
+    # the project folder of a deleted workspace: a try that failed (a program
+    # still letting go of it, a lane still being retired) is made again
+    FOLDER_DELETE_TRIES = 4
+    FOLDER_DELETE_RETRY_MS = 2000
+
+    def _folder_delete_blocked(self, folder: str, but: str = "") -> str:
+        """folder_delete.why_not against every workspace except `but`."""
+        used = [(w.name, [w.project_path]
+                 + [p for a in w.agents
+                    for p in (a.spec.cwd, a.spec.lane.get("repo", ""),
+                              a.spec.lane.get("root", "")) if p])
+                for w in self.manager.workspaces if w.id != but]
+        own = [os.path.dirname(os.path.dirname(folder_delete.__file__)),
+               str(self.store.path.parent), sys.prefix, os.getcwd()]
+        return folder_delete.why_not(folder, used, own)
+
+    def _delete_project_folder(self, folder: str, pids, uids: set,
+                               roots: set, attempt: int = 1) -> None:
+        """Queued behind the retires of the workspace's lanes, on the same
+        repo's FIFO, so a lane that holds nothing is gone by then."""
+        if self._closing:
+            return
+        if self._lane_pending & uids or self._lane_retiring & roots:
+            # a lane still being made, or waiting for its next retire
+            QTimer.singleShot(
+                self.FOLDER_DELETE_RETRY_MS, self,
+                lambda: self._delete_project_folder(folder, pids, uids, roots,
+                                                    attempt))
+            return
+        why = self._folder_delete_blocked(folder)
+        if why:                     # a workspace opened on it meanwhile
+            self._folder_kept(folder, f"Now {why}.")
+            return
+
+        def done(result, error):
+            code, kept = result or (folder_delete.IN_USE, [])
+            if error is None and code == folder_delete.DONE:
+                self._store_audit(f"FOLDER-DELETE done folder={folder}")
+                return
+            self._store_audit(f"FOLDER-DELETE refused folder={folder} "
+                              f"code={code} attempt={attempt} "
+                              f"error={error} kept={kept}")
+            if attempt < self.FOLDER_DELETE_TRIES:
+                QTimer.singleShot(
+                    self.FOLDER_DELETE_RETRY_MS, self,
+                    lambda: self._delete_project_folder(
+                        folder, (), uids, roots, attempt + 1))
+            elif code == folder_delete.LANES:
+                self._folder_kept(
+                    folder, "These lanes (git worktrees) of the project are "
+                            "still there and may hold work:\n"
+                            + "\n".join(kept))
+            else:
+                self._folder_kept(
+                    folder, "Windows could not move it to the Recycle Bin. A "
+                            "program may still be using it, or its drive has "
+                            "no Recycle Bin.")
+        self.lane_ops.submit(folder, folder_delete.delete_folder, folder,
+                             tuple(pids), tuple(sorted(roots)),
+                             label="delete folder",
+                             callback=done)
+
+    def _folder_kept(self, folder: str, why: str) -> None:
+        self._store_audit(f"FOLDER-DELETE kept folder={folder}: {why!r}")
+        self._lane_message("Project folder kept",
+                           f"The workspace is deleted, but its project folder "
+                           f"is still there:\n{folder}\n\n{why}")
 
     def _change_global_font(self, delta: int) -> None:
         from PySide6.QtWidgets import QApplication
@@ -14231,6 +14657,7 @@ class MainWindow(QMainWindow):
             "custom_sound_names": {
                 k: self.top_bar.custom_sound_name(k)
                 for k in self._custom_sounds},
+            "saved_prompts": self.saved_prompts.to_list(),
             "usage_trackers": dict(self._usage_trackers),
             "event_log": (self._event_log_window.state()
                           if self._event_log_window is not None

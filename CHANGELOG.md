@@ -8,6 +8,23 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.92.0
+
+- **Search conversations** with Ctrl+Shift+F or the magnifier in the top bar.
+  It starts in the selected agent's conversation, and **Whole workspace** and
+  **All workspaces** widen it, closed agents included. A click on a result
+  goes to the agent that has the conversation, or resumes a closed one.
+- **Saved prompts.** Keep messages you use again and again under **Prompts**
+  in the top bar (Ctrl+Shift+P). Give one its own shortcut to send it to the
+  selected agent, or tick several agents in any workspace and send it to all
+  of them. It waits instead of joining a half-typed draft or answering an open
+  approval.
+- New Agent has a **Role** row: start an agent as the workspace's Integrator
+  or Planner right away. A role another agent has is greyed out.
+- Deleting a workspace can take its project folder along: tick the box and the
+  folder goes to the Recycle Bin. It is off unless you tick it, and a folder
+  that another workspace uses or that holds unfinished lane work is kept.
+
 ## 0.91.0
 
 - New **GitHub tests** switch in the workspace header, off by default. With it

@@ -170,7 +170,8 @@ class AgentSpec:
     switch_back: dict = field(default_factory=dict)
     # the conversation this agent got another role in (WorkspaceManager.
     # set_planner, set_integrator), for a restored Planner the one it has
-    # (_restore_planner), "" for none. Claude Code keeps the system
+    # (_restore_planner), for one resumed on a new card the one picked
+    # (AddTerminalDialog.result_spec), "" for none. Claude Code keeps the system
     # prompt a conversation began with, so resuming that one asks for the
     # current one. Additive, read with a default (no version bump).
     fresh_prompt: str = ""

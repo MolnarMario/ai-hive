@@ -82,6 +82,12 @@ class ScheduledMessage:
     attempts: int = 0
     # typed, its Enter not written yet (see IN FLIGHT above). Transient.
     in_flight: bool = field(default=False, compare=False)
+    # a saved prompt's title when it is one sent now rather than a message
+    # with a time (app/widgets/saved_prompts.py), and what last held it
+    # (transient). `saved` is stored: a missed one sent again after a restart
+    # needs the same checks.
+    saved: str = field(default="", compare=False)
+    held: str = field(default="", compare=False)
 
     def is_pending(self) -> bool:
         return self.state == PENDING
@@ -96,7 +102,8 @@ class ScheduledMessage:
     def to_dict(self) -> dict:
         return {"id": self.id, "text": self.text, "due_ts": self.due_ts,
                 "created_ts": self.created_ts, "state": self.state,
-                "attempts": self.attempts}
+                "attempts": self.attempts,
+                **({"saved": self.saved} if self.saved else {})}
 
     @classmethod
     def from_dict(cls, data: dict) -> "ScheduledMessage | None":
@@ -125,7 +132,8 @@ class ScheduledMessage:
             attempts = 0
         return cls(text=text, due_ts=due, created_ts=created,
                    id=str(data.get("id") or uuid.uuid4().hex),
-                   state=state, attempts=attempts)
+                   state=state, attempts=attempts,
+                   saved=str(data.get("saved") or ""))
 
 
 def parse_delay(text: str) -> float | None:

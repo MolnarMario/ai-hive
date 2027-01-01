@@ -215,6 +215,13 @@ switching projects never pauses anything.
   that limit resets.
 - **Scheduled messages.** Type a prompt and press Ctrl+Shift+Enter to send
   it in 20 minutes, or at 03:30. Chain agents while you sleep.
+- **Saved prompts.** Keep the messages you type over and over under
+  **Prompts** in the top bar. Give one a shortcut and a key press sends it to
+  the selected agent, or tick several agents, in any workspace, and send it
+  to all of them at once. It never joins a half-typed draft or answers an
+  open approval: it waits, and the card says why. Sending to several works
+  for Claude and Codex agents. Gemini, Grok and Muse agents take a prompt
+  from its shortcut, in the card you have selected.
 - **Start an agent when another's work is ready.** In the same window pick
   **When…** and one or more lanes: the message goes out once their work is
   merged, marked done and verified, or just committed. For merged work the
@@ -242,6 +249,11 @@ switching projects never pauses anything.
   new workspaces** opens every later one with the same team.
 - **Layouts.** Auto tiling or any grid from 1x1 to 4x3. Drag cards to
   reorder them. Changing layout never restarts an agent.
+- **Search conversations** with Ctrl+Shift+F or the magnifier in the top
+  bar. It starts in the selected agent's conversation; tick **Whole
+  workspace** or **All workspaces** to look in the others too, closed agents
+  included. Every result says where it is, the closest ones come first, and
+  a click goes to the agent or resumes the closed conversation.
 - **Find in a conversation** with Ctrl+F, and a scrollbar with a dot at
   every prompt you sent, so you can jump back to any exchange.
 - **Ctrl+click** a path or link in a reply to open it, right-click for
@@ -252,6 +264,10 @@ switching projects never pauses anything.
 - **A terminal of your own.** The button beside the workspace path opens a
   new Windows Terminal in that folder, for anything you want to run
   yourself.
+- **Delete a workspace, and its folder if you want.** The project folder
+  stays on disk unless you tick the box that moves it to the Recycle Bin. A
+  folder that another workspace uses, or whose lanes still hold unfinished
+  work, is kept.
 
 ### Make it yours
 
@@ -431,7 +447,8 @@ Lanes are for git projects where several agents change code at once.
    and click `⇉` **Restart in another agent's lane**. Agents sharing a lane
    commit, review and flag `Task done` there as usual; the lane is removed
    when the last of them closes. The integrator's lane is never shared.
-2. Pick one agent as the **integrator**: hover the card's `⋯` and click
+2. Pick one agent as the **integrator**: tick **Integrator** under **Role**
+   in the New Agent dialog, or hover a card's `⋯` and click
    `⚑` **Make integrator**. While another agent has the role the button is
    **Replace integrator**: both names are in the question, and both change
    together. **Remove role** ends it. It has to be a Claude agent for now;
@@ -512,7 +529,8 @@ to paste into a model by hand.
 
 ### With a Planner
 
-1. Hover an agent's `⋯` and click **Make planner**. Any AI CLI can have the
+1. Tick **Planner** under **Role** in the New Agent dialog, or hover an
+   agent's `⋯` and click **Make planner**. Any AI CLI can have the
    role, one agent per workspace. It stays in its folder and its
    conversation. Claude and Codex restart for their new instructions, the
    others get them as a message.
@@ -613,8 +631,10 @@ focused terminal.
 | Ctrl+Shift+Tab | Next workspace, top to bottom |
 | Ctrl+Up, Ctrl+Down | Maximize the selected agent, show all again |
 | Ctrl+Shift+B | Show or hide the sidebar |
+| Ctrl+Shift+F | Search conversations, closed agents included |
 | Ctrl+Shift+L | Open or close the event log |
 | Ctrl+Shift+J | Jump to the next agent that needs you |
+| Ctrl+Shift+P | Saved prompts; each can have its own Ctrl+Shift shortcut |
 | F11 | Fullscreen, only the agent grid |
 | Esc | Close the window or dialog in front; holding it does the same as a tap (the button that opened a window like Log or Map closes it too) |
 | Ctrl+F | Find in the conversation |
@@ -677,7 +697,7 @@ Each of these has a regression test:
 .venv\Scripts\python.exe tests\smoke_test.py -k NAME -j 1  # one process
 ```
 
-8226 checks drive the real app headlessly with real child processes, in up
+8358 checks drive the real app headlessly with real child processes, in up
 to eight worker processes, each in a throwaway Windows profile so a test can
 never touch your real session. The final end-to-end test talks to a live
 Claude Code agent for about two minutes, closes and reopens the app, and
@@ -702,6 +722,7 @@ app/
   coordination.py       the shared board and agent prompts
   lanes.py, lane_ops.py, lane_service.py   agent lanes
   lane_team.py          the team a new workspace starts with
+  folder_delete.py      moving a deleted workspace's folder to the Recycle Bin
   plans.py, plan_contracts.py              the Hive Plan file, and what its
                         parts pass to each other
   plan_interview.py, plan_preflight.py, plan_engine.py   writing a Hive Plan,
@@ -719,6 +740,7 @@ app/
   muse_usage.py
   usage_poll.py                            usage pills
   token_usage.py        token history and API-price cost, from transcripts
+  conversation_search.py   search over what was said, from transcripts
   self_update.py        updating AI Hive from GitHub
   github_tests.py       a lane's tests on GitHub, run during its review
   widgets/              the Qt UI

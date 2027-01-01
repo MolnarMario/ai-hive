@@ -142,11 +142,13 @@ class EventHub(QObject):
         self._record(el.LANE, agent, text=text, data=data)
 
     def scheduled(self, agent, sent: bool, text: str, why: str = "",
-                  after: list | None = None) -> None:
+                  after: list | None = None, saved: bool = False) -> None:
         """MainWindow delivered (or gave up on) a scheduled message. `after`:
         the source revisions one that waited for lanes was sent on
-        (EventWait.revisions)."""
+        (EventWait.revisions). `saved`: it was a saved prompt."""
         data = {"why": why} if why else {}
+        if saved:
+            data["saved"] = True
         if after:
             data["after"] = after
         self._record(el.SCHED_SENT if sent else el.SCHED_MISSED, agent,
