@@ -30,6 +30,8 @@ WINDOW_ROWS = (
     ("Ctrl+Up", "Maximize the selected agent"),
     ("Ctrl+Down", "Show every agent again"),
     ("Ctrl+Shift+B", "Show or hide the sidebar"),
+    ("Ctrl+Shift+F", "Search the conversations of the selected agent, the "
+     "workspace or all workspaces, closed agents included"),
     ("Ctrl+Shift+L", "Open or close the event log"),
     ("Ctrl+Shift+J",
      "Jump to the next agent that needs you, in any workspace. "
