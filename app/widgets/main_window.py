@@ -9066,11 +9066,14 @@ class MainWindow(QMainWindow):
         Not while anything it was asked to ship has not landed (`sent`, else
         the workspace's own record): then the old conversation is the one
         that knows how far it got. Nor when it would come back on another
-        model or effort: a confirmed plan names them."""
+        model or effort: a confirmed plan names them. Nor while a message
+        waits for lanes in it: that goes only into the conversation it was
+        armed for (EventWaits._other_conversation)."""
         if (agent.spec.provider != "claude"
                 or agent.cache_state() != prompt_cache.UNCACHED
                 or agent.context_tokens() < FRESH_SHIP_TOKENS
                 or agent.restart_moves_model()
+                or agent.event_waits()
                 or self._just_freshened(agent)
                 or agent.is_limit_blocked() or self._maybe_draft(agent)
                 or (agent.is_running() and agent.stop_would_lose())):

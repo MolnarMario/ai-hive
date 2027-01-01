@@ -838,6 +838,28 @@ def test_planner_consultation():
               and consult.revision(w.source)[:12] in r.asked[-1][1])
         r.answer = True
 
+        # the same text again: only a model that has not answered it
+        now = Path(d.path).read_text(encoding="utf-8")
+        Path(d.path).write_text(d.last.source, encoding="utf-8")
+        w.look()
+        asked = len(r.asked)
+        w._consult()
+        check("planner flow: a draft everybody answered goes to nobody again",
+              len(calls) == 4 and len(r.asked) == asked
+              and "nobody was asked again" in w.note.text(), w.note.text())
+        m.set_collaborators(ws.id, [SOL, SOL_LOW, NEON, SPARK])
+        w._consult()
+        _wait(lambda: not d.last.running())
+        check("planner flow: a model picked later reads it alone, the "
+              "answers there stay", len(calls) == 5 and calls[4][0] == SPARK
+              and calls[4][1] == calls[0][1] and len(d.consultations) == 1
+              and [x.state for x in d.last.calls] == [consult.DONE] * 4,
+              (len(calls), d.last.calls))
+        calls.pop()
+        m.set_collaborators(ws.id, [SOL, SOL_LOW, NEON])
+        Path(d.path).write_text(now, encoding="utf-8")
+        w.look()
+
         # the final file
         check("planner flow: nothing to open before there is a final file",
               w.open_btn.isHidden() and p.open_final(ws.id, d, w))
@@ -1055,6 +1077,19 @@ def test_planner_sweep():
               not list(Path(d.folder).glob("consult.*")),
               os.listdir(d.folder))
 
+        # a file the user only looks at, while the Planner writes this one
+        from app.widgets import planning as pl
+        other = r.tmp / "other.hive.md"
+        other.write_text(_draft(), encoding="utf-8")
+        with _swap((pl.QFileDialog, "getOpenFileName", staticmethod(
+                lambda *_a, **_k: (str(other), "")))):
+            looked = p.choose(ws.id, win)
+        p._point(ws)
+        check("planner sweep: a draft opened to look at is not the one the "
+              "command sends", looked in ws.drafts and ws.drafts[-1] is d
+              and json.loads(Path(pointer).read_text(encoding="utf-8"))
+              ["folder"] == d.folder)
+
         # the final plan
         desk = win.plans.desk(ws.id)
         final = Path(d.file(consult.FINAL_FILE))
@@ -1250,6 +1285,15 @@ def test_planner_integrator_strip():
               and s.isHidden() and desk.store.load(ws.id).approved == ""
               and m.integrator(ws.id) is lead
               and m.workspace_reviewers(ws.id, "integrator") == [SOL])
+        desk.take(old)
+        desk._confirm(old)
+        w.refresh()
+        s.match_btn.click()
+        check("integrator strip: a confirmed plan that was matched has to be "
+              "confirmed again", desk.plan.revision != old.revision
+              and desk.store.load(ws.id).approved == old.revision
+              and w.page.isVisible() and w.confirm_btn.isVisible(),
+              desk.message)
         m.set_integrator(ws.id, "")
         w.reading = False
         w.refresh()

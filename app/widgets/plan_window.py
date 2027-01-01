@@ -424,7 +424,9 @@ class Desk(QObject):
         return None if all(same) else (plan, got, *same)
 
     def match_workspace(self) -> None:
-        """Update plan to match workspace, by the user's click."""
+        """Update plan to match workspace, by the user's click: a new
+        version, not confirmed. They picked no model here, so they read what
+        it names before it can start."""
         gap = self.integrator_gap()
         if gap is None or gap[1] is None:
             return
@@ -435,7 +437,12 @@ class Desk(QObject):
                   "effort": got.effort},
             plan.reviewer_list(plan.integrator.reviewers) if reviewers_ok
             else got.reviewers)
-        self._recast(plan, changed)
+        if changed.errors:
+            self._say(changed.errors[0].message)
+            return
+        self.take(changed.plan, "The plan now names this workspace's "
+                  "integrator and its reviewers. Confirm this version before "
+                  "you start it.")
 
     def _pick_lead_reviewers(self) -> None:
         """Change its reviewers: the workspace's own list, which the plan on

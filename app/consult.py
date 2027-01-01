@@ -142,6 +142,19 @@ class Consultation:
     def missing(self) -> list:
         return [c for c in self.calls if c.state in (FAILED, UNSURE)]
 
+    def take_in(self, rows: list) -> list:
+        """The calls for `rows`, more readers of this same text: the one
+        that failed, or a new one."""
+        out = []
+        for r in rows:
+            call = next((c for c in self.calls if c.row() == r), None)
+            if call is None:
+                call = Call(**r)
+                self.calls.append(call)
+            out.append(call)
+        self.closed, self.sent = False, 0.0
+        return out
+
     def ready(self) -> bool:
         """Its advice may go to the Planner."""
         return (not self.running() and bool(self.replies())

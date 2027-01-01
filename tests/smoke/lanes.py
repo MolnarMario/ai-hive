@@ -7171,6 +7171,10 @@ def test_ship_fresh_conversation():
         check("ship fresh: and one that was asked to ship what has not "
               "landed", not stale())
         win.manager.set_auto_ship(ws.id, {**ws.auto_ship, "sent": []})
+        i.event_waits = lambda: [object()]
+        check("ship fresh: and one a message waits for lanes in, which no "
+              "other conversation gets", not stale())
+        del i.event_waits
 
         i.set_live_model("Opus 4.8", "high")
         i.spec.model = "claude-opus-5-6"

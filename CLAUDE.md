@@ -132,7 +132,8 @@ This file holds only the rules that protect user data or fail silently.
   Just before a ship, never after a merge, an integrator whose conversation
   is over `FRESH_SHIP_TOKENS` and out of the prompt cache starts a new one
   (`MainWindow._fresh_to_ship`), unless something it was asked to ship has
-  not landed. The request then waits for the new prompt.
+  not landed or a message waits for lanes in it. The request then waits for
+  the new prompt.
 - Ship in stages (`app/staged_ship.py`, run by
   `app/widgets/staged_ships.py`): Auto-ship's third way, one request per
   group of lanes in an order only the user approves, changes, resumes or

@@ -730,8 +730,11 @@ class Planning(QObject):
         self.changed.emit(ws_id)
         return ok
 
-    def _remember(self, ws, draft) -> None:
-        ws.drafts.append(draft)
+    def _remember(self, ws, draft, behind: bool = False) -> None:
+        """Keep `draft`, as the one aihive-consult means, or `behind` the
+        one the Planner is writing: a file the user only looks at must not
+        go to the models in its place."""
+        ws.drafts.insert(len(ws.drafts) - behind, draft)
         for old in list(ws.drafts):
             if len(ws.drafts) <= consult.MAX_DRAFTS:
                 break
@@ -836,10 +839,20 @@ class Planning(QObject):
         if agent is not None:
             draft.planner = agent.spec.uid
             draft.session = agent.spec.session_id
-        self._remember(ws, draft)
+        self._remember(ws, draft, self._at_work(ws, agent))
         self.start()
         self._saved(ws_id)
         return draft
+
+    @staticmethod
+    def _at_work(ws, agent) -> bool:
+        """The newest draft is one New plan gave the Planner `agent`, in the
+        conversation it has now, and it has no final plan yet."""
+        d = ws.drafts[-1] if ws.drafts else None
+        return (d is not None and agent is not None and not d.final
+                and d.planner == agent.spec.uid
+                and d.session in ("", agent.spec.session_id)
+                and lanes.same_path(d.path, d.file(consult.DRAFT_FILE)))
 
     def open_window(self, ws_id: str) -> None:
         from .draft_window import DraftWindow
@@ -888,17 +901,39 @@ class Planning(QObject):
         if got.errors:
             return ("The draft has format problems. Copy them to the Planner "
                     "first, so the models read the plan it means.")
+        found = consult.revision(source)
+        known = draft.round_on(found)
+        if known is not None:
+            # this very text was sent: only who did not answer it is asked
+            unsure = [c.row() for c in known.calls
+                      if c.state == consult.UNSURE]
+            had = [c.row() for c in known.replies()] + unsure
+            rows = [r for r in rows if r not in had]
+            if not rows:
+                return ("The Collaborators read this draft as it is now, so "
+                        "nobody was asked again. "
+                        + ("To ask the ones without an answer, use Retry "
+                           "missing only." if unsure else
+                           "Their answers are under Advice."))
         if draft.last is not None and not self.confirm(
                 "Consult again", "The Collaborators read this plan already. "
                 "Another round uses your accounts again.\n\n"
-                f"Revision: {consult.revision(source)[:12]}\nModels: "
+                f"Revision: {found[:12]}\nModels: "
                 f"{collaborators.summary(rows)}"):
             return ""
-        started = draft.start(source, rows)
+        if known is None:
+            started = draft.start(source, rows)
+            calls = started.calls
+        else:
+            started, calls = known, known.take_in(rows)
+            draft.skipped = ""
+            if known is not draft.last:
+                draft.consultations.remove(known)
+                draft.consultations.append(known)
         self.win._store_audit(
             f"CONSULT ws={ws_id} revision={started.revision[:12]} "
             f"{collaborators.summary(rows)!r}")
-        return self._run(ws, draft, started, started.calls)
+        return self._run(ws, draft, started, calls)
 
     def retry(self, ws_id: str, draft) -> str:
         """Retry missing only: the same revision, the same models."""
