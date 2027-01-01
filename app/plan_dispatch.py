@@ -942,7 +942,7 @@ class HiveDispatcher:
 
     @staticmethod
     def _muse_blocked(repo: str) -> bool:
-        from .widgets.main_window import _muse_lane_blocked
+        from .lane_kinds import _muse_lane_blocked
         return _muse_lane_blocked(repo)
 
     def _provider(self, key: str, repo: str) -> ProviderCapability:
