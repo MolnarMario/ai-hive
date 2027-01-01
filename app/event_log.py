@@ -241,11 +241,14 @@ def describe(rec: dict) -> str:
         after = ", ".join(f"{r.get('name', '')} {str(r.get('sha', ''))[:7]}"
                           for r in data.get("after") or []
                           if isinstance(r, dict))
+        if data.get("saved"):
+            return f'saved prompt sent: "{first_line(text)}"'
         return (f"scheduled message sent{f' after {after}' if after else ''}"
                 f': "{first_line(text)}"')
     if kind == SCHED_MISSED:
         why = f" ({data['why']})" if data.get("why") else ""
-        return f'scheduled message NOT sent{why}: "{first_line(text)}"'
+        what = "saved prompt" if data.get("saved") else "scheduled message"
+        return f'{what} NOT sent{why}: "{first_line(text)}"'
     if kind == CRASHED:
         return text or "crashed"
     if kind in (LIFECYCLE, BOARD, LANE):

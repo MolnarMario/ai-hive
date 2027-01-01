@@ -3134,6 +3134,17 @@ class TerminalAgent(QObject):
         if msg.due_ts > time.time():
             msg.state = PENDING
             msg.attempts = 0
+            msg.saved = ""      # it has a time of its own now
+        self.scheduled_changed.emit()
+        return True
+
+    def retry_scheduled(self, mid: str) -> bool:
+        """Queue a missed message again, due now, for the tick and its
+        checks to deliver."""
+        msg = self.find_scheduled(mid)
+        if msg is None or msg.state != MISSED:
+            return False
+        msg.state, msg.due_ts, msg.attempts = PENDING, time.time(), 0
         self.scheduled_changed.emit()
         return True
 

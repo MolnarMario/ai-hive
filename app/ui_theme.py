@@ -1200,14 +1200,38 @@ QToolButton:disabled {{ color: {p.TEXT_FAINT}; }}
     border-color: {p.ACCENT_GOLD}; color: {p.ACCENT_GOLD};
 }}
 /* the event log: its bar button lights up while a question is unanswered */
-#EventLogBtn {{
+#EventLogBtn, #PromptsBtn {{
     background: transparent; border: 1px solid {p.BORDER}; border-radius: 3px;
     padding: 3px 9px; color: {p.TEXT_DIM}; font-size: 12px;
 }}
-#EventLogBtn:hover {{
+#EventLogBtn:hover, #PromptsBtn:hover {{
     background: {p.BG_HOVER}; border-color: {p.ACCENT_GOLD}; color: {p.TEXT};
 }}
 #EventLogBtn[attention="true"] {{ border-color: {p.YELLOW}; color: {p.YELLOW}; }}
+#SavedPromptList, #SavedPromptTargets {{
+    background: {p.BG_INPUT}; color: {p.TEXT}; outline: 0;
+    border: 1px solid {p.BORDER}; border-radius: 3px;
+}}
+#SavedPromptList::item {{ padding: 6px 8px; }}
+#SavedPromptList::item:hover {{ background: {p.BG_HOVER}; }}
+#SavedPromptList::item:selected {{
+    background: {p.BG_ACTIVE}; color: {p.ACCENT_GOLD};
+}}
+#SavedPromptTargets::item {{ padding: 2px 0; }}
+#SavedPromptTargets::item:disabled {{ color: {p.TEXT_FAINT}; }}
+#SavedPromptTargets::indicator {{
+    width: 14px; height: 14px; border-radius: 3px;
+    border: 1px solid {p.BORDER}; background: {p.BG_PANEL};
+}}
+#SavedPromptTargets::indicator:hover {{ border-color: {p.ACCENT_GOLD}; }}
+#SavedPromptTargets::indicator:checked {{
+    background: {p.ACCENT_GOLD}; border-color: {p.ACCENT_GOLD};
+    {check_img}
+}}
+#SavedPromptTargets::indicator:indeterminate {{
+    background: {p.ACCENT_GOLD_DIM}; border-color: {p.ACCENT_GOLD};
+}}
+#SavedPromptNote {{ color: {p.TEXT_DIM}; }}
 #EventLogWindow {{ background: {p.BG_ROOT}; }}
 #EventLogList {{
     background: {p.BG_ROOT}; border: none; color: {p.TEXT}; outline: 0;

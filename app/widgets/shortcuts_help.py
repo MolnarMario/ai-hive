@@ -34,6 +34,9 @@ WINDOW_ROWS = (
     ("Ctrl+Shift+J",
      "Jump to the next agent that needs you, in any workspace. "
      "Press again for the one after that"),
+    ("Ctrl+Shift+P",
+     "Saved prompts. Each can have its own Ctrl+Shift shortcut, which sends "
+     "it to the selected agent"),
     ("F11", "Fullscreen: only the agent grid"),
 )
 
