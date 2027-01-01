@@ -148,6 +148,9 @@ class SavedPrompts:
         """Type `row` into the card on screen now, or say why not."""
         if agent.is_asleep() or not agent.prompt_ready():
             return "Not sent. Wait until the agent is up."
+        if card.terminal.scroll_offset() > 0:
+            # its live prompt, and whatever it asks there, is out of sight
+            return "Not sent. Scroll down to its prompt first."
         if agent.is_waiting() and not agent.only_asks_in_words():
             return "Not sent. Answer its question first."
         if card.has_draft() or agent.typed_text_left():

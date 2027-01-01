@@ -183,6 +183,13 @@ def test_saved_prompt_shortcut():
               not grok.scheduled_messages() and "Not sent" in tips[-1], tips)
         grok._drop_pending_submits()
         grok.worker.writes.clear()
+        view = win._card_for_agent(grok.id).terminal
+        view.feed("\r\n".join(f"line {i}" for i in range(200)))
+        view.scroll_by(20)
+        prompts.fire(pid)
+        check("saved prompts: ...nor while its prompt is scrolled out of "
+              "sight", view.scroll_offset() > 0 and not grok.worker.writes
+              and "Scroll down" in tips[-1], (view.scroll_offset(), tips[-1]))
         said = prompts.send(prompts.rows[0], [grok.id])
         check("saved prompts: a send to several agents never types into a "
               "screen that can't be read",
