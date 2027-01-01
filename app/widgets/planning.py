@@ -388,9 +388,21 @@ class Planning(QObject):
             self.win._lane_message("Not the planner", why or
                                    f"{name} can't be the Planner.")
             return
-        self.win._store_audit(f"PLANNER ws={ws.id} agent={name!r}" + (
-            f" was={current.spec.name!r}" if current else ""))
-        for a in (current, agent):
+        self._seated(ws, agent, current)
+
+    def seat(self, ws, agent) -> None:
+        """The Planner ticked in the New Agent dialog, for an agent that has
+        not started yet: nothing of its own to finish, nobody to replace."""
+        if self.win.manager.set_planner(ws.id, agent.id):
+            self._seated(ws, agent, None)
+        else:
+            agent.notice(f"[not the planner: "
+                         f"{self.win.manager.can_plan(agent)}]")
+
+    def _seated(self, ws, agent, was) -> None:
+        self.win._store_audit(f"PLANNER ws={ws.id} agent={agent.spec.name!r}"
+                              + (f" was={was.spec.name!r}" if was else ""))
+        for a in (was, agent):
             if a is not None:
                 self._tell_role(ws, a, a is agent)
         self.win._refresh_lane_cards(ws.id)

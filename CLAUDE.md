@@ -56,7 +56,8 @@ This file holds only the rules that protect user data or fail silently.
   laned agent's cwd never leaves its lane: a missing folder is repaired in
   place, never swapped for the workspace folder. Every lane git mutation goes
   through `MainWindow.lane_ops` (one queue per repo). A lane is created
-  only by the user's tick in the New Agent dialog, Ctrl+Shift+T repeating
+  only by the user's tick in the New Agent dialog (its Integrator tick
+  ticks Own lane too), Ctrl+Shift+T repeating
   that tick (`_repeat_last_agent`, top-level repo folders only), the team
   the user picked in New Workspace (`app/lane_team.py`,
   `MainWindow._start_team`), the card's Restart in own lane (Make integrator on a laneless agent goes
@@ -169,7 +170,9 @@ This file holds only the rules that protect user data or fail silently.
 - The Planner (`app/widgets/planning.py`, `docs/agents/planner.md`): one per
   workspace at most, kept as `Workspace.planner_uid`, never on the
   integrator's card. Only the user's click on a card gives, moves or removes
-  a role, no bridge op may, and closing a card promotes nobody. A role
+  a role, or their Role tick in New Agent, which only fills a free one and is
+  set before the first launch. No bridge op may, and closing a card promotes
+  nobody. A role
   change keeps the folder and the conversation, so its new instructions
   arrive by a resume (Claude needs `--system-prompt-snapshot off` for that,
   `AgentSpec.fresh_prompt`) or as one typed message (`Workspace.role_notes`,
