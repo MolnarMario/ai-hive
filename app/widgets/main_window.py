@@ -12,6 +12,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import urlparse
@@ -41,6 +42,7 @@ from .. import codex_usage
 from .. import grok_usage
 from .. import keep_awake
 from .. import lane_team
+from .. import folder_delete
 from .. import fsopen
 from .. import lanes
 from .. import limit_ledger
@@ -13475,7 +13477,8 @@ class MainWindow(QMainWindow):
     def _confirm_delete_workspace(self, ws_id: str) -> None:
         """The header's Delete workspace. It always asks first, an empty
         workspace included: the button sits among everyday ones and there is
-        no undo."""
+        no undo. Its checkbox takes the project folder along
+        (app/folder_delete.py), and starts unticked every time."""
         ws = self.manager.workspace(ws_id)
         if ws is None:
             return
@@ -13491,14 +13494,40 @@ class MainWindow(QMainWindow):
             agents += " will be closed."
         if self.plans.going(ws_id):
             agents += " Its plan ends too. What is merged stays merged."
-        answer = QMessageBox.question(
-            self, "Delete workspace",
-            f"Delete the workspace “{ws.name}”?\n"
-            f"{agents} The project folder stays on disk.",
+        folder = os.path.abspath(ws.project_path)
+        there = os.path.isdir(folder)
+        why = self._folder_delete_blocked(folder, ws_id) if there else ""
+        if why:
+            agents += f" The project folder stays on disk: {why}."
+        elif there:
+            agents += (f" The project folder stays on disk unless you tick "
+                       f"the box below.\n\n{folder}")
+            if any(a.spec.lane for a in ws.agents):
+                agents += ("\n\nIf a lane holds unfinished work, the folder "
+                           "is kept even with the box ticked.")
+        box = QMessageBox(
+            QMessageBox.Icon.Question, "Delete workspace",
+            f"Delete the workspace “{ws.name}”?\n{agents}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        if answer != QMessageBox.StandardButton.Yes:
+            self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        # keep the Python reference, as in _confirm_ship
+        also = None
+        if there and not why:
+            also = QCheckBox("Also move this folder and everything in it to "
+                             "the Recycle Bin")
+            box.setCheckBox(also)
+        yes = box.exec() == QMessageBox.StandardButton.Yes
+        with_folder = yes and also is not None and also.isChecked()
+        box.deleteLater()
+        if not yes:
             return
+        # read before the agents go: the folder waits for all of them
+        all_pids = [p for a in ws.agents
+                    for p in self._lane_retire_args(a)[1]]
+        uids = {a.spec.uid for a in ws.agents}
+        roots = {a.spec.lane["root"] for a in ws.agents if a.spec.lane}
         # the workspace's laned agents retire their lanes like a closed card
         retiring: dict = {}
         for a in ws.agents:
@@ -13513,6 +13542,76 @@ class MainWindow(QMainWindow):
         self.manager.remove_workspace(ws_id)
         for lane, pids, name in retiring.values():
             self._retire_lane(lane, pids, name)
+        if with_folder:
+            self._store_audit(f"FOLDER-DELETE asked ws={ws.name!r} "
+                              f"folder={folder}")
+            self._delete_project_folder(folder, all_pids, uids, roots)
+
+    # the project folder of a deleted workspace: a try that failed (a program
+    # still letting go of it, a lane still being retired) is made again
+    FOLDER_DELETE_TRIES = 4
+    FOLDER_DELETE_RETRY_MS = 2000
+
+    def _folder_delete_blocked(self, folder: str, but: str = "") -> str:
+        """folder_delete.why_not against every workspace except `but`."""
+        used = [(w.name, [w.project_path]
+                 + [p for a in w.agents
+                    for p in (a.spec.cwd, a.spec.lane.get("repo", ""),
+                              a.spec.lane.get("root", "")) if p])
+                for w in self.manager.workspaces if w.id != but]
+        own = [os.path.dirname(os.path.dirname(folder_delete.__file__)),
+               str(self.store.path.parent), sys.prefix, os.getcwd()]
+        return folder_delete.why_not(folder, used, own)
+
+    def _delete_project_folder(self, folder: str, pids, uids: set,
+                               roots: set, attempt: int = 1) -> None:
+        """Queued behind the retires of the workspace's lanes, on the same
+        repo's FIFO, so a lane that holds nothing is gone by then."""
+        if self._closing:
+            return
+        if self._lane_pending & uids or self._lane_retiring & roots:
+            # a lane still being made, or waiting for its next retire
+            QTimer.singleShot(
+                self.FOLDER_DELETE_RETRY_MS, self,
+                lambda: self._delete_project_folder(folder, pids, uids, roots,
+                                                    attempt))
+            return
+        why = self._folder_delete_blocked(folder)
+        if why:                     # a workspace opened on it meanwhile
+            self._folder_kept(folder, f"Now {why}.")
+            return
+
+        def done(result, error):
+            code, kept = result or (folder_delete.IN_USE, [])
+            if error is None and code == folder_delete.DONE:
+                self._store_audit(f"FOLDER-DELETE done folder={folder}")
+                return
+            self._store_audit(f"FOLDER-DELETE refused folder={folder} "
+                              f"code={code} attempt={attempt} "
+                              f"error={error} kept={kept}")
+            if attempt < self.FOLDER_DELETE_TRIES:
+                QTimer.singleShot(
+                    self.FOLDER_DELETE_RETRY_MS, self,
+                    lambda: self._delete_project_folder(
+                        folder, (), uids, roots, attempt + 1))
+            elif code == folder_delete.LANES:
+                self._folder_kept(
+                    folder, "These git worktrees (lanes) still need it, their "
+                            "commits are stored in it:\n" + "\n".join(kept))
+            else:
+                self._folder_kept(
+                    folder, "Windows could not move it to the Recycle Bin. A "
+                            "program may still be using it, or its drive has "
+                            "no Recycle Bin.")
+        self.lane_ops.submit(folder, folder_delete.delete_folder, folder,
+                             tuple(pids), label="delete folder",
+                             callback=done)
+
+    def _folder_kept(self, folder: str, why: str) -> None:
+        self._store_audit(f"FOLDER-DELETE kept folder={folder}: {why!r}")
+        self._lane_message("Project folder kept",
+                           f"The workspace is deleted, but its project folder "
+                           f"is still there:\n{folder}\n\n{why}")
 
     def _change_global_font(self, delta: int) -> None:
         from PySide6.QtWidgets import QApplication

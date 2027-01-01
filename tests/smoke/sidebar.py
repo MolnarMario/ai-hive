@@ -2940,13 +2940,13 @@ def test_delete_workspace_always_asks():
     win._save_timer.stop()
     buttons = mw.QMessageBox.StandardButton
     asked, answer = [], [buttons.Cancel]
-    orig_question = mw.QMessageBox.question
+    orig_exec = mw.QMessageBox.exec
 
-    def fake_question(_parent, _title, text, _buttons, default):
-        asked.append((text, default))
+    def fake_exec(box):
+        asked.append((box.text(), box.standardButton(box.defaultButton())))
         return answer[0]
 
-    mw.QMessageBox.question = staticmethod(fake_question)
+    mw.QMessageBox.exec = fake_exec
     try:
         for label, states, says in (
                 ("no agents", [], "It has no agents."),
@@ -2977,7 +2977,192 @@ def test_delete_workspace_always_asks():
             check(f"delete workspace: {label}: Yes deletes it",
                   len(asked) == 2 and win.manager.workspace(ws.id) is None)
     finally:
-        mw.QMessageBox.question = orig_question
+        mw.QMessageBox.exec = orig_exec
+        win._save_timer.stop()
+        win.close()
+        app.processEvents()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_delete_workspace_with_its_folder():
+    """Delete workspace can take the project folder along: an unticked box,
+    missing where the folder is not the project's alone, and a folder that is
+    kept while a lane beside it still holds work. The Recycle Bin is stubbed
+    with a rename, which an open handle in the folder refuses just the same."""
+    import time
+    from PySide6.QtWidgets import QApplication, QCheckBox
+    from app import folder_delete, lanes
+    from app.process_worker import AgentKind, build_spec
+    from app.session_store import SessionStore
+    from main import create_main_window
+    from .lanes import _git, _make_repo
+    import app.widgets.main_window as mw
+
+    app = QApplication.instance() or QApplication([])
+    tmp = Path(tempfile.mkdtemp(prefix="aihive_delfolder_"))
+    bin_ = tmp / "bin"
+    bin_.mkdir()
+    win = create_main_window(SessionStore(path=tmp / "data" / "session.json"))
+    win._save_timer.stop()
+    win.FOLDER_DELETE_RETRY_MS = 100
+    buttons = mw.QMessageBox.StandardButton
+    seen, tick, answer, trashed = [], [False], [buttons.Yes], []
+    orig_exec, orig_trash = mw.QMessageBox.exec, folder_delete.move_to_trash
+
+    def fake_exec(box):
+        also = box.findChild(QCheckBox)
+        seen.append((box.text(), None if also is None else also.isChecked()))
+        if also is not None:
+            also.setChecked(tick[0])
+        return answer[0]
+
+    def fake_trash(path):
+        trashed.append(path)
+        try:
+            os.rename(path, bin_ / f"{len(trashed)}")
+        except OSError:
+            return False
+        return True
+
+    def delete(ws, ticked, button=buttons.Yes):
+        tick[0], answer[0] = ticked, button
+        seen.clear()
+        trashed.clear()
+        win._pages[ws.id].delete_btn.click()
+
+    def settle(cond):
+        end = time.monotonic() + 60
+        while not cond() and time.monotonic() < end:
+            pump(50)
+        win.lane_ops.drain(30)
+        return cond()
+
+    def folder(name):
+        d = tmp / name
+        (d / "src").mkdir(parents=True)
+        (d / "src" / "a.txt").write_text("a", encoding="utf-8")
+        return d
+
+    def boxes():
+        return [b.text() for b in win._lane_boxes]
+
+    mw.QMessageBox.exec = fake_exec
+    folder_delete.move_to_trash = fake_trash
+    try:
+        keep = win.manager.create_workspace("Keep", str(folder("keep")))
+        d = folder("plain")
+        ws = win.manager.create_workspace("Plain", str(d))
+        win.manager.add_terminal(ws.id, build_spec(
+            AgentKind.CMD, "A", cwd=SCRATCH_CWD), autostart=False)
+        app.processEvents()
+        delete(ws, True, buttons.Cancel)
+        check("delete folder: the box is there, unticked, with the path",
+              len(seen) == 1 and seen[0][1] is False
+              and str(d) in seen[0][0], seen)
+        win.lane_ops.drain(30)
+        check("delete folder: Cancel with the box ticked deletes nothing",
+              win.manager.workspace(ws.id) is ws and d.is_dir()
+              and not trashed)
+        delete(ws, False)
+        win.lane_ops.drain(30)
+        check("delete folder: Yes without the box keeps the folder",
+              seen[0][1] is False and win.manager.workspace(ws.id) is None
+              and (d / "src" / "a.txt").is_file() and not trashed)
+        ws = win.manager.create_workspace("Plain", str(d))
+        app.processEvents()
+        delete(ws, True)
+        check("delete folder: Yes with the box moves it to the Recycle Bin",
+              settle(lambda: not d.exists()) and trashed == [str(d)]
+              and win.manager.workspace(ws.id) is None
+              and (bin_ / "1" / "src" / "a.txt").is_file() and not boxes(),
+              (trashed, boxes()))
+
+        # not the project's alone: no box, and the reason
+        outer = folder("outer")
+        ws = win.manager.create_workspace("Outer", str(outer))
+        inner = win.manager.create_workspace("Inner", str(outer / "src"))
+        app.processEvents()
+        delete(ws, True, buttons.Cancel)
+        check("delete folder: no box while another workspace works inside",
+              seen[0][1] is None and "Inner" in seen[0][0], seen)
+        win.manager.remove_workspace(inner.id)
+        laned = win.manager.add_terminal(keep.id, build_spec(
+            AgentKind.CMD, "B", cwd=str(outer / "src")), autostart=False)
+        delete(ws, True, buttons.Cancel)
+        check("delete folder: ...nor while another workspace's agent does",
+              seen[0][1] is None and "Keep" in seen[0][0], seen)
+        win.manager.remove_terminal(keep.id, laned.id)
+        for label, path in (("home", os.path.expanduser("~")),
+                            ("a folder above home",
+                             os.path.dirname(os.path.expanduser("~"))),
+                            ("a drive", os.path.splitdrive(tmp)[0] + os.sep),
+                            ("AI Hive's data", str(tmp / "data")),
+                            ("AI Hive itself",
+                             str(Path(mw.__file__).parents[2]))):
+            check(f"delete folder: never offered for {label}",
+                  win._folder_delete_blocked(path) != "", path)
+        check("delete folder: a sibling with the same prefix is not inside",
+              not folder_delete.holds(str(tmp / "proj"),
+                                      str(tmp / "proj.lanes" / "a")))
+        gone = tmp / "gone"
+        gone.mkdir()
+        ws2 = win.manager.create_workspace("Gone", str(gone))
+        app.processEvents()
+        shutil.rmtree(gone)
+        delete(ws2, True)
+        check("delete folder: no box for a folder that is not there",
+              seen[0][1] is None and win.manager.workspace(ws2.id) is None,
+              seen)
+
+        # a file in use: tried again, and said when it never lets go
+        with open(outer / "src" / "a.txt", encoding="utf-8"):
+            delete(ws, True)
+            check("delete folder: a folder in use is tried again, then kept "
+                  "whole and the user told",
+                  settle(lambda: bool(boxes()))
+                  and len(trashed) == win.FOLDER_DELETE_TRIES
+                  and (outer / "src" / "a.txt").is_file()
+                  and str(outer) in boxes()[0], (trashed, boxes()))
+        for b in list(win._lane_boxes):
+            b.close()
+
+        # lanes: an empty one goes first, one with work keeps the folder
+        for label, work in (("an empty lane", False), ("a lane with work",
+                                                       True)):
+            proj = _make_repo(tmp, "laned" + str(int(work)))
+            ws = win.manager.create_workspace(label, str(proj))
+            spec = build_spec(AgentKind.CMD, "L", cwd=SCRATCH_CWD)
+            plan = lanes.plan_lane(str(proj), str(proj), "L", spec.uid)
+            spec.lane = lanes.create_lane(plan.lane_dict())
+            spec.cwd = plan.cwd
+            win.manager.add_terminal(ws.id, spec, autostart=False)
+            app.processEvents()
+            root = Path(spec.lane["root"])
+            if work:
+                (root / "new.txt").write_text("x", encoding="utf-8")
+                _git(root, "add", ".")
+                _git(root, "commit", "-q", "-m", "work")
+            delete(ws, True)
+            if work:
+                check("delete folder: a lane with work keeps the folder and "
+                      "its commits, and the user is told why",
+                      settle(lambda: any(str(proj) in t and "need it" in t
+                                         for t in boxes()))
+                      and "unfinished work" in seen[0][0] and not trashed
+                      and proj.is_dir()
+                      and _git(root, "log", "-1", "--format=%s") == "work",
+                      (trashed, boxes()))
+            else:
+                check("delete folder: a lane that holds nothing is retired, "
+                      "then the folder goes",
+                      settle(lambda: not proj.exists())
+                      and not root.exists() and not boxes(),
+                      (trashed, boxes()))
+    finally:
+        mw.QMessageBox.exec = orig_exec
+        folder_delete.move_to_trash = orig_trash
+        for b in list(win._lane_boxes):
+            b.close()
         win._save_timer.stop()
         win.close()
         app.processEvents()
