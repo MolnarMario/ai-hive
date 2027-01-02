@@ -326,6 +326,9 @@ class _Worker:
                     lines.append(line[:at] + "\n")
                 if "sandbox" in msg:
                     self.sandbox = msg["sandbox"]
+                    # its first test starts now: counted from `send`, a slow
+                    # start ate the time a hung test has to print its stacks
+                    self.started = time.monotonic()
                     continue
                 self.ran += 1
                 self._results.put((self, msg.get("name"), lines, msg))
