@@ -231,11 +231,12 @@ class AfterShip(QObject):
     def _due_soon(self, now: float) -> str:
         """Work of an agent that looks idle but that the PC going off would
         stop or miss, "" without any."""
-        agents = [a for a in self.win.manager.all_agents()
-                  if a.spec.kind in AI_KINDS]
-        for a in agents:
+        everyone = self.win.manager.all_agents()
+        for a in everyone:      # a plain terminal has Send later too
             if any(m.due_ts < now + SOON_S for m in a.pending_scheduled()):
                 return f"a scheduled message for {a.spec.name} is due soon"
+        agents = [a for a in everyone if a.spec.kind in AI_KINDS]
+        for a in agents:
             at = self.win.resumes_at(a)
             if at is not None and at < now + SOON_S:
                 return f"{a.spec.name} goes on when a usage limit resets"

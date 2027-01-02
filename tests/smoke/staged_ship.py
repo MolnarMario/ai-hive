@@ -1189,6 +1189,7 @@ def test_after_ship_waits_for_work_due_soon():
     is due soon: a scheduled message, a usage limit's reset, sub-agents."""
     import time
     from app import transcripts
+    from app.process_worker import AgentKind
     with _after("ai-hive-after-d-") as h:
         win, by, after, look = h.win, h.by, h.after, h.later
         h.pick(on=True, all=True, uids=[], then="shutdown")
@@ -1210,6 +1211,14 @@ def test_after_ship_waits_for_work_due_soon():
         look()
         check("after ship, due soon: ...one in three days does not",
               after._box is not None, after.note(h.ws.id))
+        msg.due_ts = time.time() + hour
+        kind, a4.spec.kind = a4.spec.kind, AgentKind.POWERSHELL
+        after._count()
+        look()
+        check("after ship, due soon: ...and so does a terminal's own",
+              after._box is None and "scheduled message for A4"
+              in after.note(h.ws.id), after.note(h.ws.id))
+        a4.spec.kind = kind
         a4._scheduled.clear()
 
         win._auto_continue = True
