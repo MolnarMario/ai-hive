@@ -8,6 +8,19 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.94.0
+
+- **Run tests on another PC.** If you have a second Windows PC, your agents'
+  tests can run there instead of slowing this one down. Turn on **Test PC** in
+  Options, off by default: the first time, it walks you through the setup,
+  which is then saved. It works for any Git project, with or without GitHub.
+  This is new and has not had a long trial yet, so tell us what breaks.
+- The **GitHub tests** switch in the workspace header is now a **Tests** menu:
+  this PC, GitHub or your test PC. Your GitHub choice is kept.
+- If the test PC is off or asleep, the agent stops and tells you. You can
+  choose to test on this PC instead then.
+- Fixed a crash when ticking a lane in Auto-ship's **Ship in stages**.
+
 ## 0.93.0
 
 - **AI Hive opens right away.** It no longer waits for your AI tools to check
