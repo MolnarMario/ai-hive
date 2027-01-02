@@ -39,7 +39,7 @@ the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
   offers to move it there, with the same model or the strongest one that login
   offers. It can move back by itself once its own limit resets.
 - **Auto-ship.** Hand out tasks and walk away: once every lane (or the
-  lanes you picked) is done and stays done for a minute, the integrator
+  lanes you picked) is done and stays done for 20 seconds, the integrator
   merges them into one reviewed, tested pull request. In every-lane mode,
   an idle lane with nothing in it doesn't hold it up. Off until you turn
   it on.
@@ -149,7 +149,7 @@ switching projects never pauses anything.
   merge a single pull request. Nothing ships until you click, or until
   you turn on **Auto-ship** on the integrator's chip: hand out tasks, walk
   away, and the integrator ships once every lane is done, or once just
-  the lanes you picked are, after a minute's wait and a second look. Its
+  the lanes you picked are, after a 20-second wait and a second look. Its
   third way, **Ship in stages**, ships groups of lanes in an order you
   approve once. **Build from scheduled messages** proposes the groups from
   the merges your messages wait for. Before a ship, an integrator whose

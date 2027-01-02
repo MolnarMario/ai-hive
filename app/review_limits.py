@@ -40,8 +40,8 @@ from . import limit_banner, reviewers
 
 # Slack after the stated reset before anything is typed: the reviewer names
 # a minute, not an instant, and a retry into a window that is still shut
-# costs one of the few tries.
-GRACE_S = 120
+# costs one of the few tries. So never under 60.
+GRACE_S = 75
 # Nothing said when the limit resets: try after this long. A spent retry is
 # cheap (the runner prints the limit again and leaves a fresh note).
 UNKNOWN_WAIT_S = 3600

@@ -71,7 +71,7 @@ from .plan_contracts import (
 # read, is tried again after this
 RETRY_S = 15.0
 # how often the target is fetched while a stage ships
-FETCH_S = 60.0
+FETCH_S = 20.0
 # an agent this quiet without a finished task has stopped, not paused: a CLI
 # goes silent for minutes while a tool or a sub-agent runs
 IDLE_S = 600.0

@@ -205,9 +205,14 @@ ACCOUNT_CONTINUE_TRIES = 120
 # How often to check whether a cut-off agent's OWN stated reset time has
 # passed. This is the network-free trigger and the one that actually has to be
 # reliable: the usage endpoint 429s intermittently and its "cleared" edge can
-# be missed entirely, which is exactly how a night's work was lost. Pure
-# in-memory comparison, so a minute costs nothing.
-LIMIT_WATCH_MS = 60000
+# be missed entirely, which is exactly how a night's work was lost. Cheap: an
+# unchanged conversation costs one stat, and a busy agent's is not read. An
+# agent already due at launch waits one whole interval, so keep it short.
+LIMIT_WATCH_MS = 10000
+# A reason an agent can't be resumed yet is logged at most this often while it
+# stays the same, or a draft left overnight rolls everything else out of
+# session.log.
+LIMIT_WAIT_LOG_S = 60
 # How long after a nudge to check whether the agent actually got going. Long
 # enough for the TUI to redraw without the banner, short enough that a failed
 # attempt is retried while it still matters.
@@ -221,7 +226,7 @@ AUTO_CONTINUE_VERIFY_MS = 20000
 # here is never fatal -- the identical check runs again at nudge time.
 LIMIT_PHANTOM_CHECK_MS = 3000
 # A resume can land while the window is still shut, so one attempt is not
-# enough — but it must not become a Continue every minute forever either.
+# enough — but it must not become a Continue on every tick forever either.
 LIMIT_RETRY_S = 300
 LIMIT_MAX_TRIES = 4
 
@@ -237,7 +242,7 @@ LIMIT_SWEEP_SLACK_S = 30
 # see TerminalAgent.request_repaint. Three minutes is well past any real TUI
 # launch, so a genuinely booting agent is never poked, while an agent whose
 # card has never been on screen no longer waits for the user to click it.
-LIMIT_REPAINT_AFTER_WAITS = 3
+LIMIT_REPAINT_AFTER_WAITS = 180_000 // LIMIT_WATCH_MS
 
 # How long a live Claude latch may stand with the conversation on disk NOT
 # ending on a cut-off before `_clear_carried_on_latches` drops it as a repaint
@@ -284,8 +289,9 @@ FRESH_SHIP_TOKENS = 120_000
 # does not free up on the exact second its banner named — the clock is printed
 # to the minute, the server rounds, and a nudge into a still-shut window costs
 # one of the few retries above. The account READING needs no such slack: when
-# it reports headroom the window is provably open already.
-LIMIT_RESET_GRACE_S = 120
+# it reports headroom the window is provably open already. Never under 60: a
+# clock printed to the minute can be that much early.
+LIMIT_RESET_GRACE_S = 75
 # Once a Claude agent's own clock says its window reopened, the account reading
 # gets the last word before anything is typed (`_account_verdict`): a reading
 # taken after the reset that still shows a limit out holds the agent, at no
@@ -301,11 +307,11 @@ MODEL_LIMIT_OF_WINDOW = {"opus": "seven_day_opus", "sonnet": "seven_day_sonnet"}
 # How long past the reset a Claude agent whose OWN auto-continue is armed is
 # left to it (`_leave_to_claude`). Claude fires 30 to 90 s after the server's
 # reset, and the clock AI Hive reads is that reset printed to the minute, so
-# Claude's continuation is due by 150 s past it. AI Hive gives it 5 minutes
-# beyond that before sending its own. Typing first is what this prevents: the
+# Claude's continuation is due by 150 s past it. AI Hive gives it 90 s beyond
+# that before sending its own. Typing first is what this prevents: the
 # account's cleared edge used to nudge 8 s after the reset, which Claude
 # counts as a manual submit, so its own hidden continuation never ran.
-CLAUDE_OWN_CONTINUE_S = 150 + 300
+CLAUDE_OWN_CONTINUE_S = 150 + 90
 # An Esc AI Hive itself sent cancels Claude's timer with the same notice a
 # person's Esc does. A cancel notice this soon after one of ours is ours.
 APP_ESC_WINDOW_S = 15
@@ -804,6 +810,8 @@ class MainWindow(QMainWindow):
         # agent that never gets a frame is eventually asked for one rather than
         # waited on forever (see LIMIT_REPAINT_AFTER_WAITS)
         self._limit_wait_ticks: dict[str, int] = {}
+        # agent id -> (line, when) of its last _limit_wait_audit
+        self._limit_wait_said: dict[str, tuple] = {}
         # why the account check is holding a due agent, per agent id, so the
         # audit line and the poll kick happen once per hold, not every minute
         # (see `_account_verdict`)
@@ -1979,6 +1987,16 @@ class MainWindow(QMainWindow):
         except Exception:
             pass    # forensics must never break the feature they observe
 
+    def _limit_wait_audit(self, agent, line: str) -> None:
+        """`_limit_audit` for a reason that can hold on every tick: the same
+        line for the same agent at most once per LIMIT_WAIT_LOG_S."""
+        now = time.monotonic()
+        said = self._limit_wait_said.get(agent.id)
+        if said and said[0] == line and now - said[1] < LIMIT_WAIT_LOG_S:
+            return
+        self._limit_wait_said[agent.id] = (line, now)
+        self._limit_audit(line)
+
     def _on_agent_limit_blocked(self, ws_id: str, agent_id: str) -> None:
         agent = self.manager.agent(ws_id, agent_id)
         if agent is None:
@@ -2236,7 +2254,7 @@ class MainWindow(QMainWindow):
         apart and capped at MAX_TRIES per agent, across notes: a retry
         into a limit that is still spent leaves a fresh note that may read
         as due at once, and without the cap that would type the command
-        every minute. The count starts over for a review the limit stopped
+        over and over. The count starts over for a review the limit stopped
         first (the note's `chain` is 1; the runner counts one more for each
         run that meets the limit again while a note is there). A review
         the user reran by hand, or the retry itself, removes the note when
@@ -2532,7 +2550,7 @@ class MainWindow(QMainWindow):
         banner drawn with cursor jumps instead of spaces, and wordings the CLI
         added later), and each miss was silent: the agent simply sat on a
         spent limit. The transcript is written by the CLI itself in a stable
-        JSON shape, so reading it once a minute turns the next such change
+        JSON shape, so reading it every few seconds turns the next such change
         into a late resume instead of a lost night. Cheap: `limit_cut_off` is
         cached by (mtime, size), so an unchanged conversation costs one stat.
 
@@ -2676,7 +2694,10 @@ class MainWindow(QMainWindow):
             spec = agent.spec
             if (spec.provider != "openai" or not agent.is_pty
                     or not agent.is_running() or not spec.session_id
-                    or agent.id in self._resume_pending):
+                    or agent.id in self._resume_pending
+                    # a working agent's file grows all the time, and this
+                    # reads it on the GUI thread
+                    or (agent.is_busy() and not agent.is_limit_blocked())):
                 continue
             info = transcripts.codex_limit_cut_off(spec.session_id)
             if not info:
@@ -2801,20 +2822,21 @@ class MainWindow(QMainWindow):
             self._resume_pending.discard(agent.id)
             return
         # An agent recovered at startup may still be booting its TUI. Don't
-        # poke a launching terminal with stray Esc keys every minute — just
+        # poke a launching terminal with stray Esc keys on every tick — just
         # wait. `nudge` would refuse anyway, and a refusal costs no attempt, so
         # the watchdog picks it up as soon as the prompt is live.
         if not agent.prompt_ready():
             self._resume_pending.discard(agent.id)
             waits = self._limit_wait_ticks.get(agent.id, 0) + 1
             self._limit_wait_ticks[agent.id] = waits
-            self._limit_audit(f"WAIT agent={agent.spec.name} (TUI not ready)")
+            self._limit_wait_audit(
+                agent, f"WAIT agent={agent.spec.name} (TUI not ready)")
             # Waiting is right for a booting TUI; waiting FOREVER is how this
             # silently does nothing. A card in a workspace the user has not
             # opened never receives a resizeEvent, so its child is never asked
             # to redraw, so a prompt footer missed on the way past is never
-            # seen again and this branch is taken every minute for as long as
-            # the app runs (observed live 2026-08-07: nine ticks, ending only
+            # seen again and this branch is taken every tick for as long as
+            # the app runs (observed live 2026-08-07: nine minutes, ending only
             # when the user clicked that workspace). After a few minutes'
             # patience, ask for the frame instead of hoping for it. Once only,
             # and never during a normal launch — this path is reached only by
@@ -2905,8 +2927,9 @@ class MainWindow(QMainWindow):
                 # the user is typing in it: ours would join theirs and send
                 # both. Not an attempt; the next tick looks again.
                 self._resume_pending.discard(agent.id)
-                self._limit_audit(f"NUDGE-SKIP agent={agent.spec.name} "
-                                  f"(the user is typing)")
+                self._limit_wait_audit(
+                    agent, f"NUDGE-SKIP agent={agent.spec.name} "
+                           f"(the user is typing)")
                 return
             if not agent.nudge(AUTO_CONTINUE_TEXT, entered):
                 # not an attempt: note_limit_attempt only counts a nudge
@@ -2916,8 +2939,8 @@ class MainWindow(QMainWindow):
                        if agent.submit_in_flight()
                        else "earlier text left in the input box"
                        if agent.typed_text_left() else "prompt not ready")
-                self._limit_audit(f"NUDGE-SKIP agent={agent.spec.name} "
-                                  f"({why})")
+                self._limit_wait_audit(
+                    agent, f"NUDGE-SKIP agent={agent.spec.name} ({why})")
                 return
             agent.note_limit_attempt()
             self._limit_verifying.add(agent.id)
@@ -8162,9 +8185,10 @@ class MainWindow(QMainWindow):
                                                 launch))
 
     def _check_switch_backs(self, now: float) -> None:
-        """Once a minute: an agent an account fallback moved, whose own
-        login's limit should have reset by now, goes back when that login's
-        reading shows room and it is idle (opt-in, app/account_fallback.py)."""
+        """On every limit watch tick: an agent an account fallback moved,
+        whose own login's limit should have reset by now, goes back when that
+        login's reading shows room and it is idle (opt-in,
+        app/account_fallback.py)."""
         if not self._account_switch_back or self._closing:
             return
         from .self_update_dialog import Job

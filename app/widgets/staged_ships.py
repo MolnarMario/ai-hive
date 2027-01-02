@@ -40,7 +40,7 @@ from .event_waits import LaneReader
 # a save that failed is tried again after this
 RETRY_S = 15.0
 # how often the target is fetched while a stage waits for its merge
-FETCH_S = 60.0
+FETCH_S = 20.0
 # the outcome of a request is looked at this soon after it was typed
 FOLLOW_MS = 1500
 
