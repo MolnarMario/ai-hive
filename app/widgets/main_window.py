@@ -42,6 +42,7 @@ from .. import fsopen
 from .. import lanes
 from .. import limit_ledger
 from .. import plan_check
+from .. import power_actions
 from .. import prompt_cache
 from .. import providers
 from .. import repo_activity
@@ -74,6 +75,7 @@ from ..lane_service import LaneService
 from .event_waits import EventWaits
 from .saved_prompts import SavedPrompts
 from .test_pc import TestPc
+from .after_ship import AfterShip
 from .staged_ships import StagedShips
 from .plan_window import HEADER_TIP as PLANS_TIP, Plans
 from .planning import Planning, RoleDialog, handoff_text
@@ -770,6 +772,8 @@ class MainWindow(QMainWindow):
         self.event_waits = EventWaits(self)
         # Auto-ship's third way: groups of lanes in an approved order
         self.staged_ships = StagedShips(self)
+        # sleep or shut down once Auto-ship's work is merged
+        self.after_ship = AfterShip(self)
         self.saved_prompts = SavedPrompts(self)
         self.test_pc = TestPc(self)
         # Hive Plans: the header's Plans button and every run (plan_window.py)
@@ -3672,6 +3676,16 @@ class MainWindow(QMainWindow):
         elif not self._display_watch.start():
             self.store.audit("KEEP-AWAKE display watch FAILED")
 
+    def let_sleep(self, over: bool = False) -> None:
+        """AI Hive is about to put the PC to sleep itself (AfterShip): let go
+        of the hold, which keeps a Modern Standby PC up. It still counts as
+        held, so the display coming back on asks for it again. `over`: the PC
+        did not go to sleep, so ask right away."""
+        if self._keep_awake_held:
+            ok = keep_awake.rearm() if over else keep_awake.hold(False)
+            self.store.audit(f"KEEP-AWAKE {'rearm' if over else 'let go'}"
+                             f"{'' if ok else ' FAILED'}")
+
     def _on_display_changed(self, state: int) -> None:
         """The display came on, maybe out of a sleep the user started, which
         ended the hold (keep_awake docstring): ask Windows again. Never on
@@ -5125,6 +5139,7 @@ class MainWindow(QMainWindow):
         integrator = self.manager.integrator(ws.id)
         if integrator is None:
             return
+        self.after_ship.shipped(ws, [(a.spec.lane, v.done) for a, v in done])
         cfg = dict(ws.auto_ship)
         sent = auto_ship.prune_sent(cfg, self._auto_ship_lanes(ws,
                                                                integrator))
@@ -5330,6 +5345,8 @@ class MainWindow(QMainWindow):
                 self._end_ship_wake(uid, "")
                 self._store_audit(f"AUTOSHIP-DROP agent={name!r}: the lanes "
                                   f"changed while it woke up")
+                self.after_ship.not_shipped(
+                    entry["ws_id"], {sha for _k, sha in entry["auto_sig"]})
                 # never asked, so not sent: put the setting back as it was
                 # before the ask (the user did not change it: auto_gen)
                 self.manager.set_auto_ship(entry["ws_id"], {
@@ -5470,8 +5487,9 @@ class MainWindow(QMainWindow):
 
     def _sync_auto_ship_timer(self) -> None:
         armed = (not getattr(self, "_closing", False)
-                 and any(auto_ship.owns(w.auto_ship)
-                         for w in self.manager.workspaces))
+                 and (self.after_ship.armed()
+                      or any(auto_ship.owns(w.auto_ship)
+                             for w in self.manager.workspaces)))
         if armed and not self._auto_ship_timer.isActive():
             self._auto_ship_timer.start()
         elif not armed:
@@ -5482,6 +5500,7 @@ class MainWindow(QMainWindow):
         for ws in self.manager.workspaces:
             if auto_ship.owns(ws.auto_ship):
                 self._check_auto_ship(ws.id)
+        self.after_ship.tick()
         self._sync_auto_ship_timer()
 
     def _check_auto_ship(self, ws_id: str) -> None:
@@ -5580,6 +5599,7 @@ class MainWindow(QMainWindow):
         flagged commits it was asked about before anything is typed: a
         request that then fails is told to the user, never retried."""
         self._auto_ship_pending.pop(ws.id, None)
+        self.after_ship.shipped(ws, [(a.spec.lane, v.done) for a, v in done])
         cfg = dict(ws.auto_ship)
         sent_before = list(cfg["sent"])
         plan_uids = list(cfg["uids"])
@@ -5632,7 +5652,22 @@ class MainWindow(QMainWindow):
             card.refresh_lane()
 
     def _auto_ship_offer(self, ws, agent) -> tuple:
-        """(label, enabled, tooltip) for the integrator chip's Auto-ship."""
+        """(label, enabled, tooltip) for the integrator chip's Auto-ship,
+        with what the PC does after it."""
+        label, enabled, tip = self._auto_ship_state(ws, agent)
+        do = self.after_ship.chosen(ws.id)
+        if do:
+            verb = power_actions.VERBS[do]
+            # its last picked lanes are on their way, so it is off already
+            label = (f"{label.removesuffix(')…')}, then {verb})…"
+                     if auto_ship.owns(ws.auto_ship) else
+                     f"Auto-ship (shipping, then {verb})…")
+            note = self.after_ship.note(ws.id)
+            tip += (f"\n\nThis PC will {verb} once it is merged."
+                    + (f" Waiting: {note}." if note else ""))
+        return (label, enabled, tip)
+
+    def _auto_ship_state(self, ws, agent) -> tuple:
         at = self.staged_ships.describe(ws)
         if at:
             return (f"Auto-ship ({at})…", True,
@@ -5689,13 +5724,17 @@ class MainWindow(QMainWindow):
             else:
                 status = "not done"
             rows.append((ln.uids, ln.name, status))
+        staged = auto_ship.stages(ws.auto_ship) is not None
         shown = (ws.auto_ship if preset is None else
                  {**ws.auto_ship, "on": True, "all": False,
                   "uids": list(preset)})
         got = self._ask_auto_ship(agent.spec.name, shown, rows, ws_id)
-        if (got is None or got.get("stages")
-                or not self.manager.is_integrator(agent)):
-            return              # approved stages are on already
+        if got is None or not self.manager.is_integrator(agent):
+            return
+        then = got.get("then", "")
+        if got.get("stages"):   # approved stages are on already
+            self.after_ship.choose(ws, then, same=staged)
+            return
         if got.get("on") and self.plans.going(ws_id):
             self._lane_message(
                 "Auto-ship not available",
@@ -5713,8 +5752,11 @@ class MainWindow(QMainWindow):
                "uids": [] if got.get("all") else uids,
                "sent": list(ws.auto_ship["sent"])}
         self._drop_auto_ship_wait(ws_id)
+        before = auto_ship.scope_of(ws.auto_ship)
         self.manager.set_auto_ship(ws_id, cfg)
         cfg = ws.auto_ship
+        self.after_ship.choose(ws, then, same=not staged and before
+                               == auto_ship.scope_of(cfg))
         names = {a.spec.uid: a.spec.name for a in ws.agents}
         what = auto_ship.describe(cfg, names)
         self._store_audit(f"AUTOSHIP-SET ws={ws_id} {what!r}")
@@ -5732,8 +5774,8 @@ class MainWindow(QMainWindow):
     def _ask_auto_ship(self, name: str, cfg: dict, rows: list,
                        ws_id: str = ""):
         """Open the Auto-ship dialog; {"on", "all", "uids"}, {"stages": True}
-        once the user approved stages there, or None when cancelled (tests
-        replace it). `rows`: (uids, name, status) per lane; the dialog picks
+        once the user approved stages there, each with "then"
+        (AfterShip.choose), or None when cancelled (tests replace it). `rows`: (uids, name, status) per lane; the dialog picks
         by the lane's first uid."""
         from .auto_ship_dialog import AutoShipDialog
         dlg = AutoShipDialog(
@@ -5741,7 +5783,7 @@ class MainWindow(QMainWindow):
                                    if set(uids) & set(cfg["uids"])
                                    for u in uids[:1]]},
             [(uids[0], n, st) for uids, n, st in rows], self,
-            self.staged_ships, ws_id)
+            self.staged_ships, ws_id, self.after_ship.chosen(ws_id))
         try:
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return None
@@ -10659,6 +10701,7 @@ class MainWindow(QMainWindow):
             pass
         self._taskbar_timer.stop()
         self._auto_ship_timer.stop()
+        self.after_ship.shutdown()
         self.plans.shutdown()
         self.planning.shutdown()
         self._save_timer.stop()

@@ -955,7 +955,7 @@ def test_staged_ship_owner_and_dialog():
                   and "plan is at work" in dlg.panel.banner.text())
         dlg.accept()
         check("stages dialog: Approve stages turns them on",
-              dlg.values() == {"stages": True} and h.seq().status == ss.ON)
+              dlg.values() == {"stages": True, "then": ""} and h.seq().status == ss.ON)
         dlg.deleteLater()
         caps = plan_dispatch.HiveDispatcher._no_auto_ship(ws)
         check("stages owner: ...and approved stages keep a plan from "
@@ -1037,3 +1037,266 @@ def test_staged_ship_and_roles():
 
 def _lane_key(desk, ws, name):
     return next(o.key for o in desk.options(ws.id) if o.name == name)
+
+
+@contextmanager
+def _after(prefix):
+    """_ships with what the PC does after it, on a PC that can't
+    hibernate."""
+    from app import power_actions
+    from app.widgets.auto_ship_dialog import AutoShipDialog
+    from .harness import POWER_ACTIONS
+    with _swap((power_actions, "unavailable",
+                lambda what: "No." if what == "hibernate" else "")), \
+            _ships(prefix, ("Lead", "A3", "A4")) as h:
+        win, ws, after = h.win, h.ws, h.win.after_ship
+        POWER_ACTIONS.clear()
+        h.done = POWER_ACTIONS
+        h.after = after
+
+        def dialog(then=""):
+            return AutoShipDialog("Lead", ws.auto_ship, [
+                (h.by["A3"].spec.uid, "A3", "")], win, win.staged_ships,
+                ws.id, then)
+        h.dialog = dialog
+
+        def pick(**got):
+            win._ask_auto_ship = lambda *_a: got
+            win._edit_auto_ship(ws.id, h.lead)
+        h.pick = pick
+
+        def look():
+            want = after._wants.get(ws.id)
+            if want is not None:
+                want.looked = 0.0
+            for _ in range(2):
+                after.tick()
+                win.lane_ops.drain()
+                pump(20)
+        h.later = look
+
+        def ship(name):
+            """Its lane is done and asked for."""
+            sha = h.finish(name)
+            h.tick()
+            h.enter()
+            return sha
+        h.ship = ship
+        yield h
+
+
+@outside_git()
+def test_after_ship_picked():
+    """What the PC does once picked lanes are merged: only after the target
+    has every commit, with no agent at work, after a countdown the user can
+    cancel."""
+    from PySide6.QtWidgets import QApplication
+    from app import auto_ship
+    from app.widgets.after_ship import COUNTDOWN_S
+    with _after("ai-hive-after-a-") as h:
+        win, ws, by, after = h.win, h.ws, h.by, h.after
+        dialog, pick, look, a3 = h.dialog, h.pick, h.later, by["A3"].spec
+        dlg = dialog()
+        model, ok = dlg.then.model(), dlg.buttons.button(
+            dlg.buttons.StandardButton.Ok)
+        check("after ship: the dialog offers nothing until Auto-ship is on",
+              not dlg.then.isEnabled() and dlg.values()["then"] == "")
+        dlg.on.setChecked(True)
+        check("after ship: what this PC can't do is greyed out",
+              [model.item(i).isEnabled() for i in range(model.rowCount())]
+              == [True, True, False, True, True]
+              and dlg.then.itemText(2) == "Hibernate")
+        dlg.then.setCurrentIndex(dlg.then.findData("sleep"))
+        check("after ship: the pick is part of the answer",
+              dlg.values()["then"] == "sleep" and not ok.isHidden())
+        dlg.deleteLater()
+
+        # picked lanes: off as soon as they are sent, still waiting to land
+        pick(on=True, all=False, uids=[a3.uid], then="sleep")
+        check("after ship: the chip's menu says so",
+              win._auto_ship_offer(ws, h.lead)[0]
+              == "Auto-ship (A3, then sleep)…",
+              win._auto_ship_offer(ws, h.lead)[0])
+        look()
+        check("after ship: nothing sent, nothing happens",
+              after._box is None and after.armed())
+        sha = h.ship("A3")
+        check("after ship: asked, Auto-ship is off and it waits for the "
+              "merge", h.asks() == 1 and not auto_ship.is_on(ws.auto_ship)
+              and [r[2] for r in after._wants[ws.id].due] == [sha]
+              and win._auto_ship_offer(ws, h.lead)[0]
+              == "Auto-ship (shipping, then sleep)…", after._wants)
+        h.rest(h.lead)
+        look()
+        check("after ship: an idle integrator is not a merge",
+              after._box is None and "not merged" in after.note(ws.id),
+              after.note(ws.id))
+        dlg = dialog("sleep")
+        check("after ship: while it waits, the dialog can still change it",
+              not dlg.on.isChecked() and dlg.then.isEnabled()
+              and dlg.values()["then"] == "sleep")
+        dlg.deleteLater()
+        pick(on=False, all=False, uids=[], then="shutdown")
+        check("after ship: changed, it waits for the same commits",
+              after.chosen(ws.id) == "shutdown"
+              and len(after._wants[ws.id].due) == 1)
+        pick(on=False, all=False, uids=[], then="sleep")
+
+        _land(h, by["A3"])
+        by["A4"]._busy = True
+        look()
+        check("after ship: merged, but another agent is working",
+              after._box is None and after.note(ws.id) == "A4 is working",
+              after.note(ws.id))
+        by["A4"]._busy = False
+        look()
+        check("after ship: merged and quiet, it counts down",
+              after._box is not None and h.done == []
+              and f"sleep in {COUNTDOWN_S} seconds" in after._box.label.text())
+        over = dialog()
+        over.setModal(True)
+        after._close_box()
+        over.show()
+        look()
+        check("after ship: Cancel can be clicked over an open dialog",
+              QApplication.activeModalWidget() is after._box
+              and after._box is not None)
+        over.reject()
+        over.deleteLater()
+        win.planning._live["c"] = [None, None, None, ws.id, False]
+        after._count()
+        check("after ship: a model asked about a draft holds it",
+              after._box is None and after._hold(ws, after._wants[ws.id]))
+        win.planning._live.clear()
+        look()
+        by["A4"]._busy = True
+        after._count()
+        check("after ship: work that starts takes the countdown back",
+              after._box is None and after.armed())
+        by["A4"]._busy = False
+        look()
+        after._box.reject()
+        check("after ship: Cancel ends it for good",
+              not after.armed() and after._box is None
+              and h.done == [])
+        look()
+        check("after ship: ...and nothing comes back", after._box is None)
+
+
+@outside_git()
+def test_after_ship_every():
+    """Every lane, chosen while the ship is under way: it means that ship,
+    happens once, and no older merge sets it off."""
+    from app import auto_ship
+    from app.widgets.after_ship import COUNTDOWN_S
+    with _after("ai-hive-after-b-") as h:
+        win, ws, by, after = h.win, h.ws, h.by, h.after
+        pick, look, a3 = h.pick, h.later, by["A3"].spec
+        pick(on=True, all=True, uids=[])
+        sha = h.ship("A3")
+        pick(on=True, all=True, uids=[], then="sleep")
+        check("after ship: picked during a ship, it means that ship",
+              [r[2] for r in after._wants[ws.id].due] == [sha],
+              after._wants)
+        h.rest(h.lead)
+        _land(h, by["A3"])
+        look()
+        check("after ship: every lane, merged: it counts down",
+              after._box is not None, after.note(ws.id))
+        for _ in range(COUNTDOWN_S):
+            after._count()
+        check("after ship: at zero it happens, once",
+              h.done == ["sleep"] and not after.armed()
+              and after._box is None, h.done)
+        check("after ship: Auto-ship itself stays on",
+              auto_ship.is_on(ws.auto_ship))
+        pick(on=True, all=True, uids=[], then="sleep")
+        pick(on=False, all=True, uids=[], then="")
+        check("after ship: turning Auto-ship off forgets it",
+              not after.armed())
+
+        # the merged work is still on record as sent while Auto-ship is off
+        h.r.step(1)
+        win.manager.set_auto_ship(ws.id, {**ws.auto_ship, "sent": [
+            [auto_ship.lane_key(a3.lane["root"]), sha]]})
+        pick(on=True, all=True, uids=[], then="shutdown")
+        look()
+        check("after ship: an old merge is not the one it waits for",
+              after._box is None and after._wants[ws.id].due == [],
+              after._wants)
+
+
+@outside_git()
+def test_after_ship_stages():
+    """Stages: after the last one is merged, never when the user ends them,
+    and AI Hive closes before Windows does."""
+    from app.widgets.after_ship import COUNTDOWN_S
+    with _after("ai-hive-after-c-") as h:
+        win, ws, by, after = h.win, h.ws, h.by, h.after
+        dialog, pick, look = h.dialog, h.pick, h.later
+        by["A3"]._busy = True
+        h.r.step(1)
+        h.approve(("A3",), ("A4",))
+        pick(stages=True, then="shutdown")
+        win.staged_ships.end(ws.id)
+        check("after ship: ending the stages keeps the PC on",
+              not after.armed())
+        h.r.step(1)
+        h.approve(("A3",), ("A4",))
+        pick(stages=True, then="shutdown")
+        dlg = dialog()
+        dlg.show()
+        ok = dlg.buttons.button(dlg.buttons.StandardButton.Ok)
+        hidden = ok.isHidden()
+        dlg.then.setCurrentIndex(dlg.then.findData("logoff"))
+        shown = not ok.isHidden() and ok.isEnabled() and ok.text() == "OK"
+        dlg.accept()
+        check("after ship: with stages on, only this changes",
+              hidden and shown and dlg.values()
+              == {"stages": True, "then": "logoff"})
+        dlg.deleteLater()
+        h.ship("A3")
+        h.rest(h.lead)
+        _land(h, by["A3"])
+        h.tick()
+        look()
+        check("after ship: one stage merged is not all of them",
+              after._box is None and "stage" in after.note(ws.id),
+              after.note(ws.id))
+        h.ship("A4")
+        h.rest(h.lead)
+        _land(h, by["A4"])
+        h.tick()
+        look()
+        check("after ship: the last stage merged, it counts down",
+              after._box is not None
+              and "shut down in" in after._box.label.text(),
+              (after.note(ws.id), ws.auto_ship.get("stages")))
+        h.done.clear()
+        for _ in range(COUNTDOWN_S):
+            after._count()
+        check("after ship: AI Hive closes before Windows shuts down",
+              win._closing and h.done == ["shutdown"], h.done)
+        saved = json.loads(win.store.path.read_text(encoding="utf-8"))
+        check("after ship: ...saved, without the shutdown in it",
+              saved["workspaces"] and "then" not in saved["workspaces"][0][
+                  "auto_ship"])
+
+
+def test_power_actions():
+    """What this PC offers is read without an error, and nothing unknown is
+    ever done."""
+    from app import power_actions as pa
+    got = {key: pa.unavailable(key) for key, _n, _v in pa.ACTIONS}
+    check("power: log off and shut down are always there",
+          got["logoff"] == got["shutdown"] == "", got)
+    check("power: the other two are there, or say why not", all(
+        "did not say" not in why for why in got.values()), got)
+    check("power: an unknown action is refused", pa.unavailable("format"))
+    empty = bytes(76)
+    with _swap((pa, "_capabilities", lambda: empty)):
+        check("power: no sleep state, no sleep", pa.unavailable("sleep"))
+    s0 = bytes(1 if i == 20 else 0 for i in range(76))
+    with _swap((pa, "_capabilities", lambda: s0)):
+        check("power: a Modern Standby PC can sleep, the other way",
+              pa.unavailable("sleep") == "" and not pa._classic_sleep(s0))

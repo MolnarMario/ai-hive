@@ -160,6 +160,10 @@ class Planning(QObject):
         return any(ws.role_notes or ws.drafts or ws.planner_uid
                    for ws in self.win.manager.workspaces)
 
+    def consulting(self) -> bool:
+        """A model is being asked about a draft, in any workspace."""
+        return bool(self._live)
+
     def shutdown(self) -> None:
         self._timer.stop()
         for call_id in list(self._live):
