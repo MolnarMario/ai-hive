@@ -779,6 +779,7 @@ class StagedShips(QObject):
             return
         if self.sequence(ws) is not None:
             self._log(ws, "ended by you")
+            self.win.after_ship.stages_ended(ws_id)
         self.win.manager.set_auto_ship(ws_id, {
             k: v for k, v in ws.auto_ship.items() if k != "stages"})
         self._forget(ws_id)

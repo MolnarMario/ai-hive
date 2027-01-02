@@ -14,8 +14,8 @@ It waits until:
 * the target branch has every commit the integrator was asked for (`due`).
   A reply, a closed pull request or an idle integrator never counts, so work
   that was left out of the merge leaves the PC on.
-* no AI agent in any workspace is working, no plan is running and no message
-  waits for lanes: that work would stop with the PC. A plain terminal does
+* no AI agent in any workspace is working, no plan is running, no model is
+  asked about a draft and no message waits for lanes: that work would stop with the PC. A plain terminal does
   not count, since one that shows a running server is never done. Nor does an
   agent that waits for the user, who is away.
 
@@ -64,6 +64,9 @@ class Countdown(QDialog):
         self.setWindowTitle("Auto-ship is done")
         # the user may be in another program
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
+        # shown over an open dialog (the Auto-ship one, say), a plain window
+        # gets no clicks, and Cancel has to work
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
         self._name, self._verb, self.left = name, verb, COUNTDOWN_S
         lay = QVBoxLayout(self)
         self.label = QLabel(self)
@@ -127,7 +130,11 @@ class AfterShip(QObject):
                      or auto_ship.is_on(cfg) and not cfg["all"])
             want = self._wants[ws.id] = Want(do)
             if not named:
-                sent = {tuple(p) for p in cfg["sent"]}
+                # without what landed meanwhile: that is pruned only while
+                # auto-ship is on, and an old merge is not this one
+                lead = self.win.manager.integrator(ws.id)
+                sent = {tuple(p) for p in auto_ship.prune_sent(
+                    cfg, self.win._auto_ship_lanes(ws, lead))}
                 self._add(want, [
                     (a.spec.lane, sha) for a in ws.agents if a.spec.lane
                     for key, sha in sent
@@ -135,6 +142,10 @@ class AfterShip(QObject):
         self._log(ws, f"this PC will {power_actions.VERBS[do]} once it is "
                       f"merged")
         self._changed(ws.id)
+
+    def stages_ended(self, ws_id: str) -> None:
+        """The user ended the stages before the last one was merged."""
+        self._drop(ws_id, "you ended the stages")
 
     def _drop(self, ws_id: str, why: str) -> None:
         if self._wants.pop(ws_id, None) is None:
@@ -203,6 +214,8 @@ class AfterShip(QObject):
             return "the next ship is about to start"
         if any(win.plans.going(w.id) for w in win.manager.workspaces):
             return "a plan is at work"
+        if win.planning.consulting():
+            return "models are still asked about a draft plan"
         held = next((a.spec.name for a in win.manager.all_agents()
                      if a.event_waits()), "")
         if held:
