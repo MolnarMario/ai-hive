@@ -36,8 +36,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
-# how long the flags must hold before the integrator is asked
-SETTLE_S = 60.0
+# how long the flags must hold before the integrator is asked. Nothing rests on
+# it being long: the flag is verified, its lane clean and its agent idle before
+# the wait starts, and a fresh read has to say so again after it
+SETTLE_S = 20.0
 # how often MainWindow looks again while auto-ship is on
 TICK_MS = 5000
 

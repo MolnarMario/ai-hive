@@ -2565,6 +2565,8 @@ def test_limit_wait_asks_for_a_repaint():
                                      autostart=False)
     agent._prompt_ready = False    # a card the user has never opened
     asked: list = []
+    logged: list = []
+    win._limit_audit = logged.append
     agent.request_repaint = lambda: (asked.append(1), True)[1]
     agent.worker.is_running = lambda: True
     agent.mark_limit_blocked(_time.time() - 60, from_startup=True,
@@ -2578,6 +2580,8 @@ def test_limit_wait_asks_for_a_repaint():
     win._auto_continue_agent(agent)
     check("limit-wait: and it is asked exactly once, not every tick",
           len(asked) == 1)
+    check("limit-wait: the same wait is logged once a minute, not every tick",
+          sum(line.startswith("WAIT ") for line in logged) == 1, logged)
     check("limit-wait: a refused resume still consumes no attempt",
           agent.limit_attempts() == 0)
     agent._prompt_ready = True
@@ -2585,6 +2589,19 @@ def test_limit_wait_asks_for_a_repaint():
     check("limit-wait: the counter resets once the prompt is live",
           win._limit_wait_ticks.get(agent.id) is None)
     win.close()
+
+
+def test_limit_waits_stay_safe():
+    """The waits around a limit reset are short, but each keeps the margin it
+    is there for."""
+    from app import review_limits
+    from app.widgets import main_window as mw
+    check("limit-waits: a clock printed to the minute is never acted on early",
+          mw.LIMIT_RESET_GRACE_S > 60 and review_limits.GRACE_S > 60)
+    check("limit-waits: Claude's own continue, due by 150 s, goes first",
+          mw.CLAUDE_OWN_CONTINUE_S > 150 + mw.LIMIT_WATCH_MS / 1000)
+    check("limit-waits: a quiet TUI still gets three minutes before a redraw",
+          mw.LIMIT_REPAINT_AFTER_WAITS * mw.LIMIT_WATCH_MS == 180_000)
 
 
 def test_reset_clock_zones():
@@ -3271,7 +3288,16 @@ def test_codex_cut_off_latched_from_disk():
         home.write("c-old", [_codex_cut(win._launched_at - 7200,
                                         text(ahead))])
         old = agent_for("Old", "c-old")
-        win._check_limit_resets()
+        read, real = [], transcripts.codex_limit_cut_off
+        transcripts.codex_limit_cut_off = (
+            lambda sid: (read.append(sid), real(sid))[1])
+        try:
+            win._check_limit_resets()
+        finally:
+            transcripts.codex_limit_cut_off = real
+        check("codex-latch: a working agent's conversation is not read on "
+              "the watch tick", "c-cut" in read and "c-busy" not in read,
+              read)
         check("codex-latch: the watch latches a cut-off Codex 0.180 drew, "
               "with its reset", cut.is_limit_blocked()
               and cut.limit_resets_at() == ahead and cut.limit_reset_exact()
