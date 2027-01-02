@@ -24,10 +24,12 @@ from . import consult
 from . import coordination
 from . import lanes
 from . import providers
+from . import remote_tests
 from . import reviewers
 from . import session_hook
 from . import session_sync
 from . import terminal_agent
+from . import test_pc_setup
 from . import transcripts
 from .process_worker import AgentKind, AgentSpec
 from .pty_worker import HAS_CONPTY
@@ -46,6 +48,8 @@ LANES_SESSION_VERSION = 5
 # the first version whose workspaces may carry an integrator
 INTEGRATOR_SESSION_VERSION = 6
 DEFAULT_LAYOUT = "auto"
+# where finished work can be tested (WorkspaceManager.tests_place)
+TEST_PLACES = ("", "github", "pc")
 # why an agent of this CLI can't be the integrator yet. What each would need
 # is in docs/agents/planner.md
 _NO_BOX = ("{0} can't be the integrator yet. AI Hive asks the integrator to "
@@ -153,8 +157,12 @@ class Workspace:
     # the workspace's lanes toggle: ON ticks "Own lane" for its new Claude agents. It only
     # sets that default; it never touches an agent that exists.
     lanes: bool = False
-    # test finished lanes on GitHub (app/github_tests.py); the user's pick
-    github_tests: bool = False
+    # where finished lanes are tested, the user's pick: "" (this PC),
+    # "github" (app/github_tests.py) or "pc" (app/remote_tests.py)
+    tests_on: str = ""
+    # what the test PC runs for it (remote_tests.clean_commands), kept while
+    # it tests somewhere else
+    test_commands: dict = field(default_factory=dict)
     # the reviewers the user picked for this workspace (app/reviewers.py),
     # by role: "lane" (every implementer) and "integrator". A role that is
     # missing uses reviewers.DEFAULT_REVIEWERS. An implementer's card may
@@ -239,7 +247,7 @@ class WorkspaceManager(QObject):
     workspaceStatsChanged = Signal(str, dict)  # ws_id, {total,active,idle,error}
     workspacePathChanged = Signal(str, str)  # ws_id, new project_path
     workspaceLanesChanged = Signal(str, bool)  # ws_id, lanes toggle
-    githubTestsChanged = Signal(str)         # ws_id, "" for every one
+    testsChanged = Signal(str)               # ws_id, "" for every one
     # a workspace's reviewers or one of its cards' own changed
     reviewersChanged = Signal(str)           # ws_id
     layoutChanged = Signal(str, str)         # ws_id, layout
@@ -264,6 +272,7 @@ class WorkspaceManager(QObject):
         self._shell_poll_done.connect(self._end_shell_poll)
         # "Test finished work on GitHub in every workspace" (Options)
         self._github_tests_everywhere = False
+        self._test_pc: dict = {}        # remote_tests.clean_pc
         self._review_programs_cache = None   # _review_programs
         self._review_programs_at = 0.0
         # where agents' reviewers files go (_apply_reviewers); MainWindow
@@ -471,29 +480,73 @@ class WorkspaceManager(QObject):
             self._touch(ws_id)
         return True
 
-    # Testing finished work on GitHub (app/github_tests.py). Only the USER
-    # turns it on, and no bridge op can: it pushes unfinished work, which on
-    # a public repository anyone can read.
+    # Where finished work is tested: this PC, GitHub (app/github_tests.py)
+    # or the user's test PC (app/remote_tests.py). Only the USER picks, and
+    # no bridge op can: GitHub gets unfinished work, which on a public
+    # repository anyone can read, and the test PC runs what agents wrote.
+
+    def tests_place(self, ws: Workspace | None) -> str:
+        """Where this workspace's lanes are tested: "" (this PC), "github" or
+        "pc". The Options GitHub switch moves every workspace but the ones on
+        the test PC. Those test here while the user has the test PC switched
+        off: their pick is never traded for GitHub."""
+        if ws is not None and ws.tests_on == "pc":
+            return "pc" if self.test_pc_on() else ""
+        if self._github_tests_everywhere or (
+                ws is not None and ws.tests_on == "github"):
+            return "github"
+        return ""
 
     def github_tests_on(self, ws: Workspace | None) -> bool:
-        """Does this workspace test finished lanes on GitHub? The Options
-        switch forces it on everywhere, else its own switch decides."""
-        return bool(self._github_tests_everywhere
-                    or (ws is not None and ws.github_tests))
+        return self.tests_place(ws) == "github"
 
-    def set_workspace_github_tests(self, ws_id: str, on: bool) -> bool:
-        """The workspace's own switch. Persisted, and it reaches each lane's
-        next review without a restart (_apply_reviewers)."""
+    def set_workspace_tests(self, ws_id: str, place: str,
+                            commands: dict | None = None) -> bool:
+        """The user's pick for a workspace, and with `commands` what the test
+        PC runs for it. Persisted, and it reaches each lane's next review
+        without a restart (_apply_reviewers). False for the test PC without
+        a finish check."""
         ws = self.workspace(ws_id)
-        if ws is None:
+        if ws is None or place not in TEST_PLACES:
             return False
-        on = bool(on)
-        if ws.github_tests != on:
-            ws.github_tests = on
+        commands = (ws.test_commands if commands is None
+                    else remote_tests.clean_commands(commands))
+        if place == "pc" and not commands:
+            return False
+        if (ws.tests_on, ws.test_commands) != (place, commands):
+            ws.tests_on, ws.test_commands = place, dict(commands)
             self._reapply_lanes(ws)
-            self.githubTestsChanged.emit(ws_id)
+            self.testsChanged.emit(ws_id)
             self._touch(ws_id)
         return True
+
+    def test_pc(self) -> dict:
+        """The test PC the user set up, {} for none. It stays when it is
+        switched off ("on")."""
+        return dict(self._test_pc)
+
+    def test_pc_on(self) -> bool:
+        return self._test_pc.get("on") is True
+
+    def test_pc_files(self) -> str:
+        """The folder with AI Hive's key for it."""
+        return test_pc_setup.folder(self.reviewers_dir)
+
+    def set_test_pc(self, value) -> None:
+        """Set, switch or ({}) forget the test PC. The window keeps it with
+        its other settings. Every lane's next review follows. Forgetting it
+        also ends each workspace's pick: another PC set up later gets no
+        project's commits until the user picks it there. The commands stay."""
+        value = remote_tests.clean_pc(value)
+        if value == self._test_pc:
+            return
+        self._test_pc = value
+        for ws in self._workspaces:
+            if not value and ws.tests_on == "pc":
+                ws.tests_on = ""
+                self._touch(ws.id)
+            self._reapply_lanes(ws)
+        self.testsChanged.emit("")
 
     def set_github_tests_everywhere(self, on: bool) -> None:
         """The Options switch. The window keeps it with its other settings;
@@ -503,7 +556,7 @@ class WorkspaceManager(QObject):
         self._github_tests_everywhere = bool(on)
         for ws in self._workspaces:
             self._reapply_lanes(ws)
-        self.githubTestsChanged.emit("")
+        self.testsChanged.emit("")
 
     def _reapply_lanes(self, ws: Workspace) -> None:
         """Every laned agent's reviewers file now, and its prompt for its
@@ -654,6 +707,30 @@ class WorkspaceManager(QObject):
         return (self.github_tests_on(ws)
                 and ws.integrator_uid != agent.spec.uid)
 
+    def _tests_told(self, ws: Workspace, agent: TerminalAgent) -> str:
+        """Where an agent's instructions say tests run. The integrator hears
+        of the test PC too: `aihive-test` works for it."""
+        place = self.tests_place(ws)
+        return place if place == "pc" or self._tests_on_github(ws, agent) \
+            else ""
+
+    def _tests_entry(self, ws: Workspace, agent: TerminalAgent) -> dict:
+        """The test PC in an agent's reviewers file, {} for none. The
+        integrator's review runs no tests, only its `aihive-test` does."""
+        if self.tests_place(ws) != "pc":
+            return {}
+        # commands run where the user works, which can be a folder inside
+        # the repository
+        root = lanes.find_repo_root(ws.project_path)
+        try:
+            inside = os.path.relpath(ws.project_path, root) if root else ""
+        except ValueError:
+            inside = ""
+        return remote_tests.entry(
+            self._test_pc, self.test_pc_files(), ws.test_commands,
+            folder="" if inside == "." else inside,
+            in_review=ws.integrator_uid != agent.spec.uid)
+
     def _review_programs(self) -> dict:
         """The reviewer CLIs as AI Hive finds them, for the runner: an
         agent's shell may not have claude's native install on its PATH."""
@@ -718,7 +795,8 @@ class WorkspaceManager(QObject):
                                     accounts=self.review_accounts,
                                     logins=self.review_logins,
                                     github_tests=self._tests_on_github(
-                                        ws, agent)):
+                                        ws, agent),
+                                    tests=self._tests_entry(ws, agent)):
             self._audit(f"REVIEWERS-FAIL agent={agent.spec.name!r}: "
                         f"{path} could not be written")
         return rl
@@ -1909,7 +1987,7 @@ class WorkspaceManager(QObject):
                 about.get("lane"), about.get("provider", "claude"))
         return coordination.system_prompt_text(
             ws.name, agent.spec.name, ws.board.path,
-            github_tests=self._tests_on_github(ws, agent), **about)
+            tests_on=self._tests_told(ws, agent), **about)
 
     def _apply_muse_rules(self, ws: Workspace, agent: TerminalAgent, rl,
                           folder_ok: bool) -> None:
@@ -2258,8 +2336,11 @@ class WorkspaceManager(QObject):
                     # resets the toggle to OFF; lanes themselves are kept.
                     "lanes": w.lanes,
                     # additive like "lanes": an older build drops it, which
-                    # only keeps the tests on this PC
-                    "github_tests": w.github_tests,
+                    # only keeps the tests on this PC. "github_tests" is
+                    # what one that knows no test PC reads
+                    "tests_on": w.tests_on,
+                    "github_tests": w.tests_on == "github",
+                    "test_commands": dict(w.test_commands),
                     # additive like "lanes": an older build drops it, which
                     # only puts the default reviewers back
                     "reviewers": {role: [dict(r) for r in rs]
@@ -2284,6 +2365,20 @@ class WorkspaceManager(QObject):
             ],
         }
 
+    def _load_tests(self, wd: dict) -> dict:
+        """A saved workspace's `tests_on` and `test_commands`. A session from
+        before the test PC has only "github_tests". Anything unreadable means
+        this PC, said in the audit."""
+        commands = remote_tests.clean_commands(wd.get("test_commands"))
+        place = wd.get("tests_on")
+        if "tests_on" not in wd:
+            place = "github" if wd.get("github_tests") is True else ""
+        elif place not in TEST_PLACES or (place == "pc" and not commands):
+            self._audit(f"LOAD-SKIP workspace {wd.get('name')!r}: where it "
+                        f"tests is unreadable, so on this PC")
+            place = ""
+        return {"tests_on": place, "test_commands": commands}
+
     def load_session_dict(self, data: dict) -> None:
         """Rebuild workspaces/agents from a session dict. Agents are created
         idle (lazy restore) — the caller decides what to auto-start."""
@@ -2300,6 +2395,11 @@ class WorkspaceManager(QObject):
         ui = data.get("ui")
         self._github_tests_everywhere = (isinstance(ui, dict)
                                          and ui.get("github_tests") is True)
+        self._test_pc = remote_tests.clean_pc(
+            ui.get("test_pc") if isinstance(ui, dict) else None)
+        if isinstance(ui, dict) and ui.get("test_pc") and not self._test_pc:
+            self._audit("LOAD-SKIP the saved test PC is unusable: tests run "
+                        "on this PC")
         # lanes arrived in v5: an older file has none, whatever it holds
         with_lanes = data.get("version", 1) >= LANES_SESSION_VERSION
         # ...and the integrator in v6
@@ -2329,7 +2429,7 @@ class WorkspaceManager(QObject):
                            layout=wd.get("layout", DEFAULT_LAYOUT),
                            board=coordination.WorkspaceBoard(path),
                            lanes=wd.get("lanes") is True,
-                           github_tests=wd.get("github_tests") is True,
+                           **self._load_tests(wd),
                            # as it is, readable or not: plan_store says
                            # what is wrong and never drops it
                            plan=wd.get("plan") or {},

@@ -104,7 +104,11 @@ REVIEW_COMMAND = "aihive-review"
 LANE_REVIEW_COMMANDS = tuple(
     f"{REVIEW_COMMAND} --base {base}"
     for base in ("origin/main", "origin/master", "main", "master"))
-LANE_ALLOW_RULES = tuple(f"{shell}({cmd})" for cmd in LANE_REVIEW_COMMANDS
+# ...and the two the user's test PC takes (app/test_command.py), which can be
+# handed nothing: what they run there is the user's own setting
+LANE_TEST_COMMANDS = ("aihive-test finish", "aihive-test full")
+LANE_ALLOW_RULES = tuple(f"{shell}({cmd})" for cmd in (LANE_REVIEW_COMMANDS
+                                                       + LANE_TEST_COMMANDS)
                          for shell in ("Bash", "PowerShell"))
 # The same for the two commands a workspace's Planner begins a plan and asks
 # its Collaborators with (app/consult_command.py). In both files, since a
@@ -195,7 +199,8 @@ def write_settings_file(settings_path: str, mapping_path: str,
     reach the model, and a UserPromptSubmit hook does NOT drop the first
     delivered task (it fires after the submit, unlike SessionStart/startup).
     The lane file also pre-approves the exact `aihive-review` command
-    (LANE_ALLOW_RULES) a laned agent must run before it flags its work. Both
+    (LANE_ALLOW_RULES) a laned agent must run before it flags its work, and
+    the two `aihive-test` ones. Both
     files pre-approve the Planner's two commands (PLANNER_ALLOW_RULES).
     """
     cmd = _hook_command(mapping_path, events_path, python_exe)

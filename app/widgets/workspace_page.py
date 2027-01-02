@@ -314,7 +314,7 @@ class WorkspacePage(QWidget):
     reorderCommitted = Signal(str, list)  # ws_id, new ordered agent ids
     laneActionRequested = Signal(str, str, str)  # ws_id, agent id, action
     lanesToggled = Signal(str, bool)    # ws_id, the header's ⎇ Lanes toggle
-    githubTestsToggled = Signal(str, bool)  # ws_id, its GitHub tests switch
+    testsMenuRequested = Signal(str)    # ws_id, the header's Tests
     reviewersRequested = Signal(str)    # ws_id, the header's Reviewers
     plansRequested = Signal(str)        # ws_id, the header's Plans
     terminalRequested = Signal(str)     # ws_id, open a Windows Terminal there
@@ -501,23 +501,18 @@ class WorkspacePage(QWidget):
         self.reviewers_btn.setObjectName("HeaderReviewers")
         self.reviewers_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reviewers_btn.setToolTip("Who reviews this workspace's lanes")
-        # test finished lanes on GitHub (app/github_tests.py), in the same
-        # review those reviewers do. MainWindow sets it
-        # (set_github_tests_state).
-        self.tests_label = IconLabel("github_tests", "GitHub tests",
-                                     self.lanes_box)
-        self.tests_label.setObjectName("HeaderTestsLabel")
-        self.tests_switch = ToggleSwitch(self.lanes_box)
-        self.tests_switch.setObjectName("HeaderTestsSwitch")
-        self.tests_switch.setAccessibleName("Test finished work on GitHub")
+        # where the lanes' finished work is tested (widgets/test_pc.py),
+        # in the same review those reviewers do. MainWindow fills its menu
+        # and keeps its state (set_tests_state).
+        self.tests_btn = tool("Tests", "Where finished work is tested",
+                              "HeaderTests", "tests")
         # Hive Plans (plan_window.py), which run on lanes and reviewers.
         # MainWindow keeps its state (set_plans_state).
         self.plans_btn = tool("Plans", "Plans", "HeaderPlans", "plans")
         lanes_lay.addWidget(self.lanes_label)
         lanes_lay.addWidget(self.lanes_switch)
         lanes_lay.addWidget(self.lanes_help_btn)
-        lanes_lay.addWidget(self.tests_label)
-        lanes_lay.addWidget(self.tests_switch)
+        lanes_lay.addWidget(self.tests_btn)
         lanes_lay.addWidget(self.reviewers_btn)
         lanes_lay.addWidget(self.plans_btn)
         self.lanes_box.hide()
@@ -544,7 +539,7 @@ class WorkspacePage(QWidget):
             self.repo_btn, self.repo_activity_btn, self.reviewers_btn,
             self.plans_btn, self.open_btn, self.change_btn, self.grid_button,
             self.map_btn, self.activity_btn, self.add_agent_btn,
-            self.tests_label)
+            self.tests_btn)
         # (button, label, compact label): on a header too narrow for every
         # label these drop to their icon (`_fit_header`), so New Agent and
         # the terminal button never push the sidebar off a laptop screen
@@ -553,7 +548,7 @@ class WorkspacePage(QWidget):
             (self.activity_btn, "Activity", ""),
             (self.add_agent_btn, "＋ New Agent", "＋"),
             (self.plans_btn, "Plans", ""),
-            (self.tests_label, "GitHub tests", ""))
+            (self.tests_btn, "Tests", ""))
         # screen readers keep the full name while only the icon shows
         for btn, full, _ in self._compact_labels:
             btn.setAccessibleName(full.lstrip("＋ "))
@@ -585,7 +580,8 @@ class WorkspacePage(QWidget):
         self.activity_btn.clicked.connect(
             lambda: self.activityToggled.emit(self.workspace.id))
         self.lanes_switch.clicked.connect(self._on_lanes_clicked)
-        self.tests_switch.clicked.connect(self._on_tests_clicked)
+        self.tests_btn.clicked.connect(
+            lambda: self.testsMenuRequested.emit(self.workspace.id))
         self.lanes_help_btn.clicked.connect(
             lambda: toggle_lanes_explainer(self.window()))
         self.reviewers_btn.clicked.connect(
@@ -631,48 +627,16 @@ class WorkspacePage(QWidget):
             self.lanes_box.setVisible(bool(available))
             self._elide_path()
 
-    def _on_tests_clicked(self) -> None:
-        # emitted even while forced, and the switch goes back until the user
-        # confirmed: MainWindow sets it again either way
-        self.githubTestsToggled.emit(self.workspace.id,
-                                     self.tests_switch.isChecked())
-
-    def set_github_tests_state(self, on: bool, forced: bool = False,
-                               workflow: str = "") -> None:
-        """Reflect "Test finished work on GitHub" here (no signal).
-        `forced`: the Options switch is on for every workspace. `workflow`:
-        the project's test workflow in the workspace's folder; without one
-        the switch can't be turned on. One that is on stays on and can be
-        turned off: the lanes may still hold the workflow."""
-        self.tests_switch.setChecked(bool(on))
-        self.tests_switch.setEnabled(bool(workflow or on) and not forced)
-        dim = bool(forced or not workflow)
-        if self.tests_label.property("forced") is not dim:
-            self.tests_label.setProperty("forced", dim)
-            repolish(self.tests_label)
-        if not workflow:
-            tip = ("GitHub tests: this folder has no test workflow, so agents "
-                   "without one in their lane test on this PC. Ask an agent to add "
-                   ".github/workflows/tests.yml that runs the project's tests "
-                   "and can be started by hand (workflow_dispatch), and ship "
-                   "it. Then you can turn this on.")
-        elif forced:
-            tip = ("GitHub tests: ON for every workspace (the Options switch "
-                   "\"GitHub tests in every workspace\" is on). Turn that "
-                   "off to choose per workspace.")
-        elif on:
-            tip = (f"GitHub tests: ON. Before an agent flags work in its lane "
-                   f"as done, its review also runs the project's tests on "
-                   f"GitHub ({workflow}), so they don't slow this PC down. "
-                   f"The lane's branch is on GitHub while they run.\nClick "
-                   f"to turn off. It applies from each agent's next review.")
-        else:
-            tip = ("GitHub tests: OFF. Agents test their finished work on "
-                   "this PC.\nClick to run those tests on GitHub instead, "
-                   "which helps when several agents test at once. That puts "
-                   "unfinished work on GitHub while the tests run.")
-        self.tests_switch.setToolTip(tip)
-        self.tests_label.setToolTip(tip)
+    def set_tests_state(self, away: bool, tip: str) -> None:
+        """The header Tests button. `away`: finished work is tested on
+        GitHub or on the user's test PC, not here. `tip` can hold a name the
+        user typed."""
+        self.tests_btn.setToolTip(
+            "<qt>" + html.escape(tip).replace("\n", "<br>") + "</qt>")
+        self.tests_btn.setAccessibleDescription(tip)
+        if self.tests_btn.property("away") is not bool(away):
+            self.tests_btn.setProperty("away", bool(away))
+            repolish(self.tests_btn)
 
     def set_reviewers_tip(self, text: str) -> None:
         """The header Reviewers button's tooltip: who reviews what now."""

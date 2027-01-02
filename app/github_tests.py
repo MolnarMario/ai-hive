@@ -31,8 +31,8 @@ only a part. A project that tests every push is tested by that run.
 Anything that keeps the tests from running (no gh, offline, no workflow) is
 NOT a failure: the agent is told to run them here, as with the switch off.
 
-Stdlib only, and no import from `app`: the `aihive-review` shim runs
-reviewers.py as a script, which imports this beside it.
+Stdlib only, and nothing from `app` but log_excerpt beside it: the
+`aihive-review` shim runs reviewers.py as a script, which imports this.
 """
 
 import json
@@ -40,6 +40,11 @@ import os
 import re
 import subprocess
 import time
+
+if __package__:
+    from . import log_excerpt
+else:       # beside reviewers.py, which the shim runs as a script
+    import log_excerpt
 
 WORKFLOW_DIR = os.path.join(".github", "workflows")
 WORKFLOW_NAMES = ("tests.yml", "tests.yaml", "test.yml", "test.yaml",
@@ -59,11 +64,7 @@ RUN_S = 60 * 60.0       # a run, its queue included
 LOST_POLLS = 8          # polls in a row without an answer
 
 _DISPATCH = re.compile(r"^[^#\n]*\bworkflow_dispatch\b", re.M)
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ?")
-_TELLS = re.compile(r"\b(fail(ed|ure|ures|ing)?|errors?|exception|traceback|"
-                    r"assert\w*|panic(ked)?)\b|\w+Error\b", re.I)
-_FINE = re.compile(r"^\W*(pass(ed)?|ok)\b", re.I)
 _CREATE_NO_WINDOW = 0x08000000
 
 
@@ -89,22 +90,11 @@ def repo_slug(url: str) -> str:
 
 
 def excerpt(log: str, tells: int = 60, tail: int = 20) -> str:
-    """What `gh run view --log-failed` says went wrong: the lines that name
-    a failure, then the end of the log."""
-    lines = []
-    for line in log.splitlines():
-        line = _ANSI.sub("", line.split("\t", 2)[-1])
-        line = _STAMP.sub("", line).rstrip()
-        if line:
-            lines.append(line[:400])
-    told = [n for n, line in enumerate(lines)
-            if _TELLS.search(line) and not _FINE.match(line)]
-    keep = sorted({*told[:tells], *range(max(0, len(lines) - tail),
-                                         len(lines))})
-    out = [lines[n] for n in keep]
-    if len(told) > tells:
-        out.append(f"(and {len(told) - tells} more lines like these)")
-    return "\n".join(out)
+    """What `gh run view --log-failed` says went wrong, without the job, step
+    and time in front of each line."""
+    return log_excerpt.excerpt("\n".join(
+        _STAMP.sub("", log_excerpt.plain(line.split("\t", 2)[-1]))
+        for line in log.splitlines()), tells, tail)
 
 
 class _CantRun(Exception):

@@ -854,8 +854,7 @@ def test_workspace_header():
           tight_need < full_need - 10
           and [b.text() for b, _, _ in page._compact_labels] == labels
           and all(b.sizeHint().width() < widths[b]
-                  for b in page._tight_buttons
-                  if b is not page.tests_label)     # no padding to trim
+                  for b in page._tight_buttons)
           and page._header_used() + PATH_MIN_W <= page.header.width(),
           (tight_need, full_need,
            [(b.objectName(), widths[b], b.sizeHint().width())
@@ -863,7 +862,7 @@ def test_workspace_header():
     page.resize(tight_need - 10, 200)
     app.processEvents()
     check("workspace header: a narrow header drops the Map, Activity, "
-          "New Agent, Plans and GitHub tests labels",
+          "New Agent, Plans and Tests labels",
           [b.text() for b, _, _ in page._compact_labels]
           == ["", "", "＋", "", ""]
           and page.header.minimumWidth() == page._header_need(2)

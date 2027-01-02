@@ -4,6 +4,7 @@ It holds no model and never reaches into the window: every click is a signal
 MainWindow connects, and MainWindow pushes state back in.
 """
 
+import html
 from PySide6.QtCore import QEvent, QPoint, Qt, Signal
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QMenu, QScrollArea,
                                QToolButton, QWidget)
@@ -207,6 +208,8 @@ class TopBar(QFrame):
     # "Lanes in every workspace": does every new agent start with Own lane
     agentLanesToggled = Signal(bool)
     githubTestsToggled = Signal(bool)
+    testPcToggled = Signal(bool)
+    testPcSetupRequested = Signal()        # Options > Agents > Test PC
     # "Confirm Ship finished lanes": ask before typing the request (True)
     shipConfirmToggled = Signal(bool)
     # "Confirm Close merged agents": ask before closing them (True)
@@ -423,6 +426,19 @@ class TopBar(QFrame):
         self.github_tests_btn = ToggleSwitch(self)
         self.github_tests_btn.clicked.connect(self._on_github_tests_clicked)
         self.set_github_tests(False)
+
+        # "Test PC" (widgets/test_pc.py). Default OFF. Turned on the first
+        # time it opens the setup, and it goes on once that PC answered.
+        self._test_pc_on = False
+        self.test_pc_label = toggle_label(op.ICON_TEST_PC)
+        self.test_pc_btn = ToggleSwitch(self)
+        self.test_pc_btn.clicked.connect(self._on_test_pc_clicked)
+        self.test_pc_setup_btn = QToolButton(self)
+        self.test_pc_setup_btn.setObjectName("OptionsAction")
+        self.test_pc_setup_btn.setText("Setup...")
+        self.test_pc_setup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.test_pc_setup_btn.clicked.connect(self.testPcSetupRequested)
+        self.set_test_pc("", False)
 
         # "Confirm Ship finished lanes". Default ON. The dialog's "Don't ask
         # again" turns it off, and this switch is the way back.
@@ -691,6 +707,8 @@ class TopBar(QFrame):
                                           self.agent_lanes_btn)
         self.options_panel.add_switch_row(self.github_tests_label,
                                           self.github_tests_btn)
+        self.options_panel.add_switch_row(
+            self.test_pc_label, self.test_pc_btn, self.test_pc_setup_btn)
         self.options_panel.add_switch_row(self.ship_confirm_label,
                                           self.ship_confirm_btn)
         self.options_panel.add_switch_row(self.close_merged_confirm_label,
@@ -1181,14 +1199,44 @@ class TopBar(QFrame):
             "in its lane as done, its review also runs the project's tests on "
             "GitHub, so they don't slow this PC down. A project without a "
             "test workflow is still tested on this PC.\n"
-            "Click to turn off. Each workspace's own switch decides again."
+            "A workspace that tests on your test PC stays there.\n"
+            "Click to turn off. Each workspace's own choice counts again."
             if self._github_tests else
-            "GitHub tests in every workspace: OFF. Each workspace's GitHub "
-            "tests switch (in its header) decides where finished work is "
-            "tested.\nClick to turn on everywhere. That puts unfinished work "
+            "GitHub tests in every workspace: OFF. Tests in each workspace's "
+            "header decides where finished work is tested.\nClick to turn on everywhere. That puts unfinished work "
             "on GitHub while the tests run.")
         self.github_tests_btn.setToolTip(tip)
         self.github_tests_label.setToolTip(tip)
+
+    def _on_test_pc_clicked(self) -> None:
+        # the window sets the switch to what came of it
+        self.testPcToggled.emit(not self._test_pc_on)
+
+    def set_test_pc(self, name: str, on: bool) -> None:
+        """Reflect the test PC (no signal): its name, "" before a setup, and
+        whether it is switched on."""
+        self._test_pc_on = bool(name and on)
+        self.test_pc_btn.setChecked(self._test_pc_on)
+        self.test_pc_label.setText(f"Test PC: {name}" if name else "Test PC")
+        if self._test_pc_on:
+            tip = (f"Test PC: ON. Tests in a workspace's header can send its "
+                   f"tests to {name}, so they don't slow this PC down.\n"
+                   f"Click to turn off. Those workspaces then test on this PC, "
+                   f"and the setup stays saved.")
+        elif name:
+            tip = (f"Test PC: OFF. {name} stays set up, and nothing runs "
+                   f"there.\nClick to turn on. The workspaces that tested "
+                   f"there do again.")
+        else:
+            tip = ("Test PC: OFF. Agents' tests can run on another Windows "
+                   "PC of yours, so they don't slow this one down.\nClick to "
+                   "set it up, once. You still choose which workspaces use "
+                   "it.")
+        tip = f"<qt>{html.escape(tip)}</qt>".replace("\n", "<br>")
+        self.test_pc_btn.setToolTip(tip)
+        self.test_pc_label.setToolTip(tip)
+        self.test_pc_setup_btn.setToolTip(
+            "Set your test PC up, connect it again or forget it")
 
     def _on_ship_confirm_clicked(self) -> None:
         self.set_ship_confirm(not self._ship_confirm)

@@ -156,6 +156,21 @@ This file holds only the rules that protect user data or fail silently.
   is ASKING on disk BEFORE it is typed (`_save_now`); one that comes back
   ASKING is settled by evidence or is UNSURE for the user, never typed again
   on a guess. It never runs beside a Hive Plan, in either direction.
+- Tests on the user's test PC (`app/remote_tests.py`, `app/widgets/test_pc.py`):
+  off until the user turned it on and its setup went through, then saved.
+  Only the user's clicks set it up, switch it, pick it for a workspace or
+  change a command. No bridge op or agent command may, and the commands never
+  come from the repository. What could not run is never a failed test and
+  never a passed one, and only an `ended` line with the run's nonce says
+  either. Nothing falls back to this PC or GitHub unless the user chose that
+  (`unreachable`). A new or changed host key needs the user's yes
+  (`StrictHostKeyChecking=yes`, AI Hive's own `known_hosts`). The private key
+  stays in its own file, never in the session, a log, a prompt or a reviewers
+  file. Only commits go there, never an ignored or uncommitted file (a login,
+  a `.env`). The helper (`app/remote_test_helper.ps1`) writes only inside its
+  marked folder, never deletes a slot or a project (junctions, see the lanes
+  rule) and never cleans with `-x`. Never tell the user to open SSH to the
+  internet.
 - Hive Plans (`app/widgets/plan_window.py`; the contract and its rules are in
   `app/plan_contracts.py`): only the user's clicks in the Plans window
   confirm, start or change a plan. A Planner's final file is shown there by
@@ -306,7 +321,9 @@ pollute resume ordering. Use a scratch cwd.
   on this PC only what GitHub can't (`docs/agents/integration.md`, steps 6 and
   7). That is this project's rule, not the app's: never build it into AI Hive,
   where tests run on the user's PC by default.
-- `app/providers.py` and `app/mcp_server.py` stay Qt-free. `mcp_server` must
+- `app/providers.py` and `app/mcp_server.py` stay Qt-free, and so do
+  `reviewers.py`, `github_tests.py`, `remote_tests.py` and `test_command.py`,
+  which run as scripts and import each other from beside them. `mcp_server` must
   not import PySide6 at all.
 - Comments explain constraints the code can't show. Update module docstrings
   when behavior changes.

@@ -35,6 +35,7 @@ worker down on Ctrl+C. At start it sweeps test folders that killed runs
 left in %TEMP% (see harness.sweep_stale_temp).
 """
 
+import faulthandler
 import json
 import os
 import queue
@@ -49,7 +50,8 @@ from smoke import harness  # first: sets up the sandbox profile
 from smoke import (accounts, attention, board, e2e, event_waits,
                    github_tests, lanes,
                    limits, muse, plan_a, plan_b, plan_c, plan_d, plan_e,
-                   plan_f, plan_g, planner, processes, reply_marks, runner,
+                   plan_f, plan_g, planner, processes, remote_tests, reply_marks,
+                   runner,
                    saved_prompts, search, sessions, sidebar, staged_ship,
                    terminal, tooltips, updates, usage, window, word_starts)
 from smoke.harness import check
@@ -57,7 +59,8 @@ from smoke.harness import check
 # Run order with -j 1. e2e last: it launches a real claude.
 MODULES = [sidebar, attention, processes, terminal, word_starts,
            reply_marks, sessions,
-           limits, usage, board, window, updates, lanes, event_waits,
+           limits, usage, board, window, updates, lanes, remote_tests,
+           event_waits,
            runner, tooltips, muse, accounts, plan_a, plan_b, plan_c, plan_d,
            plan_e, plan_f, plan_g, planner, staged_ship, github_tests,
            saved_prompts, search, e2e]
@@ -210,12 +213,16 @@ def _worker_loop(by_name):
     fault, _, fault_test = os.environ.get(FAULT_ENV, "").partition(":")
     if fault == "boot":
         os._exit(4)
+    # a crash in Qt or a hang leaves no Python traceback, and on GitHub this
+    # output is all there is: say where each thread was
+    faulthandler.enable()
     print(SENTINEL + json.dumps({"sandbox": str(harness.SANDBOX_HOME)}),
           flush=True)
     for line in sys.stdin:
         name = line.strip()
         if not name:
             continue
+        faulthandler.dump_traceback_later(TEST_TIMEOUT * 0.8)
         if name == fault_test and fault in ("crash", "hang"):
             check(f"{name}: injected fault ({fault})", False)
             if fault == "crash":
@@ -224,6 +231,7 @@ def _worker_loop(by_name):
         before = (harness.PASS, harness.FAIL, harness.SKIP,
                   len(harness.REAL_AI_LAUNCHES))
         seconds = _run_one(by_name[name])
+        faulthandler.cancel_dump_traceback_later()
         if name == fault_test and fault == "glue":
             sys.stdout.write("a partial line with no newline")
         sys.stderr.flush()
