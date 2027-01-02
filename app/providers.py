@@ -374,6 +374,10 @@ PROVIDERS: dict[str, Provider] = {
 }
 
 AI_PROVIDER_KEYS = tuple(PROVIDERS.keys())
+# the CLIs whose screen tells AI Hive that the input box is empty and that
+# nothing is being asked. On any other an open approval looks like a quiet
+# prompt, and Enter would answer it
+READABLE = ("claude", "openai")
 
 
 def get(key: str) -> Provider | None:

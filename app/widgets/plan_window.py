@@ -481,10 +481,11 @@ class Desk(QObject):
         self.changed.emit()
 
     def can_lead(self) -> list:
-        """The agents Make Integrator is offered for."""
+        """The agents Make Integrator is offered for: a plan ships its
+        stages without a click (WorkspaceManager.click_only)."""
         ws = self.win.manager.workspace(self.ws_id)
         return [a for a in (ws.agents if ws else ())
-                if a.spec.provider == "claude" and a.is_pty
+                if a.spec.provider in providers.READABLE and a.is_pty
                 and not self.win.manager.is_planner(a)]
 
     # --------------------------------------------------------- the models ---
@@ -1108,8 +1109,8 @@ class IntegratorStrip(QFrame):
         desk = self.desk
         agents = desk.can_lead()
         if not agents:
-            desk._say("No agent here can be the integrator. Open a Claude "
-                      "agent, then make it the integrator.")
+            desk._say("No agent here can ship a plan. Open a Claude or "
+                      "Codex agent, then make it the integrator.")
             return
         menu = QMenu(self)
         for a in agents:

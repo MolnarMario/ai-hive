@@ -451,9 +451,12 @@ Lanes are for git projects where several agents change code at once.
    in the New Agent dialog, or hover a card's `⋯` and click
    `⚑` **Make integrator**. While another agent has the role the button is
    **Replace integrator**: both names are in the question, and both change
-   together. **Remove role** ends it. It has to be a Claude agent for now;
-   on any other CLI the button says why. It needs `Bash(git:*)` and `PowerShell(git:*)`
-   allowed in Claude Code, a GitHub remote and a logged-in `gh`.
+   together. **Remove role** ends it. A Claude, Codex, Gemini, Grok or Muse
+   agent can have the role. Gemini, Grok and Muse ship only when you click
+   **Ship finished lanes**: AI Hive can't see whether they are asking for an
+   approval, so Auto-ship and plans need a Claude or Codex integrator. It
+   needs a GitHub remote, a logged-in `gh`, and in Claude Code
+   `Bash(git:*)` and `PowerShell(git:*)` allowed.
 3. The other agents work as usual. When one finishes, it merges the newest
    `main`, gets a review from its reviewers (GPT-6.2-Sol at high effort
    unless you pick others: **Reviewers** beside the Lanes toggle for the

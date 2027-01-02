@@ -50,13 +50,17 @@ INTEGRATOR_SESSION_VERSION = 6
 DEFAULT_LAYOUT = "auto"
 # where finished work can be tested (WorkspaceManager.tests_place)
 TEST_PLACES = ("", "github", "pc")
-# why an agent of this CLI can't be the integrator yet. What each would need
-# is in docs/agents/planner.md
-_NO_BOX = ("{0} can't be the integrator yet. AI Hive asks the integrator to "
-           "ship by typing into it, and it can't tell yet when {0}'s input "
-           "box is empty and ready for that. Use a Claude agent.")
-INTEGRATOR_GAPS = {key: _NO_BOX.format(collaborators.cli(key))
-                   for key in providers.AI_PROVIDER_KEYS if key != "claude"}
+# why an integrator of this CLI ships only on the user's click, never by
+# Auto-ship or a plan: an approval it has open looks like a quiet prompt, and
+# the Enter behind a request would answer it. What would change that is in
+# docs/agents/planner.md
+CLICK_ONLY = {key: (f"{collaborators.cli(key)} doesn't show AI Hive whether "
+                    "it is asking for an approval, and a request typed in "
+                    "then would answer it. So this integrator ships only "
+                    "when you click Ship finished lanes. To ship without a "
+                    "click, make a Claude or Codex agent the integrator.")
+              for key in providers.AI_PROVIDER_KEYS
+              if key not in providers.READABLE}
 # how long a tool prompt's hook may wait for its call to reach the transcript
 # before the manager treats it as a hook with no call behind it
 # (_confirm_tool_prompts)
@@ -925,7 +929,7 @@ class WorkspaceManager(QObject):
             self.arm_agent(ws, agent)
 
     # ------------------------------------------------------ integrator ---
-    # One laned Claude agent per workspace, picked only by the USER (the
+    # One laned AI agent per workspace, picked only by the USER (the
     # card's Make integrator, or the role's tick in New Agent or New
     # Workspace). No bridge op (and so no agent) can set it.
 
@@ -944,16 +948,14 @@ class WorkspaceManager(QObject):
 
     def can_integrate(self, agent: TerminalAgent) -> str:
         """"" when `agent` may be a workspace's integrator, else why not. It
-        needs its own lane (it branches and commits) and to be Claude (the
-        nudge is typed into a Claude prompt)."""
+        needs its own lane (it branches and commits) and an AI CLI's prompt
+        (the request is typed into it)."""
         if self.is_planner(agent):
             return ("This agent is the Planner, and no agent holds both "
                     "roles. Remove that role first.")
-        why = INTEGRATOR_GAPS.get(agent.spec.provider)
-        if why:
-            return why
-        if agent.spec.provider != "claude" or not agent.is_pty:
-            return "The integrator must be an interactive Claude agent."
+        if (agent.spec.provider not in providers.AI_PROVIDER_KEYS
+                or not agent.is_pty):
+            return "Only an AI agent can be the integrator."
         if not agent.spec.lane:
             return "The integrator needs its own lane (git worktree)."
         if self.lane_mates(agent):
@@ -962,6 +964,12 @@ class WorkspaceManager(QObject):
             return ("The integrator needs a lane of its own, and other "
                     "agents share this one.")
         return ""
+
+    @staticmethod
+    def click_only(agent: TerminalAgent) -> str:
+        """Why `agent`, as the integrator, ships only on the user's click
+        (CLICK_ONLY), "" when Auto-ship and a plan may ask it too."""
+        return CLICK_ONLY.get(agent.spec.provider, "")
 
     def lane_mates(self, agent: TerminalAgent) -> list:
         """The other agents, in any workspace, that work in `agent`'s lane
@@ -1934,8 +1942,6 @@ class WorkspaceManager(QObject):
                 # not start without them. The board itself waits.
                 agent.spec.system_prompt = self._instructions(
                     ws, agent, lane=agent.spec.lane, aware=True,
-                    integrator=bool(ws.integrator_uid
-                                    and ws.integrator_uid == agent.spec.uid),
                     reviewer_list=rl)
             return
         self._coordination_pending.discard(agent.id)
@@ -1973,8 +1979,6 @@ class WorkspaceManager(QObject):
             # it about real overlaps
             agent.spec.system_prompt = self._instructions(
                 ws, agent, lane=agent.spec.lane, aware=bool(agent.spec.lane),
-                integrator=bool(ws.integrator_uid
-                                and ws.integrator_uid == agent.spec.uid),
                 reviewer_list=rl)
 
     def _instructions(self, ws: Workspace, agent: TerminalAgent,
@@ -1987,6 +1991,8 @@ class WorkspaceManager(QObject):
                 about.get("lane"), about.get("provider", "claude"))
         return coordination.system_prompt_text(
             ws.name, agent.spec.name, ws.board.path,
+            integrator=bool(ws.integrator_uid
+                            and ws.integrator_uid == agent.spec.uid),
             tests_on=self._tests_told(ws, agent), **about)
 
     def _apply_muse_rules(self, ws: Workspace, agent: TerminalAgent, rl,

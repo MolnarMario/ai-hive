@@ -19,7 +19,8 @@ A team is plain data:
     reviewers             this one list ([] = the default)
 
 A row keeps its model and effort at count 0, so a saved default remembers
-what a provider was set to. The integrator is always Claude
+what a provider was set to. The integrator a team starts with is always
+Claude; the user can give the role to another CLI's agent later
 (WorkspaceManager.can_integrate).
 
 Qt-free.

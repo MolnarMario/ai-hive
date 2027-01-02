@@ -464,22 +464,31 @@ class Planning(QObject):
         """The same for the integrator role, given or taken away. A restart
         that would lose something is a message instead, and ships wait for
         that message (MainWindow._ship_state)."""
-        spec = agent.spec
+        spec, claude = agent.spec, agent.spec.provider == "claude"
+        relaunch, running = self._relaunch(agent), agent.is_running()
         self.win.manager.set_role_note(ws.id, spec.uid, "")
-        if not spec.session_id or (self._relaunch(agent)
-                                   and not agent.is_running()):
+        # Codex and Muse have no conversation id before the first message
+        if (not spec.session_id and (claude or not running)) or (
+                claude and relaunch and not running):
             return              # its next start has them
-        if self._relaunch(agent) and not self._restart_hold(agent):
+        restart = relaunch and running and not self._restart_hold(agent)
+        # a resumed Codex thread may keep what it began with (_tell_role)
+        if not restart or (not claude and spec.session_id):
+            rules = spec.system_prompt.replace(
+                coordination.MUSE_RULES_MARK, "").strip()
+            self.win.manager.set_role_note(ws.id, spec.uid, (
+                "The user made you this workspace's integrator in AI Hive."
+                if self.win.manager.is_integrator(agent) else
+                "The user took the integrator role off you in AI Hive.")
+                + (f" Your instructions from here on: {rules}" if rules else
+                   # Gemini's are a file it reads again every turn
+                   " The AGENTS.md that AI Hive writes for you has your "
+                   "instructions from here on.")
+                + NOT_A_TASK)
+            self.start()
+        if restart:
             self.win._restart_in_place(
                 ws.id, agent, "[restarting for its new role...]")
-            return
-        self.win.manager.set_role_note(ws.id, spec.uid, (
-            "The user made you this workspace's integrator in AI Hive."
-            if self.win.manager.is_integrator(agent) else
-            "The user took the integrator role off you in AI Hive.")
-            + f" Your instructions from here on: {spec.system_prompt}"
-            + NOT_A_TASK)
-        self.start()
 
     @perf_section("planning")
     def tick(self) -> None:

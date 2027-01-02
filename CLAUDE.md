@@ -140,6 +140,11 @@ This file holds only the rules that protect user data or fail silently.
   (`MainWindow._fresh_to_ship`), unless something it was asked to ship has
   not landed or a message waits for lanes in it. The request then waits for
   the new prompt.
+  Any AI CLI can be the integrator. One outside `providers.READABLE` (Gemini,
+  Grok, Muse) ships only on the user's click, after a dialog that is never
+  skipped (`WorkspaceManager.click_only`): an open approval looks like a quiet
+  prompt there, and the request's Enter would answer it. Auto-ship, its stages
+  and a Hive Plan refuse it. Only Claude's box is ever cleared for a request.
 - Ship in stages (`app/staged_ship.py`, run by
   `app/widgets/staged_ships.py`): Auto-ship's third way, one request per
   group of lanes in an order only the user approves, changes, resumes or

@@ -4028,7 +4028,7 @@ class MainWindow(QMainWindow):
         agent.release_start(run=True)
 
     TWO_LANES_HINT = ("[Two lanes in this workspace. Pick an integrator (the "
-                      "flag in a laned Claude agent's tray). When you ask "
+                      "flag in a laned agent's tray). When you ask "
                       "it to, it ships the lanes whose agent committed "
                       "\"Task done\".]")
 
@@ -4272,6 +4272,9 @@ class MainWindow(QMainWindow):
         the user approved for the new conversation is kept in
         _integrator_handoff."""
         name = agent.spec.name
+        # New Agent's Conversation picker lists Claude conversations only
+        resume = (", and New Agent can resume it"
+                  if agent.spec.provider == "claude" else "")
         ws = self.manager.workspace_of(agent.id)
         current = self.manager.integrator(ws.id) if ws else None
         dlg = RoleDialog(
@@ -4280,7 +4283,7 @@ class MainWindow(QMainWindow):
             f"{agent.spec.cwd} into a new folder and branch of its own, "
             f"starts a new conversation there and becomes this workspace's "
             f"integrator. The current conversation stays in this workspace's "
-            f"folder, and New Agent can resume it."
+            f"folder{resume}."
             + ("" if current is None else "\n\n" + self._replaces_text(
                 current) + f" It stays the integrator until {name}'s lane is "
                 "there, and if that fails."),
@@ -4309,9 +4312,9 @@ class MainWindow(QMainWindow):
         return QMessageBox.question(
             self, "Replace integrator",
             f"{agent.spec.name} becomes this workspace's integrator, in the "
-            f"lane it has.\n\n{self._replaces_text(current)}\n\nBoth get "
-            f"their new instructions in the conversation they have. One that "
-            f"is running restarts for that and reopens it.",
+            f"lane it has.\n\n{self._replaces_text(current)}\n\n"
+            f"{self.planning._how_told(agent)} "
+            f"{self.planning._how_told(current)}",
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Ok
 
@@ -4828,7 +4831,6 @@ class MainWindow(QMainWindow):
                    "reviewed and tested, and merges it.")
             adopt = (self._adopt_state(ws, agent, role=True)
                      if why and not agent.spec.lane
-                     and agent.spec.provider == "claude"
                      and not self.manager.is_planner(agent) else None)
             if adopt is not None:
                 # the role takes it into its own lane first, one click
@@ -4839,6 +4841,8 @@ class MainWindow(QMainWindow):
                        + tip)
             if current is not None:
                 tip = f"Takes the role over from {current.spec.name}. {tip}"
+            if self.manager.click_only(agent):
+                tip += "\n\n" + self.manager.click_only(agent)
             info["role"] = ("Make integrator" if current is None
                             else "Replace integrator…", not why, why or tip)
         return info
@@ -4910,6 +4914,10 @@ class MainWindow(QMainWindow):
             why = "Wait until the integrator has finished its turn."
         elif not agent.prompt_ready():
             why = "The integrator is still starting."
+        elif agent.spec.provider != "claude" and self.event_waits._draft(agent):
+            # only Claude's box can be cleared for the request (_send_ship)
+            why = ("There may be unsent text in the integrator's input box. "
+                   "Send or clear it first.")
         else:
             why = ""
         return done, why
@@ -4953,7 +4961,8 @@ class MainWindow(QMainWindow):
         if why:
             self._lane_message("Nothing shipped", why)
             return
-        if not self._ship_skip_confirm and not self._confirm_ship(agent, done):
+        if (not self._ship_skip_confirm or self.manager.click_only(agent)) \
+                and not self._confirm_ship(agent, done):
             return
         # the dialog ran its own event loop: a scheduled send may have
         # started a turn, or a lane poll moved a flag, meanwhile
@@ -4993,9 +5002,10 @@ class MainWindow(QMainWindow):
         a leftover draft, the two went in as one message, so the card
         empties the box first (TerminalCard.empty_input_then) and the
         request follows once Claude has drawn it empty (_ship_emptied). An
-        empty box sends it at once."""
+        empty box sends it at once. Only Claude's box can be emptied so:
+        _ship_state turned any other with a draft away."""
         card = self._card_for_agent(agent.id)
-        if card is None:
+        if card is None or agent.spec.provider != "claude":
             self._type_ship(agent, done, only, note)
             return
         name = agent.spec.name
@@ -5322,14 +5332,15 @@ class MainWindow(QMainWindow):
                      f"the menu again to see the new list.")
             return
         card = self._card_for_agent(agent.id)
-        if not why and card is not None and card.input_box_has_text():
+        if (not why and card is not None and agent.spec.provider == "claude"
+                and card.input_box_has_text()):
             # the user typed this after the click, while it woke: waited
             # out, not erased like a box left over from before (_send_ship).
             # Not has_draft, which misses text behind a caret parked at the
             # box's start, and _send_ship would erase that
             why = "draft"
         if (not why and entry.get("only") is not None
-                and (card is None or not card.prompt_box_free())):
+                and not self._box_seen_free(agent)):
             # auto-ship types only into a box it can see is empty
             why = "draft"
         if why:
@@ -5375,11 +5386,17 @@ class MainWindow(QMainWindow):
         elif agent.is_asleep():
             note = (f"\n\n{agent.spec.name} is asleep to free memory. OK "
                     f"resumes its conversation first.")
-        elif card is not None and card.input_box_has_text():
+        elif (card is not None and agent.spec.provider == "claude"
+              and card.input_box_has_text()):
             # _send_ship erases it: say so while Cancel can still keep it
             note = "\n\nThe request replaces the unsent text in its input box."
         else:
             note = ""
+        look = bool(self.manager.click_only(agent))
+        if look and not agent.is_asleep():
+            note += (f"\n\nLook at {agent.spec.name}'s card first. AI Hive "
+                     f"can't see whether it is asking for an approval, and "
+                     f"this request would answer it.")
         box = QMessageBox(
             QMessageBox.Icon.Question, "Ship finished lanes",
             f"{agent.spec.name} combines these lanes into one pull request, "
@@ -5390,7 +5407,8 @@ class MainWindow(QMainWindow):
         # keep the Python reference: box.checkBox() alone hands back a bare
         # QObject without isChecked()
         again = QCheckBox("Don't ask again")
-        box.setCheckBox(again)
+        if not look:        # the user's look at the card is asked every time
+            box.setCheckBox(again)
         ok = box.exec() == QMessageBox.StandardButton.Ok
         skip = ok and again.isChecked()
         # parented to the window, so it would live until exit otherwise
@@ -5533,7 +5551,8 @@ class MainWindow(QMainWindow):
         if not why and sorted((auto_ship.lane_key(a.spec.lane["root"]),
                                v.done) for a, v in done) != list(sig):
             why = "the finished lanes differ from what auto-ship read"
-        card = self._card_for_agent(integrator.id)
+        if not why:
+            why = self.manager.click_only(integrator)
         if not why and integrator.turn_pending():
             # a long tool call goes quiet with the box drawn empty
             why = "the integrator's turn is still open"
@@ -5542,8 +5561,8 @@ class MainWindow(QMainWindow):
             # (_wake_agent), and the ask, already recorded as sent, would
             # never be made again
             why = "the integrator is still going to sleep"
-        if (not why and not integrator.is_asleep()
-                and (card is None or not card.prompt_box_free())):
+        if not why and not integrator.is_asleep() \
+                and not self._box_seen_free(integrator):
             # Ship finished lanes clears a leftover draft on the user's
             # click; nobody clicked here, so the draft waits for its owner.
             # A screen with no recognizable input box waits too: it would
@@ -5551,6 +5570,16 @@ class MainWindow(QMainWindow):
             why = ("the integrator's input box has text in it, or is not "
                    "on screen")
         return done, why
+
+    def _box_seen_free(self, agent) -> bool:
+        """Its input box is on screen and seen to be empty: what a request
+        nobody clicked for needs."""
+        card = self._card_for_agent(agent.id)
+        if card is None:
+            return False
+        if agent.spec.provider == "openai":
+            return card.codex_box_empty()
+        return card.prompt_box_free()
 
     def _fire_auto_ship(self, ws, integrator, plan, done, only) -> None:
         """Ask the integrator, as Ship finished lanes would, and record the
@@ -5611,6 +5640,9 @@ class MainWindow(QMainWindow):
     def _auto_ship_offer(self, ws, agent) -> tuple:
         """(label, enabled, tooltip) for the integrator chip's Auto-ship."""
         at = self.staged_ships.describe(ws)
+        why = self.manager.click_only(agent)
+        if why and not auto_ship.owns(ws.auto_ship):
+            return ("Auto-ship…", False, why)
         if at:
             return (f"Auto-ship ({at})…", True,
                     f"{agent.spec.name} ships the stages you approved, one "
@@ -5645,6 +5677,10 @@ class MainWindow(QMainWindow):
         setting as it is (EventWaits.pick_auto_ship)."""
         ws = self.manager.workspace(ws_id)
         if ws is None or not self.manager.is_integrator(agent):
+            return
+        why = self.manager.click_only(agent)
+        if why and not auto_ship.owns(ws.auto_ship):
+            self._lane_message("Auto-ship not available", why)
             return
         if self.plans.going(ws_id) and not auto_ship.owns(ws.auto_ship):
             # it would ship the plan's lanes before their stage is done
@@ -5762,12 +5798,8 @@ class MainWindow(QMainWindow):
                     or (current is not None
                         and self.planning.leaving_hold(ws, current)) or "")
         why = self.manager.can_integrate(agent)
-        # only a Claude agent can take the role after its lane: a Gemini
-        # card also offers Restart in own lane, and adopting it here
-        # would stop it for a role set_integrator then refuses
         adopt = (self._adopt_state(ws, agent, role=True)
                  if why and not agent.spec.lane
-                 and agent.spec.provider == "claude"
                  and not self.manager.is_planner(agent) else None)
         if adopt is not None:
             # no lane yet: Restart in own lane, and the role follows once

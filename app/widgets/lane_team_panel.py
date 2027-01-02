@@ -371,8 +371,8 @@ class LaneTeamPanel(QWidget):
         self.integrator_check.setToolTip(
             "A Claude agent that merges the finished lanes into one pull "
             "request when you ask it to." if has_claude else
-            "The integrator is a Claude agent, and Claude Code was not found "
-            "on this PC.")
+            "The integrator of a new team is a Claude agent, and Claude Code "
+            "was not found on this PC.")
         box.addWidget(self.integrator_check)
         self._integrator_body = QWidget(panel)
         inner = QVBoxLayout(self._integrator_body)
