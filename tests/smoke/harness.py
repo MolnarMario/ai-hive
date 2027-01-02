@@ -223,6 +223,22 @@ def _mute_sounds():
 _mute_sounds()
 
 
+POWER_ACTIONS = []      # (test-visible) what would have hit this PC
+
+
+def _guard_power():
+    """No test may put this PC to sleep or end the user's session."""
+    from app import power_actions
+
+    def perform(what, hwnd=0):
+        POWER_ACTIONS.append(what)
+        return ""
+    power_actions.perform = perform
+
+
+_guard_power()
+
+
 PASS = 0
 FAIL = 0
 SKIP = 0

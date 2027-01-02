@@ -149,6 +149,11 @@ class StagedShips(QObject):
                 self._pause(ws, seq, why)
         if seq.to_dict() != before:
             self._store(ws, seq)
+        if seq.status == ss.DONE:
+            # its requests were noted as they were typed, but not one that
+            # was typed just before a restart, or work merged without one
+            self.win.after_ship.shipped(ws, [
+                (m.source.lane(), m.source.met) for m in seq.members()])
         if over:
             self.win._save_now()
         if seq.status == ss.DONE:

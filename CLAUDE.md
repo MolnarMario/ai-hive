@@ -140,6 +140,14 @@ This file holds only the rules that protect user data or fail silently.
   (`MainWindow._fresh_to_ship`), unless something it was asked to ship has
   not landed or a message waits for lanes in it. The request then waits for
   the new prompt.
+- What the PC does after Auto-ship (`app/widgets/after_ship.py`,
+  `app/power_actions.py`): sleep, hibernate, log off or shut down, picked
+  only in the user's Auto-ship dialog, never by a bridge op. It happens once
+  and is never saved: a saved one could turn the PC off right after the user
+  started it. Only the target having every requested commit sets it off, no
+  AI agent may be working, and a countdown the user can cancel comes first.
+  Never force a shutdown (other programs' unsaved work). The test harness
+  replaces `power_actions.perform`: no test may reach the real one.
 - Ship in stages (`app/staged_ship.py`, run by
   `app/widgets/staged_ships.py`): Auto-ship's third way, one request per
   group of lanes in an order only the user approves, changes, resumes or
