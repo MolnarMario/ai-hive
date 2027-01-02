@@ -49,6 +49,12 @@ def main(args=None) -> int:
         return _cant("this workspace doesn't use a test PC. The user turns "
                      "that on in Options, Test PC, and under Tests in the "
                      "workspace's header")
+    if args[0] == "full" and entry["commands"] and not entry["commands"]["full"]:
+        # the field is optional: nothing is wrong with the test PC
+        print(f"{COMMAND}: the user set no full tests for this workspace. "
+              f"Run `{COMMAND} finish` instead: it runs all the tests they "
+              f"set.")
+        return COULD_NOT
     head = reviewers._git_out(["rev-parse", "HEAD"], cwd)
     if not head:
         return _cant("this folder is not a git repository with a commit")

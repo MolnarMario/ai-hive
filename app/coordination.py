@@ -575,7 +575,9 @@ def muse_lane_text(workspace_name: str, agent_name: str, board_path: str,
                              reviewer_list, tests_on)
             + " Your sandbox runs commands as another Windows user, so git "
             "refuses your lane there (dubious ownership) and the review "
-            "command's reviewers can't reach the network: run git and the "
+            "command's reviewers can't reach the network: run git"
+            + (", `aihive-test`" if tests_on == "pc" else "")
+            + " and the "
             "review command with escalation, outside the sandbox, asking "
             "for approval. Never change git config (safe.directory, say) "
             "to work around it." + nl)

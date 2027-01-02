@@ -253,6 +253,20 @@ def test_remote_prepare():
         check("remote prepare: a slot the user deleted is made and prepared "
               "again", told[-1] == (r.PASSED, True)
               and (slot / "made.txt").read_text().split() == ["x"], told)
+        # what Git doesn't ignore is cleaned away before the next run
+        del told[:]
+        for n in ("4", "5"):
+            _commit(work, "a.txt", n + chr(10), "code only")
+            go("echo y>loose.txt", "type loose.txt")
+        check("remote prepare: it runs every time when it makes files Git "
+              "doesn't ignore", told == [(r.PASSED, True)] * 2, told)
+        del told[:]
+        for name in ("requirements/dev.txt", "Pipfile.lock", "App.csproj"):
+            (work / name).parent.mkdir(exist_ok=True)
+            _commit(work, name, "x" + chr(10), "deps")
+            go()
+        check("remote prepare: other languages' dependency files count too",
+              told == [(r.PASSED, True)] * 3, told)
 
 
 @outside_git()
@@ -267,6 +281,8 @@ def test_remote_could_not_run():
             ("@@@\nWARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\n"
              "Host key verification failed.\n", "not the one you confirmed"),
             ("me@desk: Permission denied (publickey).\n", "refused AI Hive's"),
+            ("ssh: connect to host desk port 22: Permission denied\n",
+             "may not use the network"),
             ("ssh: Could not resolve hostname desk: No such host is known.\n",
              "no PC called DESK"),
             ("banner exchange: Connection refused\n", "SSH server"),
@@ -665,9 +681,10 @@ def test_aihive_test_command():
     _work, lane = _lane(tmp)
     root, path = lane["root"], str(tmp / "r.json")
 
-    def go(*args, connect=_local, finish="exit 0", tests=True):
+    def go(*args, connect=_local, finish="exit 0", tests=True,
+           full="echo all of them"):
         reviewers.write_file(path, None, "integrator", tests=r.entry(
-            PC, str(tmp), {"finish": finish, "full": "echo all of them"},
+            PC, str(tmp), {"finish": finish, "full": full},
             in_review=False) if tests else None)
         out, here = io.StringIO(), os.getcwd()
         os.chdir(root)
@@ -685,6 +702,10 @@ def test_aihive_test_command():
     code, text = go("full")
     check("aihive-test: full runs the user's full tests, for an integrator "
           "too", code == 0 and "running: echo all of them" in text, text)
+    code, text = go("full", connect=None, full="")
+    check("aihive-test: full without full tests points to finish",
+          code == 3 and "`aihive-test finish` instead" in text
+          and "chose to stop" not in text, text)
     code, text = go("finish", finish="exit 4")
     check("aihive-test: 1 for failed tests", code == 1, text)
     code, text = go("finish", connect=_says("Connection timed out"))
@@ -731,6 +752,10 @@ def test_remote_prompts():
         check(f"remote prompts: a {provider} lane hears of the test PC",
               "on their test PC" in text and "`aihive-test finish`" in text
               and "tested on GitHub" not in text, text[:300])
+        if provider == "muse":
+            check("remote prompts: a muse lane runs it outside its sandbox",
+                  "run git, `aihive-test` and the review command with "
+                  "escalation" in text)
     text = c.system_prompt_text("W", "A", "C:/b/board.md", lane=lane,
                                 integrator=True, tests_on="pc")
     check("remote prompts: the integrator hears of the full tests",

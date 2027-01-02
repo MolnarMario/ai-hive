@@ -32,7 +32,10 @@ $KEEP_RESULTS = 500
 $LOG_HALF = 2MB
 $MARKER = '.aihive-tests'
 # the end of a `git ls-tree` line, whose path comes after a tab
-$DEPENDENCIES = '[\t/](requirements[^/]*\.txt|pyproject\.toml|uv\.lock|poetry\.lock|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|go\.sum)$'
+$DEPENDENCIES = '[\t/](requirements[^/]*\.txt|requirements/.+\.txt|pyproject\.toml|setup\.py|setup\.cfg|Pipfile|Pipfile\.lock|' +
+    'uv\.lock|poetry\.lock|environment\.ya?ml|package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|' +
+    'Cargo\.lock|go\.sum|Gemfile|Gemfile\.lock|composer\.json|composer\.lock|[^/]+\.(cs|fs|vb)proj|' +
+    'Directory\.Packages\.props|packages\.lock\.json)$'
 
 Add-Type -TypeDefinition @'
 using System;
@@ -577,7 +580,11 @@ function Invoke-Tests($ask) {
                     Send-Log $log
                     return @{ result = 'not run'; why = $why; log = $log }
                 }
-                [IO.File]::WriteAllText($stamp, $want)
+                # the next run's reset and clean take away what Git doesn't
+                # ignore, so then Prepare has to run every time
+                if (-not (Use-Git $slot @('status', '--porcelain') 'reading the slot')) {
+                    [IO.File]::WriteAllText($stamp, $want)
+                }
             }
         }
         Send-Event @{ event = 'running' }

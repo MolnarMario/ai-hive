@@ -250,6 +250,10 @@ def ssh_reason(said: str, name: str) -> str:
                 f"did not connect. If that PC's Windows was installed again, "
                 f"connect it again in Options, Test PC. If not, something "
                 f"else answers at its address")
+    if "connect to host" in text and "permission denied" in text:
+        # a sandbox, not the other PC
+        return ("this program may not use the network. Run the command "
+                "outside the sandbox, asking for approval")
     if "permission denied" in text or "too many authentication" in text:
         return (f"{name} refused AI Hive's key. Run the setup script there "
                 f"again")
@@ -259,8 +263,6 @@ def ssh_reason(said: str, name: str) -> str:
         return f"no PC called {name} was found on the network"
     if "refused" in text:
         return f"{name} is on, but its SSH server doesn't run"
-    if "permission" in text and "denied" in text:
-        return f"this program may not use the network ({said.strip()[:200]})"
     return said.strip().splitlines()[-1][:300] if said.strip() else ""
 
 

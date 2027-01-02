@@ -712,7 +712,8 @@ header and type its commands:
 - **Full tests**, optional: a slower, complete run. Agents start it with
   `aihive-test full`, the integrator for example.
 - **Prepare**, optional, e.g. `npm ci`: runs the first time and when the
-  project's dependencies change.
+  project's dependencies change, or every time when it makes files Git doesn't
+  ignore.
 
 If that PC is off or asleep, the agent stops and tells you, and nothing heavy
 starts on this PC. You can choose to test on this PC instead then.
