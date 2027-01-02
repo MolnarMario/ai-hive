@@ -704,8 +704,8 @@ with or without GitHub. It is off until you set it up, once:
 3. **Connect**, and check that the key AI Hive shows is one the script printed.
 
 The setup stays saved. Turning the switch off and on again asks nothing.
-Nothing runs there until you pick the PC under **Tests** in a workspace's
-header and type its commands:
+**Tests** in a workspace's header has the same switch. Nothing runs there until
+you pick the PC in that window and type the workspace's commands:
 
 - **Finish check**, e.g. `npm test`: what finished work must pass. It runs
   while the reviewers read.
