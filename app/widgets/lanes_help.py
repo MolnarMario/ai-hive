@@ -62,7 +62,8 @@ _ROWS = (
      "one pull request, oldest first, resolves conflicts by keeping what "
      "each lane meant to do, bumps the version, runs the full "
      "test suite, gets a code review and fixes what it finds, then "
-     "merges."),
+     "merges. Any AI agent can have the role. Auto-ship and plans need a "
+     "Claude or Codex one."),
     ("Plans",
      "The project plan on the wall. Plans beside Reviewers takes a job "
      "written down in stages. Once you approve and start it, AI Hive opens "

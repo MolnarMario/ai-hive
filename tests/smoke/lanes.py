@@ -8756,6 +8756,19 @@ def test_provider_lanes_share_the_flow():
               f"give it a lane", kind in mw.LANE_KINDS)
         if "sandbox keeps .git" in text:
             sandboxed.append(provider)
+        lead = coordination.system_prompt_text(
+            "WS", "Agent 12", board, lane=lane, aware=True, provider=provider,
+            integrator=True)
+        check(f"{provider} integrator: Claude's instructions, and none of a "
+              f"lane's", all(t in lead for t in (
+                  "INTEGRATOR", "integrate/ branch", f"`{cmd}`",
+                  coordination.REVIEW_RULES, "--match-head-commit",
+                  "Start only when the user asks you to"))
+              and "line of just" not in lead and "never open a pull" not in
+              lead, lead)
+        check(f"{provider} integrator: no character cmd.exe acts on",
+              provider not in ("openai", "grok")
+              or not set(lead) & set(coordination.CMD_UNSAFE))
     check("provider lanes: only Codex is told its sandbox keeps .git "
           "read-only", sandboxed == ["openai"], sandboxed)
 
@@ -8980,21 +8993,20 @@ def test_gemini_lanes_get_the_review():
                   and "New Agent can resume it" not in adopt[1], adopt)
             check("gemini lane: Restart in own lane is not offered on a "
                   "Codex card", win._adopt_state(ws, cx) is None)
-            check("gemini lane: a Gemini card shows why it can't integrate",
-                  win._integration_info(plain)["role"][1:]
-                  == (False, win.manager.can_integrate(plain))
-                  and "Gemini" in win.manager.can_integrate(plain))
-            boxes = len(win._lane_boxes)
+            role = win._integration_info(plain)["role"]
+            check("gemini lane: a Gemini card offers Make integrator, and "
+                  "says it ships only on a click", role[:2]
+                  == ("Make integrator", True) and "own lane" in role[2]
+                  and "only when you click" in role[2], role)
             asked = []
             win._confirm_integrator_adopt = (
-                lambda agent: (asked.append(agent.spec.name), True)[1])
+                lambda agent: (asked.append(agent.spec.name), False)[1])
             win._on_lane_action(ws.id, plain.id, "integrator")
-            check("gemini lane: a stale Make integrator on a laneless "
-                  "Gemini card says why and restarts nothing",
-                  not asked and not plain.spec.lane
+            check("gemini lane: Make integrator on a laneless Gemini card "
+                  "asks first, and Cancel restarts nothing",
+                  asked == ["Gemini B"] and not plain.spec.lane
                   and not plain.start_hold()
-                  and win.manager.integrator(ws.id) is None
-                  and len(win._lane_boxes) == boxes + 1)
+                  and win.manager.integrator(ws.id) is None)
             for box in list(win._lane_boxes):
                 box.close()
 
@@ -9419,10 +9431,9 @@ def test_grok_lanes_get_the_review():
                   "and its tip doesn't promise New Agent resumes it",
                   adopt is not None and adopt[0] is True
                   and "New Agent can resume it" not in adopt[1], adopt)
-            check("grok lane: a Grok card shows why it can't integrate",
-                  win._integration_info(plain)["role"][1:]
-                  == (False, win.manager.can_integrate(plain))
-                  and "Grok" in win.manager.can_integrate(plain))
+            role = win._integration_info(plain)["role"]
+            check("grok lane: a Grok card offers Make integrator",
+                  role[:2] == ("Make integrator", True), role)
 
             win.manager.clear_agent_lane(ws.id, x.id)
             check("grok lane: an agent that leaves its lane loses its rules",

@@ -37,11 +37,11 @@ from .. import saved_prompts as sp
 from ..coordination import sanitize_text
 from ..perf_sections import perf_section
 from ..process_worker import AI_KINDS
+from ..providers import READABLE
 from .ornaments import DropDownComboBox
 from .shortcuts_help import WINDOW_ROWS
 
 ID = Qt.ItemDataRole.UserRole
-READABLE = ("claude", "openai")
 
 
 def window_keys() -> set:

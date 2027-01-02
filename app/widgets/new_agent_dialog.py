@@ -11,8 +11,9 @@ import time
 from PySide6.QtCore import QProcess, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFileDialog, QFormLayout, QHBoxLayout, QLabel,
-                               QLineEdit, QPushButton, QSizePolicy, QVBoxLayout)
+                               QFileDialog, QFormLayout, QFrame, QHBoxLayout,
+                               QLabel, QLineEdit, QPushButton, QSizePolicy,
+                               QVBoxLayout)
 
 from .. import account_fallback
 from .. import accounts
@@ -24,7 +25,7 @@ from .. import ui_theme
 from ..process_worker import (AI_KINDS, AgentKind, PTY_ONLY_KINDS,
                               TERMINAL_KINDS, build_spec, clean_agent_default)
 from ..pty_worker import HAS_CONPTY
-from ..workspace_manager import INTEGRATOR_GAPS, MAX_AGENTS_PER_WORKSPACE
+from ..workspace_manager import CLICK_ONLY, MAX_AGENTS_PER_WORKSPACE
 from ..lane_kinds import LANE_KINDS, LANE_KINDS_TEXT, _muse_lane_blocked
 from ..perf_sections import perf_section
 from .lanes_help import help_link as lanes_help_link
@@ -86,13 +87,17 @@ class AddTerminalDialog(QDialog):
     is closed or gives it up; taking it over is the card's Replace button,
     which asks first. The integrator needs a lane of its own, so its tick
     ticks Own lane too, and unticking Own lane takes it away again. A role
-    goes to one agent, so it pins Count to 1.
+    goes to one agent, so it pins Count to 1. Any AI CLI can have either. An
+    integrator whose screen can't be read ships only on the user's click
+    (workspace_manager.CLICK_ONLY), and its tip says so.
 
     Make this the default (`agent_default`, process_worker.
-    clean_agent_default): ticked, OK saves this dialog's Type, Model,
-    Effort and Mode, and every later New Agent opens on them instead of the
-    built-in start pick (Claude on providers.CLAUDE_START_*). A saved
-    model the picked login doesn't offer falls back to that start pick.
+    clean_agent_default), under a line of its own because it is about the
+    whole dialog and not about the role above it: ticked, OK saves this
+    dialog's Type, Model, Effort and Mode, and every later New Agent opens
+    on them instead of the built-in start pick (Claude on
+    providers.CLAUDE_START_*). A saved model the picked login doesn't offer
+    falls back to that start pick.
 
     The picker's list is read on a worker thread: over a folder with a
     hundred transcripts the read took 60 ms warm and 230 ms cold, on every
@@ -315,7 +320,7 @@ class AddTerminalDialog(QDialog):
             self._join_label = QLabel("Share lane", self)
             form.addRow(self._join_label, self.join_combo)
         self._role_row = QHBoxLayout()
-        self._role_row.setSpacing(18)
+        self._role_row.setSpacing(28)
         for box in self.role_checks.values():
             self._role_row.addWidget(box)
         self._role_row.addStretch(1)
@@ -332,7 +337,6 @@ class AddTerminalDialog(QDialog):
         self.default_check.setToolTip(
             "New Agent opens on this Type, Model, Effort and Mode from now "
             "on. Tick it again on another setup to change the default.")
-        form.addRow("", self.default_check)
         self._form = form
 
         self._ai_widgets = (self._model_label, self.model_combo,
@@ -350,8 +354,18 @@ class AddTerminalDialog(QDialog):
         buttons.rejected.connect(self.reject)
         self._ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
 
+        line = QFrame(self)
+        line.setObjectName("OptionsSep")    # Options' own rule
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFrameShadow(QFrame.Shadow.Plain)
+        line.setFixedHeight(1)
         root = QVBoxLayout(self)
         root.addLayout(form)
+        root.addSpacing(8)
+        root.addWidget(line)
+        root.addSpacing(4)
+        root.addWidget(self.default_check)
+        root.addSpacing(4)
         root.addWidget(buttons)
 
         self.kind_combo.currentIndexChanged.connect(self._on_kind_changed)
@@ -1107,12 +1121,12 @@ class AddTerminalDialog(QDialog):
                     "give it the role on its card.")
         if role == "planner":
             return ""
-        gap = INTEGRATOR_GAPS.get(AI_KINDS[self._kind()])
-        if gap:
-            return gap
         if self.lane_check is None:
             return ("The integrator needs its own lane, and this folder is "
                     "not a git repository.")
+        gap = self._kind_lane_gap()
+        if gap:
+            return f"The integrator needs its own lane. {gap}"
         if join is not None:
             return ("The integrator needs a lane of its own, not the one "
                     "picked under Share lane.")
@@ -1120,6 +1134,21 @@ class AddTerminalDialog(QDialog):
             return ("The integrator needs its own lane, and a past "
                     "conversation from the workspace folder resumes there, "
                     "without one.")
+        return ""
+
+    def _kind_lane_gap(self) -> str:
+        """Why an agent of the picked type can't have a lane here, or ""."""
+        if self._kind() not in LANE_KINDS:
+            return LANE_KINDS_TEXT
+        if self._kind() == AgentKind.MUSE and self._nested_in:
+            return ("Muse reads its lane rules at its workspace's top "
+                    "folder, so a Muse agent gets a lane only in a "
+                    "workspace at the repository's top folder.")
+        if (self._kind() == AgentKind.MUSE
+                and _muse_lane_blocked(self._repo_root)):
+            return ("This repository tracks its own AGENTS.md, the file "
+                    "Muse reads its rules from, so a Muse agent can't be "
+                    "given its lane rules here.")
         return ""
 
     def _refresh_roles(self, resume_id: str, conv, join) -> None:
@@ -1134,6 +1163,10 @@ class AddTerminalDialog(QDialog):
                        "it in its chat what you want built: it asks you what "
                        "matters, writes the plan and has your Collaborators "
                        "check it. It builds nothing."}
+        click_only = (CLICK_ONLY.get(AI_KINDS[self._kind()])
+                      if self._is_ai() else "")
+        if click_only:
+            tips["integrator"] += f"\n\n{click_only}"
         for role, box in self.role_checks.items():
             gap = self._role_gap(role, resume_id, conv, join)
             box.blockSignals(True)
@@ -1167,22 +1200,10 @@ class AddTerminalDialog(QDialog):
                    f"(branch {conv.branch}) and resumes there.")
         else:
             cb.setText("Own lane (git worktree)")
-            if self._kind() not in LANE_KINDS:
-                reason = LANE_KINDS_TEXT
-            elif self._kind() == AgentKind.MUSE and self._nested_in:
-                reason = ("Muse reads its lane rules at its workspace's "
-                          "top folder, so a Muse agent gets a lane only in "
-                          "a workspace at the repository's top folder.")
-            elif (self._kind() == AgentKind.MUSE
-                  and _muse_lane_blocked(self._repo_root)):
-                reason = ("This repository tracks its own AGENTS.md, the "
-                          "file Muse reads its rules from, so a Muse agent "
-                          "can't be given its lane rules here.")
-            elif resume_id:
+            reason = self._kind_lane_gap()
+            if not reason and resume_id:
                 reason = ("A past conversation from the workspace folder "
                           "resumes there, without a lane.")
-            else:
-                reason = ""
             cb.setChecked(not reason and (self._lane_wanted
                                           or self.role() == "integrator"))
             cb.setEnabled(not reason)

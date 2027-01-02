@@ -700,6 +700,8 @@ class StagedShips(QObject):
         got = self.check_draft(ws_id, draft)
         if got.problem:
             return got.problem
+        if lead is not None and self.win.manager.click_only(lead):
+            return self.win.manager.click_only(lead)
         old, now = self.sequence(ws), time.time()
         stages = self.drafted_stages(ws_id, draft, got, now)
         said = ss.changes(old, stages) if old is not None else []
@@ -755,6 +757,8 @@ class StagedShips(QObject):
             return ""
         if lead is None:
             return "Make an agent the integrator first."
+        if self.win.manager.click_only(lead):
+            return self.win.manager.click_only(lead)
         if self.win.plans.going(ws_id):
             return ("A plan is at work in this workspace, and it ships its "
                     "own stages. Let it finish or cancel it first.")

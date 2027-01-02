@@ -237,6 +237,10 @@ class HiveDispatcher:
         if lead is None:
             return Hold("The workspace has no integrator any more. Make an "
                         "agent the integrator in its lane chip's menu.", True)
+        click_only = win.manager.click_only(lead)
+        if click_only:
+            return Hold(f"{lead.spec.name} can't ship a plan. {click_only}",
+                        True)
         if auto_ship.owns(ws.auto_ship):
             return Hold("This workspace's Auto-ship was turned on and would "
                         "ship beside the plan. Turn it off.", True)
@@ -1109,13 +1113,28 @@ class HiveDispatcher:
         # /model and /effort move the running agent and leave its launch
         # settings alone
         label, effort = lead.live_model()
-        m = re.match(r"([A-Za-z]+) (\d+(?:\.\d+)?)\b", label)
-        model = (f"claude-{m[1].lower()}-{m[2].replace('.', '-')}" if m
-                 else spec.model or providers.user_default_model())
+        if spec.provider == "claude":
+            m = re.match(r"([A-Za-z]+) (\d+(?:\.\d+)?)\b", label)
+            model = (f"claude-{m[1].lower()}-{m[2].replace('.', '-')}" if m
+                     else spec.model or providers.user_default_model())
+            effort = (effort or spec.effort
+                      or providers.user_default_effort(model))
+        else:
+            model, effort = spec.model, effort or spec.effort
+            if spec.provider == "openai":
+                model = self._codex_model(spec, label)
         return IntegratorCapability(
-            spec.uid, spec.name, spec.provider, model,
-            effort or spec.effort or providers.user_default_effort(model),
+            spec.uid, spec.name, spec.provider, model, effort,
             tuple(self._reviewers_now(lead)))
+
+    @staticmethod
+    def _codex_model(spec, label: str) -> str:
+        """The id of the model a Codex card shows as `label`."""
+        shown = transcripts.codex_model_display
+        if not label or shown(spec.model) == label:
+            return spec.model
+        rows = providers.codex_available_models(_home_of(spec))
+        return next((v for _name, v in rows if shown(v) == label), label)
 
     def _can_ship(self, plan, lead, repo: str) -> Check:
         name, lane = lead.spec.name, lead.spec.lane
@@ -1125,7 +1144,12 @@ class HiveDispatcher:
         if lane.get("base") and lane["base"] != plan.target:
             return Check(False, f"{name} merges into {lane['base']}, not "
                          f"into {plan.target}.")
-        mode = self._claude_mode(lead.permission_mode(), name)
+        why = self.win.manager.click_only(lead)
+        if why:
+            return Check(False, f"{name} can't ship a plan. {why}")
+        mode = (self._claude_mode(lead.permission_mode(), name)
+                if lead.spec.provider == "claude" else
+                self._unattended(lead.spec.provider, _home_of(lead.spec), repo))
         if not mode.ok:
             return mode
         when, where, known = self._access
@@ -1134,6 +1158,13 @@ class HiveDispatcher:
             if known.ok:
                 self._access = (time.monotonic(), repo, known)
         return known
+
+
+def _home_of(spec) -> str:
+    """The config folder of the login an agent runs on."""
+    who = accounts.find_account(spec.provider, spec.account)
+    return (accounts.home_of(who) if who is not None
+            else accounts.main_home(spec.provider))
 
 
 # ------------------------------------------- shared with staged_ships.py ---

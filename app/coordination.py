@@ -151,6 +151,62 @@ _STATUS_ICON = {
 }
 
 
+def _integrator_text(lane: dict, reviewer_list=None,
+                     tests_on: str = "") -> str:
+    """What makes a laned agent the workspace's integrator, whatever its
+    CLI (system_prompt_text says why it reads as it does)."""
+    base = lane.get("base") or "the base branch"
+    return (
+        f" You are this workspace's INTEGRATOR, working in your own git "
+        f"worktree at {lane['root']}. Other agents mark finished work "
+        f"with a commit whose message has the line \"{lanes.DONE_MARK}\". "
+        f"The user decides when there is enough finished work to ship. "
+        f"Start only when the user asks you to, never on your own and "
+        f"never because a lane was flagged. Then gather the lanes the "
+        f"user names, or every lane with an unmerged "
+        f"\"{lanes.DONE_MARK}\" commit if they name none, into one "
+        f"integrate/ branch that starts from origin/{base}; its pull "
+        f"request targets {base}. Merge the flagged commits oldest "
+        f"first. When one conflicts, read both sides' commits on that "
+        f"file and keep what each lane meant to do, never one side "
+        f"whole; if the two can't both hold, leave that lane out of the "
+        f"pull request and tell the user. If {base} has a checklist "
+        f"for shipping lanes at docs/agents/integration.md, read it "
+        f"from {base} and follow it: it says how this project tests, "
+        f"versions and finishes a release, but not the reviewer or how "
+        f"you act on its findings: "
+        f"whatever reviewer it names, every review is a run of your "
+        f"reviewers, as a command of its own: "
+        f"{_review_text('origin/' + base, reviewer_list, 'the integrator')}"
+        f". If a reviewer can't run (out of usage, say), it says so: "
+        f"tell the user, who can pick other reviewers, then review "
+        f"again. {REVIEW_RULES} Put each "
+        f"finding and what you did about it in the pull request body. "
+        f"Without the doc, have your reviewers review the branch "
+        f"that way first, running only the tests that cover each "
+        f"round's fixes, until the review is clean, then run the "
+        f"project's full tests once, open the pull request and merge it "
+        f"yourself. A fix the full tests need is reviewed and tested "
+        f"again. Bump "
+        f"a version or edit a CHANGELOG only when that doc asks for "
+        f"it, and update the main checkout at {lane.get('repo', '')} "
+        f"only when it says to (fast-forward only, never when it has "
+        f"uncommitted changes). Otherwise leave it alone and tell the "
+        f"user {base} moved, so they pull when they are ready. Whatever "
+        f"the doc says, merge only your own pull request, only after a "
+        f"clean review from every one of your reviewers and passing "
+        f"tests on the head you "
+        f"merge or the commit your checklist counts as tested for it, "
+        f"and only with a merge commit through "
+        f"`gh pr merge --merge --match-head-commit <that head>`. If "
+        f"{base} moved since you tested, merge it in and test again. "
+        f"Never rebase or force-push, never squash, never edit other "
+        f"worktrees, never edit files in the main checkout beyond the "
+        f"fast-forward a checklist asks for, and never commit to {base} "
+        f"directly. If something fails that you can't "
+        f"fix, stop and tell the user.{_integrator_tests_text(tests_on)}")
+
+
 def system_prompt_text(workspace_name: str, agent_name: str,
                        board_path: str, lane: dict | None = None,
                        aware: bool = False, integrator: bool = False,
@@ -206,16 +262,16 @@ def system_prompt_text(workspace_name: str, agent_name: str,
     laned = bool(lane and lane.get("root") and lane.get("branch"))
     if provider == "openai":
         return codex_lane_text(workspace_name, agent_name, board_path, lane,
-                               reviewer_list, tests_on)
+                               reviewer_list, tests_on, integrator)
     if provider == "gemini":
         return gemini_lane_text(workspace_name, agent_name, board_path, lane,
-                                reviewer_list, tests_on)
+                                reviewer_list, tests_on, integrator)
     if provider == "grok":
         return grok_lane_text(workspace_name, agent_name, board_path, lane,
-                              reviewer_list, tests_on)
+                              reviewer_list, tests_on, integrator)
     if provider == "muse":
         return muse_lane_text(workspace_name, agent_name, board_path, lane,
-                              reviewer_list, tests_on)
+                              reviewer_list, tests_on, integrator)
     if laned and aware:
         roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
         read = (f"Before starting substantial work, read the roster at "
@@ -238,56 +294,7 @@ def system_prompt_text(workspace_name: str, agent_name: str,
         f"AI Hive serializes those writes through the tool so concurrent agents "
         f"can't clobber each other's entries.")
     if laned and integrator:
-        base = lane.get("base") or "the base branch"
-        text += (
-            f" You are this workspace's INTEGRATOR, working in your own git "
-            f"worktree at {lane['root']}. Other agents mark finished work "
-            f"with a commit whose message has the line \"{lanes.DONE_MARK}\". "
-            f"The user decides when there is enough finished work to ship. "
-            f"Start only when the user asks you to, never on your own and "
-            f"never because a lane was flagged. Then gather the lanes the "
-            f"user names, or every lane with an unmerged "
-            f"\"{lanes.DONE_MARK}\" commit if they name none, into one "
-            f"integrate/ branch that starts from origin/{base}; its pull "
-            f"request targets {base}. Merge the flagged commits oldest "
-            f"first. When one conflicts, read both sides' commits on that "
-            f"file and keep what each lane meant to do, never one side "
-            f"whole; if the two can't both hold, leave that lane out of the "
-            f"pull request and tell the user. If {base} has a checklist "
-            f"for shipping lanes at docs/agents/integration.md, read it "
-            f"from {base} and follow it: it says how this project tests, "
-            f"versions and finishes a release, but not the reviewer or how "
-            f"you act on its findings: "
-            f"whatever reviewer it names, every review is a run of your "
-            f"reviewers, as a command of its own: "
-            f"{_review_text('origin/' + base, reviewer_list, 'the integrator')}"
-            f". If a reviewer can't run (out of usage, say), it says so: "
-            f"tell the user, who can pick other reviewers, then review "
-            f"again. {REVIEW_RULES} Put each "
-            f"finding and what you did about it in the pull request body. "
-            f"Without the doc, have your reviewers review the branch "
-            f"that way first, running only the tests that cover each "
-            f"round's fixes, until the review is clean, then run the "
-            f"project's full tests once, open the pull request and merge it "
-            f"yourself. A fix the full tests need is reviewed and tested "
-            f"again. Bump "
-            f"a version or edit a CHANGELOG only when that doc asks for "
-            f"it, and update the main checkout at {lane.get('repo', '')} "
-            f"only when it says to (fast-forward only, never when it has "
-            f"uncommitted changes). Otherwise leave it alone and tell the "
-            f"user {base} moved, so they pull when they are ready. Whatever "
-            f"the doc says, merge only your own pull request, only after a "
-            f"clean review from every one of your reviewers and passing "
-            f"tests on the head you "
-            f"merge or the commit your checklist counts as tested for it, "
-            f"and only with a merge commit through "
-            f"`gh pr merge --merge --match-head-commit <that head>`. If "
-            f"{base} moved since you tested, merge it in and test again. "
-            f"Never rebase or force-push, never squash, never edit other "
-            f"worktrees, never edit files in the main checkout beyond the "
-            f"fast-forward a checklist asks for, and never commit to {base} "
-            f"directly. If something fails that you can't "
-            f"fix, stop and tell the user.{_integrator_tests_text(tests_on)}")
+        text += _integrator_text(lane, reviewer_list, tests_on)
     elif laned:
         base = lane.get("base") or "the base branch"
         # The commit rule is explicit because Claude Code commits only when
@@ -432,7 +439,7 @@ def planner_text(workspace_name: str, agent_name: str, board_path: str,
 
 def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
                     lane: dict | None, reviewer_list=None,
-                    tests_on: str = "") -> str:
+                    tests_on: str = "", integrator: bool = False) -> str:
     """The lane instructions a laned Codex agent gets, or "" for a Codex
     agent without a lane (it gets none, as before lanes took Codex).
 
@@ -448,13 +455,34 @@ def codex_lane_text(workspace_name: str, agent_name: str, board_path: str,
     strips it there."""
     if not (lane and lane.get("root") and lane.get("branch")):
         return ""
-    text = _cli_lane_text(workspace_name, agent_name, board_path, lane,
-                          reviewer_list, tests_on) + (
+    text = _cli_text(workspace_name, agent_name, board_path, lane,
+                     reviewer_list, tests_on, integrator) + (
         " Your sandbox keeps .git read-only, so git add, commit, merge and "
-        "fetch in your lane ask for approval: ask for it, never work around "
+        "fetch in your lane"
+        + (", and git push and gh," if integrator else "")
+        + " ask for approval: ask for it, never work around "
         "it.")
     # one line: a newline would end a shim's command line
     return text.replace(chr(13), " ").replace(chr(10), " ")
+
+
+def _cli_text(workspace_name: str, agent_name: str, board_path: str,
+              lane: dict, reviewer_list=None, tests_on: str = "",
+              integrator: bool = False) -> str:
+    """What a laned agent beside Claude is told: the lane flow, or for the
+    workspace's integrator the same words Claude's gets, without the
+    characters cmd.exe acts on (CMD_UNSAFE) that its wording has."""
+    if not integrator:
+        return _cli_lane_text(workspace_name, agent_name, board_path, lane,
+                              reviewer_list, tests_on)
+    roster = os.path.join(os.path.dirname(board_path), ROSTER_FILENAME)
+    return (
+        f"You are the agent {agent_name}, one of several AI Hive agents "
+        f"working together in the {workspace_name} workspace. To see who is "
+        f"working on what, read the roster at {roster}."
+        + _integrator_text(lane, reviewer_list, tests_on)
+        .replace(f'"{lanes.DONE_MARK}"', lanes.DONE_MARK)
+        .replace("<that head>", "THAT_HEAD"))
 
 
 def _cli_lane_text(workspace_name: str, agent_name: str, board_path: str,
@@ -509,7 +537,7 @@ def _cli_lane_text(workspace_name: str, agent_name: str, board_path: str,
 
 def grok_lane_text(workspace_name: str, agent_name: str, board_path: str,
                    lane: dict | None, reviewer_list=None,
-                   tests_on: str = "") -> str:
+                   tests_on: str = "", integrator: bool = False) -> str:
     """The lane instructions a laned Grok agent gets, or "" for a Grok agent
     without a lane (it gets none, as before lanes took Grok).
 
@@ -519,15 +547,15 @@ def grok_lane_text(workspace_name: str, agent_name: str, board_path: str,
     Codex's it is one line with no CMD_UNSAFE character of its own."""
     if not (lane and lane.get("root") and lane.get("branch")):
         return ""
-    text = _cli_lane_text(workspace_name, agent_name, board_path, lane,
-                          reviewer_list, tests_on)
+    text = _cli_text(workspace_name, agent_name, board_path, lane,
+                     reviewer_list, tests_on, integrator)
     # one line: a newline would end a shim's command line
     return " ".join(text.splitlines())
 
 
 def gemini_lane_text(workspace_name: str, agent_name: str, board_path: str,
                      lane: dict | None, reviewer_list=None,
-                     tests_on: str = "") -> str:
+                     tests_on: str = "", integrator: bool = False) -> str:
     """The lane instructions a laned Gemini agent gets, or "" for a Gemini
     agent without a lane (it relies on the project's own context files, as
     before lanes took Gemini).
@@ -542,14 +570,14 @@ def gemini_lane_text(workspace_name: str, agent_name: str, board_path: str,
     nl = chr(10)
     return (f"# AI Hive lane rules{nl}{nl}AI Hive writes this file for you. "
             f"It is not part of the project: never edit or commit it.{nl}{nl}"
-            + _cli_lane_text(workspace_name, agent_name, board_path, lane,
-                             reviewer_list, tests_on)
+            + _cli_text(workspace_name, agent_name, board_path, lane,
+                        reviewer_list, tests_on, integrator)
             + nl)
 
 
 def muse_lane_text(workspace_name: str, agent_name: str, board_path: str,
                    lane: dict | None, reviewer_list=None,
-                   tests_on: str = "") -> str:
+                   tests_on: str = "", integrator: bool = False) -> str:
     """The lane instructions a laned Muse agent gets, or "" for a Muse
     agent without a lane (it gets none, as before lanes took Muse).
 
@@ -571,11 +599,12 @@ def muse_lane_text(workspace_name: str, agent_name: str, board_path: str,
             f"writes this file for you. It is not part of the project: git "
             f"ignores it in this lane, and you never edit, add or commit "
             f"it.{nl}{nl}"
-            + _cli_lane_text(workspace_name, agent_name, board_path, lane,
-                             reviewer_list, tests_on)
+            + _cli_text(workspace_name, agent_name, board_path, lane,
+                        reviewer_list, tests_on, integrator)
             + " Your sandbox runs commands as another Windows user, so git "
             "refuses your lane there (dubious ownership) and the review "
             "command's reviewers can't reach the network: run git"
+            + (", gh" if integrator else "")
             + (", `aihive-test`" if tests_on == "pc" else "")
             + " and the "
             "review command with escalation, outside the sandbox, asking "
