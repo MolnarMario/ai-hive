@@ -34,11 +34,11 @@ from .. import custom_fonts
 from .. import claude_usage
 from .. import consult
 from .. import consult_command
+from .. import test_command
 from .. import keep_awake
 from .. import lane_team
 from .. import folder_delete
 from .. import fsopen
-from .. import github_tests
 from .. import lanes
 from .. import limit_ledger
 from .. import plan_check
@@ -73,6 +73,7 @@ from .. import lane_service as lane_svc
 from ..lane_service import LaneService
 from .event_waits import EventWaits
 from .saved_prompts import SavedPrompts
+from .test_pc import TestPc
 from .staged_ships import StagedShips
 from .plan_window import HEADER_TIP as PLANS_TIP, Plans
 from .planning import Planning, RoleDialog, handoff_text
@@ -764,6 +765,7 @@ class MainWindow(QMainWindow):
         # Auto-ship's third way: groups of lanes in an approved order
         self.staged_ships = StagedShips(self)
         self.saved_prompts = SavedPrompts(self)
+        self.test_pc = TestPc(self)
         # Hive Plans: the header's Plans button and every run (plan_window.py)
         self.plans = Plans(self)
         # the Planner role, its drafts and who advises on them
@@ -1041,8 +1043,8 @@ class MainWindow(QMainWindow):
         inherits: the one review command lane prompts name, which runs the
         reviewers the user picked for that agent. Beside it `aihive-plan
         validate` (app/plan_check.py), which only reads, and the Planner's
-        `aihive-plan new` and `aihive-consult` (app/consult_command.py). AI Hive's own PATH,
-        so a child started by any path gets them, before any agent
+        `aihive-plan new` and `aihive-consult` (app/consult_command.py), and
+        `aihive-test` (app/test_command.py). AI Hive's own PATH, so a child started by any path gets them, before any agent
         starts."""
         bin_dir = str(bin_dir)
         if not (reviewers.write_shims(bin_dir)
@@ -1051,7 +1053,10 @@ class MainWindow(QMainWindow):
                                           script=plan_check.__file__)
                 and reviewers.write_shims(bin_dir,
                                           command=consult.COMMAND,
-                                          script=consult_command.__file__)):
+                                          script=consult_command.__file__)
+                and reviewers.write_shims(bin_dir,
+                                          command=test_command.COMMAND,
+                                          script=test_command.__file__)):
             self.store.audit(f"REVIEW-SHIM-FAIL could not write {bin_dir}")
             return
         path = os.environ.get("PATH", "")
@@ -1230,6 +1235,8 @@ class MainWindow(QMainWindow):
         self.top_bar.agentLanesToggled.connect(self._on_agent_lanes_toggled)
         self.top_bar.githubTestsToggled.connect(
             self._on_github_tests_everywhere)
+        self.top_bar.testPcToggled.connect(self.test_pc.toggle)
+        self.top_bar.testPcSetupRequested.connect(self.test_pc.open_setup)
         self.top_bar.shipConfirmToggled.connect(self._on_ship_confirm_toggled)
         self.top_bar.closeMergedConfirmToggled.connect(
             self._on_close_merged_confirm_toggled)
@@ -1408,7 +1415,7 @@ class MainWindow(QMainWindow):
         mgr.workspacePathChanged.connect(self._on_workspace_path_changed)
         mgr.workspaceLanesChanged.connect(
             lambda ws_id, _on: self._refresh_workspace_lane_toggles(ws_id))
-        mgr.githubTestsChanged.connect(self._refresh_workspace_lane_toggles)
+        mgr.testsChanged.connect(self._refresh_workspace_lane_toggles)
         mgr.reviewersChanged.connect(self._on_reviewers_changed)
         mgr.layoutChanged.connect(self._on_layout_changed)
         # an agent just settled on a question ("?" appeared) -> sound the chime
@@ -3833,9 +3840,9 @@ class MainWindow(QMainWindow):
             return
         self.manager.set_workspace_lanes(ws_id, on)
 
-    # Test finished work on GitHub (app/github_tests.py): the same two
-    # scopes as lanes. Only these clicks turn it on, each after a yes to
-    # what it shows others.
+    # Test finished work on GitHub (app/github_tests.py), in every workspace
+    # here or in one from its Tests menu (widgets/test_pc.py). Only those
+    # clicks turn it on, each after a yes to what it shows others.
 
     def _confirm_github_tests(self, where: str, flow: str) -> bool:
         """The user's yes to unfinished work on GitHub (tests replace it)."""
@@ -3865,16 +3872,6 @@ class MainWindow(QMainWindow):
         self._schedule_save()
         self._refresh_workspace_lane_toggles()
 
-    def _on_workspace_github_tests(self, ws_id: str, on: bool) -> None:
-        """A workspace header's GitHub tests switch."""
-        ws = self.manager.workspace(ws_id)
-        root = lanes.find_repo_root(ws.project_path) if ws else None
-        if (ws is not None and not self.top_bar.github_tests_on()
-                and (not on or self._confirm_github_tests(
-                    ws.name, github_tests.workflow(str(root or ""))))):
-            self.manager.set_workspace_github_tests(ws_id, on)
-        self._refresh_workspace_lane_toggles(ws_id)
-
     def _refresh_workspace_lane_toggles(self, ws_id: str = "") -> None:
         for wid, page in self._pages.items():
             if ws_id and wid != ws_id:
@@ -3887,10 +3884,7 @@ class MainWindow(QMainWindow):
             page.set_lanes_state(self.lane_default(ws),
                                  forced=self._agent_lanes,
                                  available=bool(root))
-            page.set_github_tests_state(
-                self.manager.github_tests_on(ws),
-                forced=self.top_bar.github_tests_on(),
-                workflow=github_tests.workflow(str(root)) if root else "")
+            self.test_pc.refresh_page(page, ws)
             page.set_reviewers_tip(self._reviewers_tip(ws))
 
     # Lane lifetime (spec "Lane lifetime"). LIVE from creation until the card
@@ -7164,6 +7158,7 @@ class MainWindow(QMainWindow):
         everywhere = ui.get("github_tests") is True
         self.top_bar.set_github_tests(everywhere)
         self.manager.set_github_tests_everywhere(everywhere)
+        self.test_pc.restore(ui.get("test_pc"))
         self._refresh_workspace_lane_toggles()
         self._ship_skip_confirm = bool(ui.get("ship_skip_confirm", False))
         self._diff_split = bool(ui.get("diff_split", False))
@@ -7272,7 +7267,7 @@ class MainWindow(QMainWindow):
         page.reorderCommitted.connect(self.manager.reorder_agents)
         page.laneActionRequested.connect(self._on_lane_action)
         page.lanesToggled.connect(self._on_workspace_lanes_toggled)
-        page.githubTestsToggled.connect(self._on_workspace_github_tests)
+        page.testsMenuRequested.connect(self.test_pc.open_menu)
         page.reviewersRequested.connect(self._edit_workspace_reviewers)
         page.plansRequested.connect(self.plans.toggle)
         page.set_plans_state("", PLANS_TIP)
@@ -10517,6 +10512,9 @@ class MainWindow(QMainWindow):
             "keep_awake": self._keep_awake,
             "agent_lanes": self._agent_lanes,
             "github_tests": self.top_bar.github_tests_on(),
+            # the user's test PC, {} for none. No secret in it: its key is a
+            # file of its own (app/test_pc_setup.py)
+            "test_pc": self.manager.test_pc(),
             "ship_skip_confirm": self._ship_skip_confirm,
             "diff_split": self._diff_split,
             "close_merged_skip_confirm": self._close_merged_skip_confirm,

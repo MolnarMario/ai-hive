@@ -455,6 +455,13 @@ class ShipStagesPanel(QWidget):
             self.rows[key or name] = (box, menu)
         if not lines:
             grid.addWidget(QLabel("No other agent has a lane yet.", body))
+        # setWidget deletes the old rows at once, and one of them may be the
+        # box whose click brought us here: Qt still uses it, and AI Hive
+        # crashed. Its new parent keeps Python from deleting it as well
+        old = self.scroll.takeWidget()
+        if old is not None:
+            old.setParent(self)
+            old.deleteLater()
         self.scroll.setWidget(body)
         self.scroll.setFixedHeight(min(ROWS_MAX_PX,
                                        body.sizeHint().height() + 4))

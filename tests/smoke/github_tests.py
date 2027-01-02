@@ -334,7 +334,17 @@ def test_github_tests_switches():
     win._save_timer.stop()
     a = win.manager.create_workspace("A", str(work))
     b = win.manager.create_workspace("B", str(bare))
-    page_a, page_b = win._pages[a.id], win._pages[b.id]
+    page_a = win._pages[a.id]
+
+    def row(ws, what="github"):
+        """(enabled, checked, label) of a row in the header's Tests menu."""
+        action = next(x for x in win.test_pc.menu(ws.id).actions()
+                      if x.data() == what and not x.isSeparator())
+        return action.isEnabled(), action.isChecked(), action.text()
+
+    def pick(ws, what):
+        next(x for x in win.test_pc.menu(ws.id).actions()
+             if x.data() == what and not x.isSeparator()).trigger()
     everywhere = win.top_bar.github_tests_btn
     asked, answer = [], [False]
     saved_while_asked, flows = [], []
@@ -346,13 +356,12 @@ def test_github_tests_switches():
         return answer[0]
     win._confirm_github_tests = confirm
     check("github switch: both are off at first",
-          not everywhere.isChecked() and not page_a.tests_switch.isChecked()
-          and page_a.tests_switch.isEnabled()
+          not everywhere.isChecked() and row(a)[:2] == (True, False)
+          and row(a, "")[1] and "this PC" in page_a.tests_btn.toolTip()
           and win.top_bar.options_panel.isAncestorOf(everywhere))
     check("github switch: a project without a test workflow can't turn it "
           "on, and is told what it needs",
-          not page_b.tests_switch.isEnabled()
-          and "workflow_dispatch" in page_b.tests_switch.toolTip())
+          not row(b)[0] and "workflow_dispatch" in row(b)[2])
     with _stub_starts():
         agents = []
         for n, name in enumerate(("Worker", "Boss")):
@@ -368,36 +377,36 @@ def test_github_tests_switches():
         def reads(agent):
             return reviewers.read_file(agent.spec.env[
                 reviewers.REVIEWERS_ENV])[1]["github_tests"]
-        page_a.tests_switch.click()
+        pick(a, "github")
         check("github switch: the question names the workflow it starts",
               flows == ["tests.yml"], flows)
         check("github switch: a No leaves it off", asked == ["A"]
-              and not page_a.tests_switch.isChecked()
-              and not a.github_tests and not reads(worker), asked)
+              and not row(a)[1]
+              and not a.tests_on and not reads(worker), asked)
         answer[0] = True
-        page_a.tests_switch.click()
+        pick(a, "github")
         check("github switch: a Yes turns that workspace on",
-              a.github_tests and page_a.tests_switch.isChecked()
-              and not b.github_tests and not everywhere.isChecked())
+              a.tests_on == "github" and row(a)[1]
+              and page_a.tests_btn.property("away")
+              and not b.tests_on and not everywhere.isChecked())
         check("github switch: the lane's next review reads it, the "
               "integrator's never does", reads(worker) and not reads(boss))
         told = "tests on it while the reviewers read"
         check("github switch: the lane's next start is told, the "
               "integrator's is not", told in worker.spec.system_prompt
               and told not in boss.spec.system_prompt)
-        page_a.tests_switch.click()
+        pick(a, "")
         check("github switch: off again asks nothing", len(asked) == 2
-              and not a.github_tests and not reads(worker)
+              and not a.tests_on and not reads(worker)
               and told not in worker.spec.system_prompt, asked)
 
         everywhere.click()
         check("github switch: Options turns every workspace on and locks "
               "its switch", asked[-1] == "every workspace" and reads(worker)
-              and page_a.tests_switch.isChecked()
-              and not page_a.tests_switch.isEnabled(), asked)
+              and row(a)[1] and not row(a, "")[0], asked)
         check("github switch: a save while the question is open keeps it "
               "off", saved_while_asked[-1] is False, saved_while_asked)
-        win.manager.set_workspace_github_tests(b.id, True)
+        win.manager.set_workspace_tests(b.id, "github")
         win._save_session()
         kept = SessionStore(path=tmp / "session.json").load()
         check("github switch: both are saved, each on its own",
@@ -408,11 +417,10 @@ def test_github_tests_switches():
                  for w in kept["workspaces"]])
         everywhere.click()
         check("github switch: off again gives each workspace its own back",
-              not reads(worker) and not page_a.tests_switch.isChecked()
-              and page_a.tests_switch.isEnabled() and b.github_tests)
+              not reads(worker) and not row(a)[1]
+              and row(a, "")[0] and b.tests_on == "github")
         check("github switch: one that is on can be turned off without a "
-              "workflow in the folder", page_b.tests_switch.isChecked()
-              and page_b.tests_switch.isEnabled())
+              "workflow in the folder", row(b)[1] and row(b, "")[0])
         from app.workspace_manager import WorkspaceManager
         loaded = WorkspaceManager()
         loaded.load_session_dict(kept)

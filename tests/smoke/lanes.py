@@ -2031,11 +2031,16 @@ def test_lane_hooks():
     # A `codex review:*` prefix once also matched `-c sandbox_mode=
     # danger-full-access`, so auto mode's check was skipped for whatever
     # Codex was then told to run. Only the exact text is allowed.
-    check("lane settings: only the exact review command is pre-approved",
-          len(allow) == 12 and all(
+    from app import test_command
+    tests = [f"{shell}({test_command.COMMAND} {kind})"
+             for kind in test_command.KINDS
+             for shell in ("Bash", "PowerShell")]
+    check("lane settings: only the exact review command and the two test PC "
+          "ones are pre-approved",
+          len(allow) == 16 and set(tests) <= set(allow) and all(
               ("(" + reviewers.REVIEW_COMMAND + " --base ") in r
               and "*" not in r for r in allow
-              if r not in session_hook.PLANNER_ALLOW_RULES), allow)
+              if r not in (*session_hook.PLANNER_ALLOW_RULES, *tests)), allow)
     check("lane settings: the hook script's command name is the runner's",
           session_hook.REVIEW_COMMAND == reviewers.REVIEW_COMMAND
           and all(c == reviewers.prompt_command(c.split()[-1])
