@@ -1695,6 +1695,11 @@ class TerminalAgent(QObject):
             return f"commands: {[describe_pid(p) for p in extras]}"
         if now - self._bg_seen_ts < SLEEP_AFTER_COMMAND_S:
             return "command just ended"
+        return self.work_in_claude(now)
+
+    def work_in_claude(self, now: float) -> str:
+        """The sub-agents and timers that run inside claude.exe, "" for none
+        and for any other CLI (_sleep_hold)."""
         if self.spec.provider != "claude":
             return ""
         self._note_conversation()

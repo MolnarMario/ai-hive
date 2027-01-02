@@ -15,9 +15,13 @@ It waits until:
   A reply, a closed pull request or an idle integrator never counts, so work
   that was left out of the merge leaves the PC on.
 * no AI agent in any workspace is working, no plan is running, no model is
-  asked about a draft and no message waits for lanes: that work would stop with the PC. A plain terminal does
-  not count, since one that shows a running server is never done. Nor does an
-  agent that waits for the user, who is away.
+  asked about a draft and no message waits for lanes: that work would stop
+  with the PC. Nor is anything due to start by itself within SOON_S: a
+  scheduled message, or an agent or a review that goes on once a usage limit
+  resets. Later than that, a weekly limit say, doesn't keep the PC on for
+  days. A plain terminal does not count, since one that shows a running
+  server is never done. Nor does an agent that waits for the user, who is
+  away.
 
 Then a window counts down COUNTDOWN_S with a Cancel button, and looks again
 every second: work that starts meanwhile takes the countdown back.
@@ -41,6 +45,8 @@ COUNTDOWN_S = 60
 # the target is fetched, and looked at, no more often than this
 FETCH_S = 60.0
 LOOK_S = 15.0
+# work that starts by itself within this long keeps the PC on
+SOON_S = 12 * 3600.0
 AI_KINDS = (AgentKind.CLAUDE, AgentKind.OPENAI, AgentKind.GEMINI,
             AgentKind.GROK, AgentKind.MUSE)
 
@@ -220,6 +226,22 @@ class AfterShip(QObject):
                      if a.event_waits()), "")
         if held:
             return f"a message for {held} still waits for other lanes"
+        return self._due_soon(time.time())
+
+    def _due_soon(self, now: float) -> str:
+        """Work of an agent that looks idle but that the PC going off would
+        stop or miss, "" without any."""
+        agents = [a for a in self.win.manager.all_agents()
+                  if a.spec.kind in AI_KINDS]
+        for a in agents:
+            if any(m.due_ts < now + SOON_S for m in a.pending_scheduled()):
+                return f"a scheduled message for {a.spec.name} is due soon"
+            at = self.win.resumes_at(a)
+            if at is not None and at < now + SOON_S:
+                return f"{a.spec.name} goes on when a usage limit resets"
+        for a in agents:
+            if a.is_running() and a.work_in_claude(now):
+                return f"{a.spec.name} has sub-agents or timers running"
         return ""
 
     def note(self, ws_id: str) -> str:

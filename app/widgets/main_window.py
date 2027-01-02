@@ -2334,6 +2334,25 @@ class MainWindow(QMainWindow):
                      and now - r["last"] > 2 * review_limits.RETRY_S]:
             del self._review_retry[gone]
 
+    def resumes_at(self, agent) -> float | None:
+        """When AI Hive puts `agent` back to work by itself after a usage
+        limit, its own or its reviewer's, or None when it won't."""
+        if (agent.is_limit_blocked() and agent.is_running()
+                and (self._startup_recovery if agent.limit_from_startup()
+                     else self._auto_continue)
+                and agent.limit_attempts() < LIMIT_MAX_TRIES):
+            return agent.limit_resets_at()
+        if not self._auto_continue or not agent.spec.lane or not agent.is_pty:
+            return None
+        path = review_limits.note_path(agent.spec.env)
+        note = review_limits.read_note(path) if path else None
+        tries = self._review_retry.get(agent.id, {}).get("tries", 0)
+        if note is None or (tries >= review_limits.MAX_TRIES
+                            and note.chain != 1):
+            return None
+        return review_limits.due_at(note, self._review_spent_for(
+            agent, self._review_spent_until()))[0]
+
     def _review_nudge_done(self, agent, rec: dict, base: str,
                            ok: bool) -> None:
         """The review command's Enter went in (`ok`) or was dropped."""
@@ -5596,6 +5615,10 @@ class MainWindow(QMainWindow):
             why = "the finished lanes differ from what auto-ship read"
         if not why:
             why = self.manager.click_only(integrator)
+        if not why and integrator.is_limit_blocked():
+            # Codex draws its normal empty box then, and would refuse a
+            # request that is already recorded as sent
+            why = "the integrator reached its usage limit"
         if not why and integrator.turn_pending():
             # a long tool call goes quiet with the box drawn empty
             why = "the integrator's turn is still open"

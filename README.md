@@ -51,8 +51,9 @@ the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
 - **Sleep or shut down after the merge.** In the Auto-ship dialog, pick what
   the PC does once everything is merged and no agent is working: sleep,
   hibernate, log off or shut down. What your PC can't do is greyed out. A
-  60 second countdown with a Cancel button comes first. It happens once, and
-  closing AI Hive forgets it.
+  scheduled message or a usage limit's reset due in the next 12 hours keeps
+  the PC on until then. A 60 second countdown with a Cancel button comes
+  first. It happens once, and closing AI Hive forgets it.
 - **You pick the reviewers.** Codex or Claude, with the model and effort
   you choose from each one's list, one or several, per workspace or per
   agent. Reviews are pragmatic: reviewers report only what affects real

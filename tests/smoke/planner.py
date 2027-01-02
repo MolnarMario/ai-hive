@@ -715,6 +715,11 @@ def test_other_cli_integrator():
               len(sig) == 1 and sig[0][1] == flag
               and win._auto_ship_hold(ws, cody, only, sig)[1] == "",
               win._auto_ship_hold(ws, cody, only, sig))
+        cody.mark_limit_blocked(None, from_startup=False)
+        check("cli integrator: a usage limit behind that empty box holds "
+              "Auto-ship",
+              "usage limit" in win._auto_ship_hold(ws, cody, only, sig)[1])
+        cody.clear_limit_block()
         box.feed(CODEX_BOX + "half a thought")
         check("cli integrator: text in it holds Auto-ship",
               "input box" in win._auto_ship_hold(ws, cody, only, sig)[1])

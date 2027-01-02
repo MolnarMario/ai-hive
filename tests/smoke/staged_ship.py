@@ -1184,6 +1184,69 @@ def test_after_ship_picked():
 
 
 @outside_git()
+def test_after_ship_waits_for_work_due_soon():
+    """An agent that looks idle still keeps the PC on while work of its own
+    is due soon: a scheduled message, a usage limit's reset, sub-agents."""
+    import time
+    from app import transcripts
+    with _after("ai-hive-after-d-") as h:
+        win, by, after, look = h.win, h.by, h.after, h.later
+        h.pick(on=True, all=True, uids=[], then="shutdown")
+        h.ship("A3")
+        h.rest(h.lead)
+        _land(h, by["A3"])
+        look()
+        check("after ship, due soon: nothing due, it counts down",
+              after._box is not None, after.note(h.ws.id))
+        a4, hour = by["A4"], 3600
+
+        msg = a4.schedule_message("go on", time.time() + hour)
+        after._count()
+        look()
+        check("after ship, due soon: a scheduled message keeps the PC on",
+              after._box is None and "scheduled message for A4"
+              in after.note(h.ws.id), after.note(h.ws.id))
+        msg.due_ts = time.time() + 72 * hour
+        look()
+        check("after ship, due soon: ...one in three days does not",
+              after._box is not None, after.note(h.ws.id))
+        a4._scheduled.clear()
+
+        win._auto_continue = True
+        with _swap((a4, "is_running", lambda: True)):
+            a4.mark_limit_blocked(time.time() + hour, from_startup=False)
+            after._count()
+            look()
+            check("after ship, due soon: a limit that resets soon keeps the "
+                  "PC on", after._box is None and "A4 goes on"
+                  in after.note(h.ws.id), after.note(h.ws.id))
+            win._auto_continue = False
+            look()
+            check("after ship, due soon: ...not when nothing resumes the "
+                  "agent", after._box is not None, after.note(h.ws.id))
+            win._auto_continue = True
+            a4.clear_limit_block()
+            a4.mark_limit_blocked(time.time() + 72 * hour,
+                                  from_startup=False)
+            look()
+            check("after ship, due soon: ...nor a weekly limit",
+                  after._box is not None, after.note(h.ws.id))
+            a4.clear_limit_block()
+
+            a4.spec.session_id = "after-ship-sub"
+            with _swap((transcripts, "working_subagents",
+                        lambda path, *_a: ["scout"]
+                        if "after-ship-sub" in path else [])):
+                after._count()
+                look()
+                check("after ship, due soon: running sub-agents keep the PC "
+                      "on", after._box is None and "A4 has sub-agents"
+                      in after.note(h.ws.id), after.note(h.ws.id))
+        check("after ship, due soon: and the PC stayed on throughout",
+              h.done == [])
+
+
+@outside_git()
 def test_after_ship_every():
     """Every lane, chosen while the ship is under way: it means that ship,
     happens once, and no older merge sets it off."""
