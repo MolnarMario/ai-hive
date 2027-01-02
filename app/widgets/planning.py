@@ -200,7 +200,18 @@ class Planning(QObject):
         if win.plans.at_work(agent):
             return (f"{name} does a task of the plan that is running. Let the "
                     "plan finish first.")
+        if self.unseen(agent) and win.event_waits._draft(agent):
+            # its role message would wait for the box, and go in later than
+            # the user's look at the card
+            return (f"There may be unsent text in {name}'s input box. Send "
+                    "it, or press Enter in the empty box, then try again.")
         return ""
+
+    def unseen(self, agent) -> bool:
+        """It is running, and an approval it has open can't be seen. Its role
+        message would answer one, so the user looks at the card first."""
+        return (bool(self.win.manager.click_only(agent))
+                and agent.is_running())
 
     def lane_hold(self, ws, agent, unread: bool = False) -> str:
         """The work in `agent`'s own lane that a role would leave behind: a
@@ -350,8 +361,13 @@ class Planning(QObject):
             return (f"{name} restarts for its new instructions and reopens "
                     "this conversation." if agent.is_running() else
                     f"{name} gets its new instructions at its next start.")
-        return (f"{name} gets its new instructions as a message in its "
+        text = (f"{name} gets its new instructions as a message in its "
                 "conversation.")
+        if self.unseen(agent):
+            text += (" Look at its card first. AI Hive can't see whether it "
+                     "is asking for an approval, and that message would "
+                     "answer it.")
+        return text
 
     def _assign_hold(self, ws, agent, current) -> str:
         manager = self.win.manager

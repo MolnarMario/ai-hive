@@ -4286,7 +4286,7 @@ class MainWindow(QMainWindow):
             f"folder{resume}."
             + ("" if current is None else "\n\n" + self._replaces_text(
                 current) + f" It stays the integrator until {name}'s lane is "
-                "there, and if that fails."),
+                f"there, and if that fails. {self.planning._how_told(current)}"),
             handoff_text(agent), self)
         try:
             if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -4917,7 +4917,8 @@ class MainWindow(QMainWindow):
         elif agent.spec.provider != "claude" and self.event_waits._draft(agent):
             # only Claude's box can be cleared for the request (_send_ship)
             why = ("There may be unsent text in the integrator's input box. "
-                   "Send or clear it first.")
+                   "Send it, or press Enter in the empty box, then ship "
+                   "again.")
         else:
             why = ""
         return done, why
@@ -5715,6 +5716,10 @@ class MainWindow(QMainWindow):
                 f"A plan started in {ws.name} meanwhile, and it ships its "
                 f"own stages.")
             return
+        if got.get("on") and why:
+            # stages left from another integrator open it, to end them
+            self._lane_message("Auto-ship not available", why)
+            return
         self.staged_ships.end(ws_id)    # the user picked another way, or off
         # a lane's row stands for every agent in it
         picked = set(got.get("uids") or [])
@@ -5771,6 +5776,14 @@ class MainWindow(QMainWindow):
             return
         if self.manager.is_integrator(agent):
             why = self.planning.leaving_hold(ws, agent)
+            if not why and self.planning.unseen(agent):
+                if not self.planning.confirm(
+                        "Remove role", self.planning._how_told(agent)):
+                    return
+                # the dialog ran its own event loop
+                why = (self.planning.leaving_hold(ws, agent)
+                       if self.manager.is_integrator(agent) else
+                       f"{agent.spec.name} is not the integrator any more.")
             if why:
                 self._lane_message("Still the integrator", why)
                 return
@@ -5827,6 +5840,11 @@ class MainWindow(QMainWindow):
         why = why or refused()
         if not why and current is not None:
             if not self._confirm_replace_integrator(agent, current):
+                return
+            why = self.manager.can_integrate(agent) or refused()
+        elif not why and self.planning.unseen(agent):
+            if not self.planning.confirm(
+                    "Make integrator", self.planning._how_told(agent)):
                 return
             why = self.manager.can_integrate(agent) or refused()
         if why:

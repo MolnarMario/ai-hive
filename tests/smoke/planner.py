@@ -731,6 +731,27 @@ def test_other_cli_integrator():
               flag[:12] in r.typed_in(cody), r.typed_in(cody))
         r.enter(cody)
 
+        from app import staged_ship as ss
+        seq = ss.Sequence(cody.spec.uid, "main", [], approved_at=1.0)
+        seq.status = ss.PAUSED
+        with _swap((win.staged_ships, "sequence", lambda _w: seq),
+                   (m, "integrator", lambda _w: gro)):
+            why = win.staged_ships.resume(ws.id)
+        check("cli integrator: paused stages don't go on with Grok",
+              "only" in why and seq.status == ss.PAUSED, why)
+        gro.write("x")
+        gro._busy = False
+        win._toggle_integrator(ws.id, gro)
+        check("cli integrator: a possible draft holds Grok's role, since its "
+              "message would go in later", m.integrator(ws.id) is cody
+              and "unsent text" in r.said[-1][1], r.said[-1])
+        gro.write("\r")
+        gro._busy = False
+        gro._close_awaited_turn()
+        gro.worker.writes.clear()
+        check("cli integrator: the dialog has the user look for an approval",
+              "asking for an approval" in win.planning._how_told(gro)
+              and "approval" not in win.planning._how_told(cody))
         win._toggle_integrator(ws.id, gro)
         check("cli integrator: Grok is told in a message",
               m.integrator(ws.id) is gro and "Gro" not in moved
@@ -758,6 +779,18 @@ def test_other_cli_integrator():
               (r.asked, r.said[-1:]))
         r.enter(gro)
 
+        r.answer, r.asked[:] = False, []
+        win._toggle_integrator(ws.id, gro)
+        check("cli integrator: removing Grok's role asks, and Cancel keeps "
+              "it", m.integrator(ws.id) is gro and len(r.asked) == 1
+              and "approval" in r.asked[0][1], r.asked)
+        r.answer = True
+        win._toggle_integrator(ws.id, gro)
+        r.answer = False
+        win._toggle_integrator(ws.id, gem)
+        check("cli integrator: so does giving it to Gemini",
+              m.integrator(ws.id) is None and len(r.asked) == 3, r.asked)
+        r.answer = True
         win._toggle_integrator(ws.id, gem)
         rules = (Path(gem.spec.extra_dirs[-1]) / "AGENTS.md").read_text(
             encoding="utf-8")
