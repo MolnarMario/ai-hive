@@ -20,8 +20,8 @@ from urllib.parse import urlparse
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QGuiApplication, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QHBoxLayout,
-                               QMainWindow, QMenu, QMessageBox,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog,
+                               QHBoxLayout, QMainWindow, QMenu, QMessageBox,
                                QProgressDialog, QSplitter, QStackedWidget,
                                QVBoxLayout, QWidget)
 
@@ -42,6 +42,7 @@ from .. import fsopen
 from .. import lanes
 from .. import limit_ledger
 from .. import plan_check
+from .. import power_actions
 from .. import prompt_cache
 from .. import providers
 from .. import repo_activity
@@ -74,6 +75,7 @@ from ..lane_service import LaneService
 from .event_waits import EventWaits
 from .saved_prompts import SavedPrompts
 from .test_pc import TestPc
+from .after_ship import AfterShip
 from .staged_ships import StagedShips
 from .plan_window import HEADER_TIP as PLANS_TIP, Plans
 from .planning import Planning, RoleDialog, handoff_text
@@ -205,9 +207,14 @@ ACCOUNT_CONTINUE_TRIES = 120
 # How often to check whether a cut-off agent's OWN stated reset time has
 # passed. This is the network-free trigger and the one that actually has to be
 # reliable: the usage endpoint 429s intermittently and its "cleared" edge can
-# be missed entirely, which is exactly how a night's work was lost. Pure
-# in-memory comparison, so a minute costs nothing.
-LIMIT_WATCH_MS = 60000
+# be missed entirely, which is exactly how a night's work was lost. Cheap: an
+# unchanged conversation costs one stat, and a busy agent's is not read. An
+# agent already due at launch waits one whole interval, so keep it short.
+LIMIT_WATCH_MS = 10000
+# A reason an agent can't be resumed yet is logged at most this often while it
+# stays the same, or a draft left overnight rolls everything else out of
+# session.log.
+LIMIT_WAIT_LOG_S = 60
 # How long after a nudge to check whether the agent actually got going. Long
 # enough for the TUI to redraw without the banner, short enough that a failed
 # attempt is retried while it still matters.
@@ -221,7 +228,7 @@ AUTO_CONTINUE_VERIFY_MS = 20000
 # here is never fatal -- the identical check runs again at nudge time.
 LIMIT_PHANTOM_CHECK_MS = 3000
 # A resume can land while the window is still shut, so one attempt is not
-# enough — but it must not become a Continue every minute forever either.
+# enough — but it must not become a Continue on every tick forever either.
 LIMIT_RETRY_S = 300
 LIMIT_MAX_TRIES = 4
 
@@ -237,7 +244,7 @@ LIMIT_SWEEP_SLACK_S = 30
 # see TerminalAgent.request_repaint. Three minutes is well past any real TUI
 # launch, so a genuinely booting agent is never poked, while an agent whose
 # card has never been on screen no longer waits for the user to click it.
-LIMIT_REPAINT_AFTER_WAITS = 3
+LIMIT_REPAINT_AFTER_WAITS = 180_000 // LIMIT_WATCH_MS
 
 # How long a live Claude latch may stand with the conversation on disk NOT
 # ending on a cut-off before `_clear_carried_on_latches` drops it as a repaint
@@ -284,8 +291,9 @@ FRESH_SHIP_TOKENS = 120_000
 # does not free up on the exact second its banner named — the clock is printed
 # to the minute, the server rounds, and a nudge into a still-shut window costs
 # one of the few retries above. The account READING needs no such slack: when
-# it reports headroom the window is provably open already.
-LIMIT_RESET_GRACE_S = 120
+# it reports headroom the window is provably open already. Never under 60: a
+# clock printed to the minute can be that much early.
+LIMIT_RESET_GRACE_S = 75
 # Once a Claude agent's own clock says its window reopened, the account reading
 # gets the last word before anything is typed (`_account_verdict`): a reading
 # taken after the reset that still shows a limit out holds the agent, at no
@@ -301,11 +309,11 @@ MODEL_LIMIT_OF_WINDOW = {"opus": "seven_day_opus", "sonnet": "seven_day_sonnet"}
 # How long past the reset a Claude agent whose OWN auto-continue is armed is
 # left to it (`_leave_to_claude`). Claude fires 30 to 90 s after the server's
 # reset, and the clock AI Hive reads is that reset printed to the minute, so
-# Claude's continuation is due by 150 s past it. AI Hive gives it 5 minutes
-# beyond that before sending its own. Typing first is what this prevents: the
+# Claude's continuation is due by 150 s past it. AI Hive gives it 90 s beyond
+# that before sending its own. Typing first is what this prevents: the
 # account's cleared edge used to nudge 8 s after the reset, which Claude
 # counts as a manual submit, so its own hidden continuation never ran.
-CLAUDE_OWN_CONTINUE_S = 150 + 300
+CLAUDE_OWN_CONTINUE_S = 150 + 90
 # An Esc AI Hive itself sent cancels Claude's timer with the same notice a
 # person's Esc does. A cancel notice this soon after one of ours is ours.
 APP_ESC_WINDOW_S = 15
@@ -764,6 +772,8 @@ class MainWindow(QMainWindow):
         self.event_waits = EventWaits(self)
         # Auto-ship's third way: groups of lanes in an approved order
         self.staged_ships = StagedShips(self)
+        # sleep or shut down once Auto-ship's work is merged
+        self.after_ship = AfterShip(self)
         self.saved_prompts = SavedPrompts(self)
         self.test_pc = TestPc(self)
         # Hive Plans: the header's Plans button and every run (plan_window.py)
@@ -804,6 +814,8 @@ class MainWindow(QMainWindow):
         # agent that never gets a frame is eventually asked for one rather than
         # waited on forever (see LIMIT_REPAINT_AFTER_WAITS)
         self._limit_wait_ticks: dict[str, int] = {}
+        # agent id -> (line, when) of its last _limit_wait_audit
+        self._limit_wait_said: dict[str, tuple] = {}
         # why the account check is holding a due agent, per agent id, so the
         # audit line and the poll kick happen once per hold, not every minute
         # (see `_account_verdict`)
@@ -1979,6 +1991,16 @@ class MainWindow(QMainWindow):
         except Exception:
             pass    # forensics must never break the feature they observe
 
+    def _limit_wait_audit(self, agent, line: str) -> None:
+        """`_limit_audit` for a reason that can hold on every tick: the same
+        line for the same agent at most once per LIMIT_WAIT_LOG_S."""
+        now = time.monotonic()
+        said = self._limit_wait_said.get(agent.id)
+        if said and said[0] == line and now - said[1] < LIMIT_WAIT_LOG_S:
+            return
+        self._limit_wait_said[agent.id] = (line, now)
+        self._limit_audit(line)
+
     def _on_agent_limit_blocked(self, ws_id: str, agent_id: str) -> None:
         agent = self.manager.agent(ws_id, agent_id)
         if agent is None:
@@ -2236,7 +2258,7 @@ class MainWindow(QMainWindow):
         apart and capped at MAX_TRIES per agent, across notes: a retry
         into a limit that is still spent leaves a fresh note that may read
         as due at once, and without the cap that would type the command
-        every minute. The count starts over for a review the limit stopped
+        over and over. The count starts over for a review the limit stopped
         first (the note's `chain` is 1; the runner counts one more for each
         run that meets the limit again while a note is there). A review
         the user reran by hand, or the retry itself, removes the note when
@@ -2311,6 +2333,25 @@ class MainWindow(QMainWindow):
                      if k not in live
                      and now - r["last"] > 2 * review_limits.RETRY_S]:
             del self._review_retry[gone]
+
+    def resumes_at(self, agent) -> float | None:
+        """When AI Hive puts `agent` back to work by itself after a usage
+        limit, its own or its reviewer's, or None when it won't."""
+        if (agent.is_limit_blocked() and agent.is_running()
+                and (self._startup_recovery if agent.limit_from_startup()
+                     else self._auto_continue)
+                and agent.limit_attempts() < LIMIT_MAX_TRIES):
+            return agent.limit_resets_at()
+        if not self._auto_continue or not agent.spec.lane or not agent.is_pty:
+            return None
+        path = review_limits.note_path(agent.spec.env)
+        note = review_limits.read_note(path) if path else None
+        tries = self._review_retry.get(agent.id, {}).get("tries", 0)
+        if note is None or (tries >= review_limits.MAX_TRIES
+                            and note.chain != 1):
+            return None
+        return review_limits.due_at(note, self._review_spent_for(
+            agent, self._review_spent_until()))[0]
 
     def _review_nudge_done(self, agent, rec: dict, base: str,
                            ok: bool) -> None:
@@ -2532,7 +2573,7 @@ class MainWindow(QMainWindow):
         banner drawn with cursor jumps instead of spaces, and wordings the CLI
         added later), and each miss was silent: the agent simply sat on a
         spent limit. The transcript is written by the CLI itself in a stable
-        JSON shape, so reading it once a minute turns the next such change
+        JSON shape, so reading it every few seconds turns the next such change
         into a late resume instead of a lost night. Cheap: `limit_cut_off` is
         cached by (mtime, size), so an unchanged conversation costs one stat.
 
@@ -2676,7 +2717,10 @@ class MainWindow(QMainWindow):
             spec = agent.spec
             if (spec.provider != "openai" or not agent.is_pty
                     or not agent.is_running() or not spec.session_id
-                    or agent.id in self._resume_pending):
+                    or agent.id in self._resume_pending
+                    # a working agent's file grows all the time, and this
+                    # reads it on the GUI thread
+                    or (agent.is_busy() and not agent.is_limit_blocked())):
                 continue
             info = transcripts.codex_limit_cut_off(spec.session_id)
             if not info:
@@ -2801,20 +2845,21 @@ class MainWindow(QMainWindow):
             self._resume_pending.discard(agent.id)
             return
         # An agent recovered at startup may still be booting its TUI. Don't
-        # poke a launching terminal with stray Esc keys every minute — just
+        # poke a launching terminal with stray Esc keys on every tick — just
         # wait. `nudge` would refuse anyway, and a refusal costs no attempt, so
         # the watchdog picks it up as soon as the prompt is live.
         if not agent.prompt_ready():
             self._resume_pending.discard(agent.id)
             waits = self._limit_wait_ticks.get(agent.id, 0) + 1
             self._limit_wait_ticks[agent.id] = waits
-            self._limit_audit(f"WAIT agent={agent.spec.name} (TUI not ready)")
+            self._limit_wait_audit(
+                agent, f"WAIT agent={agent.spec.name} (TUI not ready)")
             # Waiting is right for a booting TUI; waiting FOREVER is how this
             # silently does nothing. A card in a workspace the user has not
             # opened never receives a resizeEvent, so its child is never asked
             # to redraw, so a prompt footer missed on the way past is never
-            # seen again and this branch is taken every minute for as long as
-            # the app runs (observed live 2026-08-07: nine ticks, ending only
+            # seen again and this branch is taken every tick for as long as
+            # the app runs (observed live 2026-08-07: nine minutes, ending only
             # when the user clicked that workspace). After a few minutes'
             # patience, ask for the frame instead of hoping for it. Once only,
             # and never during a normal launch — this path is reached only by
@@ -2905,8 +2950,9 @@ class MainWindow(QMainWindow):
                 # the user is typing in it: ours would join theirs and send
                 # both. Not an attempt; the next tick looks again.
                 self._resume_pending.discard(agent.id)
-                self._limit_audit(f"NUDGE-SKIP agent={agent.spec.name} "
-                                  f"(the user is typing)")
+                self._limit_wait_audit(
+                    agent, f"NUDGE-SKIP agent={agent.spec.name} "
+                           f"(the user is typing)")
                 return
             if not agent.nudge(AUTO_CONTINUE_TEXT, entered):
                 # not an attempt: note_limit_attempt only counts a nudge
@@ -2916,8 +2962,8 @@ class MainWindow(QMainWindow):
                        if agent.submit_in_flight()
                        else "earlier text left in the input box"
                        if agent.typed_text_left() else "prompt not ready")
-                self._limit_audit(f"NUDGE-SKIP agent={agent.spec.name} "
-                                  f"({why})")
+                self._limit_wait_audit(
+                    agent, f"NUDGE-SKIP agent={agent.spec.name} ({why})")
                 return
             agent.note_limit_attempt()
             self._limit_verifying.add(agent.id)
@@ -3649,6 +3695,16 @@ class MainWindow(QMainWindow):
         elif not self._display_watch.start():
             self.store.audit("KEEP-AWAKE display watch FAILED")
 
+    def let_sleep(self, over: bool = False) -> None:
+        """AI Hive is about to put the PC to sleep itself (AfterShip): let go
+        of the hold, which keeps a Modern Standby PC up. It still counts as
+        held, so the display coming back on asks for it again. `over`: the PC
+        did not go to sleep, so ask right away."""
+        if self._keep_awake_held:
+            ok = keep_awake.rearm() if over else keep_awake.hold(False)
+            self.store.audit(f"KEEP-AWAKE {'rearm' if over else 'let go'}"
+                             f"{'' if ok else ' FAILED'}")
+
     def _on_display_changed(self, state: int) -> None:
         """The display came on, maybe out of a sleep the user started, which
         ended the hold (keep_awake docstring): ask Windows again. Never on
@@ -3841,13 +3897,13 @@ class MainWindow(QMainWindow):
         self.manager.set_workspace_lanes(ws_id, on)
 
     # Test finished work on GitHub (app/github_tests.py), in every workspace
-    # here or in one from its Tests menu (widgets/test_pc.py). Only those
+    # here or in one from its Tests dialog (widgets/test_pc.py). Only those
     # clicks turn it on, each after a yes to what it shows others.
 
     def _confirm_github_tests(self, where: str, flow: str) -> bool:
         """The user's yes to unfinished work on GitHub (tests replace it)."""
         return QMessageBox.question(
-            self, "GitHub tests",
+            QApplication.activeModalWidget() or self, "GitHub tests",
             f"Test finished work on GitHub in {where}?\n\nBefore an agent "
             f"flags its work as done, AI Hive pushes its lane's branch to "
             f"the project's GitHub repository, starts {flow} on it and "
@@ -4028,7 +4084,7 @@ class MainWindow(QMainWindow):
         agent.release_start(run=True)
 
     TWO_LANES_HINT = ("[Two lanes in this workspace. Pick an integrator (the "
-                      "flag in a laned Claude agent's tray). When you ask "
+                      "flag in a laned agent's tray). When you ask "
                       "it to, it ships the lanes whose agent committed "
                       "\"Task done\".]")
 
@@ -4272,6 +4328,9 @@ class MainWindow(QMainWindow):
         the user approved for the new conversation is kept in
         _integrator_handoff."""
         name = agent.spec.name
+        # New Agent's Conversation picker lists Claude conversations only
+        resume = (", and New Agent can resume it"
+                  if agent.spec.provider == "claude" else "")
         ws = self.manager.workspace_of(agent.id)
         current = self.manager.integrator(ws.id) if ws else None
         dlg = RoleDialog(
@@ -4280,10 +4339,10 @@ class MainWindow(QMainWindow):
             f"{agent.spec.cwd} into a new folder and branch of its own, "
             f"starts a new conversation there and becomes this workspace's "
             f"integrator. The current conversation stays in this workspace's "
-            f"folder, and New Agent can resume it."
+            f"folder{resume}."
             + ("" if current is None else "\n\n" + self._replaces_text(
                 current) + f" It stays the integrator until {name}'s lane is "
-                "there, and if that fails."),
+                f"there, and if that fails. {self.planning._how_told(current)}"),
             handoff_text(agent), self)
         try:
             if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -4309,9 +4368,9 @@ class MainWindow(QMainWindow):
         return QMessageBox.question(
             self, "Replace integrator",
             f"{agent.spec.name} becomes this workspace's integrator, in the "
-            f"lane it has.\n\n{self._replaces_text(current)}\n\nBoth get "
-            f"their new instructions in the conversation they have. One that "
-            f"is running restarts for that and reopens it.",
+            f"lane it has.\n\n{self._replaces_text(current)}\n\n"
+            f"{self.planning._how_told(agent)} "
+            f"{self.planning._how_told(current)}",
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel) == QMessageBox.StandardButton.Ok
 
@@ -4828,7 +4887,6 @@ class MainWindow(QMainWindow):
                    "reviewed and tested, and merges it.")
             adopt = (self._adopt_state(ws, agent, role=True)
                      if why and not agent.spec.lane
-                     and agent.spec.provider == "claude"
                      and not self.manager.is_planner(agent) else None)
             if adopt is not None:
                 # the role takes it into its own lane first, one click
@@ -4839,6 +4897,8 @@ class MainWindow(QMainWindow):
                        + tip)
             if current is not None:
                 tip = f"Takes the role over from {current.spec.name}. {tip}"
+            if self.manager.click_only(agent):
+                tip += "\n\n" + self.manager.click_only(agent)
             info["role"] = ("Make integrator" if current is None
                             else "Replace integrator…", not why, why or tip)
         return info
@@ -4910,6 +4970,11 @@ class MainWindow(QMainWindow):
             why = "Wait until the integrator has finished its turn."
         elif not agent.prompt_ready():
             why = "The integrator is still starting."
+        elif agent.spec.provider != "claude" and self.event_waits._draft(agent):
+            # only Claude's box can be cleared for the request (_send_ship)
+            why = ("There may be unsent text in the integrator's input box. "
+                   "Send it, or press Enter in the empty box, then ship "
+                   "again.")
         else:
             why = ""
         return done, why
@@ -4953,7 +5018,8 @@ class MainWindow(QMainWindow):
         if why:
             self._lane_message("Nothing shipped", why)
             return
-        if not self._ship_skip_confirm and not self._confirm_ship(agent, done):
+        if (not self._ship_skip_confirm or self.manager.click_only(agent)) \
+                and not self._confirm_ship(agent, done):
             return
         # the dialog ran its own event loop: a scheduled send may have
         # started a turn, or a lane poll moved a flag, meanwhile
@@ -4993,9 +5059,10 @@ class MainWindow(QMainWindow):
         a leftover draft, the two went in as one message, so the card
         empties the box first (TerminalCard.empty_input_then) and the
         request follows once Claude has drawn it empty (_ship_emptied). An
-        empty box sends it at once."""
+        empty box sends it at once. Only Claude's box can be emptied so:
+        _ship_state turned any other with a draft away."""
         card = self._card_for_agent(agent.id)
-        if card is None:
+        if card is None or agent.spec.provider != "claude":
             self._type_ship(agent, done, only, note)
             return
         name = agent.spec.name
@@ -5102,6 +5169,7 @@ class MainWindow(QMainWindow):
         integrator = self.manager.integrator(ws.id)
         if integrator is None:
             return
+        self.after_ship.shipped(ws, [(a.spec.lane, v.done) for a, v in done])
         cfg = dict(ws.auto_ship)
         sent = auto_ship.prune_sent(cfg, self._auto_ship_lanes(ws,
                                                                integrator))
@@ -5307,6 +5375,8 @@ class MainWindow(QMainWindow):
                 self._end_ship_wake(uid, "")
                 self._store_audit(f"AUTOSHIP-DROP agent={name!r}: the lanes "
                                   f"changed while it woke up")
+                self.after_ship.not_shipped(
+                    entry["ws_id"], {sha for _k, sha in entry["auto_sig"]})
                 # never asked, so not sent: put the setting back as it was
                 # before the ask (the user did not change it: auto_gen)
                 self.manager.set_auto_ship(entry["ws_id"], {
@@ -5322,14 +5392,15 @@ class MainWindow(QMainWindow):
                      f"the menu again to see the new list.")
             return
         card = self._card_for_agent(agent.id)
-        if not why and card is not None and card.input_box_has_text():
+        if (not why and card is not None and agent.spec.provider == "claude"
+                and card.input_box_has_text()):
             # the user typed this after the click, while it woke: waited
             # out, not erased like a box left over from before (_send_ship).
             # Not has_draft, which misses text behind a caret parked at the
             # box's start, and _send_ship would erase that
             why = "draft"
         if (not why and entry.get("only") is not None
-                and (card is None or not card.prompt_box_free())):
+                and not self._box_seen_free(agent)):
             # auto-ship types only into a box it can see is empty
             why = "draft"
         if why:
@@ -5375,11 +5446,17 @@ class MainWindow(QMainWindow):
         elif agent.is_asleep():
             note = (f"\n\n{agent.spec.name} is asleep to free memory. OK "
                     f"resumes its conversation first.")
-        elif card is not None and card.input_box_has_text():
+        elif (card is not None and agent.spec.provider == "claude"
+              and card.input_box_has_text()):
             # _send_ship erases it: say so while Cancel can still keep it
             note = "\n\nThe request replaces the unsent text in its input box."
         else:
             note = ""
+        look = bool(self.manager.click_only(agent))
+        if look and not agent.is_asleep():
+            note += (f"\n\nLook at {agent.spec.name}'s card first. AI Hive "
+                     f"can't see whether it is asking for an approval, and "
+                     f"this request would answer it.")
         box = QMessageBox(
             QMessageBox.Icon.Question, "Ship finished lanes",
             f"{agent.spec.name} combines these lanes into one pull request, "
@@ -5390,7 +5467,8 @@ class MainWindow(QMainWindow):
         # keep the Python reference: box.checkBox() alone hands back a bare
         # QObject without isChecked()
         again = QCheckBox("Don't ask again")
-        box.setCheckBox(again)
+        if not look:        # the user's look at the card is asked every time
+            box.setCheckBox(again)
         ok = box.exec() == QMessageBox.StandardButton.Ok
         skip = ok and again.isChecked()
         # parented to the window, so it would live until exit otherwise
@@ -5447,8 +5525,9 @@ class MainWindow(QMainWindow):
 
     def _sync_auto_ship_timer(self) -> None:
         armed = (not getattr(self, "_closing", False)
-                 and any(auto_ship.owns(w.auto_ship)
-                         for w in self.manager.workspaces))
+                 and (self.after_ship.armed()
+                      or any(auto_ship.owns(w.auto_ship)
+                             for w in self.manager.workspaces)))
         if armed and not self._auto_ship_timer.isActive():
             self._auto_ship_timer.start()
         elif not armed:
@@ -5459,6 +5538,7 @@ class MainWindow(QMainWindow):
         for ws in self.manager.workspaces:
             if auto_ship.owns(ws.auto_ship):
                 self._check_auto_ship(ws.id)
+        self.after_ship.tick()
         self._sync_auto_ship_timer()
 
     def _check_auto_ship(self, ws_id: str) -> None:
@@ -5533,7 +5613,12 @@ class MainWindow(QMainWindow):
         if not why and sorted((auto_ship.lane_key(a.spec.lane["root"]),
                                v.done) for a, v in done) != list(sig):
             why = "the finished lanes differ from what auto-ship read"
-        card = self._card_for_agent(integrator.id)
+        if not why:
+            why = self.manager.click_only(integrator)
+        if not why and integrator.is_limit_blocked():
+            # Codex draws its normal empty box then, and would refuse a
+            # request that is already recorded as sent
+            why = "the integrator reached its usage limit"
         if not why and integrator.turn_pending():
             # a long tool call goes quiet with the box drawn empty
             why = "the integrator's turn is still open"
@@ -5542,8 +5627,8 @@ class MainWindow(QMainWindow):
             # (_wake_agent), and the ask, already recorded as sent, would
             # never be made again
             why = "the integrator is still going to sleep"
-        if (not why and not integrator.is_asleep()
-                and (card is None or not card.prompt_box_free())):
+        if not why and not integrator.is_asleep() \
+                and not self._box_seen_free(integrator):
             # Ship finished lanes clears a leftover draft on the user's
             # click; nobody clicked here, so the draft waits for its owner.
             # A screen with no recognizable input box waits too: it would
@@ -5552,11 +5637,22 @@ class MainWindow(QMainWindow):
                    "on screen")
         return done, why
 
+    def _box_seen_free(self, agent) -> bool:
+        """Its input box is on screen and seen to be empty: what a request
+        nobody clicked for needs."""
+        card = self._card_for_agent(agent.id)
+        if card is None:
+            return False
+        if agent.spec.provider == "openai":
+            return card.codex_box_empty()
+        return card.prompt_box_free()
+
     def _fire_auto_ship(self, ws, integrator, plan, done, only) -> None:
         """Ask the integrator, as Ship finished lanes would, and record the
         flagged commits it was asked about before anything is typed: a
         request that then fails is told to the user, never retried."""
         self._auto_ship_pending.pop(ws.id, None)
+        self.after_ship.shipped(ws, [(a.spec.lane, v.done) for a, v in done])
         cfg = dict(ws.auto_ship)
         sent_before = list(cfg["sent"])
         plan_uids = list(cfg["uids"])
@@ -5609,8 +5705,26 @@ class MainWindow(QMainWindow):
             card.refresh_lane()
 
     def _auto_ship_offer(self, ws, agent) -> tuple:
-        """(label, enabled, tooltip) for the integrator chip's Auto-ship."""
+        """(label, enabled, tooltip) for the integrator chip's Auto-ship,
+        with what the PC does after it."""
+        label, enabled, tip = self._auto_ship_state(ws, agent)
+        do = self.after_ship.chosen(ws.id)
+        if do:
+            verb = power_actions.VERBS[do]
+            # its last picked lanes are on their way, so it is off already
+            label = (f"{label.removesuffix(')…')}, then {verb})…"
+                     if auto_ship.owns(ws.auto_ship) else
+                     f"Auto-ship (shipping, then {verb})…")
+            note = self.after_ship.note(ws.id)
+            tip += (f"\n\nThis PC will {verb} once it is merged."
+                    + (f" Waiting: {note}." if note else ""))
+        return (label, enabled, tip)
+
+    def _auto_ship_state(self, ws, agent) -> tuple:
         at = self.staged_ships.describe(ws)
+        why = self.manager.click_only(agent)
+        if why and not auto_ship.owns(ws.auto_ship):
+            return ("Auto-ship…", False, why)
         if at:
             return (f"Auto-ship ({at})…", True,
                     f"{agent.spec.name} ships the stages you approved, one "
@@ -5646,6 +5760,10 @@ class MainWindow(QMainWindow):
         ws = self.manager.workspace(ws_id)
         if ws is None or not self.manager.is_integrator(agent):
             return
+        why = self.manager.click_only(agent)
+        if why and not auto_ship.owns(ws.auto_ship):
+            self._lane_message("Auto-ship not available", why)
+            return
         if self.plans.going(ws_id) and not auto_ship.owns(ws.auto_ship):
             # it would ship the plan's lanes before their stage is done
             self._lane_message(
@@ -5666,18 +5784,26 @@ class MainWindow(QMainWindow):
             else:
                 status = "not done"
             rows.append((ln.uids, ln.name, status))
+        staged = auto_ship.stages(ws.auto_ship) is not None
         shown = (ws.auto_ship if preset is None else
                  {**ws.auto_ship, "on": True, "all": False,
                   "uids": list(preset)})
         got = self._ask_auto_ship(agent.spec.name, shown, rows, ws_id)
-        if (got is None or got.get("stages")
-                or not self.manager.is_integrator(agent)):
-            return              # approved stages are on already
+        if got is None or not self.manager.is_integrator(agent):
+            return
+        then = got.get("then", "")
+        if got.get("stages"):   # approved stages are on already
+            self.after_ship.choose(ws, then, same=staged)
+            return
         if got.get("on") and self.plans.going(ws_id):
             self._lane_message(
                 "Auto-ship not available",
                 f"A plan started in {ws.name} meanwhile, and it ships its "
                 f"own stages.")
+            return
+        if got.get("on") and why:
+            # stages left from another integrator open it, to end them
+            self._lane_message("Auto-ship not available", why)
             return
         self.staged_ships.end(ws_id)    # the user picked another way, or off
         # a lane's row stands for every agent in it
@@ -5690,8 +5816,11 @@ class MainWindow(QMainWindow):
                "uids": [] if got.get("all") else uids,
                "sent": list(ws.auto_ship["sent"])}
         self._drop_auto_ship_wait(ws_id)
+        before = auto_ship.scope_of(ws.auto_ship)
         self.manager.set_auto_ship(ws_id, cfg)
         cfg = ws.auto_ship
+        self.after_ship.choose(ws, then, same=not staged and before
+                               == auto_ship.scope_of(cfg))
         names = {a.spec.uid: a.spec.name for a in ws.agents}
         what = auto_ship.describe(cfg, names)
         self._store_audit(f"AUTOSHIP-SET ws={ws_id} {what!r}")
@@ -5709,8 +5838,8 @@ class MainWindow(QMainWindow):
     def _ask_auto_ship(self, name: str, cfg: dict, rows: list,
                        ws_id: str = ""):
         """Open the Auto-ship dialog; {"on", "all", "uids"}, {"stages": True}
-        once the user approved stages there, or None when cancelled (tests
-        replace it). `rows`: (uids, name, status) per lane; the dialog picks
+        once the user approved stages there, each with "then"
+        (AfterShip.choose), or None when cancelled (tests replace it). `rows`: (uids, name, status) per lane; the dialog picks
         by the lane's first uid."""
         from .auto_ship_dialog import AutoShipDialog
         dlg = AutoShipDialog(
@@ -5718,7 +5847,7 @@ class MainWindow(QMainWindow):
                                    if set(uids) & set(cfg["uids"])
                                    for u in uids[:1]]},
             [(uids[0], n, st) for uids, n, st in rows], self,
-            self.staged_ships, ws_id)
+            self.staged_ships, ws_id, self.after_ship.chosen(ws_id))
         try:
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return None
@@ -5735,6 +5864,14 @@ class MainWindow(QMainWindow):
             return
         if self.manager.is_integrator(agent):
             why = self.planning.leaving_hold(ws, agent)
+            if not why and self.planning.unseen(agent):
+                if not self.planning.confirm(
+                        "Remove role", self.planning._how_told(agent)):
+                    return
+                # the dialog ran its own event loop
+                why = (self.planning.leaving_hold(ws, agent)
+                       if self.manager.is_integrator(agent) else
+                       f"{agent.spec.name} is not the integrator any more.")
             if why:
                 self._lane_message("Still the integrator", why)
                 return
@@ -5762,12 +5899,8 @@ class MainWindow(QMainWindow):
                     or (current is not None
                         and self.planning.leaving_hold(ws, current)) or "")
         why = self.manager.can_integrate(agent)
-        # only a Claude agent can take the role after its lane: a Gemini
-        # card also offers Restart in own lane, and adopting it here
-        # would stop it for a role set_integrator then refuses
         adopt = (self._adopt_state(ws, agent, role=True)
                  if why and not agent.spec.lane
-                 and agent.spec.provider == "claude"
                  and not self.manager.is_planner(agent) else None)
         if adopt is not None:
             # no lane yet: Restart in own lane, and the role follows once
@@ -5795,6 +5928,11 @@ class MainWindow(QMainWindow):
         why = why or refused()
         if not why and current is not None:
             if not self._confirm_replace_integrator(agent, current):
+                return
+            why = self.manager.can_integrate(agent) or refused()
+        elif not why and self.planning.unseen(agent):
+            if not self.planning.confirm(
+                    "Make integrator", self.planning._how_told(agent)):
                 return
             why = self.manager.can_integrate(agent) or refused()
         if why:
@@ -7267,7 +7405,7 @@ class MainWindow(QMainWindow):
         page.reorderCommitted.connect(self.manager.reorder_agents)
         page.laneActionRequested.connect(self._on_lane_action)
         page.lanesToggled.connect(self._on_workspace_lanes_toggled)
-        page.testsMenuRequested.connect(self.test_pc.open_menu)
+        page.testsRequested.connect(self.test_pc.open_tests)
         page.reviewersRequested.connect(self._edit_workspace_reviewers)
         page.plansRequested.connect(self.plans.toggle)
         page.set_plans_state("", PLANS_TIP)
@@ -8162,9 +8300,10 @@ class MainWindow(QMainWindow):
                                                 launch))
 
     def _check_switch_backs(self, now: float) -> None:
-        """Once a minute: an agent an account fallback moved, whose own
-        login's limit should have reset by now, goes back when that login's
-        reading shows room and it is idle (opt-in, app/account_fallback.py)."""
+        """On every limit watch tick: an agent an account fallback moved,
+        whose own login's limit should have reset by now, goes back when that
+        login's reading shows room and it is idle (opt-in,
+        app/account_fallback.py)."""
         if not self._account_switch_back or self._closing:
             return
         from .self_update_dialog import Job
@@ -10635,6 +10774,7 @@ class MainWindow(QMainWindow):
             pass
         self._taskbar_timer.stop()
         self._auto_ship_timer.stop()
+        self.after_ship.shutdown()
         self.plans.shutdown()
         self.planning.shutdown()
         self._save_timer.stop()

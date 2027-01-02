@@ -2310,6 +2310,16 @@ def _in_commit(cwd: str, sha: str, commit: str) -> bool:
             or _landed(cwd, sha, commit))
 
 
+def all_in_base(rows) -> bool:
+    """Every (repo, base, commit) of `rows` is in its base, as far as the
+    last fetch knows. A git call that failed reads as not there."""
+    for repo, base, sha in rows:
+        _ref, head, _local = _base_ref_sha(repo, base or default_base(repo))
+        if not head or not _in_commit(repo, sha, head):
+            return False
+    return bool(rows)
+
+
 def _review_saw(root: str, flag: str, base_ref: str, sha: str) -> bool:
     """The review behind `flag` had `sha` in its diff: the base it ran
     against did not have that work yet. The next task's review, after `sha`

@@ -170,9 +170,9 @@ def test_plan_d_whole_run():
           s.opened() == [API, PANEL, FILTERS, CACHE]
           and s.status(TESTS) == pc.T_WAITING)
     s.done(CACHE)
-    s.now += 30
+    s.now += pc.SETTLE_S * 0.5
     s.done(FILTERS, commit="newer")
-    s.now += 40
+    s.now += pc.SETTLE_S * 0.7
     s.done(PANEL, FILTERS, CACHE)
     s.run()
     check("plan engine: a replaced flag starts the wait again",

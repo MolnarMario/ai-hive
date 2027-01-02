@@ -675,7 +675,7 @@ def gemini_reset_at(text: str, now: float | None = None) -> float | None:
 #
 # That is how 0.172 drew it. 0.180 paints each row with a cursor jump and no
 # line end, so nothing here matches its live screen: those cut-offs come from
-# the conversation file (`transcripts.codex_limit_cut_off`, read once a minute
+# the conversation file (`transcripts.codex_limit_cut_off`, read every few seconds
 # by `MainWindow._sweep_codex_cut_offs`). Don't teach this to read the jumps.
 # 0.180 also repaints old rows when the conversation scrolls, so an old
 # message would count as a new arrival after every resume.

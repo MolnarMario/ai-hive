@@ -30,20 +30,24 @@ into the conversation it was written for.
 
 ## Integrator
 
-Only Claude, for now. The integrator is asked to ship by typing into it, and
-AI Hive must know that its input box is empty and that it takes a prompt.
-For each other CLI, before `workspace_manager.INTEGRATOR_GAPS` drops it:
+Every AI CLI can have the role, in a lane of its own. All get the same
+instructions (`coordination._integrator_text`), at launch by the channels in
+the table above and, for a role that changes in a conversation, the same way
+a Planner's do.
 
-- Its empty input box is recognised, a draft in it is never sent or
-  cleared, and a typed request is seen to go in.
-- Its turn end, its questions and its permission prompts are recognised, so
-  Auto-ship and a plan don't type into a working or waiting agent.
-- It can run `git fetch`, `git merge`, `git push`, `gh pr` and
-  `aihive-review` in a lane without stopping to ask (Codex's sandbox keeps
-  `.git` read-only and each of them goes through its approval).
-- `aihive-review` finds its reviewers file and leaves its receipt from
-  inside that CLI's sandbox.
-- One full ship on a scratch repository.
+| CLI | Ship finished lanes | Auto-ship, its stages and plans |
+| --- | --- | --- |
+| Claude | Yes. A draft in its box is cleared first, and the dialog says so | Yes |
+| Codex | Yes, when its box holds no draft | Yes: its empty box and its open approvals are both recognised |
+| Gemini, Grok, Muse | Yes, when no key was typed since the last message. The dialog always asks the user to look at the card | No |
+
+A CLI leaves the last row (`providers.READABLE`) once AI Hive can tell from
+its screen that its box is empty and that it is asking for nothing. Until then
+an open approval looks like a quiet prompt, and Enter would answer it.
+
+Not verified: no full ship was run with an integrator other than Claude. Codex
+sends `git add`, `commit`, `merge`, `fetch` and `push` and `gh` through its
+approval step, so without an `approvals_reviewer` it stops for the user.
 
 ## Collaborators
 

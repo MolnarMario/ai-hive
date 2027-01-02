@@ -8,6 +8,23 @@ Every PR merged to `main` bumps `__version__` in `app/__init__.py` and adds a
 `## x.y.z` section here with the same number (a smoke check enforces it). No
 em dashes: this text is shown in the app.
 
+## 0.95.0
+
+- **Sleep or shut down after Auto-ship.** In the Auto-ship dialog, pick what
+  the PC does once everything is merged and no agent is working: sleep,
+  hibernate, log off or shut down. A 60 second countdown with a Cancel button
+  comes first. It happens once, and closing AI Hive forgets it.
+- **Any AI agent can be the integrator**: Claude, Codex, Gemini, Grok or Muse.
+  Codex also works with Auto-ship, stages and plans. Gemini, Grok and Muse ship
+  only when you click **Ship finished lanes**.
+- **Tests** in the workspace header now opens one window with the Test PC
+  switch, where this workspace tests and what the test PC runs.
+- **Shorter waits.** Auto-ship asks 20 seconds after the last lane is done
+  instead of a minute, the next stage starts sooner after a merge, and agents
+  stopped by a usage limit continue sooner after it resets.
+- In New Agent, **Make this the default** sits under its own line, apart from
+  the role.
+
 ## 0.94.0
 
 - **Run tests on another PC.** If you have a second Windows PC, your agents'

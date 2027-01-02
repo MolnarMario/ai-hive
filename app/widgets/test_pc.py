@@ -1,7 +1,12 @@
-"""The user's test PC in the window: the Options switch with its setup, and
-the Tests menu in each workspace's header (app/remote_tests.py runs them).
+"""The user's test PC in the window: its switch with its setup, and the Tests
+dialog behind each workspace's header button (app/remote_tests.py runs them).
 
-OFF UNTIL THE USER SETS IT UP. The Options switch starts off. Turning it on
+ONE SWITCH, SHOWN TWICE: in Options and in the Tests dialog. Either one goes
+through `TestPc.toggle` and both show what came of it, at once and for every
+workspace. The rest of the dialog, where this workspace tests and what the
+test PC runs for it, is only kept on Save.
+
+OFF UNTIL THE USER SETS IT UP. The switch starts off. Turning it on
 the first time opens the setup, and it goes on only once that PC answered and
 has Git. From then on the setup stays saved: switching it off and on again
 asks nothing, and only Forget removes it. Off, a workspace that picked the
@@ -22,14 +27,16 @@ import html
 import threading
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog,
-                               QDialogButtonBox, QFormLayout, QHBoxLayout,
-                               QLabel, QLineEdit, QMenu, QMessageBox,
-                               QPushButton, QSpinBox, QVBoxLayout)
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QDialog,
+                               QDialogButtonBox, QFormLayout, QFrame,
+                               QHBoxLayout, QLabel, QLayout, QLineEdit,
+                               QMessageBox, QPushButton, QRadioButton,
+                               QScrollArea, QSpinBox, QVBoxLayout, QWidget)
 
 from .. import github_tests, lanes, remote_tests, test_pc_setup
 from ..perf_sections import perf_section
-from .ornaments import anchored_popup_pos
+from .ornaments import ToggleSwitch
+from .reviewers_dialog import _WheelToScroll
 
 GB = 1024 ** 3
 
@@ -103,6 +110,8 @@ class TestPcDialog(QDialog):
     AWAY = (
         "Away from home, put both PCs in a private VPN such as Tailscale and "
         "use that PC's VPN name or address. Never open SSH to the internet.")
+    # said once connected (the Tests dialog has its own)
+    next_step = "Now pick it for a workspace: Tests, in its header."
 
     @perf_section("dialog")
     def __init__(self, pc: dict, files: str, parent=None):
@@ -260,8 +269,7 @@ class TestPcDialog(QDialog):
         self._ready(self._about(pc, got))
         self.forget_btn.setEnabled(True)
 
-    @staticmethod
-    def _about(pc: dict, got: dict) -> str:
+    def _about(self, pc: dict, got: dict) -> str:
         def size(value):
             value = abs(value) if isinstance(value, (int, float)) else 0
             return f"{value / GB:.1f} GB"
@@ -272,7 +280,7 @@ class TestPcDialog(QDialog):
         if got.get("admin"):
             said.append("That user is an administrator, so the tests can "
                         "reach everything on that PC.")
-        said.append("Now pick it for a workspace: Tests, in its header.")
+        said.append(self.next_step)
         return "\n".join(said)
 
     def _busy(self, text: str) -> None:
@@ -316,71 +324,231 @@ class TestPcDialog(QDialog):
                     f"deleted.")
 
 
-class TestCommandsDialog(QDialog):
-    """What the test PC runs for one workspace."""
+class TestsDialog(QDialog):
+    """Where one workspace's finished work is tested, and what the test PC
+    runs for it. `state` is `TestPc.state`, handed in again (`refresh`) when
+    the test PC was switched, set up or forgotten meanwhile. `pick` is what
+    the user picked here, `start` what the workspace has."""
+
+    switched = Signal(bool)         # the test PC's switch, clicked
+    setupRequested = Signal()
+
+    INTRO = (
+        "Before an agent flags work in its lane as done, its review can also "
+        "run the project's tests somewhere else, so they don't slow this PC "
+        "down. A change here applies from each agent's next review.")
 
     @perf_section("dialog")
-    def __init__(self, workspace: str, pc: str, commands: dict, parent=None):
+    def __init__(self, workspace: str, state: dict, commands: dict,
+                 parent=None):
         super().__init__(parent)
-        self.setWindowTitle(f"Tests on {pc}: {workspace}")
-        self.setObjectName("TestCommandsDialog")
-        self.setMinimumWidth(560)
+        self.setWindowTitle(f"Tests: {workspace}")
+        self.setObjectName("TestsDialog")
+        self.setMinimumWidth(580)
+        self.pick = self.start = state["place"]
+        self._on = state["on"]
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 14)
-        root.setSpacing(10)
-        root.addWidget(_note(
-            f"Before an agent flags work in its lane as done, its review "
-            f"copies the lane's commits to {pc}, unfinished ones too, and "
-            f"runs these commands there as the Windows user you set up. Each "
-            f"runs through cmd.exe in this workspace's folder. Files Git "
-            f"ignores, such as a .env, are never copied: put one into the "
-            f"project's slot folders there yourself if the tests need it.",
-            self))
+        root.setSpacing(12)
+        intro = _note(self.INTRO, self)
+        intro.setObjectName("ReviewersIntro")
+        root.addWidget(intro)
+        # it scrolls on a short screen, so the buttons never leave it
+        self._body = QWidget(self)
+        self._body.setObjectName("ReviewersBody")
+        body = QVBoxLayout(self._body)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(12)
+        self._scroll = QScrollArea(self)
+        self._scroll.setObjectName("ReviewersScroll")
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setWidget(self._body)
+        root.addWidget(self._scroll, 1)
+        body.addWidget(self._switch_panel())
+        body.addWidget(self._place_panel(commands))
+        body.addStretch(1)
+        self.missing = _note("", self)
+        self.missing.setObjectName("ReviewerOverrideNote")
+        root.addWidget(self.missing)
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Cancel
+            | QDialogButtonBox.StandardButton.Save, parent=self)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        root.addWidget(self.buttons)
+        self.finish.textChanged.connect(self._sync)
+        self.refresh(state)
+
+    def _panel(self, title: str):
+        panel = QFrame(self._body)
+        panel.setObjectName("ReviewerSection")
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(4)
+        head = QLabel(title, panel)
+        head.setObjectName("ReviewerSectionTitle")
+        head.setTextFormat(Qt.TextFormat.PlainText)
+        return panel, lay, head
+
+    def _switch_panel(self) -> QFrame:
+        panel, lay, self.pc_title = self._panel("Test PC")
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        row.addWidget(self.pc_title)
+        row.addStretch(1)
+        self.setup_btn = QPushButton("Setup...", panel)
+        self.setup_btn.setAutoDefault(False)
+        self.setup_btn.setToolTip(
+            "Set your test PC up, connect it again or forget it")
+        self.setup_btn.clicked.connect(self.setupRequested)
+        row.addWidget(self.setup_btn)
+        self.switch = ToggleSwitch(panel)
+        self.switch.setAccessibleName("Test PC")
+        self.switch.toggled.connect(self.switched)
+        row.addWidget(self.switch)
+        lay.addLayout(row)
+        self.pc_note = _note("", panel)
+        self.pc_note.setObjectName("ReviewerSectionNote")
+        lay.addWidget(self.pc_note)
+        return panel
+
+    def _place_panel(self, commands: dict) -> QFrame:
+        panel, lay, head = self._panel("This workspace tests on")
+        lay.addWidget(head)
+        lay.addSpacing(4)
+        self.places: dict = {}          # place: its button
+        self.notes: dict = {}           # place: the line under it
+        self._group = QButtonGroup(self)
+        for place in ("", "github", "pc"):
+            button = QRadioButton(panel)
+            button.setObjectName("ReviewerChoice")
+            button.clicked.connect(
+                lambda _on=False, place=place: self._picked(place))
+            note = _note("", panel)
+            note.setObjectName("ReviewerChoiceNote")
+            self._group.addButton(button)
+            self.places[place], self.notes[place] = button, note
+            lay.addWidget(button)
+            lay.addWidget(note)
+            lay.addSpacing(6)
+        self.commands_box = QWidget(panel)
+        box = QVBoxLayout(self.commands_box)
+        box.setContentsMargins(22, 0, 0, 0)
+        box.setSpacing(8)
         form = QFormLayout()
-        self.finish = QLineEdit(commands.get("finish", ""), self)
+        self.finish = QLineEdit(commands.get("finish", ""), panel)
         self.finish.setPlaceholderText("npm test")
         self.finish.setToolTip("Finished work must pass it")
-        self.full = QLineEdit(commands.get("full", ""), self)
+        self.full = QLineEdit(commands.get("full", ""), panel)
         self.full.setPlaceholderText("optional")
         self.full.setToolTip("A slower, complete run an agent can start with "
                              "aihive-test full, the integrator say")
-        self.prepare = QLineEdit(commands.get("prepare", ""), self)
+        self.prepare = QLineEdit(commands.get("prepare", ""), panel)
         self.prepare.setPlaceholderText("optional, e.g. npm ci")
         self.prepare.setToolTip(
             "Installs what the tests need. It runs the first time and when "
             "the project's dependencies change.")
         self.limit = _number(
             1, remote_tests.MAX_LIMIT_MIN,
-            commands.get("limit", remote_tests.DEFAULT_LIMIT_MIN), self)
+            commands.get("limit", remote_tests.DEFAULT_LIMIT_MIN), panel)
         self.limit.setSuffix(" minutes")
+        # the wheel scrolls the dialog, never changes the number
+        self.limit.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.limit.installEventFilter(_WheelToScroll(self))
         for edit in (self.finish, self.full, self.prepare):
             edit.setMaxLength(remote_tests.COMMAND_CHARS)
         form.addRow("Finish check", self.finish)
         form.addRow("Full tests", self.full)
         form.addRow("Prepare", self.prepare)
         form.addRow("Time limit for one run", self.limit)
-        root.addLayout(form)
-        self.here = QCheckBox(
-            f"If {pc} can't run the tests, test on this PC instead", self)
+        box.addLayout(form)
+        self.here = QCheckBox(panel)
         self.here.setChecked(
             commands.get("unreachable") == remote_tests.HERE)
-        root.addWidget(self.here)
-        root.addWidget(_note(
-            f"Unticked, the agent stops then and tells you, and nothing heavy "
-            f"starts here. Its work isn't marked as done, so Auto-ship waits "
-            f"too while {pc} is off.", self))
-        self.buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Cancel
-            | QDialogButtonBox.StandardButton.Ok, parent=self)
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        root.addWidget(self.buttons)
-        self.finish.textChanged.connect(self._sync)
+        box.addWidget(self.here)
+        self.about = _note("", panel)
+        self.about.setObjectName("ReviewerSectionNote")
+        box.addWidget(self.about)
+        lay.addWidget(self.commands_box)
+        return panel
+
+    # --------------------------------------------------------- its state ---
+
+    def refresh(self, state: dict) -> None:
+        was_on, self._on = self._on, state["on"]
+        self.start = state["place"]
+        if self.pick == "pc" and not self._on and self.start != "pc":
+            self.pick = self.start      # off again, or forgotten
+        elif self._on and not was_on:
+            self.pick = "pc"            # what the user turned it on for
+        name, flow = state["pc"] or "Test PC", state["flow"]
+        everywhere = state["everywhere"]
+        self.switch.setChecked(self._on)
+        self.pc_title.setText(f"Test PC: {state['pc']}" if state["pc"]
+                              else "Test PC")
+        if not state["pc"]:
+            text = ("Run tests on another Windows PC of yours. Turning it on "
+                    "opens the setup, once.")
+        elif self._on:
+            text = f"On. Workspaces that pick {name} test there."
+        else:
+            text = "Off. It stays set up, and nothing runs there."
+        self.pc_note.setText(f"{text} This is the same switch as in Options: "
+                             f"it applies to every workspace, right away.")
+
+        self.places[""].setText("This PC")
+        self.places[""].setEnabled(not everywhere)
+        self.notes[""].setText(
+            "Options has GitHub tests on in every workspace." if everywhere
+            else "Agents test their finished work here.")
+        self.places["github"].setText("GitHub")
+        self.places["github"].setEnabled(
+            bool(flow or everywhere or self.start == "github"))
+        self.notes["github"].setText(
+            "The lane's branch is on GitHub while its tests run there."
+            if flow else
+            "This project can't yet: it needs .github/workflows/tests.yml "
+            "with workflow_dispatch.")
+        self.places["pc"].setText(name.replace("&", "&&"))
+        self.places["pc"].setEnabled(self._on)
+        self.notes["pc"].setText(
+            "Runs the commands below there." if self._on else
+            "Turn on Test PC above first." if self.start != "pc" else
+            "Test PC is off, so this workspace tests on this PC until you "
+            "turn it on again.")
+        self.here.setText(
+            f"If {name} can't run the tests, test on this PC instead".replace(
+                "&", "&&"))
+        self.about.setText(
+            f"Unticked, the agent stops then and tells you. Its work isn't "
+            f"marked as done, so Auto-ship waits too while {name} is off.\n"
+            f"The review copies the lane's commits to {name}, unfinished ones "
+            f"too, and runs each command through cmd.exe in this workspace's "
+            f"folder, as the Windows user you set up. Files Git ignores, such "
+            f"as a .env, are never copied: put one into the project's slot "
+            f"folders there yourself if the tests need it.")
         self._sync()
 
+    def _picked(self, place: str) -> None:
+        self.pick = place
+        self._sync()
+        if place == "pc" and not self.finish.text().strip():
+            self.finish.setFocus()
+
     def _sync(self) -> None:
-        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
-            bool(self.values()))
+        self.places[self.pick].setChecked(True)
+        runs_there = self.pick == "pc" and self._on
+        missing = runs_there and not self.values()
+        self.commands_box.setVisible(runs_there)
+        self.missing.setText("Type a finish check to save." if missing
+                             else "")
+        self.missing.setVisible(missing)
+        self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(
+            not missing)
+        self._fit()
 
     def values(self) -> dict:
         """remote_tests.clean_commands, {} without a finish check."""
@@ -390,14 +558,57 @@ class TestCommandsDialog(QDialog):
             "unreachable": (remote_tests.HERE if self.here.isChecked()
                             else remote_tests.STOP)})
 
+    def confirm(self) -> bool:
+        """Asked before Save closes the dialog (`TestPc` sets it)."""
+        return True
+
+    def accept(self) -> None:
+        if self.confirm():
+            super().accept()
+
+    # ---------------------------------------------------------- its size ---
+
+    def showEvent(self, event) -> None:
+        self._fit()         # the theme has polished every widget by now
+        super().showEvent(event)
+
+    def _fit(self) -> None:
+        """As tall as what it shows, never taller than the screen."""
+        margins = self.layout().contentsMargins()
+        width = max(self.width(), self.minimumWidth())
+        inner = width - margins.left() - margins.right()
+        # a row shown or hidden just now is still in the cached sizes of
+        # every layout above it
+        for lay in self._body.findChildren(QLayout):
+            lay.invalidate()
+        self.commands_box.parentWidget().updateGeometry()
+        want = self._body.layout().totalHeightForWidth(inner)
+        rest = margins.top() + margins.bottom()
+        shown = [w for w in (self.layout().itemAt(i).widget()
+                             for i in range(self.layout().count()))
+                 if w is not self._scroll and not w.isHidden()]
+        for w in shown:
+            rest += (w.heightForWidth(inner) if w.hasHeightForWidth()
+                     else w.sizeHint().height()) + self.layout().spacing()
+        room = self.screen().availableGeometry()
+        height = min(want + rest, room.height() - 60)
+        self.setMinimumHeight(min(height, 260))
+        self.resize(width, height)
+        if self.isVisible():
+            over = self.frameGeometry().bottom() - room.bottom()
+            if over > 0:
+                self.move(self.x(), max(room.top(), self.y() - over))
+
 
 class TestPc:
-    """The test PC's switch, setup and menus, owned by the main window."""
+    """The test PC's switch and setup, and each workspace's Tests dialog,
+    owned by the main window."""
 
     def __init__(self, win):
         self.win = win
+        self._open = None       # (Tests dialog, ws_id) while one is open
 
-    # ------------------------------------------------- the Options switch ---
+    # --------------------------------------------------------- the switch ---
 
     def restore(self, saved) -> None:
         self.win.manager.set_test_pc(saved)
@@ -407,6 +618,11 @@ class TestPc:
         pc = self.win.manager.test_pc()
         self.win.top_bar.set_test_pc(pc.get("name", ""),
                                      pc.get("on") is True)
+        if self._open:
+            dialog, ws_id = self._open
+            ws = self.win.manager.workspace(ws_id)
+            if ws is not None:
+                dialog.refresh(self.state(ws))
 
     def _set(self, pc: dict, why: str) -> None:
         self.win.manager.set_test_pc(pc)
@@ -426,8 +642,13 @@ class TestPc:
 
     def open_setup(self) -> None:
         self.win.top_bar.options_panel.hide()
+        tests = self._open[0] if self._open else None
         dialog = TestPcDialog(self.win.manager.test_pc(),
-                              self.win.manager.test_pc_files(), self.win)
+                              self.win.manager.test_pc_files(),
+                              tests or self.win)
+        if tests:
+            dialog.next_step = ("Close this, then type what it runs for this "
+                                "workspace.")
         self._wire(dialog)
         dialog.exec()
         dialog.deleteLater()
@@ -442,7 +663,7 @@ class TestPc:
         if pc:
             self._set({**pc, "slots": slots}, f"slots={slots}")
 
-    # ------------------------------------------------ a workspace's menu ---
+    # ---------------------------------------------- a workspace's dialog ---
 
     def _workflow(self, ws) -> str:
         root = lanes.find_repo_root(ws.project_path)
@@ -469,102 +690,66 @@ class TestPc:
             tip = "Tests: on this PC. Agents test their finished work here."
             if ws.tests_on == "pc":
                 tip += ("\nThis workspace uses your test PC again once you "
-                        "turn that on in Options.")
+                        "turn that on.")
         page.set_tests_state(bool(place), tip + "\nClick to choose. A change "
                              "applies from each agent's next review.")
 
-    def rows(self, ws) -> list:
-        """[(what, label, enabled, checked)] of a workspace's menu."""
-        manager = self.win.manager
-        place, pc = manager.tests_place(ws), manager.test_pc()
+    def state(self, ws) -> dict:
+        """What the Tests dialog shows of a workspace and the test PC. Its
+        `place` is the user's pick, also while the test PC is off."""
+        pc = self.win.manager.test_pc()
         everywhere = self.win.top_bar.github_tests_on()
-        flow = self._workflow(ws)
-        here = "This PC"
-        if everywhere and place:
-            here += " (Options has GitHub tests on in every workspace)"
-        github = "GitHub"
-        if not flow:
-            github += (" (needs .github/workflows/tests.yml with "
-                       "workflow_dispatch)")
-        other = pc.get("name") or "Test PC"
-        if not pc:
-            other += " (turn it on in Options)"
-        elif not manager.test_pc_on():
-            other += " (switched off in Options)"
-        # never clickable under that switch: for a workspace whose test PC is
-        # off it would mean GitHub
-        out = [("", here, not everywhere, place == ""),
-               ("github", github, bool(flow or everywhere
-                                       or place == "github"),
-                place == "github"),
-               ("pc", other, manager.test_pc_on(), place == "pc")]
-        if manager.test_pc_on():
-            out.append(("commands", f"Commands on {pc['name']}...", True,
-                        False))
-        return out
+        place = ws.tests_on
+        if everywhere and place != "pc":
+            place = "github"
+        return {"place": place, "pc": pc.get("name", ""),
+                "on": self.win.manager.test_pc_on(),
+                "everywhere": everywhere, "flow": self._workflow(ws)}
 
-    def menu(self, ws_id: str) -> QMenu | None:
+    def dialog(self, ws) -> TestsDialog:
+        dialog = TestsDialog(ws.name, self.state(ws), ws.test_commands,
+                             self.win)
+        dialog.switched.connect(self.toggle)
+        dialog.setupRequested.connect(self.open_setup)
+        dialog.confirm = lambda: self._confirm(ws, dialog)
+        self._open = (dialog, ws.id)
+        return dialog
+
+    def open_tests(self, ws_id: str) -> None:
         ws = self.win.manager.workspace(ws_id)
-        if ws is None:
-            return None
-        menu = QMenu(self.win)
-        for what, label, enabled, checked in self.rows(ws):
-            if what == "commands":
-                menu.addSeparator()
-            action = menu.addAction(label.replace("&", "&&"))
-            action.setData(what)
-            action.setEnabled(enabled)
-            if what != "commands":
-                action.setCheckable(True)
-                action.setChecked(checked)
-            action.triggered.connect(
-                lambda _on=False, what=what: self.choose(ws_id, what))
-        return menu
-
-    def open_menu(self, ws_id: str) -> None:
-        menu, page = self.menu(ws_id), self.win._pages.get(ws_id)
-        if menu is None or page is None:
+        if ws is None or self._open:
             return
-        menu.aboutToHide.connect(menu.deleteLater)
-        menu.popup(anchored_popup_pos(page.tests_btn, menu.sizeHint()))
+        dialog = self.dialog(ws)
+        try:
+            saved = dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            self._open = None
+            dialog.deleteLater()
+        if saved:
+            self.save(ws_id, dialog)
 
-    def choose(self, ws_id: str, what: str) -> None:
-        """The user picked a row of a workspace's Tests menu."""
+    def _confirm(self, ws, dialog: TestsDialog) -> bool:
+        """A yes to unfinished work on GitHub, where it is newly picked. The
+        Options switch for every workspace had its own."""
+        return (dialog.pick != "github" or dialog.start == "github"
+                or self.win.top_bar.github_tests_on()
+                or self.win._confirm_github_tests(ws.name,
+                                                  self._workflow(ws)))
+
+    def save(self, ws_id: str, dialog: TestsDialog) -> None:
         manager = self.win.manager
         ws = manager.workspace(ws_id)
         if ws is None:
             return
-        if what == "github":
-            if self.win.top_bar.github_tests_on():
-                what = ""       # as in every other workspace
-            elif ws.tests_on != "github" and \
-                    not self.win._confirm_github_tests(
-                        ws.name, self._workflow(ws)):
-                return
-        if what in ("pc", "commands"):
-            if not manager.test_pc_on():
-                return
-            commands = ws.test_commands
-            if what == "commands" or not commands:
-                commands = self._ask_commands(ws)
-                if not commands:
-                    return
-            place = "pc" if what == "pc" else ws.tests_on
-            manager.set_workspace_tests(ws_id, place, commands)
-        else:
-            manager.set_workspace_tests(ws_id, what)
+        place = dialog.pick
+        if place == dialog.start:
+            place = ws.tests_on
+        elif place == "github" and self.win.top_bar.github_tests_on():
+            place = ""          # as in every other workspace
+        # emptied commands are kept as they were: only a place that isn't the
+        # test PC can be saved without one
+        manager.set_workspace_tests(ws_id, place, dialog.values() or None)
         # a command can hold a password: the audit gets only the place
         self.win.store.audit(
             f"TESTS ws={ws.name!r} on={ws.tests_on or 'this PC'}")
         self.win._refresh_workspace_lane_toggles(ws_id)
-
-    def _ask_commands(self, ws) -> dict:
-        """The commands dialog, {} when it was cancelled (tests replace it)."""
-        dialog = TestCommandsDialog(
-            ws.name, self.win.manager.test_pc()["name"], ws.test_commands,
-            self.win)
-        try:
-            ok = dialog.exec() == QDialog.DialogCode.Accepted
-            return dialog.values() if ok else {}
-        finally:
-            dialog.deleteLater()

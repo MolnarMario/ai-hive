@@ -297,7 +297,7 @@ def test_planner_role():
     """One Planner per workspace, any AI CLI, kept in the manager and in the
     session."""
     from app import coordination
-    from app.workspace_manager import INTEGRATOR_GAPS, WorkspaceManager
+    from app.workspace_manager import WorkspaceManager
     with _app("ai-hive-planner-role-", Claude="claude",
               Cody="openai", Gem="gemini", Gro="grok", Mu="muse",
               Sh="powershell") as r:
@@ -361,9 +361,9 @@ def test_planner_role():
               not in other.spec.effective_args())
         for provider, n in (("openai", "Cody"), ("gemini", "Gem"),
                             ("grok", "Gro"), ("muse", "Mu")):
-            check(f"planner role: {n} can't be the integrator, with a reason "
-                  "of its own", m.can_integrate(by[n])
-                  == INTEGRATOR_GAPS[provider])
+            check(f"planner role: {n} needs only a lane to integrate",
+                  by[n].spec.provider == provider
+                  and "own lane" in m.can_integrate(by[n]))
         second = m.create_workspace("Second", str(r.work))
         check("planner role: another workspace is its own",
               m.planner(second.id) is None
@@ -653,6 +653,155 @@ def test_planner_replace_integrator():
         check("replace integrator: ...and never goes into a later one",
               c.spec.uid not in ws.role_notes and not r.typed_in(c),
               ws.role_notes)
+
+
+CODEX_BOX = "\x1b[2J\x1b[H\x1b[1m\u203a\x1b[22m "
+CODEX_EMPTY = CODEX_BOX + "\x1b[2mAsk Codex to do anything\x1b[0m\x1b[1;3H"
+
+
+@outside_git()
+def test_other_cli_integrator():
+    """Any AI CLI can be the integrator. Codex ships every way Claude does;
+    one whose screen can't show an open approval ships only on the user's
+    click, and none but Claude ever has its box cleared."""
+    from .lanes import _lane_for
+    with _app("ai-hive-cli-lead-", ("Lead", "Work"), Cody="openai",
+              Gem="gemini", Gro="grok") as r:
+        win, m, ws = r.win, r.win.manager, r.ws
+        r.step()
+        cody, gem, gro = (r.by[n] for n in ("Cody", "Gem", "Gro"))
+        for a in (cody, gem, gro):
+            lane = _lane_for(r.work, a.spec.name, a.spec.uid)
+            assert m.set_agent_lane(ws.id, a.id, lane, lane["root"])
+        box = win._card_for_agent(cody.id).terminal
+        box.feed(CODEX_EMPTY)
+        moved = []
+        win._restart_in_place = lambda _w, a, why: moved.append(a.spec.name)
+        win._confirm_replace_integrator = lambda *_a: True
+        win._confirm_ship = lambda *_a: r.asked.append("ship") or True
+        _commit(r.by["Work"].spec.lane["root"], "work.txt", "done")
+        flag = _flag(r.by["Work"].spec.lane["root"])
+        r.step()
+
+        def note(a):
+            return ws.role_notes.get(a.spec.uid, {}).get("text", "")
+
+        def told(a):
+            m.set_role_note(ws.id, a.spec.uid, "")
+
+        win._toggle_integrator(ws.id, cody)
+        check("cli integrator: Codex takes the role, its instructions in its "
+              "launch and in its conversation", m.integrator(ws.id) is cody
+              and "INTEGRATOR" in cody.spec.system_prompt
+              and "Cody" in moved and "INTEGRATOR" in note(cody)
+              and "INTEGRATOR" not in r.by["Lead"].spec.system_prompt,
+              (moved, note(cody)[:80]))
+        told(cody)
+        cody.spec.model = "gpt-6.2-sol"
+        cody._live_model, cody._live_effort = "GPT-6.2 Sol", "high"
+        now = win.plans.desk(ws.id).dispatcher.integrator_now()
+        check("cli integrator: a plan reads a Codex one's own model",
+              (now.provider, now.model, now.effort)
+              == ("openai", "gpt-6.2-sol", "high"), now)
+        offer = win._auto_ship_offer(ws, cody)
+        check("cli integrator: Codex may auto-ship", offer[1]
+              and not m.click_only(cody), offer)
+        only = frozenset([r.by["Work"].spec.uid])
+        done = win._ship_state(ws, cody, only=only)[0]
+        from app import auto_ship
+        sig = sorted((auto_ship.lane_key(a.spec.lane["root"]), v.done)
+                     for a, v in done)
+        check("cli integrator: a Codex box seen empty holds nothing back",
+              len(sig) == 1 and sig[0][1] == flag
+              and win._auto_ship_hold(ws, cody, only, sig)[1] == "",
+              win._auto_ship_hold(ws, cody, only, sig))
+        cody.mark_limit_blocked(None, from_startup=False)
+        check("cli integrator: a usage limit behind that empty box holds "
+              "Auto-ship",
+              "usage limit" in win._auto_ship_hold(ws, cody, only, sig)[1])
+        cody.clear_limit_block()
+        box.feed(CODEX_BOX + "half a thought")
+        check("cli integrator: text in it holds Auto-ship",
+              "input box" in win._auto_ship_hold(ws, cody, only, sig)[1])
+        cody.write("x")
+        cody._busy = False
+        cody.worker.writes.clear()
+        win._ship_lanes(ws.id, cody)
+        check("cli integrator: ...and a click, which clears nothing there",
+              not r.typed_in(cody) and "unsent text" in r.said[-1][1],
+              (r.typed_in(cody), r.said[-1:]))
+        box.feed(CODEX_EMPTY)
+        win._ship_lanes(ws.id, cody)
+        check("cli integrator: an empty one gets the request",
+              flag[:12] in r.typed_in(cody), r.typed_in(cody))
+        r.enter(cody)
+
+        from app import staged_ship as ss
+        seq = ss.Sequence(cody.spec.uid, "main", [], approved_at=1.0)
+        seq.status = ss.PAUSED
+        with _swap((win.staged_ships, "sequence", lambda _w: seq),
+                   (m, "integrator", lambda _w: gro)):
+            why = win.staged_ships.resume(ws.id)
+        check("cli integrator: paused stages don't go on with Grok",
+              "only" in why and seq.status == ss.PAUSED, why)
+        gro.write("x")
+        gro._busy = False
+        win._toggle_integrator(ws.id, gro)
+        check("cli integrator: a possible draft holds Grok's role, since its "
+              "message would go in later", m.integrator(ws.id) is cody
+              and "unsent text" in r.said[-1][1], r.said[-1])
+        gro.write("\r")
+        gro._busy = False
+        gro._close_awaited_turn()
+        gro.worker.writes.clear()
+        check("cli integrator: the dialog has the user look for an approval",
+              "asking for an approval" in win.planning._how_told(gro)
+              and "approval" not in win.planning._how_told(cody))
+        win._toggle_integrator(ws.id, gro)
+        check("cli integrator: Grok is told in a message",
+              m.integrator(ws.id) is gro and "Gro" not in moved
+              and "INTEGRATOR" in note(gro), note(gro)[:80])
+        told(gro)
+        offer = win._auto_ship_offer(ws, gro)
+        check("cli integrator: Grok's chip says why it has no Auto-ship",
+              not offer[1] and "approval" in offer[2], offer)
+        win._edit_auto_ship(ws.id, gro)
+        check("cli integrator: ...and no other way in opens it",
+              r.said[-1][0] == "Auto-ship not available"
+              and "click" in win._auto_ship_hold(ws, gro, only, sig)[1]
+              and not ws.auto_ship["on"], r.said[-1])
+        desk = win.plans.desk(ws.id)
+        check("cli integrator: a plan can't ship through it",
+              desk.dispatcher._can_ship(
+                  SimpleNamespace(target=gro.spec.lane["base"]), gro,
+                  str(r.work)).ok is False
+              and cody in desk.can_lead() and gro not in desk.can_lead())
+        r.asked.clear()
+        win._ship_skip_confirm = True
+        win._ship_lanes(ws.id, gro)
+        check("cli integrator: a click ships, and always asks first",
+              r.asked == ["ship"] and flag[:12] in r.typed_in(gro),
+              (r.asked, r.said[-1:]))
+        r.enter(gro)
+
+        r.answer, r.asked[:] = False, []
+        win._toggle_integrator(ws.id, gro)
+        check("cli integrator: removing Grok's role asks, and Cancel keeps "
+              "it", m.integrator(ws.id) is gro and len(r.asked) == 1
+              and "approval" in r.asked[0][1], r.asked)
+        r.answer = True
+        win._toggle_integrator(ws.id, gro)
+        r.answer = False
+        win._toggle_integrator(ws.id, gem)
+        check("cli integrator: so does giving it to Gemini",
+              m.integrator(ws.id) is None and len(r.asked) == 3, r.asked)
+        r.answer = True
+        win._toggle_integrator(ws.id, gem)
+        rules = (Path(gem.spec.extra_dirs[-1]) / "AGENTS.md").read_text(
+            encoding="utf-8")
+        check("cli integrator: Gemini's rules file is the integrator's, and "
+              "the message points there", "INTEGRATOR" in rules
+              and "AGENTS.md" in note(gem), note(gem))
 
 
 # ------------------------------------------------------- draft to final ---
@@ -1629,9 +1778,16 @@ def test_new_agent_role():
             check("new agent role: a shared lane can't be the integrator's",
                   not lead.isEnabled() and "Share lane" in lead.toolTip())
             dlg.join_combo.setCurrentIndex(0)
-            pick(dlg, AgentKind.OPENAI)
-            check("new agent role: nor can a CLI that can't integrate yet",
-                  not lead.isEnabled() and "integrator" in lead.toolTip())
+            for kind in (AgentKind.OPENAI, AgentKind.GEMINI, AgentKind.GROK,
+                         AgentKind.MUSE):
+                pick(dlg, kind)
+                lead.click()
+                check(f"new agent role: {kind.value} can integrate, and one "
+                      "that ships only on a click says so",
+                      dlg.role() == "integrator" and dlg.wants_lane()
+                      and ("only when you click" in lead.toolTip())
+                      == (kind is not AgentKind.OPENAI), lead.toolTip())
+                lead.click()
             pick(dlg, AgentKind.CLAUDE)
             lead.click()
         new = add(integrator)

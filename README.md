@@ -39,7 +39,7 @@ the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
   offers to move it there, with the same model or the strongest one that login
   offers. It can move back by itself once its own limit resets.
 - **Auto-ship.** Hand out tasks and walk away: once every lane (or the
-  lanes you picked) is done and stays done for a minute, the integrator
+  lanes you picked) is done and stays done for 20 seconds, the integrator
   merges them into one reviewed, tested pull request. In every-lane mode,
   an idle lane with nothing in it doesn't hold it up. Off until you turn
   it on.
@@ -48,6 +48,12 @@ the [changelog](CHANGELOG.md), and AI Hive shows it when it updates.
   ships as one pull request after the group before it is merged, and the
   last one switches Auto-ship off. AI Hive can read the order from your
   scheduled messages.
+- **Sleep or shut down after the merge.** In the Auto-ship dialog, pick what
+  the PC does once everything is merged and no agent is working: sleep,
+  hibernate, log off or shut down. What your PC can't do is greyed out. A
+  scheduled message or a usage limit's reset due in the next 12 hours keeps
+  the PC on until then. A 60 second countdown with a Cancel button comes
+  first. It happens once, and closing AI Hive forgets it.
 - **You pick the reviewers.** Codex or Claude, with the model and effort
   you choose from each one's list, one or several, per workspace or per
   agent. Reviews are pragmatic: reviewers report only what affects real
@@ -149,7 +155,7 @@ switching projects never pauses anything.
   merge a single pull request. Nothing ships until you click, or until
   you turn on **Auto-ship** on the integrator's chip: hand out tasks, walk
   away, and the integrator ships once every lane is done, or once just
-  the lanes you picked are, after a minute's wait and a second look. Its
+  the lanes you picked are, after a 20-second wait and a second look. Its
   third way, **Ship in stages**, ships groups of lanes in an order you
   approve once. **Build from scheduled messages** proposes the groups from
   the merges your messages wait for. Before a ship, an integrator whose
@@ -451,9 +457,12 @@ Lanes are for git projects where several agents change code at once.
    in the New Agent dialog, or hover a card's `⋯` and click
    `⚑` **Make integrator**. While another agent has the role the button is
    **Replace integrator**: both names are in the question, and both change
-   together. **Remove role** ends it. It has to be a Claude agent for now;
-   on any other CLI the button says why. It needs `Bash(git:*)` and `PowerShell(git:*)`
-   allowed in Claude Code, a GitHub remote and a logged-in `gh`.
+   together. **Remove role** ends it. A Claude, Codex, Gemini, Grok or Muse
+   agent can have the role. Gemini, Grok and Muse ship only when you click
+   **Ship finished lanes**: AI Hive can't see whether they are asking for an
+   approval, so Auto-ship and plans need a Claude or Codex integrator. It
+   needs a GitHub remote, a logged-in `gh`, and in Claude Code
+   `Bash(git:*)` and `PowerShell(git:*)` allowed.
 3. The other agents work as usual. When one finishes, it merges the newest
    `main`, gets a review from its reviewers (GPT-6.2-Sol at high effort
    unless you pick others: **Reviewers** beside the Lanes toggle for the
@@ -704,8 +713,8 @@ with or without GitHub. It is off until you set it up, once:
 3. **Connect**, and check that the key AI Hive shows is one the script printed.
 
 The setup stays saved. Turning the switch off and on again asks nothing.
-Nothing runs there until you pick the PC under **Tests** in a workspace's
-header and type its commands:
+**Tests** in a workspace's header has the same switch. Nothing runs there until
+you pick the PC in that window and type the workspace's commands:
 
 - **Finish check**, e.g. `npm test`: what finished work must pass. It runs
   while the reviewers read.

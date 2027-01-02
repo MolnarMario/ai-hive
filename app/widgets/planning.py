@@ -160,6 +160,10 @@ class Planning(QObject):
         return any(ws.role_notes or ws.drafts or ws.planner_uid
                    for ws in self.win.manager.workspaces)
 
+    def consulting(self) -> bool:
+        """A model is being asked about a draft, in any workspace."""
+        return bool(self._live)
+
     def shutdown(self) -> None:
         self._timer.stop()
         for call_id in list(self._live):
@@ -200,7 +204,18 @@ class Planning(QObject):
         if win.plans.at_work(agent):
             return (f"{name} does a task of the plan that is running. Let the "
                     "plan finish first.")
+        if self.unseen(agent) and win.event_waits._draft(agent):
+            # its role message would wait for the box, and go in later than
+            # the user's look at the card
+            return (f"There may be unsent text in {name}'s input box. Send "
+                    "it, or press Enter in the empty box, then try again.")
         return ""
+
+    def unseen(self, agent) -> bool:
+        """It is running, and an approval it has open can't be seen. Its role
+        message would answer one, so the user looks at the card first."""
+        return (bool(self.win.manager.click_only(agent))
+                and agent.is_running())
 
     def lane_hold(self, ws, agent, unread: bool = False) -> str:
         """The work in `agent`'s own lane that a role would leave behind: a
@@ -350,8 +365,13 @@ class Planning(QObject):
             return (f"{name} restarts for its new instructions and reopens "
                     "this conversation." if agent.is_running() else
                     f"{name} gets its new instructions at its next start.")
-        return (f"{name} gets its new instructions as a message in its "
+        text = (f"{name} gets its new instructions as a message in its "
                 "conversation.")
+        if self.unseen(agent):
+            text += (" Look at its card first. AI Hive can't see whether it "
+                     "is asking for an approval, and that message would "
+                     "answer it.")
+        return text
 
     def _assign_hold(self, ws, agent, current) -> str:
         manager = self.win.manager
@@ -464,22 +484,31 @@ class Planning(QObject):
         """The same for the integrator role, given or taken away. A restart
         that would lose something is a message instead, and ships wait for
         that message (MainWindow._ship_state)."""
-        spec = agent.spec
+        spec, claude = agent.spec, agent.spec.provider == "claude"
+        relaunch, running = self._relaunch(agent), agent.is_running()
         self.win.manager.set_role_note(ws.id, spec.uid, "")
-        if not spec.session_id or (self._relaunch(agent)
-                                   and not agent.is_running()):
+        # Codex and Muse have no conversation id before the first message
+        if (not spec.session_id and (claude or not running)) or (
+                claude and relaunch and not running):
             return              # its next start has them
-        if self._relaunch(agent) and not self._restart_hold(agent):
+        restart = relaunch and running and not self._restart_hold(agent)
+        # a resumed Codex thread may keep what it began with (_tell_role)
+        if not restart or (not claude and spec.session_id):
+            rules = spec.system_prompt.replace(
+                coordination.MUSE_RULES_MARK, "").strip()
+            self.win.manager.set_role_note(ws.id, spec.uid, (
+                "The user made you this workspace's integrator in AI Hive."
+                if self.win.manager.is_integrator(agent) else
+                "The user took the integrator role off you in AI Hive.")
+                + (f" Your instructions from here on: {rules}" if rules else
+                   # Gemini's are a file it reads again every turn
+                   " The AGENTS.md that AI Hive writes for you has your "
+                   "instructions from here on.")
+                + NOT_A_TASK)
+            self.start()
+        if restart:
             self.win._restart_in_place(
                 ws.id, agent, "[restarting for its new role...]")
-            return
-        self.win.manager.set_role_note(ws.id, spec.uid, (
-            "The user made you this workspace's integrator in AI Hive."
-            if self.win.manager.is_integrator(agent) else
-            "The user took the integrator role off you in AI Hive.")
-            + f" Your instructions from here on: {spec.system_prompt}"
-            + NOT_A_TASK)
-        self.start()
 
     @perf_section("planning")
     def tick(self) -> None:

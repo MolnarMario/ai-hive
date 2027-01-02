@@ -7,14 +7,18 @@ from a list, or groups of lanes in an approved order (ship_stages_panel.py).
 For the first two the dialog only collects the choice, and MainWindow hands
 it to the manager. Stages are approved, paused and ended here, through
 staged_ships.StagedShips.
+
+Under them is what the PC does once it is merged (after_ship.py), for any of
+the three. A way this PC can't do is greyed out.
 """
 
 from PySide6.QtCore import QSize, Qt
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog,
-                               QDialogButtonBox, QFrame, QLabel, QRadioButton,
-                               QScrollArea, QVBoxLayout)
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
+                               QRadioButton, QScrollArea, QVBoxLayout)
 
-from .. import auto_ship
+from .. import auto_ship, power_actions, ui_theme
 from ..perf_sections import perf_section
 from .ship_stages_panel import END_NOTE, ShipStagesPanel
 
@@ -26,11 +30,12 @@ FRAME_PX, TITLE_PX = 10, 40
 class AutoShipDialog(QDialog):
     """`lanes`: (uid, name, status) for every laned agent but the
     integrator, one per lane, in card order. `desk`: the window's
-    StagedShips, for `ws_id`."""
+    StagedShips, for `ws_id`. `then`: what the PC does after, as set now
+    (power_actions.ACTIONS)."""
 
     @perf_section("dialog")
     def __init__(self, integrator: str, cfg: dict, lanes: list, parent=None,
-                 desk=None, ws_id: str = ""):
+                 desk=None, ws_id: str = "", then: str = ""):
         super().__init__(parent)
         self.setObjectName("AutoShipDialog")
         self.setWindowTitle(f"Auto-ship: {integrator}")
@@ -119,6 +124,35 @@ class AutoShipDialog(QDialog):
         self.ends.setWordWrap(True)
         lay.addWidget(self.ends)
 
+        row = QHBoxLayout()
+        row.setContentsMargins(20, 0, 0, 0)
+        self.then_label = QLabel("After everything is merged:", self)
+        row.addWidget(self.then_label)
+        self.then = QComboBox(self)
+        self.then.setToolTip(
+            "What this PC does once the work is merged and no agent is "
+            "working any more. A 60 second countdown comes first, and you "
+            "can cancel it. It happens once. Closing AI Hive forgets it.")
+        self.then.addItem("Do nothing", "")
+        for key, name, _verb in power_actions.ACTIONS:
+            self.then.addItem(name, key)
+            why = power_actions.unavailable(key)
+            if why:
+                item = self.then.model().item(self.then.count() - 1)
+                item.setEnabled(False)
+                item.setForeground(QColor(ui_theme.Palette.TEXT_FAINT))
+                item.setToolTip(why)
+            elif key == then:
+                self.then.setCurrentIndex(self.then.count() - 1)
+        self.then_label.setBuddy(self.then)
+        row.addWidget(self.then)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self._then_was = self.then.currentData()
+        # the last picked lanes are on their way: Auto-ship is off already,
+        # and this still waits for the merge
+        self._then_waits = bool(self._then_was) and not self.on.isChecked()
+
         unreadable = desk is not None and desk.unreadable(ws_id)
         (self.staged if self._live or unreadable
          else self.every if cfg["all"] else self.picked).setChecked(True)
@@ -130,6 +164,7 @@ class AutoShipDialog(QDialog):
         lay.addWidget(self.buttons)
         self.on.toggled.connect(self._sync)
         self._ways.buttonToggled.connect(self._sync)
+        self.then.currentIndexChanged.connect(self._sync)
         self._sync()
         if self.staged.isChecked():
             self._grow()
@@ -152,8 +187,16 @@ class AutoShipDialog(QDialog):
         return (self.panel is not None and self.on.isChecked()
                 and self.staged.isChecked())
 
+    def _only_then(self) -> bool:
+        """Stages that are on stay as they are, and only what the PC does
+        after them was changed."""
+        return (self._in_stages() and not self.panel.editing()
+                and self.then.currentData() != self._then_was)
+
     def _sync(self, *_a) -> None:
         on, stages = self.on.isChecked(), self._in_stages()
+        for w in (self.then_label, self.then):
+            w.setEnabled(on or self._then_waits)
         for way in (self.every, self.picked, self.staged):
             way.setEnabled(on)
         listed = on and self.picked.isChecked()
@@ -171,12 +214,14 @@ class AutoShipDialog(QDialog):
             self._live = self.panel.state is not None
         self.ends.setVisible(self._live and not stages)
         ok = self.buttons.button(QDialogButtonBox.StandardButton.Ok)
+        only_then = self._only_then()
         # stages that are on have nothing to confirm: only an edit has
-        ok.setVisible(not stages or self.panel.editing())
-        ok.setText("Approve stages" if stages else "OK")
+        ok.setVisible(not stages or only_then or self.panel.editing())
+        ok.setText("Approve stages" if stages and not only_then else "OK")
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(
-            "Close" if stages and not self.panel.editing() else "Cancel")
-        if stages:
+            "Close" if stages and not only_then
+            and not self.panel.editing() else "Cancel")
+        if stages and not only_then:
             ok.setEnabled(self.panel.can_approve())
             ok.setToolTip(self.panel.checked.problem)
             return
@@ -187,15 +232,18 @@ class AutoShipDialog(QDialog):
                       if empty else "")
 
     def accept(self) -> None:
-        if self._in_stages():
+        if self._only_then():
+            self._approved = True
+        elif self._in_stages():
             if not self.panel.can_approve() or self.panel.approve():
                 return
             self._approved = True
         super().accept()
 
     def values(self) -> dict:
+        then = self.then.currentData() if self.then.isEnabled() else ""
         if self._approved:
-            return {"stages": True}
-        return {"on": self.on.isChecked(),
+            return {"stages": True, "then": then}
+        return {"then": then, "on": self.on.isChecked(),
                 "all": not self.picked.isChecked(),
                 "uids": [u for u, cb in self.picks.items() if cb.isChecked()]}

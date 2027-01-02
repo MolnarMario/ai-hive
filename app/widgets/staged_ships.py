@@ -40,7 +40,7 @@ from .event_waits import LaneReader
 # a save that failed is tried again after this
 RETRY_S = 15.0
 # how often the target is fetched while a stage waits for its merge
-FETCH_S = 60.0
+FETCH_S = 20.0
 # the outcome of a request is looked at this soon after it was typed
 FOLLOW_MS = 1500
 
@@ -149,6 +149,11 @@ class StagedShips(QObject):
                 self._pause(ws, seq, why)
         if seq.to_dict() != before:
             self._store(ws, seq)
+        if seq.status == ss.DONE:
+            # its requests were noted as they were typed, but not one that
+            # was typed just before a restart, or work merged without one
+            self.win.after_ship.shipped(ws, [
+                (m.source.lane(), m.source.met) for m in seq.members()])
         if over:
             self.win._save_now()
         if seq.status == ss.DONE:
@@ -695,6 +700,8 @@ class StagedShips(QObject):
         got = self.check_draft(ws_id, draft)
         if got.problem:
             return got.problem
+        if lead is not None and self.win.manager.click_only(lead):
+            return self.win.manager.click_only(lead)
         old, now = self.sequence(ws), time.time()
         stages = self.drafted_stages(ws_id, draft, got, now)
         said = ss.changes(old, stages) if old is not None else []
@@ -750,6 +757,8 @@ class StagedShips(QObject):
             return ""
         if lead is None:
             return "Make an agent the integrator first."
+        if self.win.manager.click_only(lead):
+            return self.win.manager.click_only(lead)
         if self.win.plans.going(ws_id):
             return ("A plan is at work in this workspace, and it ships its "
                     "own stages. Let it finish or cancel it first.")
@@ -774,6 +783,7 @@ class StagedShips(QObject):
             return
         if self.sequence(ws) is not None:
             self._log(ws, "ended by you")
+            self.win.after_ship.stages_ended(ws_id)
         self.win.manager.set_auto_ship(ws_id, {
             k: v for k, v in ws.auto_ship.items() if k != "stages"})
         self._forget(ws_id)
