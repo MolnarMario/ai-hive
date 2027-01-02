@@ -7,6 +7,7 @@ import os
 import tempfile
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 from .harness import ROOT, check, outside_git
 from .lanes import (_commit, _entry, _git, _lane_for, _make_repo,
@@ -324,6 +325,7 @@ def test_github_tests_switches():
     from app import reviewers
     from app.process_worker import AgentKind, build_spec
     from app.session_store import SessionStore
+    from app.widgets.test_pc import TestsDialog
     from main import create_main_window
     app = QApplication.instance() or QApplication([])
     tmp = Path(tempfile.mkdtemp(prefix="ai-hive-ghswitch-"))
@@ -337,16 +339,24 @@ def test_github_tests_switches():
     page_a = win._pages[a.id]
 
     def row(ws, what="github"):
-        """(enabled, checked, label) of a row in the header's Tests menu."""
-        action = next(x for x in win.test_pc.menu(ws.id).actions()
-                      if x.data() == what and not x.isSeparator())
-        return action.isEnabled(), action.isChecked(), action.text()
+        """(enabled, checked, its note) of a place in the Tests dialog."""
+        dlg = win.test_pc.dialog(ws)
+        win.test_pc._open = None
+        dlg.deleteLater()
+        button = dlg.places[what]
+        return button.isEnabled(), button.isChecked(), dlg.notes[what].text()
 
     def pick(ws, what):
-        next(x for x in win.test_pc.menu(ws.id).actions()
-             if x.data() == what and not x.isSeparator()).trigger()
+        """Pick a place in the Tests dialog and Save."""
+        def answer_it(dlg):
+            dlg.places[what].click()
+            dlg.accept()
+            closed.append(bool(dlg.result()))
+            return dlg.result()
+        with patch.object(TestsDialog, "exec", answer_it):
+            win._pages[ws.id].tests_btn.click()
     everywhere = win.top_bar.github_tests_btn
-    asked, answer = [], [False]
+    asked, answer, closed = [], [False], []
     saved_while_asked, flows = [], []
 
     def confirm(where, flow):
@@ -383,6 +393,8 @@ def test_github_tests_switches():
         check("github switch: a No leaves it off", asked == ["A"]
               and not row(a)[1]
               and not a.tests_on and not reads(worker), asked)
+        check("github switch: ...and the dialog open, to pick another place",
+              closed == [False], closed)
         answer[0] = True
         pick(a, "github")
         check("github switch: a Yes turns that workspace on",

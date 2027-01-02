@@ -20,8 +20,8 @@ from urllib.parse import urlparse
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QGuiApplication, QKeySequence, QShortcut
-from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QHBoxLayout,
-                               QMainWindow, QMenu, QMessageBox,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog,
+                               QHBoxLayout, QMainWindow, QMenu, QMessageBox,
                                QProgressDialog, QSplitter, QStackedWidget,
                                QVBoxLayout, QWidget)
 
@@ -3841,13 +3841,13 @@ class MainWindow(QMainWindow):
         self.manager.set_workspace_lanes(ws_id, on)
 
     # Test finished work on GitHub (app/github_tests.py), in every workspace
-    # here or in one from its Tests menu (widgets/test_pc.py). Only those
+    # here or in one from its Tests dialog (widgets/test_pc.py). Only those
     # clicks turn it on, each after a yes to what it shows others.
 
     def _confirm_github_tests(self, where: str, flow: str) -> bool:
         """The user's yes to unfinished work on GitHub (tests replace it)."""
         return QMessageBox.question(
-            self, "GitHub tests",
+            QApplication.activeModalWidget() or self, "GitHub tests",
             f"Test finished work on GitHub in {where}?\n\nBefore an agent "
             f"flags its work as done, AI Hive pushes its lane's branch to "
             f"the project's GitHub repository, starts {flow} on it and "
@@ -7267,7 +7267,7 @@ class MainWindow(QMainWindow):
         page.reorderCommitted.connect(self.manager.reorder_agents)
         page.laneActionRequested.connect(self._on_lane_action)
         page.lanesToggled.connect(self._on_workspace_lanes_toggled)
-        page.testsMenuRequested.connect(self.test_pc.open_menu)
+        page.testsRequested.connect(self.test_pc.open_tests)
         page.reviewersRequested.connect(self._edit_workspace_reviewers)
         page.plansRequested.connect(self.plans.toggle)
         page.set_plans_state("", PLANS_TIP)

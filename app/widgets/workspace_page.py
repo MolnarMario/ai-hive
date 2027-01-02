@@ -314,7 +314,7 @@ class WorkspacePage(QWidget):
     reorderCommitted = Signal(str, list)  # ws_id, new ordered agent ids
     laneActionRequested = Signal(str, str, str)  # ws_id, agent id, action
     lanesToggled = Signal(str, bool)    # ws_id, the header's ⎇ Lanes toggle
-    testsMenuRequested = Signal(str)    # ws_id, the header's Tests
+    testsRequested = Signal(str)    # ws_id, the header's Tests
     reviewersRequested = Signal(str)    # ws_id, the header's Reviewers
     plansRequested = Signal(str)        # ws_id, the header's Plans
     terminalRequested = Signal(str)     # ws_id, open a Windows Terminal there
@@ -502,8 +502,8 @@ class WorkspacePage(QWidget):
         self.reviewers_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.reviewers_btn.setToolTip("Who reviews this workspace's lanes")
         # where the lanes' finished work is tested (widgets/test_pc.py),
-        # in the same review those reviewers do. MainWindow fills its menu
-        # and keeps its state (set_tests_state).
+        # in the same review those reviewers do. MainWindow opens its
+        # dialog and keeps its state (set_tests_state).
         self.tests_btn = tool("Tests", "Where finished work is tested",
                               "HeaderTests", "tests")
         # Hive Plans (plan_window.py), which run on lanes and reviewers.
@@ -581,7 +581,7 @@ class WorkspacePage(QWidget):
             lambda: self.activityToggled.emit(self.workspace.id))
         self.lanes_switch.clicked.connect(self._on_lanes_clicked)
         self.tests_btn.clicked.connect(
-            lambda: self.testsMenuRequested.emit(self.workspace.id))
+            lambda: self.testsRequested.emit(self.workspace.id))
         self.lanes_help_btn.clicked.connect(
             lambda: toggle_lanes_explainer(self.window()))
         self.reviewers_btn.clicked.connect(

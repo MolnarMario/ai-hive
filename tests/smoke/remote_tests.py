@@ -784,17 +784,20 @@ def test_remote_settings():
     win._save_timer.stop()
     ws = win.manager.create_workspace("A", str(Path(work) / "web"))
     switch, page = win.top_bar.test_pc_btn, win._pages[ws.id]
-    opened, asked = [], []
-
-    def commands(_ws):
-        asked.append(1)
-        return {"finish": "npm test", "full": "", "prepare": "npm ci",
-                "limit": 30, "unreachable": "stop"}
-    win.test_pc._ask_commands = commands
+    opened = []
 
     def rows():
-        return {what: (enabled, checked, label) for what, label, enabled,
-                checked in win.test_pc.rows(ws)}
+        dlg = win.test_pc.dialog(ws)
+        win.test_pc._open = None
+        dlg.deleteLater()
+        return {what: (b.isEnabled(), b.isChecked(), dlg.notes[what].text())
+                for what, b in dlg.places.items()}
+
+    def in_tests(use):
+        """Click the header's Tests and do `use(dialog)` in what opens."""
+        with patch.object(w.TestsDialog, "exec",
+                          lambda dlg: use(dlg) or dlg.result()):
+            page.tests_btn.click()
 
     def saved():
         win._save_session()
@@ -802,7 +805,7 @@ def test_remote_settings():
     check("test PC: off at first, and a workspace tests on this PC",
           not switch.isChecked() and win.manager.tests_place(ws) == ""
           and rows()[""][1] and not rows()["pc"][0]
-          and "turn it on in Options" in rows()["pc"][2]
+          and "Turn on Test PC above" in rows()["pc"][2]
           and not page.tests_btn.property("away"), rows())
     check("test PC: it has its row in Options",
           win.top_bar.options_panel.isAncestorOf(switch))
@@ -813,6 +816,19 @@ def test_remote_settings():
     check("test PC: turning it on opens the setup, and closing that leaves "
           "it off", len(opened) == 1 and not switch.isChecked()
           and not win.manager.test_pc() and not saved()["ui"]["test_pc"])
+
+    seen = []
+
+    def turn_on(dlg):
+        dlg.switch.click()
+        seen.append((dlg.switch.isChecked(), dlg.pick,
+                     opened[-1].parent() is dlg))
+    with patch.object(w.TestPcDialog, "exec",
+                      lambda dlg: opened.append(dlg) or 0):
+        in_tests(turn_on)
+    check("tests dialog: its switch opens the same setup, and closing that "
+          "leaves it off", len(opened) == 2 and seen == [(False, "", True)]
+          and not switch.isChecked(), seen)
 
     # the setup, with the other PC's two answers made up
     files = win.manager.test_pc_files()
@@ -877,7 +893,27 @@ def test_remote_settings():
             return r.clean_entry(reviewers.read_file(agent.spec.env[
                 reviewers.REVIEWERS_ENV])[1]["tests"])
         check("test PC: nothing is in a lane's file before", not entry(worker))
-        win.test_pc.choose(ws.id, "pc")
+
+        def leave(dlg):
+            dlg.places["pc"].click()
+            dlg.finish.setText("npm test")
+            dlg.reject()
+        in_tests(leave)
+        check("tests dialog: Cancel changes nothing", not ws.tests_on
+              and not ws.test_commands and not entry(worker))
+        seen.clear()
+
+        def choose(dlg):
+            dlg.places["pc"].click()
+            save = dlg.buttons.button(dlg.buttons.StandardButton.Save)
+            seen.append(save.isEnabled())
+            dlg.finish.setText("npm test")
+            dlg.prepare.setText("npm ci")
+            seen.append(save.isEnabled())
+            save.click()
+        in_tests(choose)
+        check("tests dialog: no Save without a finish check",
+              seen == [False, True], seen)
         got = entry(worker)
         check("test PC: picked, the lane's next review has all it needs",
               got["in_review"] and got["pc"]["host"] == "desk"
@@ -911,16 +947,31 @@ def test_remote_settings():
         check("test PC: off, the workspace tests here and keeps its pick",
               win.manager.tests_place(ws) == "" and not entry(worker)
               and ws.tests_on == "pc" and not rows()["pc"][0]
-              and "switched off" in rows()["pc"][2], rows())
+              and "until you turn it on again" in rows()["pc"][2], rows())
+        in_tests(lambda dlg: dlg.accept())
+        check("tests dialog: saved while it is off, the pick and its "
+              "commands stay", ws.tests_on == "pc"
+              and ws.test_commands["finish"] == "npm test")
         off = saved()
         win.top_bar.github_tests_on = lambda: True
-        check("test PC: off, with GitHub tests in every workspace, This PC "
-              "can't be clicked into GitHub", rows()[""][:2] == (False, True),
-              rows())
+        check("test PC: off, with GitHub tests in every workspace, its pick "
+              "is never traded for GitHub", rows()["pc"][1]
+              and not rows()[""][0] and ws.tests_on == "pc", rows())
         del win.top_bar.github_tests_on
-        switch.click()
-        check("test PC: on again asks nothing", len(opened) == 1
-              and len(asked) == 1 and switch.isChecked()
+        seen.clear()
+
+        def flip(dlg):
+            for _ in range(3):
+                dlg.switch.click()
+                seen.append((dlg.switch.isChecked(), switch.isChecked(),
+                             win.manager.test_pc_on()))
+            dlg.reject()
+        in_tests(flip)
+        check("tests dialog: its switch and the one in Options are one, and "
+              "Cancel leaves what it did", seen == [
+                  (True,) * 3, (False,) * 3, (True,) * 3]
+              and switch.isChecked(), seen)
+        check("test PC: on again asks nothing", len(opened) == 2
               and entry(worker)["pc"]["host"] == "desk")
 
         def loaded(data):
@@ -967,28 +1018,51 @@ def test_remote_settings():
         check("test PC: another one set up later gets no workspace by itself",
               win.manager.tests_place(ws) == "" and not entry(worker)
               and ws.test_commands["finish"] == "npm test")
+        seen.clear()
+
+        def off_and_on(dlg):
+            for _ in range(2):
+                dlg.switch.click()
+                seen.append(dlg.pick)
+            dlg.accept()
+        in_tests(off_and_on)
+        check("tests dialog: turned on there it is picked for this workspace, "
+              "and Save keeps that", seen == ["", "pc"]
+              and ws.tests_on == "pc", seen)
     win._save_timer.stop()
     win.close()
     app.processEvents()
 
 
 def test_remote_dialogs():
-    """Both dialogs open, and the commands one saves only a usable setting."""
+    """Both dialogs open, and the Tests one saves only a usable setting."""
     from PySide6.QtWidgets import QApplication, QDialogButtonBox
     from app.widgets import test_pc as w
     app = QApplication.instance() or QApplication([])
-    dlg = w.TestCommandsDialog("A", "DESK", {})
-    ok = dlg.buttons.button(QDialogButtonBox.StandardButton.Ok)
-    check("test commands: no OK without a finish check", not ok.isEnabled()
+    state = {"place": "pc", "pc": "DESK", "on": True, "everywhere": False,
+             "flow": ""}
+    dlg = w.TestsDialog("A", state, {})
+    ok = dlg.buttons.button(QDialogButtonBox.StandardButton.Save)
+    check("test commands: no Save without a finish check", not ok.isEnabled()
           and not dlg.here.isChecked())
     dlg.finish.setText("npm test")
     dlg.here.setChecked(True)
     check("test commands: what it saves", ok.isEnabled() and dlg.values()
           == {"finish": "npm test", "full": "", "prepare": "",
               "limit": 60, "unreachable": "here"}, dlg.values())
-    back = w.TestCommandsDialog("A", "DESK", dlg.values())
+    back = w.TestsDialog("A", state, dlg.values())
     check("test commands: it opens with what was saved",
           back.values() == dlg.values())
+    back.show()
+    pump(50)
+    tall = back.height()
+    back.refresh({**state, "on": False})
+    short = back.height()
+    back.refresh(state)
+    check("tests dialog: it is only as tall as what it shows",
+          short < tall - 100 and back.height() == tall
+          and back._scroll.verticalScrollBar().maximum() == 0,
+          (tall, short, back.height()))
     setup = w.TestPcDialog({}, tempfile.mkdtemp(prefix="ai-hive-key-"))
     setup.copy_btn.click()
     check("test PC setup: no script without a user name",
