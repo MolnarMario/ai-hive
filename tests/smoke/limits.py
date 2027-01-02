@@ -3143,6 +3143,7 @@ class _CodexHome:
 
     def __init__(self, root):
         self.root = Path(root)
+        self.writes = 0
 
     def __enter__(self):
         from app import transcripts
@@ -3164,6 +3165,11 @@ class _CodexHome:
         path = day / f"rollout-2026-12-27T00-59-14-{sid}.jsonl"
         path.write_text("".join(json.dumps(r) + "\n" for r in records) + tail,
                         encoding="utf-8")
+        # a rewrite can have the old size, and on a fast PC the old time too:
+        # the reader's cache would keep the old answer. Codex only appends.
+        self.writes += 1
+        st = path.stat()
+        os.utime(path, (st.st_atime, st.st_mtime + self.writes))
 
 
 def test_codex_cut_off_read_from_rollout():
